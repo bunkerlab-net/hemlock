@@ -40,7 +40,7 @@ k apply -f deploy/kind/probes.yaml
 kind load docker-image --name hemlock "$image" localhost/treadmill:e2e
 # Treadmill sends its IPv4 destination as Host. Keep the population fixed for fault tests.
 gateway=$(k -n istio-system get service istio-ingressgateway -o jsonpath='{.spec.clusterIP}')
-helm dependency build deploy/helm/hemlock
+helm dependency update deploy/helm/hemlock
 helm --kube-context kind-hemlock install hemlock deploy/helm/hemlock -n hemlock --values deploy/kind/values.yaml \
   --set image.tag="${image#*:}",autoscaling.maxReplicas=3 --set-string gateway.host="$gateway"
 ready

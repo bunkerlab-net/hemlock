@@ -48,7 +48,7 @@ On the local cluster, use the following commands **instead of Tilt**:
 export KUBECONFIG="$PWD/.tmp/kind-hemlock.yaml"
 docker build -t ghcr.io/bunkerlab-net/hemlock:local .
 kind load docker-image --name hemlock ghcr.io/bunkerlab-net/hemlock:local
-helm dependency build deploy/helm/hemlock
+helm dependency update deploy/helm/hemlock
 helm --kube-context kind-hemlock install hemlock deploy/helm/hemlock \
   --namespace hemlock --values deploy/kind/values.yaml --wait
 ```
