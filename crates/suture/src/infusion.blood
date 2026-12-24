@@ -1,0 +1,487 @@
+/// Variable substitution in import files, as Apache Commons Text's `StringSubstitutor` does it.
+///
+/// A variable is `$(name)`, `$(lookup:argument)` or `$(name:-default)`, with configurable marks.
+/// `$$(name)` stays as `$(name)`.
+namespace suture
+
+priv fn no_lookup(prefix: str, why: str) -> Wound {
+    Wound.refusal("The '$prefix' lookup is not supported: $why")
+}
+
+/// Reads a file whose name follows a character set, as in `UTF-8:/run/secrets/key`.
+priv fn look_up_file(argument: str) -> str needs { std.sys.Fs } fails { Wound } {
+    let at = index_in(argument, ":") ?? (fail Wound.refusal("Bad file key format [$argument], expected format is CharsetName:DocumentPath."))
+    let charset = std.text.ascii_upper_str(argument[..at].clone())
+    let path: str = argument[at + 1..].clone()
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { kind, .. } => fail Wound.refusal("Error looking up file [$path] with charset [$charset]: ${kind.message()}"),
+    }
+    match charset {
+        "UTF-8" | "UTF8" => std.text.from_utf8_lossy(bytes),
+        "US-ASCII" | "ISO-8859-1" | "ISO8859_1" | "LATIN1" => {
+            let out = ""
+            for b in bytes { std.text.push_scalar(mut out, b.to_u32()) }
+            out
+        }
+        _ => fail Wound.refusal("Error looking up file [$path]: the character set $charset is not supported"),
+    }
+}
+
+/// Reads one key of a Java properties file, as in `app.properties::my.key`.
+priv fn look_up_property(argument: str) -> Option<str> needs { std.sys.Fs } fails { Wound } {
+    let at = index_in(argument, "::") ?? (fail Wound.refusal("Bad properties key format [$argument]; expected format is DocumentPath::Key."))
+    let path: str = argument[..at].clone()
+    let wanted: str = argument[at + 2..].clone()
+    let text = std.sys.Fs.read(path) catch {
+        std.sys.IoError { kind, .. } => fail Wound.refusal("Error looking up properties [$path] and key [$wanted]: ${kind.message()}"),
+    }
+    let found: Option<str> = .None
+    for pair in read_properties(std.text.from_utf8_lossy(text)) { if pair.0 == wanted { found = .Some(pair.1.clone()) } }
+    found
+}
+
+/// The names and values in a Java properties file, in order.
+pub fn read_properties(text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let pending = ""
+    for raw in text.lines() {
+        let line = raw.trim_start()
+        if pending.is_empty() && (line.is_empty() || line.starts_with("#") || line.starts_with("!")) { continue }
+        pending.push(line)
+        let slashes: u64 = 0
+        while slashes < pending.len() && pending.byte(pending.len() - 1 - slashes) == '\\' { slashes += 1 }
+        if slashes % 2 == 1 {
+            pending = pending[..pending.len() - 1].clone()
+            continue
+        }
+        out.push(split_property(pending))
+        pending = ""
+    }
+    if !pending.is_empty() { out.push(split_property(pending)) }
+    out
+}
+
+/// Splits a properties line at its first unescaped `=`, `:` or space, and resolves the escapes.
+priv fn split_property(line: str) -> (str, str) {
+    let key = ""
+    let i: u64 = 0
+    while i < line.len() {
+        let c = line.byte(i)
+        if c == '=' || c == ':' || c == ' ' || c == '\t' { break }
+        if c == '\\' && i + 1 < line.len() {
+            i = push_escape(line, i, mut key)
+        } else {
+            let end = next_char(line, i)
+            key.push(line[i..end])
+            i = end
+        }
+    }
+    while i < line.len() && (line.byte(i) == ' ' || line.byte(i) == '\t') { i += 1 }
+    if i < line.len() && (line.byte(i) == '=' || line.byte(i) == ':') { i += 1 }
+    while i < line.len() && (line.byte(i) == ' ' || line.byte(i) == '\t') { i += 1 }
+    let value = ""
+    while i < line.len() {
+        if line.byte(i) == '\\' && i + 1 < line.len() {
+            i = push_escape(line, i, mut value)
+        } else {
+            let end = next_char(line, i)
+            value.push(line[i..end])
+            i = end
+        }
+    }
+    (move key, move value)
+}
+
+priv fn next_char(s: str, at: u64) -> u64 {
+    let i = at + 1
+    while i < s.len() && !s.is_char_boundary(i) { i += 1 }
+    i
+}
+
+/// Appends what the escape at `at` stands for and returns where the text goes on.
+priv fn push_escape(line: str, at: u64, mut out: str) -> u64 {
+    let end = next_char(line, at + 1)
+    match line[at + 1..end].clone() {
+        "n" => out.push("\n"),
+        "t" => out.push("\t"),
+        "r" => out.push("\r"),
+        "u" => {
+            if at + 6 <= line.len() && line.is_char_boundary(at + 6) {
+                let code: u32 = 0
+                for i in at + 2..at + 6 { code = code * 16 + (std.enc.hex_nibble(line.byte(i)) ?? 0).to_u32() }
+                std.text.push_scalar(mut out, code)
+                return at + 6
+            }
+        }
+        other => out.push(other),
+    }
+    end
+}
+
+priv fn pad(n: u64, width: u64) -> str {
+    let out = ""
+    std.text.push_pad_start(mut out, "$n", width, std.text.Char('0'))
+    out
+}
+
+priv const MONTHS: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+priv const WEEKDAYS: [str; 7] = ["Thursday", "Friday", "Saturday", "Sunday", "Monday", "Tuesday", "Wednesday"]
+
+/// Formats a time in UTC with a Java `SimpleDateFormat` pattern.
+pub fn format_date(epoch_ms: u64, pattern: str) -> str fails { Wound } {
+    let millis = epoch_ms % 1_000
+    let days = epoch_ms / 86_400_000
+    let clock = epoch_ms / 1_000 % 86_400
+    let date = std.time.civil_from_days(days.to_i64())
+    let (year, month, day) = (date.year.to_i64().to_u64(), date.month.to_u64(), date.day.to_u64())
+    let hour = clock / 3_600
+    let out = ""
+    let i: u64 = 0
+    while i < pattern.len() {
+        let c = pattern.byte(i)
+        if c == '\'' {
+            if i + 1 < pattern.len() && pattern.byte(i + 1) == '\'' {
+                out.push("'")
+                i += 2
+                continue
+            }
+            i += 1
+            while true {
+                let end = try { std.text.find_from(pattern, "'", i)? } catch { _ => fail Wound.refusal("Invalid date format: Unterminated quote") }
+                out.push(pattern[i..end])
+                i = end + 1
+                // A doubled quote stands for one quote and does not end the quoted text.
+                if i >= pattern.len() || pattern.byte(i) != '\'' { break }
+                out.push("'")
+                i += 1
+            }
+            continue
+        }
+        if !std.text.is_ascii_alpha(c) {
+            let end = next_char(pattern, i)
+            out.push(pattern[i..end])
+            i = end
+            continue
+        }
+        let n: u64 = 1
+        while i + n < pattern.len() && pattern.byte(i + n) == c { n += 1 }
+        i += n
+        let part: str = if c == 'y' || c == 'Y' || c == 'u' { if n == 2 { pad(year % 100, 2) } else { pad(year, n) } }
+            else if c == 'M' || c == 'L' {
+                if n >= 4 { MONTHS[month - 1].clone() } else if n == 3 { MONTHS[month - 1][..3].clone() } else { pad(month, n) }
+            }
+            else if c == 'd' { pad(day, n) }
+            else if c == 'H' { pad(hour, n) }
+            else if c == 'k' { pad(if hour == 0 { 24 } else { hour }, n) }
+            else if c == 'K' { pad(hour % 12, n) }
+            else if c == 'h' { pad(if hour % 12 == 0 { 12 } else { hour % 12 }, n) }
+            else if c == 'm' { pad(clock % 3_600 / 60, n) }
+            else if c == 's' { pad(clock % 60, n) }
+            else if c == 'S' { pad(millis, n) }
+            else if c == 'E' {
+                let name = WEEKDAYS[days % 7]
+                if n >= 4 { name.clone() } else { name[..3].clone() }
+            }
+            else if c == 'a' { if hour < 12 { "AM" } else { "PM" } }
+            else if c == 'z' { "UTC" }
+            else if c == 'Z' { "+0000" }
+            else if c == 'X' { "Z" }
+            else { fail Wound.refusal("Invalid date format: the pattern letter '${pattern[i - n..i]}' is not supported") }
+        out.push(part)
+    }
+    out
+}
+
+/// Splits the options in a variable as Java does: at spaces, except between quotes.
+pub fn split_words(text: str, quotes: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    let quote: u8 = 0
+    let start: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let is_mark = quotes && (if quote == 0 { b == '"' || b == '\'' } else { b == quote })
+        let is_gap = quote == 0 && (b == ' ' || b == '\t' || b == '\n')
+        if !is_mark && !is_gap { continue }
+        word.push(text[start..i])
+        start = i + 1
+        if is_mark { quote = if quote == 0 { b } else { 0 } }
+        if is_gap && !word.is_empty() { out.push(std.mem.replace(mut word, "")) }
+    }
+    word.push(text[start..])
+    if !word.is_empty() { out.push(move word) }
+    out
+}
+
+/// The Java system properties: those in the variables that configure Java, because files with `sys:`
+/// lookups rely on them, and those that make sense without a Java virtual machine.
+priv fn system_property(name: str, options: Options) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if options.java_property(name) is .Some(value) { return .Some(value.clone()) }
+    match name {
+        "user.dir" => .Some(working_directory()),
+        "user.home" => std.sys.Env.var("HOME"),
+        "user.name" => std.sys.Env.var("USER"),
+        "file.separator" => .Some("/"),
+        "path.separator" => .Some(":"),
+        "line.separator" => .Some("\n"),
+        "java.io.tmpdir" => .Some("/tmp"),
+        _ => .None,
+    }
+}
+
+pub fn working_directory() -> str needs { std.sys.Fs } {
+    std.path.resolve(".") ?? "/"
+}
+
+/// Resolves `lookup:argument`. `.None` means that the lookup exists but found nothing.
+priv fn look_up(prefix: str, argument: str, options: Options) -> Option<str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Dns }
+    fails { Wound }
+{
+    match prefix {
+        "env" => std.sys.Env.var(argument),
+        "sys" => system_property(argument, options),
+        "file" => .Some(look_up_file(argument)?),
+        "properties" => look_up_property(argument)?,
+        "base64encoder" => .Some(std.enc.base64_str(argument, .Standard)),
+        "base64decoder" => {
+            // Like Java, this needs no padding. Bad text has no value, so that a default applies.
+            let bytes = std.enc.base64_decode_vec_with(argument, .Standard, .Lenient) catch { _ => return .None }
+            .Some(std.text.from_utf8_lossy(bytes))
+        }
+        "urlencoder" => {
+            let out = ""
+            std.enc.push_percent(mut out, argument, .Form)
+            .Some(move out)
+        }
+        "urldecoder" => {
+            let out = ""
+            std.enc.push_percent_decode_form(mut out, argument) catch { _ => fail Wound.refusal("Illegal percent encoding in a urlDecoder lookup") }
+            .Some(move out)
+        }
+        "xmlencoder" => {
+            let out = argument.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&apos;")
+            .Some(move out)
+        }
+        "xmldecoder" => .Some(xml.decode(argument)),
+        "xml" => .Some(look_up_xpath(argument)?),
+        "date" => .Some(format_date(std.num.max(std.time.wall_ns(), 0).to_u64() / 1_000_000, argument)?),
+        "localhost" => {
+            let name = std.sys.Env.hostname() catch { _ => return .None }
+            match argument {
+                "name" | "canonical-name" => .Some(move name),
+                "address" => {
+                    let addresses = std.sys.Dns.resolve(name) catch { _ => return .None }
+                    addresses.get_cloned(0)
+                }
+                _ => fail Wound.refusal("Unknown localhost lookup [$argument]"),
+            }
+        }
+        "loopbackaddress" => match argument {
+            "name" | "canonical-name" => .Some("localhost"),
+            "address" => .Some("127.0.0.1"),
+            _ => fail Wound.refusal("Unknown loopbackAddress lookup [$argument]"),
+        },
+        "const" => fail no_lookup("const", "it reads constants from Java classes, and there are none"),
+        "java" => fail no_lookup("java", "it describes a Java virtual machine, and there is none"),
+        "resourcebundle" => fail no_lookup("resourceBundle", "it reads the Java class path, and there is none"),
+        _ => .None,
+    }
+}
+
+/// Finds a variable's value: first by lookup, and then as an option or environment variable.
+priv fn resolve(name: str, options: Options) -> Option<str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Dns }
+    fails { Wound }
+{
+    let key = name.clone()
+    if index_in(name, ":") is .Some(at) {
+        let argument: str = name[at + 1..].clone()
+        if look_up(std.text.ascii_lower_str(name[..at].clone()), argument, options)? is .Some(found) { return .Some(found.clone()) }
+        key = argument
+    }
+    if options.property(key) is .Some(found) { return .Some(found.clone()) }
+    system_property(key, options)
+}
+
+priv fn matches_at(s: str, at: u64, mark: str) -> bool { !mark.is_empty() && std.text.matches_at(s, at, mark) }
+
+/// Where the variable that opened before `from` ends, or the length of `text` when it never does.
+priv fn closing_mark(text: str, from: u64, orders: SubstitutionOrders) -> u64 {
+    let depth: u64 = 0
+    let i = from
+    while i < text.len() {
+        if orders.nested && matches_at(text, i, orders.prefix) {
+            depth += 1
+            i += orders.prefix.len()
+        } else if matches_at(text, i, orders.suffix) {
+            if depth == 0 { return i }
+            depth -= 1
+            i += orders.suffix.len()
+        } else {
+            i += 1
+        }
+    }
+    text.len()
+}
+
+/// Splits `name:-default`.
+priv fn split_default(expression: str, orders: SubstitutionOrders) -> (str, Option<str>) {
+    for i in 0..expression.len() {
+        if !orders.nested && matches_at(expression, i, orders.prefix) { break }
+        if std.text.matches_at(expression, i, ":-") { return (expression[..i].clone(), .Some(expression[i + 2..].clone())) }
+    }
+    (expression.clone(), .None)
+}
+
+priv fn substitute(text: str, orders: SubstitutionOrders, options: Options, open: [str]) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Dns }
+    fails { Wound }
+{
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let bytes: [u8] = text
+    let i: u64 = 0
+    while i < text.len() {
+        if !matches_at(text, i, orders.prefix) {
+            out.push_byte(bytes[i])
+            i += 1
+            continue
+        }
+        if out.len() > 0 && out.view_of()[out.len() - 1] == '$' {
+            // An escape: drop the dollar sign and keep the variable as text.
+            out.truncate(out.len() - 1)
+            out.push_byte(bytes[i])
+            i += 1
+            continue
+        }
+        let start = i + orders.prefix.len()
+        let end = closing_mark(text, start, orders)
+        if end == text.len() {
+            // The mark never closes, and then the original replaces nothing after it either.
+            out.push_bytes(bytes[i..])
+            break
+        }
+        let expression: str = text[start..end].clone()
+        if orders.nested { expression = substitute(expression, orders, options, [])? }
+        let (name, fallback) = split_default(expression, orders)
+        if has_text(open, name) { fail Wound.refusal("Infinite loop in property interpolation of $name") }
+        let value: Option<str> = match resolve(name, options)? {
+            .Some(found) => .Some(found.clone()),
+            .None => fallback.clone(),
+        }
+        match value {
+            .Some(value) => {
+                let inner: Vec<str> = [item.clone() for item in open]
+                inner.push(name.clone())
+                out.push_str(substitute(value, orders, options, inner)?)
+            }
+            .None => {
+                if orders.undefined_is_error {
+                    // What should be decoded is likely a secret.
+                    let at = if std.text.ascii_lower_str(name).starts_with("base64decoder:") { 14 } else { name.len() }
+                    let shown = if at < name.len() { "${name[..at]}***" } else { name.clone() }
+                    fail Wound.refusal("Cannot resolve variable '$shown' (enableSubstitutionInVariables=${orders.nested}).")
+                }
+                out.push_bytes(bytes[i..end + orders.suffix.len()])
+            }
+        }
+        i = end + orders.suffix.len()
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Replaces the variables in `text`, and refuses JavaScript expressions.
+pub fn infuse(text: str, orders: SubstitutionOrders, options: Options) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Dns }
+    fails { Wound }
+{
+    let out = if orders.enabled { substitute(text, orders, options, [])? } else { text.clone() }
+    if index_in(out, "$$$${javascript:") is .Some(at) && std.text.contains(out[at..].clone(), "}") {
+        if !orders.scripts { fail Wound.refusal("Script evaluation used but --import.var-substitution.script-evaluation-enabled not set") }
+        fail Wound.refusal("JavaScript expressions in import files are not supported, because evaluating them would execute code")
+    }
+    out
+}
+
+/// One element of an XML document, with the text below it.
+priv struct Node {
+    name: str,
+    parent: u64,
+    attributes: Vec<(str, str)>,
+    text: str,
+}
+
+/// Evaluates an absolute path such as `/root/item[2]/@name`, as in `file.xml:/root/item`.
+priv fn look_up_xpath(argument: str) -> str needs { std.sys.Fs } fails { Wound } {
+    let at = index_in(argument, ":") ?? (fail Wound.refusal("Bad XML key format '$argument'; expected format is 'DocumentPath:XPath'."))
+    let path: str = argument[..at].clone()
+    let query: str = argument[at + 1..].clone()
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { kind, .. } => fail Wound.refusal("Error looking up XML document [$path] and XPath [$query]: ${kind.message()}"),
+    }
+    let nodes = read_nodes(bytes) catch { _ => fail Wound.refusal("Error looking up XML document [$path]: it is not well-formed") }
+    if !query.starts_with("/") || query.starts_with("//") { fail Wound.refusal("The XPath [$query] is not supported: only absolute paths are") }
+    let current: Vec<u64> = [0]
+    for step in query[1..].clone().split("/") {
+        if step.starts_with("@") {
+            let wanted: str = step[1..].clone()
+            for i in current {
+                for pair in nodes[i].attributes {
+                    if pair.0 == wanted { return pair.1.clone() }
+                }
+            }
+            return ""
+        }
+        if step == "text()" { break }
+        let name = step.clone()
+        let position: Option<u64> = .None
+        if index_in(step, "[") is .Some(open) {
+            name = step[..open].clone()
+            let digits: str = step[open + 1..step.len() - 1].clone()
+            position = .Some(std.num.parse_u64(digits) catch { _ => fail Wound.refusal("The XPath [$query] is not supported: a predicate must be a position") })
+        }
+        let next: Vec<u64> = []
+        for parent in current {
+            let seen: u64 = 0
+            for i in 1..nodes.len() {
+                if nodes[i].parent != parent || (nodes[i].name != name && name != "*") { continue }
+                seen += 1
+                if position is .Some(wanted) && wanted != seen { continue }
+                next.push(i)
+            }
+        }
+        current = move next
+    }
+    if current.is_empty() { "" } else { nodes[current[0]].text.clone() }
+}
+
+/// The document as a list of elements in document order. The first entry stands for the document.
+priv fn read_nodes(bytes: [u8]) -> Vec<Node> fails { xml.Error } {
+    let nodes: Vec<Node> = [Node { name: "", parent: 0, attributes: [], text: "" }]
+    let open: Vec<u64> = [0]
+    let s = xml.Scanner.new()
+    s.push(bytes)
+    s.finish()
+    while true {
+        let token = match s.next()? {
+            .Token { token } => token,
+            .NeedMore | .Eof => break,
+        }
+        match token.kind {
+            .StartTag | .EmptyTag => {
+                let attributes: Vec<(str, str)> = []
+                let each = token.attrs(s.buffer())
+                while each.next(s.buffer()) is .Some(attr) {
+                    attributes.push((std.text.from_utf8_lossy(attr.qualified(s.buffer())), attr.value(s.buffer())))
+                }
+                nodes.push(Node { name: std.text.from_utf8_lossy(token.qualified(s.buffer())), parent: open[open.len() - 1], attributes: move attributes, text: "" })
+                if token.kind is .StartTag { open.push(nodes.len() - 1) }
+            }
+            .EndTag => if open.len() > 1 { let _ = open.pop() ?? 0 },
+            .Text => { let piece = xml.decode(token.content(s.buffer())); for i in open { nodes[i].text.push(piece) } }
+            .Cdata => { let piece = std.text.from_utf8_lossy(token.content(s.buffer())); for i in open { nodes[i].text.push(piece) } }
+            _ => {}
+        }
+    }
+    nodes
+}

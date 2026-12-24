@@ -106,7 +106,7 @@ There is one binary and one image, `hemlock`. It is the server and the admin too
 | `admin` | The commands of `kcadm.sh` | Admin API |
 | `openapi` | Prints the API description | Nothing |
 
-`start` and `openapi` work today. The others arrive with the crates that do the work. The server reads its settings from the environment only, and `hemlock start --help` lists them.
+`start`, `apply` and `openapi` work today. The others arrive with the crates that do the work. The server reads its settings from the environment only, and `hemlock start --help` lists them. `hemlock apply` takes its options from the places that keycloak-config-cli reads, which [its page](../crates/suture/README.md) lists.
 
 ## API description
 

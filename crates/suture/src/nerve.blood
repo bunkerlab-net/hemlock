@@ -1,0 +1,568 @@
+/// Authentication flows, their executions and configurations, and required actions.
+///
+/// Keycloak cannot change most of a flow in place. A changed flow is therefore deleted and made
+/// again, and whatever uses it is bound to a temporary flow meanwhile.
+namespace suture
+
+priv const SOURCE_FLOWS: str = "service.AuthenticationFlowsImportService"
+priv const SOURCE_EXECUTIONS: str = "service.ExecutionFlowsImportService"
+priv const SOURCE_CONFIGS: str = "service.AuthenticatorConfigImportService"
+priv const SOURCE_SPLINT: str = "factory.UsedAuthenticationFlowWorkaroundFactory$$UsedAuthenticationFlowWorkaround"
+priv const SOURCE_ACTIONS: str = "service.RequiredActionsImportService"
+
+priv const TEMPORARY_FLOW: str = "TEMPORARY_CREATED_AUTH_FLOW"
+priv const TEMPORARY_CLIENT_FLOW: str = "TEMPORARY_CREATED_CLIENT_AUTH_FLOW"
+/// The built-in flow that identity providers use meanwhile.
+priv const BROKER_FLOW: str = "first broker login"
+
+/// The realm members that bind a flow, and their names in the log.
+priv const BINDINGS: [(str, str); 7] = [
+    ("browserFlow", "browser-flow"),
+    ("directGrantFlow", "direct-grant-flow"),
+    ("clientAuthenticationFlow", "client-authentication-flow"),
+    ("dockerAuthenticationFlow", "docker-authentication-flow"),
+    ("registrationFlow", "registration-flow"),
+    ("resetCredentialsFlow", "reset-credentials-flow"),
+    ("firstBrokerLoginFlow", "first-broker-login-flow"),
+]
+
+priv fn flows_path(import: Tissue) -> str { "${home(import)}/authentication/flows" }
+
+/// Text as Java prints it, where a missing value is `null`.
+priv fn show_text(t: Tissue, key: str) -> str { t.opt_str(key) ?? "null" }
+
+/// Compares two optional members, a missing one first.
+priv fn order_by_text(x: Tissue, y: Tissue, key: str) -> std.Ordering {
+    match (x.has(key), y.has(key)) {
+        (false, false) => .Equal,
+        (false, true) => .Less,
+        (true, false) => .Greater,
+        (true, true) => x.str_of(key).cmp(y.str_of(key)),
+    }
+}
+
+priv fn order_by_priority(x: Tissue, y: Tissue) -> std.Ordering {
+    match (x.int_of("priority"), y.int_of("priority")) {
+        (.None, .None) => .Equal,
+        (.None, .Some(_)) => .Less,
+        (.Some(_), .None) => .Greater,
+        (.Some(a), .Some(b)) => a.cmp(b),
+    }
+}
+
+/// The executions of an imported flow, by priority.
+priv fn executions_of(flow: Tissue) -> Vec<Tissue> {
+    let out: Vec<Tissue> = [item.clone() for item in flow.items_of("authenticationExecutions")]
+    out.sort_by { (x: Tissue, y: Tissue) -> std.Ordering => order_by_priority(x, y) }
+    out
+}
+
+/// A flow in the form that decides whether it changed. Only the order of priorities counts.
+priv fn normalize_flow(flow: Tissue) -> Tissue {
+    let out = flow.clone()
+    let _ = out.cut("id")
+    if !out.has("description") { out.put("description", Tissue.of("")) }
+    if !out.has("authenticationExecutions") { return out }
+    let steps = executions_of(flow)
+    steps.sort_by { (x: Tissue, y: Tissue) -> std.Ordering =>
+        order_by_priority(x, y).then(order_by_text(x, y, "authenticator")).then(order_by_text(x, y, "flowAlias"))
+    }
+    for i in 0..steps.len() { steps[i].put("priority", Tissue.number(i.to_i64())) }
+    out.put("authenticationExecutions", Tissue.list(move steps))
+    out
+}
+
+priv fn is_same_flow(a: Tissue, b: Tissue) -> bool { alike(normalize_flow(a), normalize_flow(b), []) }
+
+/// The imported flow below the top level with this alias.
+priv fn find_subflow(import: Tissue, alias: str) -> Tissue fails { Wound } {
+    for flow in import.items_of("authenticationFlows") {
+        if !flow.is_set("topLevel") && flow.str_of("alias") == alias { return flow.clone() }
+    }
+    fail Wound.refusal("Non-toplevel flow not found: $alias")
+}
+
+/// Every imported flow below `flow`, at any depth.
+priv fn subflows_of(import: Tissue, flow: Tissue, depth: u64) -> Vec<Tissue> fails { Wound } {
+    if depth > MAX_NESTING { fail Wound.refusal("Flow '${flow.str_of("alias")}' contains itself") }
+    let out: Vec<Tissue> = []
+    for step in executions_of(flow) {
+        if !step.is_set("authenticatorFlow") { continue }
+        let sub = find_subflow(import, step.str_of("flowAlias"))?
+        for deeper in subflows_of(import, sub, depth + 1)? { out.push(deeper.clone()) }
+        out.push(move sub)
+    }
+    out
+}
+
+/// The executions that Keycloak stores for a flow, at any depth.
+priv fn Theatre.stored_executions(t: Theatre, import: Tissue, alias: str) -> Vec<Tissue> needs { Scalpel } fails { Wound } {
+    t.fetch_all("${flows_path(import)}/${seg(alias)}/executions", "AuthenticationExecutionInfo")?
+}
+
+/// The stored executions that `step` can stand for.
+priv fn match_step(stored: [Tissue], step: Tissue) -> Vec<Tissue> {
+    let out: Vec<Tissue> = []
+    for item in stored {
+        if item.opt_str("providerId") != step.opt_str("authenticator") { continue }
+        if step.has("authenticatorConfig") && item.has("alias") && item.str_of("alias") != step.str_of("authenticatorConfig") { continue }
+        if step.has("flowAlias") && item.str_of("displayName") != step.str_of("flowAlias") { continue }
+        out.push(item.clone())
+    }
+    out
+}
+
+priv fn no_match(import: Tissue, flow: str, step: Tissue) -> Wound {
+    let sub = if step.has("flowAlias") { "' or flow by alias '${step.str_of("flowAlias")}" } else { "" }
+    Wound.refusal("Cannot find stored execution by authenticator '${show_text(step, "authenticator")}$sub' in top-level flow '$flow' in realm '${import.str_of("realm")}'")
+}
+
+/// Gives an execution the imported configuration that it names.
+///
+/// Keycloak refuses a second configuration with the same name. The original ignores that, and flows
+/// that share one between executions depend on it, so this only warns.
+priv fn configure_step(import: Tissue, name: str, execution: str) needs { Scalpel, Chart } fails { Wound } {
+    let .Some(config) = find_by(import.items_of("authenticatorConfig"), "alias", name) else {
+        fail Wound.refusal("Authenticator config '$name' definition not found")
+    }
+    let _ = Scalpel.create("${home(import)}/authentication/executions/${seg(execution)}/config", config) catch {
+        wound => {
+            if wound.status() == 0 { fail wound }
+            Chart.note(.Warn, SOURCE_CONFIGS, "Could not add authenticator config '$name' to an execution: ${wound.message}")
+            ""
+        }
+    }
+}
+
+/// Sets what Keycloak ignores when it makes an execution.
+priv fn finish_step(import: Tissue, flow: str, step: Tissue, move stored: Tissue) needs { Scalpel, Chart } fails { Wound } {
+    let realm = import.str_of("realm")
+    Chart.note(.Debug, SOURCE_EXECUTIONS, "Configuring execution-flow '${step.opt_str("flowAlias") ?? show_text(step, "authenticator")}' for authentication-flow '$flow' in realm '$realm'")
+    if step.has("requirement") { stored.graft(step, "requirement") } else { let _ = stored.cut("requirement") }
+    Scalpel.put("${flows_path(import)}/${seg(flow)}/executions", stored) catch {
+        wound => fail while_doing("Cannot update execution-flow '${show_text(step, "authenticator")}' for flow '$flow' in realm '$realm'", wound)
+    }
+    if !stored.has("authenticationConfig") && step.has("authenticatorConfig") {
+        configure_step(import, step.str_of("authenticatorConfig"), stored.str_of("id"))?
+    }
+}
+
+priv fn Theatre.finish_stored_step(t: Theatre, import: Tissue, flow: str, step: Tissue) needs { Scalpel, Chart } fails { Wound } {
+    let found = match_step(t.stored_executions(import, flow)?, step)
+    if found.is_empty() { fail no_match(import, flow, step) }
+    if found.len() != 1 { fail Wound.refusal("Unexpected size of execution ${show_text(step, "authenticator")} in flow $flow found.") }
+    finish_step(import, flow, step, found[0].clone())?
+}
+
+/// Makes a flow below `parent`, with everything in it.
+priv fn Theatre.grow_subflow(t: Theatre, import: Tissue, parent: str, step: Tissue) needs { Scalpel, Chart } fails { Wound } {
+    let realm = import.str_of("realm")
+    let alias = step.str_of("flowAlias")
+    let sub = find_subflow(import, alias)?
+    Chart.note(.Debug, SOURCE_EXECUTIONS, "Creating non-top-level-flow '$alias' for top-level-flow '$parent' by its execution '$alias' in realm '$realm'")
+    if step.has("authenticator") && sub.str_of("providerId") != "form-flow" {
+        fail Wound.refusal("Execution property authenticator '${step.str_of("authenticator")}' can be only set if the sub-flow '$alias' type is 'form-flow'.")
+    }
+    let body = Tissue.object()
+    body.put("alias", Tissue.of(alias))
+    body.put("provider", step.part("authenticator"))
+    body.put("type", sub.part("providerId"))
+    body.put("description", sub.part("description"))
+    body.put("authenticator", sub.part("providerId"))
+    Scalpel.post("${flows_path(import)}/${seg(parent)}/executions/flow", body) catch {
+        wound => fail while_doing("Cannot create execution-flow '$alias' for top-level-flow '$parent' in realm '$realm'", wound)
+    }
+    t.finish_stored_step(import, parent, step)?
+    for inner in executions_of(sub) {
+        if inner.is_set("authenticatorFlow") {
+            t.grow_subflow(import, alias, inner)?
+            continue
+        }
+        let name = show_text(inner, "authenticator")
+        Chart.note(.Debug, SOURCE_EXECUTIONS, "Create execution '$name' for non-top-level-flow '$alias' in realm '$realm'")
+        let execution = Tissue.object()
+        execution.put("provider", inner.part("authenticator"))
+        if inner.has("priority") && is_version_at_least(t.vitals.version, "25") { execution.graft(inner, "priority") }
+        let before = names_in(t.stored_executions(import, alias)?, "id")
+        Scalpel.post("${flows_path(import)}/${seg(alias)}/executions/execution", execution) catch {
+            wound => fail while_doing("Cannot create execution '$name' for non-top-level-flow '$alias' in realm '$realm'", wound)
+        }
+        let found = match_step(t.stored_executions(import, alias)?, inner)
+        if found.is_empty() { fail no_match(import, alias, inner) }
+        let news: Vec<Tissue> = [item.clone() for item in found if !has_text(before, item.str_of("id"))]
+        if news.len() != 1 { fail Wound.refusal("Unexpected size of execution $name in flow $alias. Expected: 1. Actual: ${news.len()}") }
+        finish_step(import, alias, inner, news[0].clone())?
+    }
+}
+
+/// Makes a top-level flow with everything in it.
+priv fn Theatre.grow_flow(t: Theatre, import: Tissue, head: Tissue, flow: Tissue) needs { Scalpel, Chart } fails { Wound } {
+    let realm = import.str_of("realm")
+    let alias = flow.str_of("alias")
+    let id = Scalpel.create(flows_path(import), head) catch {
+        wound => fail while_doing("Cannot create top-level-flow '$alias' in realm '$realm'", wound)
+    }
+    for step in executions_of(flow) {
+        if step.is_set("authenticatorFlow") {
+            t.grow_subflow(import, alias, step)?
+            continue
+        }
+        let name = show_text(step, "authenticator")
+        Chart.note(.Debug, SOURCE_EXECUTIONS, "Creating execution '$name' for top-level-flow: '$alias' in realm '$realm'")
+        let execution = Tissue.object()
+        execution.put("parentFlow", Tissue.of(id))
+        for key in ["authenticator", "requirement", "priority"] {
+            if step.has(key) { execution.graft(step, key) }
+        }
+        execution.put("authenticatorFlow", Tissue.flag(false))
+        let made = Scalpel.create("${home(import)}/authentication/executions", execution) catch {
+            wound => fail Wound.wrap("Cannot create execution-flow '$name' for top-level-flow '$alias' in realm '$realm'", wound)
+        }
+        if step.has("authenticatorConfig") { configure_step(import, step.str_of("authenticatorConfig"), made)? }
+    }
+}
+
+/// What used a flow before it was deleted.
+priv struct Splint {
+    /// Realm members and the alias that each held.
+    realm: Vec<(str, str, str)>,
+    /// Identity providers, the member that held the alias, and its name in the log.
+    providers: Vec<(str, str, str)>,
+    /// Clients and the binding that held the flow.
+    clients: Vec<(str, str)>,
+}
+
+priv fn delete_flow(import: Tissue, id: str) needs { Scalpel } fails { Wound } {
+    Scalpel.delete("${flows_path(import)}/${seg(id)}") catch {
+        wound => fail Wound.wrap("Error occurred while trying to delete top-level-flow by id '$id' in realm '${import.str_of("realm")}'", wound)
+    }
+}
+
+/// The ID of the temporary flow, which is made when it does not exist yet.
+priv fn Theatre.temporary_flow(t: Theatre, import: Tissue, alias: str) -> str needs { Scalpel, Chart } fails { Wound } {
+    let flows = t.fetch_all(flows_path(import), "AuthenticationFlow")?
+    if find_by(flows, "alias", alias) is .Some(found) { return found.str_of("id") }
+    let realm = import.str_of("realm")
+    Chart.note(.Debug, SOURCE_SPLINT, "Create top-level-flow '$alias' in realm '$realm' to be used temporarily")
+    let flow = Tissue.object()
+    flow.put("alias", Tissue.of(alias))
+    flow.put("topLevel", Tissue.flag(true))
+    flow.put("builtIn", Tissue.flag(false))
+    flow.put("providerId", Tissue.of("basic-flow"))
+    Scalpel.create(flows_path(import), flow) catch { wound => fail while_doing("Cannot create top-level-flow '$alias' in realm '$realm'", wound) }
+}
+
+priv fn put_provider(import: Tissue, provider: Tissue) needs { Scalpel } fails { Wound } {
+    Scalpel.put("${home(import)}/identity-provider/instances/${seg(provider.str_of("alias"))}", provider)?
+}
+
+/// Binds everything that uses a flow to a temporary one.
+///
+/// `splint` records each change before the next one, so a failure half-way can be undone.
+priv fn Theatre.immobilize(t: Theatre, import: Tissue, flow: Tissue, mut splint: Splint) needs { Scalpel, Chart } fails { Wound } {
+    let name = import.str_of("realm")
+    let alias = flow.str_of("alias")
+    let realm = t.realm(import)?
+    let used = false
+    for binding in BINDINGS {
+        if realm.str_of(binding.0) != alias { continue }
+        Chart.note(.Debug, SOURCE_SPLINT, "Temporary disable ${binding.1} in realm '$name' which is '$alias'")
+        realm.put(binding.0, Tissue.of(TEMPORARY_FLOW))
+        splint.realm.push((binding.0.clone(), binding.1.clone(), alias.clone()))
+        used = true
+    }
+    if used {
+        let _ = t.temporary_flow(import, TEMPORARY_FLOW)?
+        t.update_realm(realm)?
+    }
+    for given in t.providers(import)? {
+        let provider = given.clone()
+        let bound = false
+        for slot in [("firstBrokerLoginFlowAlias", "first-broker-login-flow"), ("postBrokerLoginFlowAlias", "post-broker-login-flow")] {
+            if provider.str_of(slot.0) != alias { continue }
+            Chart.note(.Debug, SOURCE_SPLINT, "Temporary disable ${slot.1} for identity-provider '${provider.str_of("alias")}' in realm '$name' which is '$alias'")
+            splint.providers.push((provider.str_of("alias"), slot.0.clone(), slot.1.clone()))
+            bound = true
+        }
+        if !bound { continue }
+        if provider.str_of("firstBrokerLoginFlowAlias") == alias { provider.put("firstBrokerLoginFlowAlias", Tissue.of(BROKER_FLOW)) }
+        if provider.str_of("postBrokerLoginFlowAlias") == alias { let _ = provider.cut("postBrokerLoginFlowAlias") }
+        put_provider(import, provider)?
+    }
+    let id = flow.str_of("id")
+    for given in t.all_clients(import)? {
+        let bindings = given.part("authenticationFlowBindingOverrides")
+        let bound = false
+        for i in 0..bindings.keys.len() {
+            if bindings.items[i].text != id { continue }
+            splint.clients.push((given.str_of("id"), bindings.keys[i].clone()))
+            bound = true
+        }
+        if !bound { continue }
+        let other = t.temporary_flow(import, TEMPORARY_CLIENT_FLOW)?
+        for i in 0..bindings.keys.len() {
+            if bindings.items[i].text == id { bindings.items[i] = Tissue.of(other) }
+        }
+        let client = given.clone()
+        client.put("authenticationFlowBindingOverrides", move bindings)
+        Scalpel.put("${home(import)}/clients/${seg(client.str_of("id"))}", client)?
+    }
+}
+
+priv fn Theatre.release_clients(t: Theatre, import: Tissue, flow_id: str, splint: Splint) needs { Scalpel } fails { Wound } {
+    if splint.clients.is_empty() { return }
+    for entry in splint.clients {
+        let path = "${home(import)}/clients/${seg(entry.0)}"
+        let client = t.fetch(path, "Client")?
+        let bindings = client.part("authenticationFlowBindingOverrides")
+        bindings.put(entry.1, Tissue.of(flow_id))
+        client.put("authenticationFlowBindingOverrides", move bindings)
+        Scalpel.put(path, client)?
+    }
+    let flows = t.fetch_all(flows_path(import), "AuthenticationFlow")?
+    if find_by(flows, "alias", TEMPORARY_CLIENT_FLOW) is .Some(found) { delete_flow(import, found.str_of("id"))? }
+}
+
+priv fn Theatre.release_realm(t: Theatre, import: Tissue, alias: str, splint: Splint) needs { Scalpel, Chart } fails { Wound } {
+    let name = import.str_of("realm")
+    let realm = t.realm(import)?
+    for entry in splint.realm {
+        Chart.note(.Debug, SOURCE_SPLINT, "Reset ${entry.1} in realm '$name' to '${entry.2}'")
+        realm.put(entry.0, Tissue.of(entry.2))
+    }
+    if !splint.realm.is_empty() { t.update_realm(realm)? }
+    for entry in splint.providers {
+        Chart.note(.Debug, SOURCE_SPLINT, "Reset ${entry.2} for identity-provider '${entry.0}' in realm '$name' to '$alias'")
+        let provider = t.fetch("${home(import)}/identity-provider/instances/${seg(entry.0)}", "IdentityProvider")?
+        provider.put(entry.1, Tissue.of(alias))
+        put_provider(import, provider)?
+    }
+    for binding in BINDINGS {
+        if realm.str_of(binding.0) == TEMPORARY_FLOW { return }
+    }
+    let flows = t.fetch_all(flows_path(import), "AuthenticationFlow")?
+    let .Some(found) = find_by(flows, "alias", TEMPORARY_FLOW) else { return }
+    Chart.note(.Debug, SOURCE_SPLINT, "Delete temporary created top-level-flow '$TEMPORARY_FLOW' in realm '$name'")
+    delete_flow(import, found.str_of("id"))?
+}
+
+/// Deletes the configurations that the executions of a flow use.
+priv fn Theatre.delete_flow_configs(t: Theatre, import: Tissue, alias: str) needs { Scalpel, Chart } fails { Wound } {
+    let done: Vec<str> = []
+    for execution in t.stored_executions(import, alias)? {
+        let id = execution.opt_str("authenticationConfig") ?? continue
+        if has_text(done, id) { continue }
+        Chart.note(.Debug, SOURCE_CONFIGS, "Delete authenticator config: '$id'")
+        delete_config(import, id)?
+        done.push(move id)
+    }
+}
+
+priv fn delete_config(import: Tissue, id: str) needs { Scalpel, Chart } fails { Wound } {
+    Scalpel.delete("${home(import)}/authentication/config/${seg(id)}") catch {
+        wound => {
+            if !wound.is_missing() { fail wound }
+            // Scripts have configurations that exist only by name.
+            Chart.note(.Info, "repository.AuthenticatorConfigRepository", "AuthenticatorConfig with id '$id' on realm '${import.str_of("realm")}' not found. Skipping deletion.")
+        }
+    }
+}
+
+/// Deletes a flow and makes it again.
+priv fn Theatre.regrow_flow(t: Theatre, import: Tissue, flow: Tissue, old: Tissue) needs { Scalpel, Chart } fails { Wound } {
+    let realm = import.str_of("realm")
+    let alias = flow.str_of("alias")
+    if old.is_set("builtIn") {
+        fail Wound.refusal("Unable to recreate flow '$alias' in realm '$realm': Deletion or creation of built-in flows is not possible")
+    }
+    let merged = t.anatomy.patch(old, flow, "AuthenticationFlow", ["id"])?
+    // The new flow keeps the old ID, so that bindings by ID can be restored.
+    let id = merged.str_of("id")
+    let splint = Splint { realm: [], providers: [], clients: [] }
+    let outcome = try {
+        t.immobilize(import, merged, mut splint)?
+        t.delete_flow_configs(import, alias)?
+        delete_flow(import, id)?
+        t.grow_flow(import, merged, flow)?
+    }
+    t.release_clients(import, id, splint) catch {
+        wound => Chart.note(.Warn, SOURCE_FLOWS, "Could not restore client authentication flow overrides in realm '$realm' after recreating flow '$alias': ${wound.explain()}")
+    }
+    t.release_realm(import, alias, splint) catch {
+        wound => Chart.note(.Warn, SOURCE_FLOWS, "Could not reset realm flow bindings in realm '$realm' after recreating flow '$alias': ${wound.explain()}")
+    }
+    if outcome is .Err(wound) { fail wound.clone() }
+}
+
+/// Whether a flow and everything below it is already as the import wants it.
+priv fn Theatre.is_flow_current(t: Theatre, import: Tissue, flow: Tissue, old: Tissue) -> bool needs { Scalpel } fails { Wound } {
+    if !is_same_flow(flow, old) { return false }
+    let subs = subflows_of(import, flow, 0)?
+    if subs.is_empty() { return true }
+    let stored = t.stored_executions(import, flow.str_of("alias"))?
+    for sub in subs {
+        let .Some(found) = find_by(stored, "displayName", sub.str_of("alias")) else { return false }
+        if !is_same_flow(sub, t.fetch("${flows_path(import)}/${seg(found.str_of("flowId"))}", "AuthenticationFlow")?) { return false }
+    }
+    true
+}
+
+/// Built-in flows cannot be deleted, so only the settings of their executions are changed.
+priv fn Theatre.update_built_in_flow(t: Theatre, import: Tissue, flow: Tissue) needs { Scalpel, Chart } fails { Wound } {
+    let realm = import.str_of("realm")
+    let alias = flow.str_of("alias")
+    let flows = t.all_flows(import)?
+    let .Some(old) = find_by(flows, "alias", alias) else {
+        fail Wound.refusal("Cannot create flow '$alias' in realm '$realm': Unable to create built-in flows.")
+    }
+    if is_same_flow(flow, old) { return }
+    Chart.note(.Debug, SOURCE_FLOWS, "Updating builtin flow: $alias")
+    if !old.is_set("builtIn") { fail Wound.refusal("Unable to update flow '$alias' in realm '$realm': Change built-in flag is not possible") }
+    let merged = t.anatomy.patch(old, flow, "AuthenticationFlow", ["id"])?
+    Scalpel.put("${flows_path(import)}/${seg(merged.str_of("id"))}", merged) catch {
+        wound => fail Wound.wrap("Cannot update top-level-flow '$alias' in realm '$realm'.", wound)
+    }
+    for step in executions_of(flow) { t.finish_stored_step(import, alias, step)? }
+}
+
+/// Binds the realm to the flows that the import names. A flow that it does not name is unbound.
+priv fn Theatre.bind_realm_flows(t: Theatre, import: Tissue) needs { Scalpel } fails { Wound } {
+    let realm = t.realm(import)?
+    for binding in BINDINGS {
+        if import.has(binding.0) { realm.graft(import, binding.0) } else if binding.0 != "firstBrokerLoginFlow" { let _ = realm.cut(binding.0) }
+    }
+    t.update_realm(realm)?
+}
+
+priv fn Theatre.remove_flows(t: Theatre, import: Tissue) needs { Scalpel, Chart } fails { Wound } {
+    let name = import.str_of("realm")
+    let wanted: Vec<str> = [flow.str_of("alias") for flow in import.items_of("authenticationFlows") if flow.is_set("topLevel")]
+    for flow in t.fetch_all(flows_path(import), "AuthenticationFlow")? {
+        let alias = flow.str_of("alias")
+        if flow.is_set("builtIn") || has_text(wanted, alias) || alias.starts_with("TEMPORARY_CREATED_") { continue }
+        let realm = t.realm(import)?
+        if BINDINGS.any({ binding => realm.str_of(binding.0) == alias }) {
+            Chart.note(.Warn, SOURCE_FLOWS, "Cannot delete authentication flow '$alias' in realm '$name' as it is referenced by realm flow bindings")
+            continue
+        }
+        let providers = t.providers(import)?
+        if find_by(providers, "firstBrokerLoginFlowAlias", alias).is_some() || find_by(providers, "postBrokerLoginFlowAlias", alias).is_some() {
+            Chart.note(.Warn, SOURCE_FLOWS, "Cannot delete authentication flow '$alias' as it is referenced by an identity provider")
+            continue
+        }
+        Chart.note(.Debug, SOURCE_FLOWS, "Delete authentication flow: $alias")
+        delete_flow(import, flow.str_of("id")) catch {
+            _ => Chart.note(.Warn, SOURCE_FLOWS, "Could not delete authentication flow '$alias' in realm '$name' (it may still be in use)")
+        }
+    }
+}
+
+pub fn Theatre.import_flows(t: Theatre, import: Tissue) needs { Scalpel, Chart } fails { Wound } {
+    let flows = import.items_of("authenticationFlows")
+    for flow in flows {
+        if !flow.is_set("topLevel") || flow.is_set("builtIn") { continue }
+        let alias = flow.str_of("alias")
+        // A flow that contains itself would be made without end.
+        let _ = subflows_of(import, flow, 0)?
+        let olds = t.all_flows(import)?
+        let .Some(old) = find_by(olds, "alias", alias) else {
+            Chart.note(.Debug, SOURCE_FLOWS, "Creating top-level flow: $alias")
+            t.grow_flow(import, flow, flow)?
+            continue
+        }
+        if t.is_flow_current(import, flow, old)? {
+            Chart.note(.Debug, SOURCE_FLOWS, "No need to update flow: $alias")
+            continue
+        }
+        Chart.note(.Debug, SOURCE_FLOWS, "Recreate top-level flow: $alias")
+        t.regrow_flow(import, flow, old)?
+    }
+    for flow in flows {
+        if flow.is_set("builtIn") { t.update_built_in_flow(import, flow)? }
+    }
+    t.bind_realm_flows(import)?
+    if import.has("authenticationFlows") && t.orders.managed.authentication_flow == .Full { t.remove_flows(import)? }
+}
+
+/// Every authenticator configuration of the realm.
+priv fn stored_configs(import: Tissue) -> Tissue needs { Scalpel } fails { Wound } {
+    Scalpel.cut(.Post, "${home(import)}/partial-export?exportGroupsAndRoles=false&exportClients=false", .None)?.part("authenticatorConfig")
+}
+
+pub fn Theatre.import_authenticator_configs(t: Theatre, import: Tissue) needs { Scalpel, Chart } fails { Wound } {
+    if import.has("authenticationFlows") {
+        let wanted = import.items_of("authenticationFlows")
+        let used: Vec<str> = []
+        for old in t.all_flows(import)? {
+            let flow = if find_by(wanted, "alias", old.str_of("alias")) is .Some(news) { news.to_owned() } else { old.clone() }
+            for name in names_in(flow.items_of("authenticationExecutions"), "authenticatorConfig") { used.push(name.clone()) }
+        }
+        for config in stored_configs(import)?.items {
+            if has_text(used, config.str_of("alias")) { continue }
+            Chart.note(.Debug, SOURCE_CONFIGS, "Delete authenticator config: ${config.str_of("alias")}")
+            delete_config(import, config.str_of("id"))?
+        }
+    }
+    if !import.has("authenticatorConfig") { return }
+    let stored = stored_configs(import)?
+    for config in import.items_of("authenticatorConfig") {
+        let alias = config.str_of("alias")
+        let found = false
+        for old in stored.items {
+            if old.str_of("alias") != alias { continue }
+            let body = config.clone()
+            body.put("id", Tissue.of(old.str_of("id")))
+            Scalpel.put("${home(import)}/authentication/config/${seg(old.str_of("id"))}", body)?
+            found = true
+        }
+        if !found { fail Wound.refusal("Authenticator Config '$alias' not found. Config must be used in execution") }
+    }
+}
+
+/// Registers a required action, and then sets everything but its provider and name.
+priv fn Theatre.register_action(t: Theatre, import: Tissue, action: Tissue) needs { Scalpel } fails { Wound } {
+    let base = "${home(import)}/authentication"
+    let provider = action.str_of("providerId")
+    let body = Tissue.object()
+    body.graft(action, "providerId")
+    body.graft(action, "name")
+    Scalpel.post("$base/register-required-action", body)?
+    let made = Scalpel.find("$base/required-actions/${seg(provider)}")? ?? Tissue.object()
+    if !made.has("alias") || made.opt_str("name") != action.opt_str("name") { fail Wound.refusal("Can't find newly created required action: $provider") }
+    Scalpel.put("$base/required-actions/${seg(made.str_of("alias"))}", action)?
+}
+
+pub fn Theatre.import_required_actions(t: Theatre, import: Tissue, memory: Memory) needs { Scalpel, Chart } fails { Wound } {
+    if !import.has("requiredActions") { return }
+    let base = "${home(import)}/authentication/required-actions"
+    let wanted = import.items_of("requiredActions")
+    if t.orders.managed.required_action == .Full {
+        let known = if t.orders.state_enabled { memory.recall("required-actions", t.orders)? } else { [] }
+        for old in t.fetch_all(base, "RequiredActionProvider")? {
+            let alias = old.str_of("alias")
+            if t.orders.state_enabled && !has_text(known, alias) || find_by(wanted, "alias", alias).is_some() { continue }
+            Chart.note(.Debug, SOURCE_ACTIONS, "Delete requiredAction '$alias' in realm '${import.str_of("realm")}'")
+            Scalpel.delete("$base/${seg(alias)}")?
+        }
+    }
+    for action in wanted {
+        let alias = action.str_of("alias")
+        let .Some(found) = Scalpel.find("$base/${seg(alias)}")? else {
+            Chart.note(.Debug, SOURCE_ACTIONS, "Creating required action: $alias")
+            t.register_action(import, action)?
+            continue
+        }
+        let old = t.anatomy.shape(found, "RequiredActionProvider", .Lenient)?
+        if alike(action, old, []) {
+            Chart.note(.Debug, SOURCE_ACTIONS, "No need to update required action: $alias")
+        } else if action.opt_str("providerId") != old.opt_str("providerId") {
+            // Keycloak cannot change the provider of an action.
+            Chart.note(.Debug, SOURCE_ACTIONS, "Re-create required action: $alias")
+            Scalpel.delete("$base/${seg(alias)}")?
+            t.register_action(import, action)?
+        } else {
+            Chart.note(.Debug, SOURCE_ACTIONS, "Updating required action: $alias")
+            Scalpel.put("$base/${seg(alias)}", action)?
+        }
+    }
+}

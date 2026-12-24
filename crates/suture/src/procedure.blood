@@ -1,0 +1,152 @@
+/// One run of `hemlock apply`, from its arguments to its exit code.
+namespace suture
+
+priv const SOURCE_RUNNER: str = "KeycloakConfigRunner"
+
+/// What this run has to do.
+priv enum Errand {
+    Import { keycloak: KeycloakOrders, orders: ImportOrders, trusted: Option<std.bytes.Bytes> },
+    Normalize { orders: NormalizeOrders },
+}
+
+/// Which connections are allowed. A Keycloak inside a cluster has a private address and often no TLS.
+///
+/// The client keeps its connections, because an import makes many small requests.
+priv const CONNECTIONS: http.ClientReactorConfig = http.ClientReactorConfig { allow_http: true, allow_private_ips: true }
+
+/// Trusts the given certificates, or those of the system when there are none.
+pub layer Antiserum(trusted: Option<std.bytes.Bytes>): std.sys.TlsRoots needs { std.sys.Fs } {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        match trusted {
+            .Some(pem) => .Pem { bytes: pem.clone() },
+            .None => provide { std.sys.TlsRoots.Live } { std.sys.TlsRoots.system_roots()? },
+        }
+    }
+}
+
+/// Explains why an option cannot be used, in the layout of Spring.
+priv fn show_refusal(why: Contraindication) -> str {
+    let value = if why.value.is_empty() { "" } else { "\n    Value: \"${why.value}\"" }
+    "\n***************************\nAPPLICATION FAILED TO START\n***************************\n\nDescription:\n\nBinding to target failed:\n\n    Property: ${why.property}$value\n    Reason: ${why.reason}\n\n\nAction:\n\nUpdate your application's configuration\n"
+}
+
+/// The time since `start_ns` as the original prints it.
+priv fn elapsed(start_ns: u64) -> str needs { std.sys.Clock } {
+    format_date((std.sys.Clock.now() - start_ns) / 1_000_000, "mm:ss.SSS") ?? ""
+}
+
+/// The identifier of this process, which every line of the log shows.
+///
+/// Only programs may call the C function for it, and this is a library.
+priv fn process_id() -> u32 needs { std.sys.Fs } {
+    let stat = std.sys.Fs.read_text("/proc/self/stat") catch { _ => return 0 }
+    std.num.parse_u32(stat[..index_in(stat, " ") ?? 0].clone()) ?? 0
+}
+
+/// Reads the trust store, and refuses the connection options that this build cannot honour.
+///
+/// Ignoring them would connect in a way that the user did not ask for.
+priv fn read_trusted(orders: KeycloakOrders) -> Option<std.bytes.Bytes> needs { std.sys.Fs } fails { Contraindication } {
+    if !orders.ssl_verify {
+        fail Contraindication { property: "keycloak.ssl-verify", value: "false", reason: "certificate checks cannot be turned off here. Set keycloak.tls.truststore-path to the certificate of the server or its CA instead" }
+    }
+    if !orders.http_proxy.is_empty() {
+        fail Contraindication { property: "keycloak.http-proxy", value: "", reason: "HTTP proxies are not supported" }
+    }
+    if !orders.keystore_path.is_empty() {
+        fail Contraindication { property: "keycloak.tls.keystore-path", value: orders.keystore_path.clone(), reason: "client certificates are not supported" }
+    }
+    let path = orders.truststore_path
+    if path.is_empty() { return .None }
+    let bytes = std.sys.Fs.read(path) catch {
+        bad => fail Contraindication { property: "keycloak.tls.truststore-path", value: path.clone(), reason: "the file cannot be read: ${bad.kind.message()}" }
+    }
+    if !std.text.from_utf8_lossy(bytes).contains("-----BEGIN CERTIFICATE-----") {
+        fail Contraindication { property: "keycloak.tls.truststore-path", value: path.clone(), reason: "the file has no PEM certificates. Convert a PKCS12 or JKS trust store to PEM first" }
+    }
+    .Some(std.bytes.Bytes.from_vec(move bytes))
+}
+
+priv fn read_errand(options: Options) -> Errand needs { std.sys.Fs } fails { Contraindication } {
+    match options.operation()? {
+        .Import => {
+            let keycloak = options.keycloak_orders()?
+            let trusted = read_trusted(keycloak)?
+            .Import { keycloak, orders: options.import_orders()?, trusted }
+        }
+        .Normalize => .Normalize { orders: options.normalize_orders()? },
+    }
+}
+
+/// Imports every file. The files are read before the first request, so that a bad one changes nothing.
+///
+/// The trust store of Keycloak does not apply to files from other servers.
+priv fn import_all(options: Options, keycloak: KeycloakOrders, orders: ImportOrders)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks, http.HostLookup, http.Client, Scalpel, Chart }
+    fails { Wound }
+{
+    let anatomy = Anatomy.open()
+    let specimens = provide { Antiserum(.None), http.Client.Reactor(CONNECTIONS) } { collect_all(orders, options, anatomy)? }
+    if specimens.is_empty() { return }
+    let vitals = examine(keycloak)?
+    let theatre = Theatre { anatomy, orders: orders.clone(), vitals }
+    let last = ""
+    for specimen in specimens {
+        if specimen.source != last { Chart.note(.Info, SOURCE_RUNNER, "Importing file '${specimen.source}'") }
+        last = specimen.source.clone()
+        theatre.graft_realm(specimen)?
+    }
+}
+
+/// Runs `hemlock apply` with the arguments after that word, and returns the exit code.
+pub fn run(args: [str]) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
+{
+    if args.any({ arg => arg == "--help" || arg == "-h" }) {
+        std.sys.Stdio.write_out(show_help()) ?? ()
+        return 0
+    }
+    let start = std.sys.Clock.now()
+    let options = Options.from(args, std.sys.Env.vars())
+    let (log, errand) = try {
+        options.load_sources()?
+        options.refuse_strays()?
+        (options.log_orders()?, read_errand(options)?)
+    } catch {
+        why => {
+            std.sys.Stdio.write_out(show_refusal(why)) ?? ()
+            return 1
+        }
+    }
+    let status: u8 = 0
+    provide { Chart.Live(log, process_id()), http.DnsLookup } {
+        for name in options.stray_variables() { Chart.note(.Warn, SOURCE_RUNNER, "The variable $name is no option of this tool") }
+        match errand {
+            .Import { keycloak, orders, trusted } => {
+                provide { Antiserum(trusted), http.Client.Reactor(CONNECTIONS), Scalpel.Live(keycloak) } {
+                    try { import_all(options, keycloak, orders)? } catch {
+                        wound => {
+                            Chart.note(.Error, SOURCE_RUNNER, "Error during Keycloak import: ${wound.message}")
+                            if !wound.origin.is_empty() { Chart.note(.Error, SOURCE_RUNNER, "Error Response: ${wound.origin}") }
+                            status = 1
+                        }
+                    }
+                    Scalpel.close()
+                }
+                Chart.note(.Info, SOURCE_RUNNER, "keycloak-config-cli ran in ${elapsed(start)}.")
+            }
+            .Normalize { orders } => {
+                provide { Antiserum(.None), http.Client.Reactor(CONNECTIONS) } {
+                    try { debride_all(orders)? } catch {
+                        wound => {
+                            Chart.note(.Error, SOURCE_RUN, wound.message)
+                            status = 1
+                        }
+                    }
+                }
+                Chart.note(.Info, SOURCE_RUN, "keycloak-config-cli running in ${elapsed(start)}.")
+            }
+        }
+    }
+    status
+}

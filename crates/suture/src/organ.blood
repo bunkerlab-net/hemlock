@@ -1,0 +1,232 @@
+/// Clients.
+namespace suture
+
+priv const SOURCE_CLIENTS: str = "service.ClientImportService"
+priv const EXCHANGE_FLAG: str = "standard.token.exchange.enabled"
+priv const EXCHANGE_REFRESH: str = "standard.token.exchange.enableRefreshRequestedTokenType"
+
+/// The clients that Keycloak makes and manages by itself.
+pub const REALM_MANAGEMENT: str = "realm-management"
+pub const ADMIN_PERMISSIONS: str = "admin-permissions"
+
+/// Whether `label` is the text that Keycloak gives to its own object `name`.
+priv fn is_default_label(kind: str, name: str, label: str) -> bool {
+    label == "$${${kind}_$name}" || label == "$${${kind}_${name.replace("_", "-")}}"
+}
+
+pub fn is_default_client(client: Tissue) -> bool {
+    client.has("clientId") && is_default_label("client", client.str_of("clientId"), client.str_of("name"))
+}
+
+pub fn is_default_role(role: Tissue) -> bool {
+    let name = role.str_of("name")
+    let label = role.str_of("description")
+    name.starts_with("default-roles-") && label == "$${role_default-roles}" || is_default_label("role", name, label)
+}
+
+/// How log lines and errors name a client.
+pub fn client_label(client: Tissue) -> str {
+    if client.has("name") && !is_default_client(client) { client.str_of("name") } else { client.str_of("clientId") }
+}
+
+pub fn Theatre.all_clients(t: Theatre, import: Tissue) -> Vec<Tissue> needs { Scalpel } fails { Wound } {
+    t.fetch_pages("${home(import)}/clients", "Client")?
+}
+
+pub fn Theatre.search_client(t: Theatre, import: Tissue, client_id: str) -> Option<Tissue> needs { Scalpel } fails { Wound } {
+    t.fetch_all("${home(import)}/clients?clientId=${seg(client_id)}", "Client")?.get_cloned(0)
+}
+
+/// The internal ID of the client with this client ID.
+pub fn Theatre.client_uuid(t: Theatre, import: Tissue, client_id: str) -> str needs { Scalpel } fails { Wound } {
+    let client = t.search_client(import, client_id)? ?? (fail Wound.refusal("Cannot find client by clientId '$client_id'"))
+    client.str_of("id")
+}
+
+/// The existing client that an imported one describes, by its client ID or else by its name.
+priv fn Theatre.match_client(t: Theatre, import: Tissue, client: Tissue) -> Option<Tissue> needs { Scalpel } fails { Wound } {
+    if client.opt_str("clientId") is .Some(id) { return t.search_client(import, id)? }
+    let name = client.opt_str("name") ?? (fail Wound.refusal("clients require client id or name."))
+    let all = t.all_clients(import)?
+    if find_by(all, "name", name) is .Some(found) { .Some(found.to_owned()) } else { .None }
+}
+
+pub fn Theatre.existing_client(t: Theatre, import: Tissue, client: Tissue) -> Tissue needs { Scalpel } fails { Wound } {
+    if t.match_client(import, client)? is .Some(found) { return found.clone() }
+    if client.opt_str("clientId") is .Some(id) { fail Wound.refusal("Cannot find client by clientId '$id'") }
+    fail Wound.refusal("Cannot find client by name '${client.str_of("name")}'")
+}
+
+/// Refuses settings that Keycloak would accept and then ignore.
+priv fn check_authorization(client: Tissue, realm: str) fails { Wound } {
+    let id = client.str_of("clientId")
+    if !client.has("authorizationSettings") || id == REALM_MANAGEMENT || id == ADMIN_PERMISSIONS { return }
+    let what = "Unsupported authorization settings for client '${client_label(client)}' in realm '$realm'"
+    if client.is_set("bearerOnly") || client.is_set("publicClient") { fail Wound.refusal("$what: client must be confidential.") }
+    if !client.is_set("serviceAccountsEnabled") { fail Wound.refusal("$what: serviceAccountsEnabled must be 'true'.") }
+}
+
+/// Turns token exchange on for a client that configures its refresh tokens.
+priv fn imply_token_exchange(mut client: Tissue, realm: str) fails { Wound } {
+    if !client.has("attributes") { return }
+    let attributes = client.part("attributes")
+    let refresh = !attributes.str_of(EXCHANGE_REFRESH).trim().is_empty()
+    if refresh && !attributes.contains(EXCHANGE_FLAG) {
+        attributes.put(EXCHANGE_FLAG, Tissue.of("true"))
+        client.put("attributes", attributes.clone())
+    }
+    if (refresh || attributes.str_of(EXCHANGE_FLAG) == "true") && (client.is_set("publicClient") || client.is_set("bearerOnly")) {
+        fail Wound.refusal("Unsupported standard token exchange settings for client '${client_label(client)}' in realm '$realm': client must be confidential.")
+    }
+}
+
+priv fn Theatre.put_client(t: Theatre, import: Tissue, client: Tissue) needs { Scalpel, Chart } fails { Wound } {
+    let realm = import.str_of("realm")
+    Scalpel.put("${home(import)}/clients/${seg(client.str_of("id"))}", client) catch {
+        wound => {
+            if wound.status() == 400 && client.str_of("clientId") == ADMIN_PERMISSIONS {
+                Chart.note(.Debug, SOURCE_CLIENTS, "Skipping update for 'admin-permissions' client in realm '$realm' - FGAP V2 manages this client internally")
+                return
+            }
+            fail while_doing("Cannot update client '${client_label(client)}' in realm '$realm'", wound)
+        }
+    }
+}
+
+/// Whether two lists of names hold the same, or are both missing.
+priv fn same_names(a: Tissue, b: Tissue, key: str) -> bool { a.has(key) == b.has(key) && same_set(a.strings_of(key), b.strings_of(key)) }
+
+priv fn Theatre.is_same_client(t: Theatre, import: Tissue, old: Tissue, merged: Tissue) -> bool needs { Scalpel } fails { Wound } {
+    let ignored: [str; 8] = [
+        "authenticationFlowBindingOverrides", "authorizationSettings", "id", "secret", "access", "protocolMappers", "defaultClientScopes", "optionalClientScopes",
+    ]
+    if !alike(old, merged, ignored) || !same_names(old, merged, "defaultClientScopes") || !same_names(old, merged, "optionalClientScopes") { return false }
+    if !t.same_mappers(merged, old)? { return false }
+    let secret = merged.opt_str("secret") ?? return true
+    Scalpel.get("${home(import)}/clients/${seg(old.str_of("id"))}/client-secret")?.str_of("value") == secret
+}
+
+/// Attaches and detaches the client's default or optional client scopes.
+priv fn Theatre.align_client_scopes(t: Theatre, import: Tissue, old: Tissue, merged: Tissue, kind: str, adding: bool) needs { Scalpel, Chart } fails { Wound } {
+    let member = "${kind}ClientScopes"
+    if !merged.has(member) { return }
+    let have = old.strings_of(member)
+    let want = merged.strings_of(member)
+    let names = if adding { missing_from(have, want) } else { missing_from(want, have) }
+    if names.is_empty() { return }
+    let realm = import.str_of("realm")
+    Chart.note(.Debug, SOURCE_CLIENTS, "${if adding { "Add" } else { "Remove" }} $kind client scopes '${show_list(names)}' for client '${merged.str_of("clientId")}' in realm '$realm'")
+    let all = t.scopes(import)?
+    for name in names {
+        let .Some(scope) = find_by(all, "name", name) else { fail Wound.refusal("Could not find client scope '$name' in realm '$realm'!") }
+        let path = "${home(import)}/clients/${seg(old.str_of("id"))}/$kind-client-scopes/${seg(scope.str_of("id"))}"
+        let _ = Scalpel.cut(if adding { http.Method.Put } else { http.Method.Delete }, path, .None)?
+    }
+}
+
+priv fn Theatre.update_client(t: Theatre, import: Tissue, client: Tissue, old: Tissue) needs { Scalpel, Chart } fails { Wound } {
+    let realm = import.str_of("realm")
+    let wanted = client.clone()
+    if wanted.has("attributes") {
+        let attributes = old.part("attributes")
+        attributes.absorb(wanted.part("attributes"))
+        wanted.put("attributes", move attributes)
+    }
+    imply_token_exchange(mut wanted, realm)?
+    let merged = t.anatomy.patch(old, wanted, "Client", ["authenticationFlowBindingOverrides", "authorizationSettings", "id", "access"])?
+    let label = client_label(client)
+    if t.is_same_client(import, old, merged)? {
+        Chart.note(.Debug, SOURCE_CLIENTS, "No need to update client '$label' in realm '$realm'")
+        return
+    }
+    Chart.note(.Debug, SOURCE_CLIENTS, "Update client '$label' in realm '$realm'")
+    t.put_client(import, merged)?
+    if merged.has("protocolMappers") {
+        t.graft_mappers("${home(import)}/clients/${seg(old.str_of("id"))}", merged.items_of("protocolMappers"), "client '${merged.str_of("clientId")}' in realm '$realm'", true)?
+    }
+    for adding in [false, true] {
+        t.align_client_scopes(import, old, merged, "default", adding)?
+        t.align_client_scopes(import, old, merged, "optional", adding)?
+    }
+}
+
+priv fn Theatre.create_client(t: Theatre, import: Tissue, client: Tissue) needs { Scalpel, Chart } fails { Wound } {
+    let realm = import.str_of("realm")
+    let id = client.str_of("clientId")
+    if id == REALM_MANAGEMENT || id == ADMIN_PERMISSIONS || client.str_of("name") == ADMIN_PERMISSIONS {
+        fail Wound.refusal("Cannot create system client '${client_label(client)}' in realm '$realm': System clients should be auto-created by Keycloak")
+    }
+    Chart.note(.Debug, SOURCE_CLIENTS, "Create client '${client_label(client)}' in realm '$realm'")
+    // Flows and authorization refer to objects that are imported later.
+    let body = t.anatomy.recast(client, "Client", ["authenticationFlowBindingOverrides", "authorizationSettings"])?
+    imply_token_exchange(mut body, realm)?
+    let _ = Scalpel.create("${home(import)}/clients", body) catch { wound => fail while_doing("Cannot create client '$id' in realm '$realm'", wound) }
+}
+
+priv fn Theatre.remove_clients(t: Theatre, import: Tissue, memory: Memory) needs { Scalpel, Chart } fails { Wound } {
+    let realm = import.str_of("realm")
+    let wanted = names_in(import.items_of("clients"), "clientId")
+    let known = if t.orders.state_enabled { memory.recall("clients", t.orders)? } else { [] }
+    for client in t.all_clients(import)? {
+        let id = client.str_of("clientId")
+        if is_default_client(client) || has_text(wanted, id) || t.orders.state_enabled && !has_text(known, id) { continue }
+        // The master realm has one client for each realm.
+        if realm == "master" && id.ends_with("-realm") || id == ADMIN_PERMISSIONS && t.vitals.permissions_v2 { continue }
+        Chart.note(.Debug, SOURCE_CLIENTS, "Remove client '$id' in realm '$realm'")
+        Scalpel.delete("${home(import)}/clients/${seg(client.str_of("id"))}")?
+    }
+}
+
+pub fn Theatre.import_clients(t: Theatre, import: Tissue, memory: Memory) needs { Scalpel, Chart } fails { Wound } {
+    if !import.has("clients") { return }
+    let realm = import.str_of("realm")
+    if t.orders.managed.client == .Full { t.remove_clients(import, memory)? }
+    for client in import.items_of("clients") {
+        if t.vitals.permissions_v2 && (client.str_of("clientId") == ADMIN_PERMISSIONS || client.str_of("name") == ADMIN_PERMISSIONS) {
+            Chart.note(.Info, SOURCE_CLIENTS, "Skipping 'admin-permissions' client in realm '$realm' - FGAP V2 is active and this client is system-managed by Keycloak. Remove it from your import configuration and use 'adminPermissionsEnabled: true' at realm level instead.")
+            continue
+        }
+        if t.orders.validate { check_authorization(client, realm)? }
+        match t.match_client(import, client)? {
+            .Some(old) => t.update_client(import, client, old)?,
+            .None => t.create_client(import, client)?,
+        }
+    }
+}
+
+/// Every flow of the realm. Only a partial export lists them all.
+pub fn Theatre.all_flows(t: Theatre, import: Tissue) -> Vec<Tissue> needs { Scalpel } fails { Wound } {
+    let export = Scalpel.cut(.Post, "${home(import)}/partial-export?exportGroupsAndRoles=false&exportClients=false", .None)?
+    t.anatomy.shape_all(export.part("authenticationFlows"), "AuthenticationFlow")?
+}
+
+/// Binds clients to their own authentication flows, which exist only now.
+pub fn Theatre.bind_client_flows(t: Theatre, import: Tissue) needs { Scalpel, Chart } fails { Wound } {
+    for client in import.items_of("clients") {
+        let old = t.existing_client(import, client)?
+        let wanted = client.part("authenticationFlowBindingOverrides")
+        let bound = old.part("authenticationFlowBindingOverrides")
+        // A client without this member is always written again, even when nothing is bound. Keycloak
+        // then restores scopes that it manages itself, such as `service_account`.
+        if client.has("authenticationFlowBindingOverrides") && wanted.same(bound) { continue }
+        // Keycloak 26.8 answers 403 when its own client is written, and the original stops there.
+        if client.str_of("clientId") == ADMIN_PERMISSIONS && wanted.keys.is_empty() && bound.keys.is_empty() { continue }
+        let bindings = Tissue.object()
+        // Keycloak removes a binding only when it is sent as null.
+        for key in bound.keys { bindings.put(key, Tissue.null()) }
+        for i in 0..wanted.keys.len() {
+            let flow = wanted.items[i].text.clone()
+            if flow.is_empty() || Scalpel.find("${home(import)}/authentication/flows/${seg(flow)}")?.is_some() {
+                bindings.put(wanted.keys[i], wanted.items[i].clone())
+                continue
+            }
+            let flows = t.all_flows(import)?
+            let .Some(found) = find_by(flows, "alias", flow) else {
+                fail Wound.refusal("Cannot find top-level-flow '$flow' in realm '${import.str_of("realm")}'.")
+            }
+            bindings.put(wanted.keys[i], Tissue.of(found.str_of("id")))
+        }
+        old.put("authenticationFlowBindingOverrides", move bindings)
+        t.put_client(import, old)?
+    }
+}

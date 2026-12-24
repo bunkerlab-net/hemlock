@@ -1,0 +1,405 @@
+/// Reduces a realm export to what differs from a new realm, as `run.operation=NORMALIZE`.
+///
+/// The original leaves out components and users, so this does too.
+namespace suture
+
+priv const SOURCE_RUN: str = "KeycloakConfigNormalizationRunner"
+priv const NORMALIZE: str = "service.normalize"
+
+/// The versions of Keycloak whose new realms are known, with that realm and a new client. The realms
+/// of 26.4 and 26.5 only differ in the order of their lists.
+priv const HEALTHY: [(str, str, str); 12] = [
+    ("19.0.3", REALM_19_0_3, CLIENT_19_0_3), ("20.0.3", REALM_20_0_3, CLIENT_20_0_3),
+    ("21.1.2", REALM_21_1_2, CLIENT_21_1_2), ("22.0.5", REALM_22_0_5, CLIENT_22_0_5),
+    ("25.0.5", REALM_25_0_5, CLIENT_25_0_5), ("26.0.5", REALM_26_0_5, CLIENT_26_0_5),
+    ("26.1.0", REALM_26_1_0, CLIENT_26_1_0), ("26.4.0", REALM_26_4_0, CLIENT_26_4_0),
+    ("26.5.5", REALM_26_4_0, CLIENT_26_4_0), ("26.5.7", REALM_26_4_0, CLIENT_26_4_0),
+    ("26.7.4", REALM_26_7_4, CLIENT_26_7_4), ("26.8.1", REALM_26_8_1, CLIENT_26_8_1),
+]
+
+/// Members of a realm that are compared on their own, or not at all.
+priv const APART: [str; 26] = [
+    "id", "groups", "roles", "defaultRole", "clientProfiles", "clientPolicies", "users", "federatedUsers", "scopeMappings",
+    "clientScopeMappings", "clients", "clientScopes", "userFederationProviders", "userFederationMappers",
+    "identityProviders", "identityProviderMappers", "protocolMappers", "components", "authenticationFlows",
+    "authenticatorConfig", "requiredActions", "applicationScopeMappings", "applications", "oauthClients", "clientTemplates",
+    "attributes",
+]
+
+/// Old versions of Keycloak put these on OpenID Connect clients too.
+priv const SAML_ATTRIBUTES: [str; 20] = [
+    "saml_signature_canonicalization_method", "saml.onetimeuse.condition", "saml_name_id_format", "saml.authnstatement",
+    "saml.server.signature.keyinfo$$xmlSigKeyInfoKeyNameTransformer", "saml_force_name_id_format", "saml.artifact.binding",
+    "saml.artifact.binding.identifier", "saml.server.signature", "saml.encrypt", "saml.assertion.signature",
+    "saml.allow.ecp.flow", "saml.signing.private.key", "saml.force.name.id.format", "saml.client.signature",
+    "saml.signature.algorithm", "saml.signing.certificate", "saml.server.signature.keyinfo.ext", "saml.multivalued.roles",
+    "saml.force.post.binding",
+]
+
+/// A text that is equal for trees that mean the same: null is an empty list or object, and neither
+/// lists nor objects have an order. An empty part has no essence.
+pub fn essence(t: Tissue) -> str {
+    match t.kind {
+        .Null => "",
+        .List => {
+            let parts: Vec<str> = [essence(item) for item in t.items]
+            parts.sort()
+            let out = ""
+            for i in 0..parts.len() {
+                if !parts[i].is_empty() && (i == 0 || parts[i] != parts[i - 1]) { out.push("${parts[i]},") }
+            }
+            if out.is_empty() { "" } else { "[$out]" }
+        }
+        .Object => {
+            let parts: Vec<str> = []
+            for i in 0..t.keys.len() {
+                let part = essence(t.items[i])
+                if !part.is_empty() { parts.push("${Tissue.of(t.keys[i]).encode()}:$part") }
+            }
+            parts.sort()
+            if parts.is_empty() { "" } else { "{${std.text.join(parts, ",")}}" }
+        }
+        _ => t.encode(),
+    }
+}
+
+priv fn differs(healthy: Tissue, given: Tissue, key: str) -> bool { essence(healthy.part(key)) != essence(given.part(key)) }
+
+/// The members of `given` that differ from `healthy`. One that was emptied becomes an empty part.
+priv fn differences(healthy: Tissue, given: Tissue, ignored: [str]) -> Tissue {
+    let out = Tissue.object()
+    for key in given.keys {
+        if !has_text(ignored, key) && given.has(key) && differs(healthy, given, key) { out.graft(given, key) }
+    }
+    for key in healthy.keys {
+        if has_text(ignored, key) || given.has(key) || !differs(healthy, given, key) { continue }
+        match healthy.part(key).kind {
+            .List => out.put(key, Tissue.list([])),
+            .Object => out.put(key, Tissue.object()),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Copies of `items` without the members in `dropped`.
+priv fn stripped(items: [Tissue], dropped: [str]) -> Vec<Tissue> {
+    let out: Vec<Tissue> = [item.clone() for item in items]
+    for i in 0..out.len() {
+        for key in dropped { let _ = out[i].cut(key) }
+    }
+    out
+}
+
+priv fn drop_empty(mut t: Tissue, key: str) {
+    if t.contains(key) && is_empty_part(t.part(key)) { let _ = t.cut(key) }
+}
+
+/// The items of `given` that are not in `healthy` or differ from the one with the same `key`.
+///
+/// `what` names the kind of item in the warning about one that is missing.
+priv fn altered(healthy: [Tissue], given: [Tissue], key: str, what: str, source: str, ending: str = "!") -> Vec<Tissue> needs { Chart } {
+    for old in healthy {
+        let name = old.str_of(key)
+        if find_by(given, key, name).is_none() {
+            Chart.note(.Warn, "$NORMALIZE.$source", "Default realm $what was deleted in exported realm. It may be reintroduced during import$ending".replace("{}", name))
+        }
+    }
+    let out: Vec<Tissue> = []
+    for item in given {
+        if find_by(healthy, key, item.str_of(key)) is .Some(old) && essence(old) == essence(item) { continue }
+        out.push(item.clone())
+    }
+    out
+}
+
+priv fn put_list(mut t: Tissue, key: str, move items: Vec<Tissue>) {
+    if !items.is_empty() { t.put(key, Tissue.list(move items)) }
+}
+
+/// One client, reduced to what differs from a new client.
+priv fn debride_client(client: Tissue, new_client: Tissue, flows: [Tissue]) -> Tissue {
+    let healthy = new_client.clone()
+    healthy.graft(client, "clientId")
+    let out = Tissue.object()
+    out.graft(client, "clientId")
+    out.absorb(differences(healthy, client, ["id", "clientId", "protocolMappers", "authorizationSettings"]))
+    // These are written even when they have their usual value.
+    for key in ["protocol", "publicClient", "authorizationSettings"] { if client.has(key) { out.graft(client, key) } }
+    if client.has("protocolMappers") { out.put("protocolMappers", Tissue.list(stripped(client.items_of("protocolMappers"), ["id"]))) }
+    if out.str_of("protocol") == "openid-connect" && out.has("attributes") {
+        let attributes = out.part("attributes")
+        for name in SAML_ATTRIBUTES { let _ = attributes.cut(name) }
+        out.put("attributes", move attributes)
+    }
+    if out.has("authenticationFlowBindingOverrides") {
+        // Imports name flows by their alias, but an export holds their identifiers.
+        let given = out.part("authenticationFlowBindingOverrides")
+        let named = Tissue.object()
+        for i in 0..given.keys.len() {
+            if find_by(flows, "id", given.items[i].text) is .Some(flow) { named.put(given.keys[i], Tissue.of(flow.str_of("alias"))) }
+        }
+        out.put("authenticationFlowBindingOverrides", move named)
+    }
+    out
+}
+
+priv fn debride_clients(healthy: Tissue, new_client: Tissue, given: Tissue) -> Vec<Tissue> needs { Chart } {
+    let changed = altered(comparable(healthy.items_of("clients")), comparable(given.items_of("clients")), "clientId", "client '{}'", "ClientNormalizationService")
+    [debride_client(client, new_client, given.items_of("authenticationFlows")) for client in changed]
+}
+
+/// Copies without the identifiers that differ in every realm, also in protocol mappers.
+priv fn comparable(items: [Tissue]) -> Vec<Tissue> {
+    let out = stripped(items, ["id"])
+    for i in 0..out.len() {
+        if out[i].has("protocolMappers") { out[i].put("protocolMappers", Tissue.list(stripped(out[i].items_of("protocolMappers"), ["id"]))) }
+    }
+    out
+}
+
+/// The roles of the realm, or of `client` when it is not `""`.
+priv fn debride_role_list(healthy: [Tissue], given: [Tissue], client: str) -> Vec<Tissue> needs { Chart } {
+    let source = "RoleNormalizationService"
+    // The original words the warning about a client role differently.
+    for old in healthy {
+        if client.is_empty() || find_by(given, "name", old.str_of("name")).is_some() { continue }
+        Chart.note(.Warn, "$NORMALIZE.$source", "Default realm client-role '${old.str_of("name")}' for client '$client' was deleted in the exported realm. It may be reintroduced during import!")
+    }
+    // The container is another identifier, but it stays in the output like in the original.
+    let known = stripped(healthy, ["id", "containerId"])
+    let bare = stripped(given, ["id", "containerId"])
+    let changed: Vec<Tissue> = if client.is_empty() {
+        altered(known, bare, "name", "role '{}'", source)
+    } else {
+        provide { Chart.Silent } { altered(known, bare, "name", "", source) }
+    }
+    let out: Vec<Tissue> = []
+    for role in given {
+        if find_by(changed, "name", role.str_of("name")).is_none() { continue }
+        let kept = role.clone()
+        let _ = kept.cut("id")
+        drop_empty(mut kept, "attributes")
+        out.push(move kept)
+    }
+    out
+}
+
+priv fn debride_roles(healthy: Tissue, given: Tissue) -> Tissue needs { Chart } {
+    let out = Tissue.object()
+    put_list(mut out, "realm", debride_role_list(healthy.items_of("realm"), given.items_of("realm"), ""))
+    let known = healthy.part("client")
+    let clients = given.part("client")
+    let changed = Tissue.object()
+    for client in known.keys {
+        if !clients.has(client) { let _ = debride_role_list(known.items_of(client), [], client) }
+    }
+    for client in clients.keys {
+        put_list(mut changed, client, debride_role_list(known.items_of(client), clients.items_of(client), client))
+    }
+    if !is_empty_part(changed) { out.put("client", move changed) }
+    out
+}
+
+priv fn debride_groups(groups: [Tissue]) -> Vec<Tissue> {
+    let out = stripped(groups, ["id"])
+    for i in 0..out.len() {
+        for key in ["attributes", "realmRoles", "clientRoles", "subGroups"] { drop_empty(mut out[i], key) }
+        if out[i].has("subGroups") { out[i].put("subGroups", Tissue.list(debride_groups(out[i].items_of("subGroups")))) }
+    }
+    out
+}
+
+/// The flows that someone made. Subflows that no flow uses are left out, because Keycloak has no use
+/// for them either.
+priv fn debride_flows(given: [Tissue]) -> Vec<Tissue> needs { Chart } {
+    let source = "$NORMALIZE.AuthFlowNormalizationService"
+    let flows: Vec<Tissue> = [flow.clone() for flow in stripped(given, ["id"]) if !flow.is_set("builtIn")]
+    let used: Vec<str> = [flow.str_of("alias") for flow in flows if flow.is_set("topLevel")]
+    let next: u64 = 0
+    while next < used.len() {
+        let alias = used[next].clone()
+        next += 1
+        let .Some(flow) = find_by(flows, "alias", alias) else { continue }
+        for step in flow.items_of("authenticationExecutions") {
+            let target = step.str_of("flowAlias")
+            if !target.is_empty() && find_by(flows, "alias", target).is_some() && !has_text(used, target) { used.push(target) }
+        }
+    }
+    let unused = missing_from(used, names_in(flows, "alias"))
+    if !unused.is_empty() {
+        Chart.note(.Warn, source, "The following authentication flows are unused: ${show_list(unused)}. Check NORMALIZE.md for an SQL query to find the offending entries in your database!")
+    }
+    let out: Vec<Tissue> = [flow.clone() for flow in flows if has_text(used, flow.str_of("alias"))]
+    for flow in out {
+        let alias = flow.str_of("alias")
+        for step in flow.items_of("authenticationExecutions") {
+            let target = step.str_of("flowAlias")
+            if target.is_empty() || !step.has("authenticator") { continue }
+            let .Some(part) = find_by(out, "alias", target) else {
+                Chart.note(.Warn, source, "Flow '$alias' references missing sub-flow '$target'. This flow may not import correctly.")
+                continue
+            }
+            if part.str_of("providerId") == "form-flow" { continue }
+            Chart.note(.Error, source, "An execution of flow '$alias' defines an authenticator and references the sub-flow '$target'. This is only possible if the sub-flow is of type 'form-flow', but it is of type '${part.str_of("providerId")}'. keycloak-config-cli will refuse to import this flow. See NORMALIZE.md for more information.")
+        }
+    }
+    out
+}
+
+/// The authenticator configurations that the remaining flows use.
+priv fn debride_configs(given: [Tissue], flows: [Tissue]) -> Vec<Tissue> needs { Chart } {
+    let source = "$NORMALIZE.AuthFlowNormalizationService"
+    let wanted: Vec<str> = []
+    for flow in flows {
+        for step in flow.items_of("authenticationExecutions") {
+            if step.has("authenticatorConfig") { wanted.push(step.str_of("authenticatorConfig")) }
+        }
+    }
+    let out: Vec<Tissue> = [config.clone() for config in stripped(given, ["id"]) if has_text(wanted, config.str_of("alias"))]
+    let seen: Vec<str> = []
+    let twice: Vec<str> = []
+    for config in out {
+        let alias = config.str_of("alias")
+        if has_text(seen, alias) && !has_text(twice, alias) { twice.push(alias.clone()) }
+        seen.push(move alias)
+    }
+    if !twice.is_empty() {
+        Chart.note(.Warn, source, "The following authenticator configs are duplicates: ${show_list(twice)}. Check NORMALIZE.md for an SQL query to find the offending entries in your database!")
+    }
+    if out.len() != given.len() {
+        Chart.note(.Warn, source, "Some authenticator configs are unused. Check NORMALIZE.md for an SQL query to find the offending entries in your database!")
+    }
+    out
+}
+
+/// The new realm and client to compare with, for an export from `version`.
+priv fn find_healthy(anatomy: Anatomy, version: str, fallback: Option<str>, realm: str) -> (Tissue, Tissue) needs { Chart } fails { Wound } {
+    let source = "provider.BaselineProvider"
+    let at = HEALTHY.find_index({ entry => entry.0 == version })
+    if at.is_none() {
+        if fallback is .Some(other) {
+            Chart.note(.Warn, source, "Reference realm not found for version $version. Using fallback version $other!")
+            at = HEALTHY.find_index({ entry => entry.0 == other })
+            if at.is_none() { fail Wound.refusal("Reference realm for version $version does not exist, and fallback version $other does not exist either. Aborting!") }
+        } else {
+            // Patch releases do not change what a new realm looks like, and Hemlock itself is one
+            // that the original has no reference for.
+            let minor = std.text.join(version.split(".").slice(0, 2), ".")
+            at = HEALTHY.find_index({ entry => entry.0.starts_with("$minor.") })
+            let .Some(near) = at else { fail Wound.refusal("Reference realm for version $version does not exist. Aborting!") }
+            Chart.note(.Warn, source, "Reference realm not found for version $version. Using version ${HEALTHY[near].0} of the same release!")
+        }
+    }
+    let entry = HEALTHY[at ?? 0]
+    let quoted = Tissue.of(realm).encode()
+    let text = entry.1.replace("REALM_NAME_PLACEHOLDER", quoted[1..quoted.len() - 1])
+    try {
+        let tree = Tissue.parse(text)?
+        tree.put("keycloakVersion", Tissue.of(entry.0))
+        (anatomy.shape(tree, "Realm", .Lenient)?, anatomy.shape(Tissue.parse(entry.2)?, "Client", .Lenient)?)
+    } catch {
+        Necrosis { message } => fail Wound.refusal("Failed to load baseline realm for version ${entry.0}: $message"),
+        wound => fail move wound,
+    }
+}
+
+/// `given`, reduced to what differs from a new realm of the same Keycloak version.
+pub fn debride(anatomy: Anatomy, orders: NormalizeOrders, given: Tissue) -> Tissue needs { Chart } fails { Wound } {
+    let source = "$NORMALIZE.RealmNormalizationService"
+    let version = given.str_of("keycloakVersion")
+    if version.is_empty() {
+        if orders.fallback_version is .Some(fallback) {
+            version = fallback.clone()
+            Chart.note(.Info, source, "Exported realm does not contain a keycloak version. Using fallback version $version!")
+        } else {
+            version = orders.version.clone()
+            Chart.note(.Warn, source, "Exported realm does not contain a keycloak version and no fallback version is set. Using $version as version!")
+        }
+    }
+    if version != orders.version {
+        Chart.note(.Warn, source, "Keycloak-Config-CLI keycloak version ${orders.version} and export keycloak version $version are not equal. This may cause problems if the API changed. Please compile keycloak-config-cli with a matching keycloak version!")
+    }
+    let realm = given.str_of("realm")
+    Chart.note(.Info, source, "Exporting realm $realm")
+    let (healthy, new_client) = find_healthy(anatomy, version, orders.fallback_version, realm)?
+    healthy.put("realm", Tissue.of(realm))
+    let out = Tissue.object()
+    let id = given.str_of("id")
+    if !id.is_empty() && id != realm { out.put("id", Tissue.of(id)) }
+    out.put("realm", Tissue.of(realm))
+    if given.has("enabled") { out.graft(given, "enabled") }
+    out.absorb(differences(healthy, given, APART))
+    put_list(mut out, "clients", debride_clients(healthy, new_client, given))
+    put_list(mut out, "scopeMappings", altered(healthy.items_of("scopeMappings"), given.items_of("scopeMappings"), "clientScope", "scopeMapping '{}'", "ScopeMappingNormalizationService"))
+    let known = healthy.part("clientScopeMappings")
+    let mappings = given.part("clientScopeMappings")
+    for client in known.keys {
+        if mappings.has(client) { continue }
+        Chart.note(.Warn, "$NORMALIZE.ScopeMappingNormalizationService", "Default realm clientScopeMapping '$client' was deleted in exported realm. It may be reintroduced during import!")
+    }
+    let changed = Tissue.object()
+    for client in mappings.keys {
+        if !known.contains(client) || differs(known, mappings, client) { changed.graft(mappings, client) }
+    }
+    if !is_empty_part(changed) { out.put("clientScopeMappings", move changed) }
+    let old = healthy.part("attributes")
+    let attributes = given.part("attributes")
+    let news = Tissue.object()
+    for name in attributes.keys {
+        if attributes.has(name) && differs(old, attributes, name) { news.graft(attributes, name) }
+    }
+    if !is_empty_part(news) { out.put("attributes", move news) }
+    let scopes = altered(comparable(healthy.items_of("clientScopes")), comparable(given.items_of("clientScopes")), "name", "clientScope '{}'", "ClientScopeNormalizationService")
+    for i in 0..scopes.len() { drop_empty(mut scopes[i], "protocolMappers") }
+    put_list(mut out, "clientScopes", move scopes)
+    let roles = debride_roles(healthy.part("roles"), given.part("roles"))
+    if !is_empty_part(roles) { out.put("roles", move roles) }
+    put_list(mut out, "groups", debride_groups(given.items_of("groups")))
+    let flows = debride_flows(given.items_of("authenticationFlows"))
+    let configs = debride_configs(given.items_of("authenticatorConfig"), flows)
+    put_list(mut out, "authenticationFlows", move flows)
+    put_list(mut out, "authenticatorConfig", move configs)
+    put_list(mut out, "identityProviderMappers", stripped(given.items_of("identityProviderMappers"), ["id"]))
+    put_list(mut out, "requiredActions", altered(healthy.items_of("requiredActions"), given.items_of("requiredActions"), "alias", "requiredAction '{}'", "RequiredActionNormalizationService", ""))
+    // A new realm has none of these, so all of them are kept.
+    for key in ["identityProviders", "protocolMappers", "userFederationProviders", "userFederationMappers"] {
+        let items = stripped(given.items_of(key), [if key == "identityProviders" { "internalId" } else { "id" }])
+        for i in 0..items.len() { drop_empty(mut items[i], "config") }
+        put_list(mut out, key, move items)
+    }
+    if given.part("clientPolicies").items_of("policies").len() > 0 { out.graft(given, "clientPolicies") }
+    if given.part("clientProfiles").items_of("profiles").len() > 0 { out.graft(given, "clientProfiles") }
+    out
+}
+
+/// Normalizes every export and writes one file for each realm.
+pub fn debride_all(orders: NormalizeOrders) needs { std.sys.Fs, http.Client, Chart } fails { Wound } {
+    let directory = orders.output_directory
+    let entries = try std.sys.Fs.list(directory)
+    if entries is .Err(why) {
+        if why.kind != .NotFound { fail Wound.refusal("Output location '$directory' is not a directory. Aborting") }
+        Chart.note(.Info, SOURCE_RUN, "Creating output directory '$directory'")
+        std.sys.Fs.make_dir_all(directory) catch { bad => fail Wound.refusal("Cannot create output directory '$directory': ${bad.kind.message()}") }
+    }
+    let anatomy = Anatomy.open()
+    let exports: Vec<(str, Vec<Tissue>)> = []
+    let done: Vec<str> = []
+    for location in orders.files.locations {
+        if has_text(done, location) { continue }
+        done.push(location.clone())
+        for sample in collect(location, orders.files)? { exports.push((sample.source.clone(), parse_export(sample, orders.files, anatomy)?)) }
+    }
+    for export in exports {
+        Chart.note(.Info, SOURCE_RUN, "Normalizing file '${export.0}'")
+        for given in export.1 {
+            let realm = given.str_of("realm")
+            // The name becomes a file name, and an export can come from someone else.
+            if realm.is_empty() || realm.contains("/") || realm.contains("\0") { fail Wound.refusal("Cannot write a file for realm '$realm'") }
+            let small = debride(anatomy, orders, given)?
+            let file = "$directory/$realm.${if orders.as_json { "json" } else { "yaml" }}"
+            let text = if orders.as_json { show_json(small) } else { show_yaml(small) }
+            std.sys.Fs.write_atomic(file, text) catch { bad => fail Wound.refusal("Cannot write '$file': ${bad.kind.message()}") }
+        }
+    }
+}

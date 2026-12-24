@@ -1,0 +1,487 @@
+/// Finds and reads import files.
+///
+/// Locations follow the resource patterns of Spring. The name of each file is the URI that Spring
+/// gives it, because that URI is part of the checksum attribute stored in the realm.
+namespace suture
+
+priv const SOURCE: str = "provider.KeycloakImportProvider"
+priv const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024
+/// As many as Java follows.
+priv const MAX_REDIRECTS: u64 = 20
+
+/// A file as it was read.
+pub struct Sample {
+    pub source: str,
+    pub content: str,
+}
+
+/// One document of an import file.
+pub struct Specimen {
+    pub source: str,
+    pub checksum: str,
+    pub realm: Tissue,
+}
+
+/// Collapses `.` and `..` as Spring's `StringUtils.cleanPath` does. A leading `..` stays.
+pub fn clean_path(path: str) -> str {
+    let rooted = path.starts_with("/")
+    let kept: Vec<str> = []
+    let ups: u64 = 0
+    for part in (if rooted { path[1..].clone() } else { path.clone() }).split("/") {
+        if part == "." { continue }
+        if part == ".." {
+            if kept.is_empty() { ups += 1 } else { let _ = kept.pop() ?? "" }
+            continue
+        }
+        kept.push(part.clone())
+    }
+    let all: Vec<str> = [".." for _ in 0..ups]
+    for part in kept { all.push(part.clone()) }
+    if !rooted && (all.is_empty() || (all.len() == 1 && all[0].is_empty())) { return "./" }
+    let out = std.text.join(all, "/")
+    if rooted { "/$out" } else { out }
+}
+
+/// Whether Spring treats `path` as a pattern.
+pub fn is_pattern(path: str) -> bool {
+    if path.contains("*") || path.contains("?") { return true }
+    index_in(path, "{") is .Some(at) && path[at..].contains("}")
+}
+
+/// Turns one path segment of an Ant pattern into a regular expression.
+priv fn segment_expression(segment: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < segment.len() {
+        let c = segment.byte(i)
+        if c == '?' { out.push("."); i += 1; continue }
+        if c == '*' { out.push(".*"); i += 1; continue }
+        if c == '{' {
+            let depth: u64 = 0
+            let end = i
+            while end < segment.len() {
+                if segment.byte(end) == '{' { depth += 1 }
+                if segment.byte(end) == '}' { depth -= 1 }
+                if depth == 0 { break }
+                end += 1
+            }
+            if end < segment.len() {
+                let variable: str = segment[i + 1..end].clone()
+                out.push(if index_in(variable, ":") is .Some(at) { "(${variable[at + 1..]})" } else { "(.*)" })
+                i = end + 1
+                continue
+            }
+        }
+        let end = i + 1
+        while end < segment.len() && !segment.is_char_boundary(end) { end += 1 }
+        if c < 0x80 && !std.text.is_ascii_alnum(c) { out.push("\\") }
+        out.push(segment[i..end])
+        i = end
+    }
+    out
+}
+
+priv enum Step {
+    Any,
+    Exact { text: str },
+    Like { matcher: regex.Matcher },
+}
+
+/// An Ant path pattern: `?`, `*`, `**`, `{name}` and `{name:regex}`.
+pub struct Culture { rooted: bool, steps: Vec<Step> }
+
+pub fn Culture.of(pattern: str) -> Culture fails { Wound } {
+    let steps: Vec<Step> = []
+    for part in pattern.split("/") {
+        if part.is_empty() { continue }
+        if part == "**" {
+            steps.push(.Any)
+        } else if is_pattern(part) {
+            let matcher = regex.Matcher.compile(segment_expression(part), regex.CompileOptions {}) catch {
+                _ => fail Wound.refusal("The pattern '$part' is not a valid regular expression")
+            }
+            steps.push(.Like { matcher })
+        } else {
+            steps.push(.Exact { text: part.clone() })
+        }
+    }
+    Culture { rooted: pattern.starts_with("/"), steps }
+}
+
+pub fn Culture.grows(c: Culture, path: str) -> bool {
+    if c.rooted != path.starts_with("/") { return false }
+    let parts: Vec<str> = [part.clone() for part in path.split("/") if !part.is_empty()]
+    // `reach[i]` says whether the steps so far can consume the first `i` parts.
+    let reach: Vec<bool> = [i == 0 for i in 0..parts.len() + 1]
+    for step in c.steps {
+        let next: Vec<bool> = [false for _ in 0..parts.len() + 1]
+        for i in 0..parts.len() + 1 {
+            if !reach[i] { continue }
+            match step {
+                .Any => for j in i..parts.len() + 1 { next[j] = true },
+                .Exact { text } => if i < parts.len() && parts[i] == text { next[i + 1] = true },
+                .Like { matcher } => if i < parts.len() && matcher.matches(parts[i]) { next[i + 1] = true },
+            }
+        }
+        reach = move next
+    }
+    reach[parts.len()]
+}
+
+/// The part of a pattern before its first segment with a wildcard, with the final slash.
+priv fn fixed_part(path: str) -> str {
+    let end: u64 = 0
+    for part in path.split("/") {
+        if is_pattern(part) { break }
+        end += part.len() + 1
+    }
+    path[..std.num.min(end, path.len())].clone()
+}
+
+/// Quotes the characters that Java quotes in the URI of a file.
+priv fn quote_path(path: str) -> str {
+    let out = ""
+    let start: u64 = 0
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b > 0x20 && b < 0x7f && !std.text.contains("\"#%<>?[\\]^`{|}", path[i..i + 1]) || b >= 0x80 { continue }
+        out.push(path[start..i])
+        out.push("%")
+        out.push(std.enc.hex_str_in([b], .Upper))
+        start = i + 1
+    }
+    out.push(path[start..])
+    out
+}
+
+/// The file name that a `file:` URL stands for.
+priv fn unquote_path(path: str) -> str {
+    let bytes: Vec<u8> = []
+    let i: u64 = 0
+    while i < path.len() {
+        if path.byte(i) == '%' && i + 2 < path.len() {
+            if std.enc.hex_nibble(path.byte(i + 1)) is .Some(high) && std.enc.hex_nibble(path.byte(i + 2)) is .Some(low) {
+                bytes.push(high * 16 + low)
+                i += 3
+                continue
+            }
+        }
+        bytes.push(path.byte(i))
+        i += 1
+    }
+    std.text.from_utf8_lossy(bytes)
+}
+
+/// Whether a file or one of its directories below the working directory starts with a dot.
+priv fn is_hidden(path: str, cwd: str) -> bool {
+    let full = std.path.normalize(if path.starts_with("/") { path.clone() } else { "$cwd/$path" })
+    let shown = if full.starts_with("$cwd/") { full[cwd.len()..].clone() } else { full.clone() }
+    shown.split("/").any({ part => part.starts_with(".") && part != "." })
+}
+
+/// The patterns that exclude files, rewritten as the original does it.
+priv fn exclusions(excludes: [str]) -> Vec<Culture> fails { Wound } {
+    let out: Vec<Culture> = []
+    for given in excludes {
+        let pattern = if given.starts_with("**") { "/$given" } else { given.clone() }
+        if !pattern.starts_with("/**") { pattern = "/**$pattern" }
+        out.push(Culture.of(pattern)?)
+    }
+    out
+}
+
+priv fn is_kept(path: str, orders: FileOrders, excludes: [Culture], cwd: str) -> bool needs { Chart } {
+    if !orders.include_hidden && is_hidden(path, cwd) { return false }
+    if excludes.any({ culture => culture.grows(path) }) {
+        Chart.note(.Debug, SOURCE, "Excluding resource file '$path'")
+        return false
+    }
+    true
+}
+
+priv fn read_file(path: str, shown: str) -> str needs { std.sys.Fs } fails { Wound } {
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { kind, .. } => fail Wound.refusal("Unable to proceed resource '$shown': $path (${kind.message()})"),
+    }
+    std.text.from_utf8_lossy(bytes)
+}
+
+/// Splits `http://user:password@host/` into the URL without credentials and the credentials.
+pub fn split_credentials(url: str) -> (str, Option<str>) {
+    let start = (index_in(url, "://") ?? return (url.clone(), .None)) + 3
+    let rest: str = url[start..].clone()
+    let end = index_in(rest, "/") ?? rest.len()
+    let authority: str = rest[..end].clone()
+    let at = std.text.rfind(authority, "@") catch { _ => return (url.clone(), .None) }
+    ("${url[..start]}${authority[at + 1..]}${rest[end..]}", .Some(authority[..at].clone()))
+}
+
+/// Where a redirect leads. Like Java, this stays with the protocol of the first request.
+priv fn redirect_target(url: str, location: str) -> Option<str> {
+    let start = (index_in(url, "://") ?? return .None) + 3
+    if location.starts_with(url[..start]) { return .Some(location.clone()) }
+    if !location.starts_with("/") || location.starts_with("//") { return .None }
+    let rest: str = url[start..].clone()
+    .Some("${url[..start]}${rest[..index_in(rest, "/") ?? rest.len()]}$location")
+}
+
+/// Downloads a file. `shown` names it in messages and holds no credentials.
+priv fn download(url: str, shown: str) -> Vec<u8> needs { http.Client } fails { Wound } {
+    let (target, credentials) = split_credentials(url)
+    for hop in 0..MAX_REDIRECTS + 1 {
+        let request = http.ClientRequest.get(target)
+        request.max_response_bytes = MAX_ARCHIVE_BYTES
+        // Only the first server gets the credentials.
+        if hop == 0 && credentials is .Some(pair) && pair.split(":").len() == 2 {
+            request = request.with_header("Authorization", "Basic ${std.enc.base64_str(unquote_path(pair), .Standard)}") catch {
+                _ => fail Wound.refusal("Unable to proceed resource '$shown': the credentials are not valid")
+            }
+        }
+        let reply = http.Client.execute(request) catch {
+            err => fail Wound.refusal("Unable to proceed resource '$shown': ${err.describe()}"),
+        }
+        match reply.status {
+            status if status >= 200 && status < 300 => return reply.body.clone(),
+            301 | 302 | 303 | 307 | 308 => {
+                target = redirect_target(target, reply.headers.get("Location") ?? "") ?? (fail Wound.refusal("Unable to proceed resource '$shown': the server redirects to another protocol"))
+            }
+            404 | 410 => fail Wound.refusal("Unable to proceed resource '$shown': $target"),
+            status => fail Wound.refusal("Unable to proceed resource '$shown': Server returned HTTP response code: $status for URL: $target"),
+        }
+    }
+    fail Wound.refusal("Unable to proceed resource '$shown': Server redirected too many times ($MAX_REDIRECTS)")
+}
+
+/// How a URL with credentials appears in logs, checksums and messages.
+priv fn mask(url: str) -> str {
+    match split_credentials(url) {
+        (bare, .Some(pair)) if pair.contains(":") => {
+            let at = (index_in(bare, "://") ?? 0) + 3
+            "${bare[..at]}***@${bare[at..]}"
+        }
+        (bare, _) => bare.clone(),
+    }
+}
+
+/// Reads the entries of a zip file that match, as in `file:realms.zip!/**/*.json`.
+priv fn collect_zip(location: str, rest: str) -> Vec<Sample> needs { std.sys.Fs, http.Client } fails { Wound } {
+    let at = index_in(rest, "!/") ?? (fail Wound.refusal("Unable to proceed location '${mask(location)}': no !/ in spec"))
+    let archive_url: str = rest[..at].clone()
+    let inner: str = rest[at + 2..].clone()
+    let shown = "URL [jar:${mask(archive_url)}!/$inner]"
+    let bytes = if archive_url.starts_with("file:") {
+        let path = unquote_path(archive_url[5..].clone())
+        std.sys.Fs.read(path) catch {
+            std.sys.IoError { kind, .. } => fail Wound.refusal("Unable to proceed resource '$shown': $path (${kind.message()})"),
+        }
+    } else if archive_url.starts_with("http://") || archive_url.starts_with("https://") {
+        download(archive_url, shown)?
+    } else {
+        fail Wound.refusal("Unable to proceed location '${mask(location)}': a zip location must hold a file:, http: or https: URL")
+    }
+    let options = zip.Options.default()
+    let archive = zip.Archive.from_bytes_with(bytes, options) catch {
+        err => fail Wound.refusal("Unable to proceed location '${mask(location)}': the zip file cannot be read: $err"),
+    }
+    let culture = Culture.of(inner)?
+    let plain = !is_pattern(inner)
+    let wanted = unquote_path(inner)
+    let out: Vec<Sample> = []
+    for i in 0..archive.entries().len() {
+        let path = archive.entries()[i].path.clone()
+        if path.ends_with("/") || (if plain { path != wanted } else { !culture.grows(path) }) { continue }
+        let content = archive.bytes_at(i, options) catch {
+            err => fail Wound.refusal("Unable to proceed resource 'URL [jar:${mask(archive_url)}!/$path]': $err"),
+        }
+        out.push(Sample { source: "jar:${mask(archive_url)}!/${path.replace(" ", "%20")}", content: std.text.from_utf8_lossy(content) })
+    }
+    if plain && out.is_empty() && !inner.is_empty() {
+        fail Wound.refusal("Unable to proceed resource '$shown': JAR entry $inner not found in ${mask(archive_url)}")
+    }
+    out
+}
+
+/// Whether `path` is a directory or a link to one.
+pub fn is_directory(path: str) -> bool needs { std.sys.Fs } {
+    let stat = std.sys.Fs.stat(path) catch { _ => return false }
+    if stat.kind != .Symlink { return stat.kind == .Dir }
+    try { let _ = std.sys.Fs.list(path)?; true } catch { _ => false }
+}
+
+/// Reads the files below a directory that match, as in `file:realms/**/*.json`.
+priv fn collect_tree(path: str, orders: FileOrders) -> Vec<Sample> needs { std.sys.Fs, Chart } fails { Wound } {
+    let fixed = fixed_part(path)
+    // Spring looks for a class path root here, so a pattern without a directory never matches.
+    if fixed.is_empty() { return [] }
+    let cwd = working_directory()
+    let cleaned = clean_path(fixed)
+    let root = unquote_path(if cleaned.starts_with("/") { cleaned } else { "$cwd/$cleaned" })
+    if !root.ends_with("/") { root.push("/") }
+    let culture = Culture.of("$root${path[fixed.len()..]}")?
+    let excludes = exclusions(orders.excludes)?
+    let out: Vec<Sample> = []
+    // Each directory still to visit, with the links that led to it. Links can form a loop.
+    let pending: Vec<(str, Vec<str>)> = [(root.clone(), [])]
+    while true {
+        let (directory, links) = pending.pop() ?? break
+        let entries = std.sys.Fs.list(directory) catch { _ => continue }
+        for entry in entries {
+            let file = "$directory${entry.name}"
+            if is_directory(file) {
+                let trail = links.clone()
+                if entry.kind == .Symlink {
+                    let target = std.path.resolve(file) catch { _ => continue }
+                    if has_text(links, target) || "$directory/".starts_with("$target/") { continue }
+                    trail.push(move target)
+                }
+                pending.push(("$file/", move trail))
+                continue
+            }
+            if !culture.grows(file) || !is_kept(file, orders, excludes, cwd) { continue }
+            Chart.note(.Debug, SOURCE, "Loading file '${entry.name}'")
+            out.push(Sample { source: "file:${quote_path(file)}", content: read_file(file, "file [$file]")? })
+        }
+    }
+    out
+}
+
+priv fn collect_file(given: str, orders: FileOrders) -> Vec<Sample> needs { std.sys.Fs, Chart } fails { Wound } {
+    let path = clean_path(given)
+    while path.starts_with("//") { path = path[1..].clone() }
+    if path == "./" { return [] }
+    let file = unquote_path(path)
+    if is_directory(file) || !is_kept(file, orders, exclusions(orders.excludes)?, working_directory()) { return [] }
+    let name = std.path.file_name(file) ?? file.clone()
+    Chart.note(.Debug, SOURCE, "Loading file '$name'")
+    [Sample { source: "file:${path.replace(" ", "%20")}", content: read_file(file, "URL [file:$path]")? }]
+}
+
+/// The files at one location, sorted by name. Files without content are left out.
+pub fn collect(location: str, orders: FileOrders) -> Vec<Sample> needs { std.sys.Fs, http.Client, Chart } fails { Wound } {
+    Chart.note(.Debug, SOURCE, "Loading file location '${mask(location)}'")
+    let colon = index_in(location, ":")
+    let rest: str = location[(colon ?? 0) + (if colon.is_some() { 1 } else { 0 })..].clone()
+    let scheme: str = if colon is .Some(at) { location[..at].clone() } else { "file" }
+    let found: Vec<Sample> = match scheme {
+        "zip" | "jar" => collect_zip(location, rest)?,
+        "file" => if is_pattern(rest) { collect_tree(rest, orders)? } else { collect_file(rest, orders)? },
+        "http" | "https" => {
+            // The original treats such a location as a pattern on a remote directory: no match.
+            if is_pattern(rest) { [] } else {
+                let shown = mask(location)
+                [Sample { source: shown.clone(), content: std.text.from_utf8_lossy(download(location, "URL [$shown]")?) }]
+            }
+        }
+        "classpath" | "classpath*" => fail Wound.refusal("Unable to proceed location '$location': this tool has no class path"),
+        _ => fail Wound.refusal("Unable to proceed resource 'class path resource [$location]': class path resource [$location] cannot be opened because it does not exist"),
+    }
+    if found.is_empty() { fail Wound.refusal("No files matching '${mask(location)}'!") }
+    let out: Vec<Sample> = [Sample { source: sample.source.clone(), content: sample.content.clone() } for sample in found if !sample.content.is_empty()]
+    out.sort_by_key({ sample => sample.source.clone() })
+    out
+}
+
+/// Whether a file is parsed before its variables are substituted.
+priv fn is_yaml(source: str) -> bool {
+    let name = std.text.ascii_lower_str(source)
+    name.ends_with(".yaml") || name.ends_with(".yml")
+}
+
+/// Substitutes one YAML string. A result that is a list or an object becomes one.
+priv fn infuse_scalar(text: str, orders: SubstitutionOrders, options: Options) -> Tissue
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Dns }
+    fails { Wound }
+{
+    let out = infuse(text, orders, options)?
+    let start = out.trim_start()
+    if out == text || !(start.starts_with("{") || start.starts_with("[")) { return Tissue.of(out) }
+    let documents = read_documents(out) catch { _ => return Tissue.of(out) }
+    if documents.len() == 1 { documents[0].clone() } else { Tissue.of(out) }
+}
+
+priv fn infuse_tree(t: Tissue, orders: SubstitutionOrders, options: Options) -> Tissue
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Dns }
+    fails { Wound }
+{
+    match t.kind {
+        .Text => infuse_scalar(t.text, orders, options)?,
+        .List => {
+            let items: Vec<Tissue> = []
+            for item in t.items { items.push(infuse_tree(item, orders, options)?) }
+            Tissue.list(move items)
+        }
+        .Object => {
+            let out = Tissue.object()
+            for i in 0..t.keys.len() {
+                out.put(infuse_scalar(t.keys[i], orders, options)?.text, infuse_tree(t.items[i], orders, options)?)
+            }
+            out
+        }
+        _ => t.clone(),
+    }
+}
+
+/// What the ignored user properties add to a checksum, so that changing them causes an update.
+priv fn checksum_suffix(orders: ImportOrders) -> str {
+    if !orders.user_update_ignored_given { return "" }
+    let names: Vec<str> = [name.trim() for name in orders.user_update_ignored if !name.trim().is_empty()]
+    names.sort()
+    "\n#userUpdateIgnoredProperties=${std.text.join(names, ",")}"
+}
+
+/// The documents in a file.
+priv fn read_trees(content: str, code_point_limit: u64) -> Vec<Tissue> fails { Necrosis, Wound } {
+    if content.char_count() > code_point_limit {
+        fail Wound.refusal("The incoming YAML document exceeds the limit: $code_point_limit code points.")
+    }
+    read_documents(content)?
+}
+
+/// The realms in one file.
+pub fn parse_sample(sample: Sample, orders: ImportOrders, options: Options, anatomy: Anatomy) -> Vec<Specimen>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Dns, Chart }
+    fails { Wound }
+{
+    let yaml_first = is_yaml(sample.source)
+    let content = if yaml_first { sample.content.clone() } else { infuse(sample.content, orders.substitution, options)? }
+    let checksum = std.enc.hex_str(std.crypto.sha256("$content${checksum_suffix(orders)}"))
+    Chart.note(.Trace, SOURCE, content)
+    let out: Vec<Specimen> = []
+    try {
+        for document in read_trees(content, orders.files.code_point_limit)? {
+            let tree = if yaml_first { infuse_tree(document, orders.substitution, options)? } else { document.clone() }
+            if tree.is_null() { fail Wound.refusal("a document is empty") }
+            out.push(Specimen { source: sample.source.clone(), checksum: checksum.clone(), realm: anatomy.shape(tree, "RealmImport", .Strict)? })
+        }
+    } catch {
+        Necrosis { message } => fail Wound.refusal("Unable to parse file '${sample.source}': $message"),
+        Wound { message, .. } => fail Wound.refusal("Unable to parse file '${sample.source}': $message"),
+    }
+    out
+}
+
+/// The realms in an export. Exports have no variables.
+pub fn parse_export(sample: Sample, orders: FileOrders, anatomy: Anatomy) -> Vec<Tissue> needs { Chart } fails { Wound } {
+    Chart.note(.Trace, SOURCE, sample.content)
+    try { [anatomy.shape(tree, "Realm", .Strict)? for tree in read_trees(sample.content, orders.code_point_limit)?] } catch {
+        Necrosis { message } => fail Wound.refusal("Unable to parse file '${sample.source}': $message"),
+        Wound { message, .. } => fail Wound.refusal("Unable to parse file '${sample.source}': $message"),
+    }
+}
+
+/// Every realm at every location, in import order. All files are read before the first import.
+pub fn collect_all(orders: ImportOrders, options: Options, anatomy: Anatomy) -> Vec<Specimen>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Dns, http.Client, Chart }
+    fails { Wound }
+{
+    let out: Vec<Specimen> = []
+    let done: Vec<str> = []
+    for location in orders.files.locations {
+        if has_text(done, location) { continue }
+        done.push(location.clone())
+        for sample in collect(location, orders.files)? {
+            for specimen in move parse_sample(sample, orders, options, anatomy)? { out.push(move specimen) }
+        }
+    }
+    out
+}

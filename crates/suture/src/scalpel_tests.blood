@@ -1,0 +1,156 @@
+namespace suture
+
+priv const REFUSED: str = "{\"error\":\"unauthorized\"}"
+
+priv fn keycloak_with(args: [str], env: [(str, str)]) -> KeycloakOrders fails { Contraindication } {
+    let all: Vec<str> = ["--keycloak.url=http://kc/auth/"]
+    for arg in args { all.push(arg.clone()) }
+    Options.from(all, [(pair.0.clone(), pair.1.clone()) for pair in env]).keycloak_orders()?
+}
+
+/// What the import learns from a server with these replies.
+priv fn examine_with(limbs: Vec<Limb>, orders: KeycloakOrders) -> Vitals fails { Wound } {
+    provide { Ledger.Kept, Mannequin(limbs), Chart.Silent, std.sys.Clock.Fixed } { examine(orders)? }
+}
+
+test "a server that hides its version is taken for the configured one" {
+    let limbs: Vec<Limb> = [Limb { path: "/admin/serverinfo", body: "{\"profileInfo\":{}}" }]
+    let vitals = examine_with(limbs, keycloak_with(["--keycloak.version=26.7.0"], [])?)?
+    assert vitals.version == "26.7.0" && !vitals.permissions_v2
+}
+
+test "an account that may read neither the server nor its realm can import" {
+    let limbs: Vec<Limb> = [
+        Limb { path: "/admin/serverinfo", body: REFUSED, status: 403 },
+        Limb { path: "/admin/realms/master", body: REFUSED, status: 403 },
+    ]
+    assert examine_with(limbs, keycloak_with([], [])?)?.version == BUILT_FOR
+    assert examine_with(limbs, keycloak_with(["--keycloak.skip-server-info=true"], [])?)?.version == BUILT_FOR
+    // Waiting for the server is a check that the account has to pass.
+    let waiting = keycloak_with(["--keycloak.availability-check.enabled=true", "--keycloak.availability-check.timeout=0s"], [])?
+    assert (try examine_with(limbs, waiting)).is_err()
+}
+
+test "permissions are recognised when the version is not asked for" {
+    let limbs: Vec<Limb> = [Limb { path: "/admin/serverinfo", body: "{\"systemInfo\":{\"version\":\"26.8.4\"},\"profileInfo\":{}}" }]
+    let vitals = examine_with(limbs, keycloak_with(["--keycloak.skip-server-info=true", "--keycloak.version=26.8.0"], [])?)?
+    assert vitals.permissions_v2 && vitals.version == "26.8.0"
+}
+
+priv const TOKEN_PATH: str = "/auth/realms/master/protocol/openid-connect/token"
+
+priv fn token_for(expires_in: u64, refresh_expires_in: u64) -> str {
+    "{\"access_token\":\"t\",\"refresh_token\":\"r\",\"expires_in\":$expires_in,\"refresh_expires_in\":$refresh_expires_in}"
+}
+
+/// Method, URL, `Authorization` header and form of every request that two reads and a logout cause.
+priv fn converse(token: str) -> Vec<str> needs { Scalpel, http.ClientStubCtrl } fails { Wound } {
+    http.ClientStubCtrl.on_post(TOKEN_PATH, 200, token)
+    http.ClientStubCtrl.on_post("/auth/realms/master/protocol/openid-connect/logout", 204, "")
+    http.ClientStubCtrl.on_get("/auth/admin/realms/x", 200, "{}")
+    let _ = Scalpel.get("/admin/realms/x")?
+    let _ = Scalpel.get("/admin/realms/x")?
+    Scalpel.close()
+    let out: Vec<str> = []
+    for request in http.ClientStubCtrl.requests() {
+        let form: str = match request.body { .Text { data } => data.clone(), _ => "" }
+        out.push("${request.method.name()} ${request.url} ${request.headers.get("Authorization") ?? "-"} $form")
+    }
+    out
+}
+
+test "one login serves the whole run" {
+    let orders = keycloak_with([], [("KEYCLOAK_PASSWORD", "p&w")])?
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Chart.Silent, http.Client.Stub(http.ClientStubConfig.empty()), Scalpel.Live(orders) } {
+        let sent = converse(token_for(60, 1_800))?
+        assert sent.len() == 4
+        assert sent[0] == "POST http://kc$TOKEN_PATH - grant_type=password&username=admin&password=p%26w&client_id=admin-cli"
+        assert sent[1] == "GET http://kc/auth/admin/realms/x Bearer t " && sent[2] == sent[1]
+        assert sent[3] == "POST http://kc/auth/realms/master/protocol/openid-connect/logout - refresh_token=r&client_id=admin-cli"
+    }
+}
+
+test "a token is renewed before it expires" {
+    let orders = keycloak_with([], [("KEYCLOAK_PASSWORD", "p")])?
+    // A refresh token that is about to expire is of no use either.
+    for pair in [(1_800u64, "grant_type=refresh_token&refresh_token=r"), (20u64, "grant_type=password")] {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, Chart.Silent, http.Client.Stub(http.ClientStubConfig.empty()), Scalpel.Live(orders) } {
+            assert converse(token_for(20, pair.0))?[2].contains(pair.1)
+        }
+    }
+}
+
+test "a client authenticates with its secret" {
+    let orders = keycloak_with(["--keycloak.grant-type=client_credentials", "--keycloak.client-id=a b"], [("KEYCLOAK_CLIENTSECRET", "s+1")])?
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Chart.Silent, http.Client.Stub(http.ClientStubConfig.empty()), Scalpel.Live(orders) } {
+        let sent = converse("{\"access_token\":\"t\",\"expires_in\":60}")?
+        // There is no refresh token, so there is no session to end.
+        assert sent.len() == 3 && sent[0] == "POST http://kc$TOKEN_PATH Basic ${std.enc.base64_str("a+b:s%2B1", .Standard)} grant_type=client_credentials"
+    }
+}
+
+test "a signed token replaces the secret and is read for every login" {
+    let orders = keycloak_with(["--keycloak.grant-type=client_credentials", "--keycloak.client-assertion-file=/assertion"], [("KEYCLOAK_CLIENTSECRET", "s")])?
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Chart.Silent, http.Client.Stub(http.ClientStubConfig.empty()), Scalpel.Live(orders) } {
+        std.sys.write_text("/assertion", " first\n")?
+        let mark = "- grant_type=client_credentials&client_assertion_type=urn%3Aietf%3Aparams%3Aoauth%3Aclient-assertion-type%3Ajwt-bearer&client_assertion="
+        assert converse("{\"access_token\":\"t\",\"expires_in\":20}")?[0].ends_with("${mark}first")
+        std.sys.write_text("/assertion", "second")?
+        Scalpel.renew()?
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[sent.len() - 1].body is .Text { data } && data.ends_with("client_assertion=second")
+    }
+}
+
+test "a given token needs no login and no logout" {
+    let orders = keycloak_with([], [("KEYCLOAK_AUTHORIZATION", "mine")])?
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Chart.Silent, http.Client.Stub(http.ClientStubConfig.empty()), Scalpel.Live(orders) } {
+        let sent = converse("{}")?
+        assert sent.len() == 2 && sent[0].contains("Bearer mine")
+    }
+}
+
+test "a login without a password is refused before anything is sent" {
+    let orders = keycloak_with([], [])?
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Chart.Silent, http.Client.Stub(http.ClientStubConfig.empty()), Scalpel.Live(orders) } {
+        assert (try converse("{}")) is .Err(wound) && wound.message == "password required"
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "every status that is not a success is an error with its status" {
+    let orders = keycloak_with([], [("KEYCLOAK_AUTHORIZATION", "hunter2")])?
+    for status in [302u16, 400, 401, 403, 404, 409, 500, 503] {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, Chart.Silent, http.Client.Stub(http.ClientStubConfig.empty()), Scalpel.Live(orders) } {
+            http.ClientStubCtrl.on_get("/auth/admin/realms/x", status, "{\"errorMessage\":\"why\"}")
+            assert (try Scalpel.get("/admin/realms/x")) is .Err(wound) && wound.status() == status
+            assert (try Scalpel.get("/admin/realms/x")) is .Err(again) && again.explain().contains("why") && !again.explain().contains("hunter2")
+        }
+    }
+}
+
+test "a TLS failure says what to do" {
+    let cases: [(http.TlsErrorKind, str, str); 5] = [
+        (.UnknownCa, "Error.Cert { fault: CertError.UnknownIssuer, depth: 1 }", "keycloak.tls.truststore-path"),
+        (.BadCert, "Error.Cert { fault: CertError.CaAsLeaf, depth: 0 }", "basicConstraints=CA:FALSE"),
+        (.HostnameMismatch, "", "no alternative name"),
+        (.Protocol, "Error.Alert { code: 70, at: Phase.ServerHello }", "TLS 1.3"),
+        (.Closed, "the peer closed", "the peer closed"),
+    ]
+    let orders = keycloak_with([], [("KEYCLOAK_AUTHORIZATION", "x")])?
+    for case in cases {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, Chart.Silent, http.Client.Stub(http.ClientStubConfig.empty()), Scalpel.Live(orders) } {
+            http.ClientStubCtrl.add_route(http.StubRoute.err(.Get, .Any, http.RequestError.Tls { kind: case.0, detail: case.1.clone() }))
+            assert (try Scalpel.get("/admin/realms/x")) is .Err(wound) && wound.explain().contains(case.2)
+        }
+    }
+}
+
+test "credentials in the address are left out" {
+    let orders = Options.from(["--keycloak.url=http://me:pw@kc//"], [("KEYCLOAK_AUTHORIZATION", "x")]).keycloak_orders()?
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Chart.Silent, http.Client.Stub(http.ClientStubConfig.empty()), Scalpel.Live(orders) } {
+        http.ClientStubCtrl.on_get("/admin/realms/x", 200, "{}")
+        let _ = Scalpel.get("/admin/realms/x")?
+        assert http.ClientStubCtrl.requests()[0].url == "http://kc/admin/realms/x"
+    }
+}

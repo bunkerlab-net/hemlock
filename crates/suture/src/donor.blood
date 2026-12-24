@@ -1,0 +1,209 @@
+/// Users, with their roles and groups.
+namespace suture
+
+priv const SOURCE_USERS: str = "service.UserImportService"
+/// Credentials with this label set the password of a new user only.
+priv const INITIAL_LABEL: str = "initial"
+
+/// A user that is being imported.
+priv struct Donor {
+    realm: str,
+    name: str,
+    /// The path of the user in Keycloak.
+    path: str,
+}
+
+priv fn Theatre.search_user(t: Theatre, import: Tissue, name: str) -> Option<Tissue> needs { Scalpel } fails { Wound } {
+    let base = "${home(import)}/users"
+    let found = t.fetch_all("$base?username=${seg(name)}&exact=true", "User")?
+    if found.is_empty() { return .None }
+    let user = found[0].clone()
+    // Only the user itself says which client a service account belongs to.
+    user.graft(t.fetch("$base/${seg(user.str_of("id"))}", "User")?, "serviceAccountClientId")
+    .Some(move user)
+}
+
+/// Finds a user who changed the username, by email address and full name.
+///
+/// An address alone is not enough: people can share one, and the import would take over the account.
+priv fn Theatre.search_renamed_user(t: Theatre, import: Tissue, user: Tissue) -> Option<Tissue> needs { Scalpel } fails { Wound } {
+    let keys = ["email", "firstName", "lastName"]
+    if !keys.all({ key => user.has(key) }) { return .None }
+    let query = std.text.join(["$key=${seg(user.str_of(key))}" for key in keys], "&")
+    for found in t.fetch_all("${home(import)}/users?$query&first=0&max=100", "User")? {
+        if keys.all({ key => std.text.ascii_lower_str(found.str_of(key)) == std.text.ascii_lower_str(user.str_of(key)) }) { return .Some(found.clone()) }
+    }
+    .None
+}
+
+priv fn breaks_password_history(wound: Wound) -> bool {
+    let text = std.text.ascii_lower_str(wound.explain())
+    wound.status() == 400 && ["invalidpasswordhistorymessage", "password history", "passwordpolicynotmetexception"].any({ mark => text.contains(mark) })
+}
+
+/// Keeps the credentials that `keep` accepts, or drops the member when none are left.
+priv fn filter_credentials(mut user: Tissue, keep: |view Tissue| -> bool) {
+    let kept: Vec<Tissue> = [item.clone() for item in user.items_of("credentials") if keep(item)]
+    if kept.is_empty() { let _ = user.cut("credentials") } else { user.put("credentials", Tissue.list(move kept)) }
+}
+
+/// Creates a user and returns its ID. A password that the policy refuses is left out.
+priv fn create_user(import: Tissue, user: Tissue) -> str needs { Scalpel, Chart } fails { Wound } {
+    let base = "${home(import)}/users"
+    let who = "user '${user.str_of("username")}' in realm '${import.str_of("realm")}'"
+    Chart.note(.Debug, SOURCE_USERS, "Create $who")
+    try { Scalpel.create(base, user)? } catch {
+        wound => {
+            if !breaks_password_history(wound) { fail wound }
+            Chart.note(.Warn, SOURCE_USERS, "Password policy violation detected for $who. Attempting to create without password...")
+            let bare = user.clone()
+            filter_credentials(mut bare, { item => item.str_of("type") != "password" })
+            let id = Scalpel.create(base, bare)?
+            Chart.note(.Info, SOURCE_USERS, "Successfully created $who. WARNING: Password was NOT set due to policy violation.")
+            id
+        }
+    }
+}
+
+priv fn Theatre.update_user(t: Theatre, import: Tissue, user: Tissue, old: Tissue) needs { Scalpel, Chart } fails { Wound } {
+    let who = "user '${user.str_of("username")}' in realm '${import.str_of("realm")}'"
+    let ignored: Vec<str> = ["realmRoles", "clientRoles", "serviceAccountClientId", "attributes"]
+    for name in t.orders.user_update_ignored { ignored.push(name.trim()) }
+    let merged = t.anatomy.patch(old, user, "User", ignored)?
+    if t.orders.skip_attributes_for_federated_user && merged.has("federationLink") {
+        let _ = merged.cut("attributes")
+    } else if user.has("attributes") {
+        merged.put("attributes", user.part("attributes"))
+    }
+    if merged.has("credentials") { filter_credentials(mut merged, { item => item.str_of("userLabel") != INITIAL_LABEL }) }
+    if alike(old, merged, ["access"]) {
+        Chart.note(.Debug, SOURCE_USERS, "No need to update $who")
+        return
+    }
+    Chart.note(.Debug, SOURCE_USERS, "Update $who")
+    let path = "${home(import)}/users/${seg(old.str_of("id"))}"
+    Scalpel.put(path, merged) catch {
+        wound => {
+            if !breaks_password_history(wound) || find_by(merged.items_of("credentials"), "type", "password").is_none() { fail wound }
+            Chart.note(.Warn, SOURCE_USERS, "Password policy violation detected for $who. Attempting to update without changing the password...")
+            filter_credentials(mut merged, { item => item.str_of("type") != "password" })
+            Scalpel.put(path, merged)?
+            Chart.note(.Info, SOURCE_USERS, "Successfully updated $who. WARNING: Password was NOT updated due to policy violation, but all other attributes were applied.")
+        }
+    }
+}
+
+/// The realm roles with these names, with the wording that the original uses for users.
+priv fn find_user_roles(import: Tissue, names: [str]) -> Vec<Tissue> needs { Scalpel } fails { Wound } {
+    let out: Vec<Tissue> = []
+    for name in names {
+        let role = Scalpel.find("${home(import)}/roles/${seg(name)}")? ?? (fail Wound.refusal("Could not find role '$name' in realm '${import.str_of("realm")}'!"))
+        out.push(move role)
+    }
+    out
+}
+
+priv fn Theatre.align_user_realm_roles(t: Theatre, import: Tissue, user: Tissue, donor: Donor) needs { Scalpel, Chart } fails { Wound } {
+    let path = "${donor.path}/role-mappings/realm"
+    let want = user.strings_of("realmRoles")
+    let have = names_in(Scalpel.get(path)?.items, "name")
+    let news = missing_from(have, want)
+    if !news.is_empty() {
+        let roles = find_user_roles(import, news)?
+        Chart.note(.Debug, SOURCE_USERS, "Add realm-level roles ${show_list(news)} to user '${donor.name}' in realm '${donor.realm}'")
+        splice_roles(path, true, move roles)?
+    }
+    if t.orders.merge_roles { return }
+    let default_role = "default-roles-${std.text.ascii_lower_str(donor.realm)}"
+    let extra: Vec<str> = [name.clone() for name in missing_from(want, have) if t.orders.remove_default_role_from_user || name != default_role]
+    if extra.is_empty() { return }
+    let roles = find_user_roles(import, extra)?
+    Chart.note(.Debug, SOURCE_USERS, "Remove realm-level roles ${show_list(extra)} from user '${donor.name}' in realm '${donor.realm}'")
+    splice_roles(path, false, move roles)?
+}
+
+priv fn Theatre.align_user_client_roles(t: Theatre, import: Tissue, user: Tissue, donor: Donor) needs { Scalpel, Chart } fails { Wound } {
+    let wanted = user.part("clientRoles")
+    let mapped = Scalpel.get("${donor.path}/role-mappings")?.part("clientMappings")
+    let clients = mapped.keys.clone()
+    for id in missing_from(mapped.keys, wanted.keys) { clients.push(id.clone()) }
+    for id in clients {
+        if !wanted.contains(id) {
+            // Keycloak gives roles of its own clients to users, and the file need not know them.
+            let client = t.search_client(import, id)? ?? (fail Wound.refusal("Cannot find client by clientId '$id'"))
+            if is_default_client(client) { continue }
+        }
+        let want = wanted.strings_of(id)
+        let have = names_in(mapped.part(id).items_of("mappings"), "name")
+        let news = missing_from(have, want)
+        if !news.is_empty() {
+            Chart.note(.Debug, SOURCE_USERS, "Add client-level roles ${show_list(news)} for client '$id' to user '${donor.name}' in realm '${donor.realm}'")
+            t.map_client_roles(import, donor.path, id, true, news)?
+        }
+        let extra = missing_from(want, have)
+        if extra.is_empty() { continue }
+        Chart.note(.Debug, SOURCE_USERS, "Remove client-level roles ${show_list(extra)} for client '$id' from user '${donor.name}' in realm '${donor.realm}'")
+        t.map_client_roles(import, donor.path, id, false, extra)?
+    }
+}
+
+priv fn find_user_group(import: Tissue, path: str) -> str needs { Scalpel } fails { Wound } {
+    let group = Scalpel.get(group_path(import, path)) catch {
+        wound => {
+            if wound.status() == 0 { fail wound }
+            fail Wound.refusal("Could not find group '$path' in realm '${import.str_of("realm")}'!")
+        }
+    }
+    group.str_of("id")
+}
+
+priv fn Theatre.align_user_groups(t: Theatre, import: Tissue, user: Tissue, donor: Donor) needs { Scalpel, Chart } fails { Wound } {
+    let want: Vec<str> = [if path.starts_with("/") { path.clone() } else { "/$path" } for path in user.strings_of("groups")]
+    let have = names_in(Scalpel.get("${donor.path}/groups")?.items, "path")
+    for adding in [true, false] {
+        let paths = if adding { missing_from(have, want) } else { missing_from(want, have) }
+        if paths.is_empty() || !adding && t.orders.merge_groups { continue }
+        let ids: Vec<str> = []
+        for path in paths { ids.push(find_user_group(import, path)?) }
+        Chart.note(.Debug, SOURCE_USERS, "${if adding { "Add" } else { "Remove" }} groups ${show_list(paths)} ${if adding { "to" } else { "from" }} user '${donor.name}' in realm '${donor.realm}'")
+        for id in ids {
+            let _ = Scalpel.cut(if adding { http.Method.Put } else { http.Method.Delete }, "${donor.path}/groups/${seg(id)}", .None)?
+        }
+    }
+}
+
+pub fn Theatre.import_users(t: Theatre, import: Tissue) needs { Scalpel, Chart } fails { Wound } {
+    if !import.has("users") { return }
+    let users = import.items_of("users")
+    if users.len() == 0 {
+        Chart.note(.Warn, SOURCE_USERS, "Purging users isn't supported in keycloak-config-cli!")
+        return
+    }
+    let realm = import.str_of("realm")
+    let email_is_name = t.realm(import)?.is_set("registrationEmailAsUsername")
+    for given in users {
+        let user = given.clone()
+        if email_is_name && user.str_of("serviceAccountClientId").is_empty() {
+            let name = user.str_of("username")
+            let email = user.str_of("email")
+            if user.has("username") && name != email {
+                fail Wound.refusal("Invalid user '$name' in realm '$realm': username ($name) and email (${if user.has("email") { email } else { "null" }}) is different while 'email as username' is enabled on realm.")
+            }
+            user.put("username", Tissue.of(email))
+        }
+        let name = user.str_of("username")
+        let old = t.search_user(import, name)?
+        if old.is_none() { old = t.search_renamed_user(import, user)? }
+        let id = match old {
+            .Some(existing) => {
+                t.update_user(import, user, existing)?
+                existing.str_of("id")
+            }
+            .None => create_user(import, user)?,
+        }
+        let donor = Donor { realm: realm.clone(), name, path: "${home(import)}/users/${seg(id)}" }
+        t.align_user_realm_roles(import, user, donor)?
+        t.align_user_client_roles(import, user, donor)?
+        t.align_user_groups(import, user, donor)?
+    }
+}

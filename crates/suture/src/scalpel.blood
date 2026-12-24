@@ -1,0 +1,390 @@
+/// The client for Keycloak's admin REST API.
+///
+/// Error messages are those of the original's admin client, because log filters match on them.
+namespace suture
+
+priv const SOURCE_CLIENT: str = "provider.KeycloakProvider"
+priv const MAX_REPLY_BYTES: u64 = 512 * 1024 * 1024
+/// A token with less time left than this is renewed first.
+priv const MIN_VALIDITY_MS: u64 = 30_000
+priv const NS_PER_MS: u64 = 1_000_000
+
+/// What Keycloak answered.
+pub struct Reply {
+    pub status: u16,
+    pub body: str,
+    pub is_json: bool,
+    /// The last path segment of the `Location` header, which is the ID of a new object.
+    pub id: str,
+}
+
+pub service Scalpel {
+    /// Sends one request to a path below the server URL. Any status is a reply.
+    fn send(method: http.Method, path: str, body: Option<Tissue>) -> Reply fails { Wound };
+    /// Gets a new token, because a new realm adds roles that the current one lacks.
+    fn renew() fails { Wound };
+    /// Ends the session of the token.
+    fn close();
+}
+
+priv struct Pass {
+    token: str = "",
+    refresh_token: str = "",
+    expires_ms: u64 = 0,
+    refresh_expires_ms: u64 = 0,
+}
+
+priv fn read_pass(store: std.sync.Mutex<Pass>) -> Pass { std.sync.Mutex.with<Pass, Pass>(store, |mut p: Pass| -> Pass { p.clone() }) }
+
+priv fn write_pass(store: std.sync.Mutex<Pass>, pass: Pass) {
+    std.sync.Mutex.with<Pass, ()>(store, |mut p: Pass| { p = pass.clone() })
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / NS_PER_MS }
+
+/// One path segment.
+pub fn seg(name: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, name, .Component)
+    out
+}
+
+/// One value of a form, or one name or secret of HTTP Basic authentication for OAuth.
+priv fn form_value(value: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, value, .Form)
+    out
+}
+
+/// The host and port of a URL, for messages.
+priv fn authority_of(url: str) -> str {
+    let (bare, _) = split_credentials(url)
+    let start = (index_in(bare, "://") ?? return bare.clone()) + 3
+    let rest: str = bare[start..].clone()
+    let host: str = rest[..index_in(rest, "/") ?? rest.len()].clone()
+    if host.contains(":") { host } else if bare.starts_with("https") { "$host:443" } else { "$host:80" }
+}
+
+/// What is wrong with the TLS of the server, and how to fix it. `detail` names the fault in code.
+priv fn explain_tls(kind: http.TlsErrorKind, detail: str) -> str {
+    if detail.contains("CaAsLeaf") {
+        return "its certificate is marked as a CA, which that of a server must not be. Create it with basicConstraints=CA:FALSE"
+    }
+    if detail.contains("code: 70") { return "it does not offer TLS 1.3, the only version supported here" }
+    match kind {
+        .UnknownCa => "its certificate comes from an unknown CA. Set keycloak.tls.truststore-path to a PEM file with that CA",
+        .HostnameMismatch => "its certificate has no alternative name for this host",
+        .Expired => "its certificate is expired or not valid yet",
+        _ => detail.clone(),
+    }
+}
+
+/// Why a request got no reply, in the words of the original's HTTP client.
+priv fn unreachable(err: http.ClientError, url: str) -> Wound {
+    let at = authority_of(url)
+    let host: str = at[..index_in(at, ":") ?? at.len()].clone()
+    let why: str = match err {
+        .Request { kind, .. } => match kind {
+            .Timeout { phase } if phase == .Connect => "Connect to $at [$host] failed: Connect timed out",
+            .Timeout { .. } => "Read timed out",
+            .Connect { detail } => "Connect to $at [$host] failed: $detail",
+            .Dns { detail, .. } => "$host: Name or service not known ($detail)",
+            .Tls { kind: fault, detail } => "$at cannot be trusted or does not speak TLS as expected: ${explain_tls(fault, detail)}",
+            .Insecure => "plain HTTP is not allowed",
+            .InvalidUrl { detail } => detail.clone(),
+            .Transport { detail } | .BodyRead { detail } => "the connection to $at failed: $detail",
+            _ => "the request to $at failed",
+        },
+        .Response { kind, .. } => match kind {
+            .BodyTooLarge { max, .. } => "the reply of $at is larger than $max bytes",
+            _ => "the reply of $at is not valid HTTP",
+        },
+    }
+    Wound { cause: .Unreachable, message: "Unable to invoke request: $why" }
+}
+
+priv fn exchange(method: http.Method, url: str, headers: [(str, str)], move body: http.ClientBody, orders: KeycloakOrders) -> Reply
+    needs { http.Client, Chart }
+    fails { Wound }
+{
+    let request = http.ClientRequest.new(method, url)
+    for header in headers {
+        request.headers.set(header.0, header.1) catch { _ => fail Wound.refusal("The ${header.0} header for Keycloak is not valid") }
+    }
+    request.body = move body
+    // A total limit would stop a large import that makes steady progress.
+    request.timeout = http.ClientTimeout {
+        connect_ms: orders.connect_timeout_ms, headers_ms: orders.read_timeout_ms, total_ms: 0, idle_ms: orders.read_timeout_ms
+    }
+    request.max_response_bytes = MAX_REPLY_BYTES
+    let shown = "${method.name()} $url"
+    Chart.note(.Debug, "http", shown)
+    let reply = http.Client.execute(request) catch { err => fail unreachable(err, url) }
+    Chart.note(.Debug, "http", "$shown: ${reply.status}")
+    let location = reply.headers.get("Location") ?? ""
+    let path: str = location[..index_in(location, "?") ?? location.len()].clone()
+    let slash = std.text.rfind(path, "/") catch { _ => 0 }
+    Reply {
+        status: reply.status,
+        body: std.text.from_utf8_lossy(reply.body),
+        is_json: std.text.ascii_lower_str(reply.headers.get("Content-Type") ?? "").starts_with("application/json"),
+        id: if path.is_empty() { "" } else { path[slash + 1..].clone() },
+    }
+}
+
+/// The server URL without a final slash. Credentials in it mean nothing to Keycloak and must not
+/// reach the log.
+priv fn base_url(orders: KeycloakOrders) -> str {
+    let (url, _) = split_credentials(orders.url)
+    let end = url.len()
+    while end > 0 && url.byte(end - 1) == '/' { end -= 1 }
+    url[..end].clone()
+}
+
+/// Posts a form to an OpenID Connect endpoint of the login realm, with client authentication.
+priv fn post_form(endpoint: str, fields: [(str, str)], orders: KeycloakOrders) -> Reply
+    needs { http.Client, Chart, std.sys.Fs }
+    fails { Wound }
+{
+    let all: Vec<(str, str)> = [field.clone() for field in fields]
+    let headers: Vec<(str, str)> = [("Content-Type", "application/x-www-form-urlencoded"), ("Accept", "application/json")]
+    if !orders.client_assertion_file.is_empty() {
+        // The file is read each time, because its short-lived token is replaced during a long import.
+        let assertion = std.sys.Fs.read_text(orders.client_assertion_file) catch {
+            _ => fail Wound.refusal("Could not read client assertion file '${orders.client_assertion_file}'")
+        }
+        if assertion.trim().is_empty() { fail Wound.refusal("Client assertion file '${orders.client_assertion_file}' is empty") }
+        all.push(("client_assertion_type", "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"))
+        all.push(("client_assertion", assertion.trim()))
+    } else if orders.client_secret.is_empty() {
+        all.push(("client_id", orders.client_id.clone()))
+    } else {
+        let pair = "${form_value(orders.client_id)}:${form_value(orders.client_secret)}"
+        headers.push(("Authorization", "Basic ${std.enc.base64_str(pair, .Standard)}"))
+    }
+    let text = std.text.join([("${field.0}=${form_value(field.1)}") for field in all], "&")
+    exchange(.Post, "${base_url(orders)}/realms/${seg(orders.login_realm)}/protocol/openid-connect/$endpoint", headers, .Text { data: move text }, orders)?
+}
+
+/// When a token expires that lives for the seconds in member `key`.
+priv fn expiry(tree: Tissue, key: str) -> u64 needs { std.sys.Clock } {
+    now_ms() + std.num.clamp(tree.int_of(key) ?? 0, 0, 1_000_000_000).to_u64() * 1_000
+}
+
+/// Turns a token reply into a pass.
+priv fn take_pass(reply: Reply) -> Pass needs { std.sys.Clock } fails { Wound } {
+    if reply.status != 200 { fail status_error(reply) }
+    let tree = Tissue.parse(reply.body) catch { _ => fail Wound.refusal("The token endpoint did not answer with JSON. Check keycloak.url.") }
+    let token = tree.str_of("access_token")
+    if token.is_empty() { fail Wound.refusal("The token endpoint did not answer with an access token") }
+    Pass {
+        token,
+        refresh_token: tree.str_of("refresh_token"),
+        expires_ms: expiry(tree, "expires_in"),
+        refresh_expires_ms: expiry(tree, "refresh_expires_in"),
+    }
+}
+
+priv fn sign_in(store: std.sync.Mutex<Pass>, orders: KeycloakOrders) needs { http.Client, Chart, std.sys.Clock, std.sys.Fs } fails { Wound } {
+    let fields: Vec<(str, str)> = [("grant_type", orders.grant_type.clone())]
+    if orders.grant_type == "password" {
+        if orders.password.is_empty() { fail Wound.refusal("password required") }
+        fields.push(("username", orders.user.clone()))
+        fields.push(("password", orders.password.clone()))
+    }
+    write_pass(store, take_pass(post_form("token", fields, orders)?)?)
+}
+
+priv fn refresh(store: std.sync.Mutex<Pass>, orders: KeycloakOrders) needs { http.Client, Chart, std.sys.Clock, std.sys.Fs } fails { Wound } {
+    let pass = read_pass(store)
+    if pass.refresh_token.is_empty() || now_ms() + MIN_VALIDITY_MS >= pass.refresh_expires_ms { return sign_in(store, orders)? }
+    let reply = post_form("token", [("grant_type", "refresh_token"), ("refresh_token", pass.refresh_token.clone())], orders)?
+    if reply.status == 400 { return sign_in(store, orders)? }
+    let fresh = take_pass(reply)?
+    fresh.refresh_expires_ms = pass.refresh_expires_ms
+    write_pass(store, fresh)
+}
+
+/// Talks to a real server.
+pub layer Scalpel.Live(orders: KeycloakOrders): Scalpel needs { http.Client, Chart, std.sys.Clock, std.sys.Fs } {
+    let store: std.sync.Mutex<Pass> = std.sync.Mutex.new<Pass>(Pass {})
+
+    fn send(method: http.Method, path: str, body: Option<Tissue>) -> Reply fails { Wound } {
+        let token = orders.authorization.clone()
+        if token.is_empty() {
+            let pass = read_pass(store)
+            if pass.token.is_empty() { sign_in(store, orders)? } else if now_ms() + MIN_VALIDITY_MS >= pass.expires_ms { refresh(store, orders)? }
+            token = read_pass(store).token
+        }
+        let headers: Vec<(str, str)> = [("Accept", "application/json"), ("Authorization", if token.starts_with("Bearer ") { token } else { "Bearer $token" })]
+        let content: http.ClientBody = match body {
+            .Some(tree) => .Json { data: tree.encode() },
+            .None => .Empty,
+        }
+        let reply = exchange(method, "${base_url(orders)}$path", headers, move content, orders)?
+        if reply.status == 401 && orders.authorization.is_empty() {
+            let pass = read_pass(store)
+            pass.expires_ms = 0
+            write_pass(store, pass)
+        }
+        reply
+    }
+
+    fn renew() fails { Wound } {
+        // A token from outside cannot be renewed here.
+        if orders.authorization.is_empty() { refresh(store, orders)? }
+    }
+
+    fn close() {
+        let pass = read_pass(store)
+        if pass.refresh_token.is_empty() { return }
+        try {
+            let reply = post_form("logout", [("refresh_token", pass.refresh_token.clone())], orders)?
+            if reply.status != 204 { Chart.note(.Warn, SOURCE_CLIENT, "Unable to logout. HTTP Status: ${reply.status}") }
+        } catch { wound => Chart.note(.Warn, SOURCE_CLIENT, "Unable to logout. ${wound.message}") }
+        write_pass(store, Pass {})
+    }
+}
+
+priv fn reason(status: u16) -> str { http.reason(status) }
+
+/// The error for a reply that is not a success.
+pub fn status_error(reply: Reply) -> Wound {
+    Wound { cause: .Status(reply.status), message: "HTTP ${reply.status} ${reason(reply.status)}", body: reply.body.clone() }
+}
+
+/// Sends a request and refuses every status that is not a success.
+pub fn Scalpel.cut(method: http.Method, path: str, body: Option<Tissue>) -> Tissue needs { Scalpel } fails { Wound } {
+    let reply = Scalpel.send(method, path, body)?
+    if reply.status < 200 || reply.status >= 300 { fail status_error(reply) }
+    if reply.body.trim().is_empty() { return Tissue.null() }
+    Tissue.parse(reply.body) catch {
+        // Some endpoints answer with plain text, such as an identifier.
+        _ => if reply.is_json { fail Wound.refusal("Keycloak answered ${path} with JSON that cannot be read") } else { Tissue.of(reply.body) }
+    }
+}
+
+pub fn Scalpel.get(path: str) -> Tissue needs { Scalpel } fails { Wound } { Scalpel.cut(.Get, path, .None)? }
+
+/// Like [[Scalpel.get]], but an object that does not exist is `.None`.
+pub fn Scalpel.find(path: str) -> Option<Tissue> needs { Scalpel } fails { Wound } {
+    try { .Some(Scalpel.get(path)?) } catch { wound => if wound.is_missing() { .None } else { fail wound } }
+}
+
+pub fn Scalpel.put(path: str, body: Tissue) needs { Scalpel } fails { Wound } { let _ = Scalpel.cut(.Put, path, .Some(body.clone()))? }
+
+pub fn Scalpel.post(path: str, body: Tissue) needs { Scalpel } fails { Wound } { let _ = Scalpel.cut(.Post, path, .Some(body.clone()))? }
+
+pub fn Scalpel.delete(path: str) needs { Scalpel } fails { Wound } { let _ = Scalpel.cut(.Delete, path, .None)? }
+
+/// Creates an object and returns its ID. Any status other than 201 is an error.
+pub fn Scalpel.create(path: str, body: Tissue) -> str needs { Scalpel } fails { Wound } {
+    let reply = Scalpel.send(.Post, path, .Some(body.clone()))?
+    if reply.status == 201 { return reply.id }
+    let message = "Create method returned status ${reason(reply.status)} (Code: ${reply.status}); expected status: Created (201)."
+    if reply.is_json {
+        let tree = Tissue.parse(reply.body) catch { _ => Tissue.null() }
+        if tree.has("errorMessage") { message.push(" ErrorMessage: ${tree.str_of("errorMessage")}") }
+        if tree.has("error") { message.push(" Error: ${tree.str_of("error")}") }
+    }
+    // The message already says what a JSON body says.
+    fail Wound { cause: .Status(reply.status), message, body: if reply.is_json { "" } else { reply.body.clone() } }
+}
+
+/// What the import has to know about the server.
+pub struct Vitals {
+    /// The version, or `unknown`.
+    pub version: str,
+    /// Whether permissions use the second version of fine-grained admin permissions.
+    pub permissions_v2: bool,
+}
+
+priv fn version_parts(text: str) -> Vec<u64> {
+    let number: str = text[..index_in(text, "-") ?? text.len()].clone()
+    [std.num.parse_u64(part) ?? 0 for part in number.split(".")]
+}
+
+/// Compares dotted version numbers. Anything after a `-` is ignored.
+pub fn is_version_at_least(version: str, wanted: str) -> bool {
+    let have = version_parts(version)
+    let want = version_parts(wanted)
+    for i in 0..std.num.max(have.len(), want.len()) {
+        let left = if i < have.len() { have[i] } else { 0 }
+        let right = if i < want.len() { want[i] } else { 0 }
+        if left != right { return left > right }
+    }
+    true
+}
+
+/// Whether the server uses fine-grained admin permissions version 2.
+priv fn has_permissions_v2(info: Tissue) -> bool {
+    if !info.part("systemInfo").has("version") || !is_version_at_least(info.part("systemInfo").str_of("version"), "26.2") { return false }
+    let profile = info.part("profileInfo")
+    if !profile.is_object() || has_text(profile.strings_of("disabledFeatures"), "ADMIN_FINE_GRAINED_AUTHZ_V2") { return false }
+    !has_text(profile.strings_of("previewFeatures"), "ADMIN_FINE_GRAINED_AUTHZ")
+        && !has_text(profile.strings_of("experimentalFeatures"), "ADMIN_FINE_GRAINED_AUTHZ")
+}
+
+/// What the server says about itself, or `.None` when this account may not ask.
+priv fn read_info() -> Option<Tissue> needs { Scalpel } fails { Wound } {
+    let reply = Scalpel.send(.Get, "/admin/serverinfo", .None)?
+    if reply.status == 401 || reply.status == 403 { return .None }
+    if reply.status != 200 { fail status_error(reply) }
+    .Some(Tissue.parse(reply.body) catch { _ => fail Wound.refusal("Keycloak did not answer with JSON. Check keycloak.url.") })
+}
+
+/// One attempt to reach the server.
+priv fn probe(orders: KeycloakOrders) -> Option<Tissue> needs { Scalpel, Chart } fails { Wound } {
+    let info: Option<Tissue> = if orders.skip_server_info { .None } else { read_info()? }
+    if info.is_some() || !orders.availability_enabled { return info }
+    if !orders.skip_server_info { Chart.note(.Warn, SOURCE_CLIENT, "Server info check failed, using alternative health check") }
+    let _ = Scalpel.get("/admin/realms/${seg(orders.login_realm)}")?
+    .None
+}
+
+/// Waits for the server and finds out what it is.
+pub fn examine(orders: KeycloakOrders) -> Vitals needs { Scalpel, Chart, std.sys.Clock } fails { Wound } {
+    let info: Option<Tissue> = .None
+    if orders.availability_enabled {
+        let seconds = orders.availability_timeout_ms / 1_000
+        Chart.note(.Info, SOURCE_CLIENT, "Wait $seconds seconds until ${base_url(orders)} is available ...")
+        let start = now_ms()
+        let attempts: u64 = 0
+        while true {
+            match try probe(orders) {
+                .Ok(found) => {
+                    info = found.clone()
+                    break
+                }
+                .Err(wound) => {
+                    attempts += 1
+                    let spent = now_ms() - start
+                    if spent >= orders.availability_timeout_ms {
+                        fail Wound.refusal("Could not connect to keycloak in $seconds seconds: ${wound.message}")
+                    }
+                    Chart.note(.Debug, SOURCE_CLIENT, "Attempt failure #$attempts: ${wound.message}")
+                    let pause = std.num.min(orders.availability_retry_ms, orders.availability_timeout_ms - spent)
+                    std.time.sleep(std.time.millis(pause.to_i64()))
+                }
+            }
+        }
+    } else {
+        info = probe(orders)?
+    }
+    let version = if info is .Some(tree) { tree.part("systemInfo").str_of("version") } else { "" }
+    if version.is_empty() {
+        version = orders.version.clone()
+        Chart.note(.Info, SOURCE_CLIENT, "Server info unavailable. Using version: $version")
+    } else {
+        Chart.note(.Info, SOURCE_CLIENT, "Server info available. Using version: $version")
+    }
+    // The kind of permissions matters even when the version is not asked for, because a wrong guess
+    // would treat a client of Keycloak's own as one of the realm.
+    if orders.skip_server_info { info = read_info() catch { _ => .None } }
+    let vitals = Vitals { version, permissions_v2: if info is .Some(tree) { has_permissions_v2(tree) } else { false } }
+    let major: str = orders.version[..index_in(orders.version, ".") ?? orders.version.len()].clone()
+    if !vitals.version.starts_with(major) {
+        Chart.note(.Warn, SOURCE_CLIENT, "Local keycloak-config-cli (6.6.0-${orders.version}) and remote Keycloak (${vitals.version}) may not compatible.")
+    }
+    vitals
+}

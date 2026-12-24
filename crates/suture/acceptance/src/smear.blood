@@ -1,0 +1,207 @@
+/// A realm as Keycloak shows it, flattened to one text value for each path, such as
+/// `clients[web].redirectUris[/a]`, so that two can be compared.
+namespace assay
+
+/// Members that differ on every server or in every run.
+priv const UNSTABLE: [str; 13] = [
+    "id", "_id", "internalId", "containerId", "createdTimestamp", "keycloakVersion", "credentials", "access",
+    "client.secret.creation.time", "lastUpdatedDate", "privateKey", "certificate", "keyId",
+]
+
+/// The members that name an item of a list, most telling first.
+priv const NAMES: [str; 13] = [
+    "alias", "clientId", "username", "clientScope", "client", "name", "identityProvider", "flowAlias", "authenticator", "uses", "policy", "profile",
+    "description",
+]
+
+priv fn is_uuid(text: str) -> bool {
+    if text.len() != 36 { return false }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 { if b != '-' { return false } } else if !std.text.is_ascii_hexdigit(b) { return false }
+    }
+    true
+}
+
+priv fn label_of(item: suture.Tissue) -> str {
+    for key in NAMES {
+        let name = item.str_of(key)
+        // Keycloak makes up an identifier for a client that has none.
+        if name.is_empty() || is_uuid(name) { continue }
+        // Mappers of two identity providers may share a name.
+        let provider = item.str_of("identityProviderAlias")
+        if !provider.is_empty() { return "$provider/$name" }
+        // Client registration policies come in pairs with one name.
+        let kind = item.str_of("subType")
+        return if kind.is_empty() { name } else { "$name/$kind" }
+    }
+    ""
+}
+
+/// Remembers which name each identifier stands for.
+priv fn learn_names(t: suture.Tissue, mut names: Map<str, str>) {
+    let id = t.str_of("id")
+    if is_uuid(id) {
+        let label = label_of(t)
+        names.insert(move id, if is_uuid(label) { "id" } else { move label })
+    }
+    for item in t.items { learn_names(item, mut names) }
+}
+
+/// Long values are shown by their digest, because the cases are kept in files.
+priv fn show_value(given: str, names: Map<str, str>) -> str {
+    let text = given.clone()
+    if given.starts_with("[\"") && (try suture.Tissue.parse(given)) is .Ok(list) {
+        // Keycloak writes such lists in any order.
+        let items = suture.strings_in(list.items)
+        items.sort()
+        text = suture.Tissue.texts(items).encode()
+    }
+    let out = ""
+    let start: u64 = 0
+    let i: u64 = 0
+    // Identifiers also appear inside values that hold JSON.
+    while i + 36 <= text.len() {
+        // An identifier has a dash here, so most positions need no closer look.
+        if text.byte(i + 8) != '-' || !std.text.is_ascii_hexdigit(text.byte(i)) || !is_uuid(text[i..i + 36].clone()) {
+            i += 1
+            continue
+        }
+        let id: str = text[i..i + 36].clone()
+        out.push(text[start..i])
+        out.push("<${names.get(id) ?? "id"}>")
+        i += 36
+        start = i
+    }
+    out.push(text[start..])
+    if out.len() > 120 { "sha256:${std.enc.hex_str(std.crypto.sha256(out))[..16]}" } else { out }
+}
+
+/// Whether a value is stored state that was encrypted, which differs in every run.
+priv fn is_sealed(path: str, text: str) -> bool {
+    path.contains(".config.state-") && text.len() >= 64 && !text.contains("\"")
+}
+
+priv fn spread(t: suture.Tissue, path: str, names: Map<str, str>, mut out: Map<str, str>) {
+    if t.is_object() {
+        for i in 0..t.keys.len() {
+            let key = t.keys[i]
+            if UNSTABLE.any({ entry => entry == key }) { continue }
+            let shown = show_value(key, names)
+            spread(t.items[i], if path.is_empty() { move shown } else { "$path.$shown" }, names, mut out)
+        }
+        return
+    }
+    if !t.is_list() {
+        if !t.is_null() { out.insert(path.clone(), if is_sealed(path, t.text) { "encrypted" } else { show_value(t.text, names) }) }
+        return
+    }
+    for item in t.items {
+        if !item.is_object() {
+            let shown = show_value(item.text, names)
+            out.insert("$path[$shown]", "")
+            continue
+        }
+        let place = "$path[${show_value(label_of(item), names)}]"
+        let copy: u64 = 2
+        while out.contains(place) { place = "$path[${show_value(label_of(item), names)}#$copy]"; copy += 1 }
+        // The place itself marks an item that has no other members.
+        out.insert(place.clone(), "")
+        spread(item, place, names, mut out)
+    }
+}
+
+pub fn flatten(t: suture.Tissue) -> Map<str, str> {
+    let names: Map<str, str> = Map.new()
+    learn_names(t, mut names)
+    let out: Map<str, str> = Map.new()
+    spread(t, "", names, mut out)
+    out
+}
+
+/// `found`, or an empty list when the server has no such feature.
+priv fn list_at(path: str) -> suture.Tissue needs { suture.Scalpel } fails { suture.Wound } {
+    suture.Scalpel.get(path) catch { wound => if wound.status() == 0 { fail move wound } else { suture.Tissue.list([]) } }
+}
+
+priv fn read_users(home: str) -> suture.Tissue needs { suture.Scalpel } fails { suture.Wound } {
+    let users = suture.Scalpel.get("$home/users?max=1000&briefRepresentation=false")?
+    for i in 0..users.items.len() {
+        let base = "$home/users/${users.items[i].str_of("id")}"
+        let groups = suture.Scalpel.get("$base/groups")?
+        let mappings = suture.Scalpel.get("$base/role-mappings")?
+        let links = suture.Scalpel.get("$base/federated-identity")?
+        let client_roles = suture.Tissue.object()
+        let clients = mappings.part("clientMappings")
+        for client in clients.keys {
+            client_roles.put(client, suture.Tissue.texts(suture.names_in(clients.part(client).items_of("mappings"), "name")))
+        }
+        let user = users.items[i].clone()
+        user.put("groups", suture.Tissue.texts(suture.names_in(groups.items, "path")))
+        user.put("realmRoles", suture.Tissue.texts(suture.names_in(mappings.items_of("realmMappings"), "name")))
+        user.put("clientRoles", move client_roles)
+        user.put("federatedIdentities", move links)
+        users.items[i] = move user
+    }
+    users
+}
+
+priv fn read_organizations(home: str) -> suture.Tissue needs { suture.Scalpel } fails { suture.Wound } {
+    let found = list_at("$home/organizations?max=1000&briefRepresentation=false")?
+    for i in 0..found.items.len() {
+        let base = "$home/organizations/${found.items[i].str_of("id")}"
+        let whole = suture.Scalpel.get(base)?
+        whole.put("members", suture.Scalpel.get("$base/members?max=1000")?)
+        whole.put("identityProviders", suture.Scalpel.get("$base/identity-providers")?)
+        found.items[i] = move whole
+    }
+    found
+}
+
+/// Everything an import can change in a realm, in the shape of an import file.
+pub fn read_realm(name: str) -> Option<suture.Tissue> needs { suture.Scalpel } fails { suture.Wound } {
+    let home = "/admin/realms/${suture.seg(name)}"
+    let .Some(realm) = suture.Scalpel.find(home)? else { return .None }
+    let out = suture.Scalpel.cut(.Post, "$home/partial-export?exportClients=true&exportGroupsAndRoles=true", .None)?
+    // The export hides what the plain realm shows, and the other way around.
+    for key in realm.keys { if !out.has(key) { out.graft(realm, key) } }
+    out.put("users", read_users(home)?)
+    out.put("organizations", read_organizations(home)?)
+    out.put("workflows", list_at("$home/workflows?max=1000")?)
+    out.put("clientPolicies", suture.Scalpel.get("$home/client-policies/policies")?)
+    out.put("clientProfiles", suture.Scalpel.get("$home/client-policies/profiles")?)
+    let bundles = suture.Tissue.object()
+    for locale in list_at("$home/localization")?.items {
+        bundles.put(locale.text, suture.Scalpel.get("$home/localization/${suture.seg(locale.text)}")?)
+    }
+    out.put("messageBundles", move bundles)
+    .Some(out)
+}
+
+/// Whether `path` lies in an item of a list that `now` lacks.
+priv fn is_inside_missing(path: str, now: Map<str, str>) -> bool {
+    for i in 1..path.len() {
+        if path.byte(i - 1) == ']' && path.byte(i) == '.' && !now.contains(path[..i].clone()) { return true }
+    }
+    false
+}
+
+/// What `now` shows that neither `before` nor `file` predicts, sorted by path. `"-"` means that a
+/// path is missing. An item of a list that is missing is named once, without its members.
+pub fn surprises(before: Map<str, str>, now: Map<str, str>, file: Map<str, str>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for path in file.keys_view() {
+        if !now.contains(path) && is_inside_missing(path, now) { continue }
+        let shown = now.get(path) ?? "-"
+        if file.lookup(path) != .Some(shown.clone()) { out.push((path.clone(), move shown)) }
+    }
+    for path in now.keys_view() {
+        let value = now.get(path) ?? ""
+        if !file.contains(path) && before.lookup(path) != .Some(value.clone()) { out.push((path.clone(), move value)) }
+    }
+    for path in before.keys_view() {
+        if !file.contains(path) && !now.contains(path) && !is_inside_missing(path, now) { out.push((path.clone(), "-")) }
+    }
+    out.sort_by { (x: (str, str), y: (str, str)) -> std.Ordering => x.0.cmp(y.0) }
+    out
+}

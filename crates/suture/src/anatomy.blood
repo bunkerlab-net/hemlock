@@ -1,0 +1,395 @@
+/// Gives JSON trees the shape of a Keycloak representation, and compares and merges them.
+///
+/// The original reads every document into a Java class. That drops or refuses unknown members, fills
+/// in defaults and converts values, and its decisions about what changed depend on all three.
+namespace suture
+
+priv enum Shape {
+    Text,
+    Flag,
+    /// An integer, and whether it may be larger than 32 bits.
+    Whole(bool),
+    /// A flag or integer that is `false` or `0` rather than null.
+    SureFlag,
+    SureWhole(bool),
+    Choice(Vec<str>),
+    Any,
+    List(Shape),
+    Set(Shape),
+    Map(Shape),
+    /// A map to lists of strings that also takes single values.
+    LooseLists,
+    Part(str),
+}
+
+priv struct Member {
+    name: str,
+    shape: Shape,
+    init: Option<Tissue>,
+    dropped: bool,
+    skip_empty: bool,
+}
+
+priv struct Frame {
+    name: str,
+    members: Vec<Member>,
+    /// The member that a plain string sets, or `""`.
+    from_text: str,
+}
+
+pub struct Anatomy { frames: Map<str, Frame> }
+
+priv fn parse_shape(code: str) -> Shape {
+    match code {
+        "s" => return .Text,
+        "b" => return .Flag,
+        "i" => return .Whole(false),
+        "l" => return .Whole(true),
+        "B" => return .SureFlag,
+        "I" => return .SureWhole(false),
+        "L" => return .SureWhole(true),
+        "*" => return .Any,
+        "{+s" => return .LooseLists,
+        _ => {}
+    }
+    if code.starts_with("e(") { return .Choice(code[2..code.len() - 1].clone().split("|")) }
+    if code.starts_with("[") { return .List(parse_shape(code[1..].clone())) }
+    if code.starts_with("<") { return .Set(parse_shape(code[1..].clone())) }
+    if code.starts_with("{") { return .Map(parse_shape(code[1..].clone())) }
+    .Part(code.clone())
+}
+
+priv fn parse_member(entry: str) -> Member {
+    let colon = entry.find(":") ?? 0
+    let code: str = entry[colon + 1..].clone()
+    let init: Option<Tissue> = .None
+    if index_in(code, "=") is .Some(at) {
+        let value: str = code[at + 1..].clone()
+        init = .Some(match value {
+            "{}" => Tissue.object(),
+            "[]" => Tissue.list([]),
+            "true" => Tissue.flag(true),
+            _ => Tissue.of(value),
+        })
+        code = code[..at].clone()
+    }
+    let skip_empty = code.starts_with("?")
+    if skip_empty { code = code[1..].clone() }
+    let shape = parse_shape(code)
+    if init.is_none() {
+        match shape {
+            .SureFlag => init = .Some(Tissue.flag(false)),
+            .SureWhole(_) => init = .Some(Tissue.number(0)),
+            _ => {}
+        }
+    }
+    Member { name: entry[..colon].clone(), shape: move shape, init: move init, dropped: code == "-", skip_empty }
+}
+
+pub fn Anatomy.open() -> Anatomy {
+    let frames: Map<str, Frame> = Map.new()
+    let frame = Frame { name: "", members: [], from_text: "" }
+    for line in REPRESENTATIONS.lines() {
+        if line.trim().is_empty() { continue }
+        if line.starts_with(" ") {
+            for entry in line.split(" ") {
+                if entry.is_empty() { continue }
+                let member = parse_member(entry)
+                // A representation can change the type of a member that it inherits.
+                match frame.members.find_index({ old => old.name == member.name }) {
+                    .Some(at) => frame.members[at] = move member,
+                    .None => frame.members.push(move member),
+                }
+            }
+            continue
+        }
+        let words = line.split(" ")
+        let next = Frame { name: words[0].clone(), members: [], from_text: "" }
+        if words.len() == 2 { next.from_text = words[1][1..words[1].len() - 1].clone() }
+        let done = std.mem.replace(mut frame, move next)
+        frames.insert(done.name.clone(), move done)
+        if words.len() == 3 && frames.get_view(words[2]) is .Some(base) { frame.members = base.members.clone() }
+    }
+    frames.insert(frame.name.clone(), move frame)
+    Anatomy { frames: move frames }
+}
+
+/// How to treat members that a representation does not know.
+@derive(Copy, Eq)
+pub enum Reading {
+    /// Refuse them, as for import files.
+    Strict,
+    /// Drop them, as for replies from another Keycloak version.
+    Lenient,
+}
+
+priv fn mismatch(want: str, value: Tissue, path: str) -> Wound {
+    let got: str = match value.kind {
+        .Object => "an object",
+        .List => "a list",
+        .Null => "null",
+        .Flag => "a boolean",
+        .Number => "a number",
+        // The value itself may be a secret.
+        .Text => "a string",
+    }
+    Wound.refusal("Cannot deserialize value of type `$want` from $got (through reference chain: $path)")
+}
+
+priv fn fit_flag(value: Tissue, path: str) -> Tissue fails { Wound } {
+    match value.kind {
+        .Flag => value.clone(),
+        .Text => match value.text.trim() {
+            "true" | "True" | "TRUE" => Tissue.flag(true),
+            "false" | "False" | "FALSE" => Tissue.flag(false),
+            "" => Tissue {},
+            _ => fail mismatch("Boolean", value, path),
+        },
+        .Number => if value.text.contains(".") { fail mismatch("Boolean", value, path) } else { Tissue.flag(value.text != "0") },
+        _ => fail mismatch("Boolean", value, path),
+    }
+}
+
+/// An integer of Java's `int`, or of its `long` when `long` is set.
+priv fn fit_whole(value: Tissue, long: bool, path: str) -> Tissue fails { Wound } {
+    if value.kind == .Text && value.text.trim().is_empty() { return Tissue {} }
+    if value.kind != .Text && value.kind != .Number { fail mismatch("Integer", value, path) }
+    let digits = value.text.trim()
+    let n = try { std.num.parse_i64(digits)? } catch {
+        _ => {
+            // A number with a fraction is cut off, but a string must hold a whole number.
+            let x = std.num.parse_f64(digits) catch { _ => fail mismatch("Integer", value, path) }
+            if value.kind == .Text || !(x > -9.2e18 && x < 9.2e18) { fail mismatch("Integer", value, path) }
+            x.to_i64()
+        }
+    }
+    if !long && (n < -2_147_483_648 || n > 2_147_483_647) { fail mismatch("Integer", value, path) }
+    Tissue.number(n)
+}
+
+priv fn fit_list(a: Anatomy, value: Tissue, shape: Shape, reading: Reading, path: str) -> Vec<Tissue> fails { Wound } {
+    if value.kind != .List { fail mismatch("List", value, path) }
+    let out: Vec<Tissue> = []
+    for i in 0..value.items.len() { out.push(fit(a, value.items[i], shape, reading, "$path[$i]")?) }
+    out
+}
+
+/// A set has no order, so sorting it makes equal sets equal trees.
+priv fn as_set(move items: Vec<Tissue>) -> Vec<Tissue> {
+    let keyed: Vec<(str, Tissue)> = [(item.encode(), item.clone()) for item in items]
+    keyed.sort_by { (x: (str, Tissue), y: (str, Tissue)) -> std.Ordering => x.0.cmp(y.0) }
+    let out: Vec<Tissue> = []
+    let last = ""
+    for pair in keyed {
+        if pair.0 == last { continue }
+        last = pair.0.clone()
+        out.push(pair.1.clone())
+    }
+    out
+}
+
+/// A list of strings from a list or a single value.
+priv fn loose_list(value: Tissue) -> Tissue {
+    if value.kind != .List { return Tissue.list([if value.is_null() { Tissue {} } else { Tissue.of(value.text) }]) }
+    Tissue.list([if item.is_null() { Tissue {} } else { Tissue.of(item.text) } for item in value.items])
+}
+
+/// `value` converted to `shape`. Null stays null.
+priv fn fit(a: Anatomy, value: Tissue, shape: Shape, reading: Reading, path: str) -> Tissue fails { Wound } {
+    if value.is_null() { return Tissue {} }
+    match shape {
+        .Any => value.clone(),
+        .Text => {
+            if value.kind == .List || value.kind == .Object { fail mismatch("String", value, path) }
+            Tissue.of(value.text)
+        }
+        .Flag | .SureFlag => fit_flag(value, path)?,
+        .Whole(long) | .SureWhole(long) => fit_whole(value, long, path)?,
+        .Choice(names) => {
+            if value.kind != .Text || !has_text(names, value.text) { fail mismatch("one of ${show_list(names)}", value, path) }
+            value.clone()
+        }
+        .List(inner) => Tissue.list(fit_list(a, value, inner, reading, path)?),
+        .Set(inner) => Tissue.list(as_set(fit_list(a, value, inner, reading, path)?)),
+        .Map(inner) => {
+            if value.kind != .Object { fail mismatch("Map", value, path) }
+            let out = Tissue.object()
+            for i in 0..value.keys.len() {
+                out.put(value.keys[i], fit(a, value.items[i], inner, reading, "$path[\"${value.keys[i]}\"]")?)
+            }
+            out
+        }
+        .LooseLists => {
+            if value.kind != .Object { fail mismatch("Map", value, path) }
+            let out = Tissue.object()
+            for i in 0..value.keys.len() { out.put(value.keys[i], loose_list(value.items[i])) }
+            out
+        }
+        .Part(name) => fit_part(a, value, name, reading, path)?,
+    }
+}
+
+/// Moves the members that exist only as another name for a real one.
+priv fn settle(frame: str, mut out: Tissue) {
+    match frame {
+        "Resource" => {
+            let uri = out.cut("uri")
+            if !uri.text.trim().is_empty() { out.put("uris", Tissue.list([move uri])) }
+            if out.contains("uris") {
+                let uris = out.cut("uris")
+                out.put("uris", Tissue.list([u.clone() for u in uris.items if !u.text.trim().is_empty()]))
+            }
+            if out.contains("resource_scopes") {
+                let scopes = out.cut("resource_scopes")
+                out.put("scopes", move scopes)
+            }
+            if out.contains("type") && out.str_of("type").trim().is_empty() { let _ = out.cut("type") }
+        }
+        // Keycloak misspelled this member once and still reads and writes both spellings.
+        "AuthenticationExecutionExport" => {
+            let flow = false
+            for i in 0..out.keys.len() {
+                if out.keys[i] == "authenticatorFlow" || out.keys[i] == "autheticatorFlow" { flow = out.items[i].is_true() }
+            }
+            out.put("authenticatorFlow", Tissue.flag(flow))
+            out.put("autheticatorFlow", Tissue.flag(flow))
+        }
+        "IdentityProvider" => {
+            if out.contains("updateProfileFirstLogin") {
+                let on = out.cut("updateProfileFirstLogin").is_true()
+                out.put("updateProfileFirstLoginMode", Tissue.of(if on { "on" } else { "off" }))
+            }
+            if out.contains("organizationId") {
+                let link = Tissue.object()
+                link.put("organizationId", out.cut("organizationId"))
+                out.put("organizationLinks", Tissue.list([move link]))
+            }
+        }
+        // A client that has settings has the services, whatever else it says.
+        "Client" => if out.has("authorizationSettings") { out.put("authorizationServicesEnabled", Tissue.flag(true)) },
+        _ => {}
+    }
+}
+
+/// The real name of a member that has a second spelling.
+priv fn proper_name(frame: str, key: str) -> str {
+    match (frame, key) {
+        ("Workflow", "cancelInProgress") => "cancel-in-progress",
+        ("Workflow", "restartInProgress") => "restart-in-progress",
+        _ => key.clone(),
+    }
+}
+
+priv fn fit_part(a: Anatomy, value: Tissue, name: str, reading: Reading, path: str) -> Tissue fails { Wound } {
+    let .Some(frame) = a.frames.get_view(name) else { fail Wound.refusal("unknown representation $name") }
+    let out = Tissue.object()
+    if value.kind == .Text && !frame.from_text.is_empty() {
+        out.put(frame.from_text, value.clone())
+    } else if value.kind != .Object {
+        fail mismatch("${name}Representation", value, path)
+    }
+    let seen: Vec<str> = []
+    for i in 0..value.keys.len() {
+        let key = proper_name(name, value.keys[i])
+        let .Some(at) = frame.members.find_index({ m => m.name == key }) else {
+            if reading == .Lenient { continue }
+            fail Wound.refusal("Unrecognized field \"$key\" (class ${name}Representation), not marked as ignorable (through reference chain: $path[\"$key\"])")
+        }
+        let member = frame.members[at]
+        if member.dropped { continue }
+        let part = fit(a, value.items[i], member.shape, reading, "$path[\"$key\"]")?
+        if part.is_null() {
+            match member.shape {
+                .SureFlag => out.put(key, Tissue.flag(false)),
+                .SureWhole(_) => out.put(key, Tissue.number(0)),
+                _ => { let _ = out.cut(key) }
+            }
+        } else {
+            out.put(key, move part)
+        }
+        seen.push(move key)
+    }
+    settle(name, mut out)
+    for member in frame.members {
+        if member.init is .Some(init) && !has_text(seen, member.name) && !out.contains(member.name) {
+            out.put(member.name, init.clone())
+        }
+        if member.skip_empty && out.contains(member.name) && out.items_of(member.name).len() == 0 {
+            let _ = out.cut(member.name)
+        }
+    }
+    out
+}
+
+/// `value` as a representation called `name`.
+pub fn Anatomy.shape(a: Anatomy, value: Tissue, name: str, reading: Reading) -> Tissue fails { Wound } {
+    fit_part(a, value, name, reading, name)?
+}
+
+/// Every element of a JSON list as a representation called `name`.
+pub fn Anatomy.shape_all(a: Anatomy, value: Tissue, name: str) -> Vec<Tissue> fails { Wound } {
+    [fit_part(a, item, name, .Lenient, name)? for item in value.items]
+}
+
+/// A copy without null members, which the original never compares or merges.
+pub fn prune(t: Tissue) -> Tissue {
+    let out = Tissue { kind: t.kind, text: t.text.clone() }
+    for i in 0..t.items.len() {
+        if t.kind == .Object {
+            if t.items[i].is_null() { continue }
+            out.keys.push(t.keys[i].clone())
+        }
+        out.items.push(prune(t.items[i]))
+    }
+    out
+}
+
+priv fn without(t: Tissue, ignored: [str]) -> Tissue {
+    let out = prune(t)
+    for key in ignored { let _ = out.cut(key) }
+    out
+}
+
+/// A copy of `value` as another representation, without the `ignored` members.
+pub fn Anatomy.recast(a: Anatomy, value: Tissue, name: str, ignored: [str]) -> Tissue fails { Wound } {
+    a.shape(without(value, ignored), name, .Lenient)?
+}
+
+/// Adds what only `origin` has to the objects that both sides hold. Lists are never merged.
+priv fn fill(mut patch: Tissue, origin: Tissue) {
+    for i in 0..patch.keys.len() {
+        if !patch.items[i].is_object() || !(origin.get(patch.keys[i]) is .Some(_)) { continue }
+        let old = origin.part(patch.keys[i])
+        if !old.is_object() { continue }
+        let part = std.mem.replace(mut patch.items[i], Tissue {})
+        for j in 0..old.keys.len() {
+            if !part.contains(old.keys[j]) { part.put(old.keys[j], old.items[j].clone()) }
+        }
+        fill(mut part, old)
+        patch.items[i] = move part
+    }
+}
+
+/// `origin`, a `name`, with the members that `patch`, a `patch_name`, sets.
+///
+/// Members that are never null, such as `enabled` in an identity provider, always come from `patch`.
+pub fn Anatomy.patch_as(a: Anatomy, origin: Tissue, name: str, patch: Tissue, patch_name: str, ignored: [str]) -> Tissue fails { Wound } {
+    let merged = prune(origin)
+    let news = prune(a.recast(patch, patch_name, ignored)?)
+    fill(mut news, merged)
+    merged.absorb(news)
+    a.shape(merged, name, .Lenient)?
+}
+
+pub fn Anatomy.patch(a: Anatomy, origin: Tissue, patch: Tissue, name: str, ignored: [str]) -> Tissue fails { Wound } {
+    a.patch_as(origin, name, patch, name, ignored)?
+}
+
+/// Whether two representations are equal apart from the `ignored` members.
+pub fn alike(x: Tissue, y: Tissue, ignored: [str]) -> bool {
+    let left = without(x, ignored)
+    let right = without(y, ignored)
+    if left.items_of("credentials").len() == 0 { let _ = left.cut("credentials") }
+    if right.items_of("credentials").len() == 0 { let _ = right.cut("credentials") }
+    left.same(right)
+}

@@ -1,0 +1,184 @@
+/// Encrypts remote state as Spring Security's `Encryptors.text` does, so that the original can read
+/// it: AES-256-CBC with a random IV in front, in hexadecimal.
+///
+/// The standard library offers AES only with authentication, so the block cipher is here. The
+/// format has no authentication: a changed state is detected only when its padding breaks.
+namespace suture
+
+priv const BLOCK: u64 = 16
+priv const ROUNDS: u64 = 14
+priv const KEY_ITERATIONS: u32 = 1_024
+
+/// Multiplies by `x` in the field of AES.
+priv fn twice(b: u8) -> u8 { (if b >= 0x80 { 0x1b } else { 0u8 }) ^ ((b & 0x7f) << 1) }
+
+priv fn times(a: u8, b: u8) -> u8 {
+    let out: u8 = 0
+    let left = a
+    let right = b
+    while right > 0 {
+        if right & 1 == 1 { out ^= left }
+        left = twice(left)
+        right >>= 1
+    }
+    out
+}
+
+priv fn turn(b: u8, n: u32) -> u8 { ((b.to_u32() << n | b.to_u32() >> (8 - n)) & 0xff).to_u8() }
+
+/// The substitution box and its inverse.
+priv fn boxes() -> ([u8; 256], [u8; 256]) {
+    let forward = [0u8; 256]
+    let back = [0u8; 256]
+    // `p` runs through every value except zero, and `q` is always its inverse.
+    let p: u8 = 1
+    let q: u8 = 1
+    while true {
+        p = p ^ twice(p)
+        q = q ^ ((q & 0x7f) << 1)
+        q = q ^ ((q & 0x3f) << 2)
+        q = q ^ ((q & 0x0f) << 4)
+        if q >= 0x80 { q = q ^ 0x09 }
+        forward[p.to_u64()] = q ^ turn(q, 1) ^ turn(q, 2) ^ turn(q, 3) ^ turn(q, 4) ^ 0x63
+        if p == 1 { break }
+    }
+    forward[0] = 0x63
+    for i in 0..256 { back[forward[i].to_u64()] = i.to_u8() }
+    (forward, back)
+}
+
+priv struct Sedative {
+    forward: [u8; 256],
+    back: [u8; 256],
+    /// The round keys, one after the other.
+    keys: Vec<u8>,
+}
+
+priv fn Sedative.mix(key: [u8]) -> Sedative {
+    let (forward, back) = boxes()
+    let keys = key.to_vec()
+    let constant: u8 = 1
+    while keys.len() < BLOCK * (ROUNDS + 1) {
+        let n = keys.len()
+        let word: [u8; 4] = [keys[n - 4], keys[n - 3], keys[n - 2], keys[n - 1]]
+        if n % 32 == 0 {
+            word = [forward[word[1].to_u64()] ^ constant, forward[word[2].to_u64()], forward[word[3].to_u64()], forward[word[0].to_u64()]]
+            constant = twice(constant)
+        } else if n % 32 == 16 {
+            word = [forward[word[0].to_u64()], forward[word[1].to_u64()], forward[word[2].to_u64()], forward[word[3].to_u64()]]
+        }
+        for i in 0..4 { keys.push(keys[n - 32 + i] ^ word[i]) }
+    }
+    Sedative { forward, back, keys }
+}
+
+priv fn Sedative.add_key(s: Sedative, mut state: [u8; 16], round: u64) {
+    for i in 0..BLOCK { state[i] ^= s.keys[round * BLOCK + i] }
+}
+
+priv fn Sedative.encrypt_block(s: Sedative, mut state: [u8; 16]) {
+    s.add_key(mut state, 0)
+    for round in 1..=ROUNDS {
+        // Substitute the bytes and shift the rows.
+        let old = state
+        for i in 0..BLOCK { state[i] = s.forward[old[(i + 4 * (i % 4)) % BLOCK].to_u64()] }
+        if round < ROUNDS {
+            for column in 0..4 {
+                let at = column * 4
+                let (a, b, c, d) = (state[at], state[at + 1], state[at + 2], state[at + 3])
+                state[at] = twice(a) ^ twice(b) ^ b ^ c ^ d
+                state[at + 1] = a ^ twice(b) ^ twice(c) ^ c ^ d
+                state[at + 2] = a ^ b ^ twice(c) ^ twice(d) ^ d
+                state[at + 3] = twice(a) ^ a ^ b ^ c ^ twice(d)
+            }
+        }
+        s.add_key(mut state, round)
+    }
+}
+
+priv fn Sedative.decrypt_block(s: Sedative, mut state: [u8; 16]) {
+    for back in 0..ROUNDS {
+        let round = ROUNDS - back
+        s.add_key(mut state, round)
+        if round < ROUNDS {
+            for column in 0..4 {
+                let at = column * 4
+                let (a, b, c, d) = (state[at], state[at + 1], state[at + 2], state[at + 3])
+                state[at] = times(a, 14) ^ times(b, 11) ^ times(c, 13) ^ times(d, 9)
+                state[at + 1] = times(a, 9) ^ times(b, 14) ^ times(c, 11) ^ times(d, 13)
+                state[at + 2] = times(a, 13) ^ times(b, 9) ^ times(c, 14) ^ times(d, 11)
+                state[at + 3] = times(a, 11) ^ times(b, 13) ^ times(c, 9) ^ times(d, 14)
+            }
+        }
+        let old = state
+        for i in 0..BLOCK { state[(i + 4 * (i % 4)) % BLOCK] = s.back[old[i].to_u64()] }
+        // The rows are shifted back by writing each byte where `encrypt_block` read it.
+    }
+    s.add_key(mut state, 0)
+}
+
+/// Encrypts `plain` with a 32-byte key in CBC mode with PKCS #5 padding.
+pub fn cbc_encrypt(key: [u8], iv: [u8; 16], plain: [u8]) -> Vec<u8> {
+    let sedative = Sedative.mix(key)
+    let out = Vec.with_capacity<u8>(plain.len() + BLOCK)
+    let pad = BLOCK - plain.len() % BLOCK
+    let last = iv
+    for start in 0..plain.len() / BLOCK + 1 {
+        for i in 0..BLOCK {
+            let at = start * BLOCK + i
+            last[i] ^= if at < plain.len() { plain[at] } else { pad.to_u8() }
+        }
+        sedative.encrypt_block(mut last)
+        for b in last { out.push(b) }
+    }
+    out
+}
+
+/// Reverses [[cbc_encrypt]]. `.None` means that the padding is wrong.
+pub fn cbc_decrypt(key: [u8], iv: [u8; 16], sealed: [u8]) -> Option<Vec<u8>> {
+    if sealed.len() == 0 || sealed.len() % BLOCK != 0 { return .None }
+    let sedative = Sedative.mix(key)
+    let out = Vec.with_capacity<u8>(sealed.len())
+    let last = iv
+    for start in 0..sealed.len() / BLOCK {
+        let state = [0u8; 16]
+        for i in 0..BLOCK { state[i] = sealed[start * BLOCK + i] }
+        let next = state
+        sedative.decrypt_block(mut state)
+        for i in 0..BLOCK { out.push(state[i] ^ last[i]) }
+        last = next
+    }
+    let pad = out[out.len() - 1].to_u64()
+    if pad == 0 || pad > BLOCK { return .None }
+    for i in out.len() - pad..out.len() {
+        if out[i].to_u64() != pad { return .None }
+    }
+    out.truncate(out.len() - pad)
+    .Some(move out)
+}
+
+priv fn derive_key(password: str, salt: str) -> Vec<u8> fails { Wound } {
+    let salt_bytes = std.enc.hex_decode_vec(salt) catch { _ => fail Wound.refusal("import.remote-state.encryption-salt must be hexadecimal") }
+    std.crypto.pbkdf2_hmac_sha1(password, salt_bytes, KEY_ITERATIONS, 32) catch { _ => fail Wound.refusal("Cannot derive the key for the remote state") }
+}
+
+/// Encrypts `text`.
+pub fn sedate(text: str, password: str, salt: str) -> str needs { std.sys.Random } fails { Wound } {
+    let key = derive_key(password, salt)?
+    let random = std.sys.Random.bytes(BLOCK) catch { _ => fail Wound.refusal("The system has no randomness for the remote state") }
+    let iv = [0u8; 16]
+    for i in 0..BLOCK { iv[i] = random[i] }
+    "${std.enc.hex_str(iv)}${std.enc.hex_str(cbc_encrypt(key, iv, text))}"
+}
+
+/// Decrypts what [[sedate]] or the original wrote.
+pub fn rouse(sealed: str, password: str, salt: str) -> str fails { Wound } {
+    let bytes = std.enc.hex_decode_vec(sealed) catch { _ => fail Wound.refusal("The remote state is not encrypted, but import.remote-state.encryption-key is set") }
+    if bytes.len() < 2 * BLOCK { fail Wound.refusal("The remote state is not encrypted, but import.remote-state.encryption-key is set") }
+    // Deriving the key takes long, and callers also try incomplete text.
+    if bytes.len() % BLOCK != 0 { fail Wound.refusal("The remote state is incomplete") }
+    let iv = [0u8; 16]
+    for i in 0..BLOCK { iv[i] = bytes[i] }
+    let plain = cbc_decrypt(derive_key(password, salt)?, iv, bytes[16..]) ?? (fail Wound.refusal("Cannot decrypt the remote state. Check import.remote-state.encryption-key and import.remote-state.encryption-salt."))
+    std.text.from_utf8(plain) catch { _ => fail Wound.refusal("Cannot decrypt the remote state. Check import.remote-state.encryption-key and import.remote-state.encryption-salt.") }
+}

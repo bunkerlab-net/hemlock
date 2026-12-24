@@ -1,0 +1,210 @@
+/// Realm roles, client roles and their composites.
+namespace suture
+
+priv const SOURCE_ROLES: str = "service.RoleImportService"
+priv const EVERY_ROLE: str = "*"
+
+/// A realm role, or a role of `client`.
+priv struct Gene {
+    name: str,
+    client: Option<str>,
+    /// The path of the role itself.
+    path: str,
+}
+
+priv fn Theatre.is_protected(t: Theatre, client: Option<str>, role: str) -> bool {
+    let .Some(id) = client else { return has_text(t.orders.protected_realm_roles, role) }
+    for entry in t.orders.protected_client_roles {
+        if entry.0 == id && (has_text(entry.1, EVERY_ROLE) || has_text(entry.1, role)) { return true }
+    }
+    false
+}
+
+priv fn note_protected(action: str, allowed: str, role: str, client: Option<str>, realm: str) needs { Chart } {
+    let what = match client {
+        .Some(id) => "client-level role '$role' for client '$id'",
+        .None => "realm-level role '$role'",
+    }
+    let option = if client.is_some() { "client-roles" } else { "realm-roles" }
+    Chart.note(.Info, SOURCE_ROLES, "Skipping $action of $what in realm '$realm' - this role is protected. Remove it from 'import.protected-roles.$option' or switch 'import.protected-roles.mode' to REPLACE with an empty list to allow $allowed.")
+}
+
+/// Creates and updates the roles below `base`.
+priv fn Theatre.grow_roles(t: Theatre, import: Tissue, base: str, client: Option<str>, wanted: [Tissue], existing: [Tissue]) needs { Scalpel, Chart } fails { Wound } {
+    let realm = import.str_of("realm")
+    let owner = if client is .Some(id) { " for client '$id'" } else { "" }
+    let level = if client.is_some() { "client-level" } else { "realm-level" }
+    for role in wanted {
+        let name = role.str_of("name")
+        let path = "$base/${seg(name)}"
+        let .Some(old) = find_by(existing, "name", name) else {
+            Chart.note(.Debug, SOURCE_ROLES, "Create $level role '$name'$owner in realm '$realm'")
+            let body = t.anatomy.recast(role, "Role", ["composites"])?
+            if client.is_some() {
+                Scalpel.post(base, body)?
+                // Keycloak ignores the attributes of a new client role (KEYCLOAK-16082).
+                Scalpel.put(path, body)?
+            } else {
+                Scalpel.post(base, body) catch {
+                    wound => fail Wound.refusal("Cannot create realm role '$name' within realm '$realm': ${wound.message}")
+                }
+            }
+            continue
+        }
+        if t.is_protected(client, name) {
+            note_protected("update", "updates", name, client, realm)
+            continue
+        }
+        let merged = t.anatomy.patch(old, role, "Role", ["composites", "id", "containerId"])?
+        // Attributes are replaced, so that removing one from the file removes it from the role. The
+        // original does this for client roles too, because its list of roles has no attributes.
+        if role.has("attributes") { merged.put("attributes", role.part("attributes")) }
+        if alike(old, merged, ["composites", "id", "containerId"]) {
+            Chart.note(.Debug, SOURCE_ROLES, "No need to update $level role '$name'$owner in realm '$realm'")
+            continue
+        }
+        Chart.note(.Debug, SOURCE_ROLES, "Update $level role '$name'$owner in realm '$realm'")
+        Scalpel.put(path, merged)?
+    }
+}
+
+/// Deletes the roles below `base` that the import does not list.
+priv fn Theatre.cull_roles(t: Theatre, import: Tissue, base: str, client: Option<str>, wanted: [Tissue], existing: [Tissue], memory: Memory) needs { Scalpel, Chart } fails { Wound } {
+    let realm = import.str_of("realm")
+    let entity = if client is .Some(id) { "roles-client-$id" } else { "roles-realm" }
+    let known = if t.orders.state_enabled { memory.recall(entity, t.orders)? } else { [] }
+    for old in existing {
+        let name = old.str_of("name")
+        if t.orders.state_enabled && !has_text(known, name) || is_default_role(old) || find_by(wanted, "name", name).is_some() { continue }
+        if t.is_protected(client, name) {
+            note_protected("delete", "deletion", name, client, realm)
+            continue
+        }
+        let owner = if client is .Some(id) { "client-level role '$name' for client '$id'" } else { "realm-level role '$name'" }
+        Chart.note(.Debug, SOURCE_ROLES, "Delete $owner in realm '$realm'")
+        Scalpel.delete("$base/${seg(name)}")?
+    }
+}
+
+pub fn Theatre.realm_role(t: Theatre, import: Tissue, name: str) -> Tissue needs { Scalpel } fails { Wound } {
+    if Scalpel.find("${home(import)}/roles/${seg(name)}")? is .Some(role) { return role.clone() }
+    fail Wound.refusal("Cannot find realm role '$name' within realm '${import.str_of("realm")}'")
+}
+
+pub fn Theatre.client_roles(t: Theatre, import: Tissue, client_id: str, names: [str]) -> Vec<Tissue> needs { Scalpel } fails { Wound } {
+    let base = "${home(import)}/clients/${seg(t.client_uuid(import, client_id)?)}/roles"
+    let out: Vec<Tissue> = []
+    for name in names {
+        let role = Scalpel.find("$base/${seg(name)}")? ?? (fail Wound.refusal("Cannot find client role '$name' for client '$client_id' within realm '${import.str_of("realm")}'"))
+        out.push(move role)
+    }
+    out
+}
+
+pub fn Theatre.realm_roles(t: Theatre, import: Tissue, names: [str]) -> Vec<Tissue> needs { Scalpel } fails { Wound } {
+    let out: Vec<Tissue> = []
+    for name in names { out.push(t.realm_role(import, name)?) }
+    out
+}
+
+/// Adds or removes a list of roles at a role mapping or composite endpoint.
+pub fn splice_roles(path: str, adding: bool, move roles: Vec<Tissue>) needs { Scalpel } fails { Wound } {
+    if roles.is_empty() { return }
+    let _ = Scalpel.cut(if adding { http.Method.Post } else { http.Method.Delete }, path, .Some(Tissue.list(move roles)))?
+}
+
+priv fn Theatre.align_composites(t: Theatre, import: Tissue, gene: Gene, composites: Tissue) needs { Scalpel, Chart } fails { Wound } {
+    let realm = import.str_of("realm")
+    let source = "service.rolecomposites.${if gene.client.is_some() { "client" } else { "realm" }}"
+    let level = if gene.client.is_some() { "client-level" } else { "realm-level" }
+    let path = "${gene.path}/composites"
+    // A realm role without composites in the import loses its realm composites.
+    if composites.has("realm") || gene.client.is_none() {
+        let want = composites.strings_of("realm")
+        let have = names_in(Scalpel.get("$path/realm")?.items, "name")
+        if same_set(want, have) {
+            Chart.note(.Debug, "$source.RealmCompositeImport", "No need to update $level role '${gene.name}'s composites realm-roles in realm '$realm'")
+        } else {
+            Chart.note(.Debug, "$source.RealmCompositeImport", "Update $level role '${gene.name}'s composites realm-roles in realm '$realm'")
+            splice_roles(path, false, t.realm_roles(import, missing_from(want, have))?)?
+            splice_roles(path, true, t.realm_roles(import, missing_from(have, want))?)?
+        }
+    }
+    if !composites.has("client") { return }
+    let listed: Vec<str> = []
+    let clients = composites.part("client")
+    for i in 0..clients.keys.len() {
+        let client_id = clients.keys[i]
+        let uuid = t.client_uuid(import, client_id)?
+        let want = strings_in(clients.items[i].items)
+        let old = Scalpel.get("$path/clients/${seg(uuid)}")?.items
+        let have = names_in(old, "name")
+        if same_set(want, have) {
+            Chart.note(.Debug, "$source.ClientCompositeImport", "No need to update client-level role '${gene.name}'s composites client-roles for client '$client_id' in realm '$realm'")
+        } else {
+            Chart.note(.Debug, "$source.ClientCompositeImport", "Update client-level role '${gene.name}'s composites client-roles for client '$client_id' in realm '$realm'")
+            splice_roles(path, false, [role.clone() for role in old if !has_text(want, role.str_of("name"))])?
+            let news: Vec<Tissue> = []
+            for name in missing_from(have, want) {
+                let role = Scalpel.find("${home(import)}/clients/${seg(uuid)}/roles/${seg(name)}")? ?? (fail Wound.refusal(
+                    "Error adding composite roles to ${if gene.client.is_some() { "client" } else { "realm" }} role '${gene.name}': Cannot find client role '$name' within realm '$realm'"
+                ))
+                news.push(move role)
+            }
+            splice_roles(path, true, move news)?
+        }
+        listed.push(uuid)
+    }
+    let extra: Vec<Tissue> = []
+    for role in Scalpel.get(path)?.items {
+        if role.is_set("clientRole") && !has_text(listed, role.str_of("containerId")) { extra.push(role.clone()) }
+    }
+    splice_roles(path, false, move extra)?
+}
+
+pub fn Theatre.import_roles(t: Theatre, import: Tissue, memory: Memory) needs { Scalpel, Chart } fails { Wound } {
+    let roles = import.part("roles")
+    let base = home(import)
+    let full = t.orders.managed.role == .Full
+    let wanted = roles.items_of("realm")
+    let realm_roles: Vec<Tissue> = if roles.has("realm") { t.fetch_all("$base/roles?briefRepresentation=false", "Role")? } else { [] }
+    // The client ID, the path and the existing roles of each client that the import concerns.
+    let hosts: Vec<(str, str, Vec<Tissue>)> = []
+    let by_client = roles.part("client")
+    if roles.has("client") {
+        for client in t.all_clients(import)? {
+            let id = client.str_of("clientId")
+            let managed = full && (!t.orders.state_enabled || !memory.recall("roles-client-$id", t.orders)?.is_empty())
+            if !by_client.contains(id) && !managed { continue }
+            let path = "$base/clients/${seg(client.str_of("id"))}/roles"
+            let existing = t.fetch_all("$path?briefRepresentation=false", "Role")?
+            hosts.push((id, path, move existing))
+        }
+    }
+    if full {
+        if roles.has("realm") { t.cull_roles(import, "$base/roles", .None, wanted, realm_roles, memory)? }
+        for host in hosts { t.cull_roles(import, host.1, .Some(host.0.clone()), by_client.items_of(host.0), host.2, memory)? }
+    }
+    if roles.has("realm") { t.grow_roles(import, "$base/roles", .None, wanted, realm_roles)? }
+    for i in 0..by_client.keys.len() {
+        let id = by_client.keys[i]
+        let news = by_client.items[i].items
+        let at = hosts.find_index({ host => host.0 == id }) ?? {
+            if news.is_empty() { continue }
+            fail Wound.refusal("Can't create role '${news[0].str_of("name")}' for non existing client '$id' in realm '${import.str_of("realm")}'!")
+        }
+        t.grow_roles(import, hosts[at].1, .Some(id.clone()), news, hosts[at].2)?
+    }
+    for role in wanted {
+        let name = role.str_of("name")
+        if t.is_protected(.None, name) { continue }
+        t.align_composites(import, Gene { name: name.clone(), client: .None, path: "$base/roles/${seg(name)}" }, role.part("composites"))?
+    }
+    for host in hosts {
+        for role in by_client.items_of(host.0) {
+            let name = role.str_of("name")
+            if t.is_protected(.Some(host.0.clone()), name) { continue }
+            t.align_composites(import, Gene { name: name.clone(), client: .Some(host.0.clone()), path: "${host.1}/${seg(name)}" }, role.part("composites"))?
+        }
+    }
+}

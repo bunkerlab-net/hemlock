@@ -1,0 +1,160 @@
+/// Reads options from files, from `SPRING_APPLICATION_JSON` and from `-D` arguments for Java.
+///
+/// These are the sources of Spring Boot that deployments of the original use, in Spring's order.
+namespace suture
+
+/// The files that Spring reads in a directory, the strongest first.
+priv const APPLICATION_FILES: [str; 3] = ["application.properties", "application.yml", "application.yaml"]
+
+/// One option as a source gives it: its uniform name, the name as given, and the value.
+pub fn option_entry(name: str, value: str) -> (str, str, str) { (uniform(name), name.clone(), value.clone()) }
+
+/// Adds the options in `tree`, whose nested members and elements become `a.b` and `a[0]`.
+priv fn flatten_options(tree: Tissue, name: str, mut out: Vec<(str, str, str)>) {
+    for i in 0..tree.items.len() {
+        let key = if tree.is_list() { "$name[$i]" } else if name.is_empty() { tree.keys[i].clone() } else { "$name.${tree.keys[i]}" }
+        if tree.items[i].items.is_empty() { out.push(option_entry(key, tree.items[i].text)) } else { flatten_options(tree.items[i], key, mut out) }
+    }
+}
+
+/// The `-Dname=value` arguments in the variables that configure Java, the strongest first.
+///
+/// The first variable wins, and within each one the last argument. `JAVA_OPTS` cannot quote, because
+/// the original's image leaves its splitting to the shell.
+pub fn java_arguments(env: [(str, str, str)]) -> Vec<(str, str, str)> {
+    let out: Vec<(str, str, str)> = []
+    for variable in ["JAVA_OPTS", "JDK_JAVA_OPTIONS", "JAVA_TOOL_OPTIONS"] {
+        for pair in env {
+            if pair.2 != variable { continue }
+            let words = split_words(pair.1, variable != "JAVA_OPTS")
+            for i in 0..words.len() {
+                let word = words[words.len() - 1 - i]
+                if !word.starts_with("-D") { continue }
+                let at = index_in(word, "=") ?? word.len()
+                out.push(option_entry(word[2..at].clone(), if at < word.len() { word[at + 1..].clone() } else { "" }))
+            }
+        }
+    }
+    out
+}
+
+/// The text of the file at `path`, which holds the option `name` or was named by it.
+priv fn read_source(name: str, path: str) -> str needs { std.sys.Fs } fails { Contraindication } {
+    let bytes = std.sys.Fs.read(path) catch { bad => fail refuse(name, path, "the file cannot be read: ${bad.kind.message()}") }
+    std.text.from_utf8_lossy(bytes)
+}
+
+/// The options in a `.properties` or YAML file. Of several with one name, the last wins.
+priv fn read_option_file(path: str) -> Vec<(str, str, str)> needs { std.sys.Fs } fails { Contraindication } {
+    let name = "spring.config.import"
+    let text = read_source(name, path)?
+    let out: Vec<(str, str, str)> = []
+    if path.ends_with(".properties") {
+        for pair in read_properties(text) { out.push(option_entry(pair.0, pair.1)) }
+    } else {
+        // Reading later documents first makes them win.
+        let documents = read_documents(text) catch { _ => fail refuse(name, path, "the file is not valid YAML") }
+        for i in 0..documents.len() { flatten_options(documents[documents.len() - 1 - i], "", mut out) }
+    }
+    for entry in out {
+        if entry.0.starts_with("spring.config.") { fail refuse(entry.1, path, "a file cannot name or select other files here") }
+    }
+    if path.ends_with(".properties") { [out[out.len() - 1 - i].clone() for i in 0..out.len()] } else { out }
+}
+
+/// A value from a file of a configuration tree. A single line loses its end.
+priv fn trim_line_end(text: str) -> str {
+    let line = std.text.strip_suffix(text, "\n") ?? return text.clone()
+    if line.contains("\n") { text.clone() } else { std.text.strip_suffix(line, "\r") ?? line }
+}
+
+/// The options in a directory where each file is named like an option, as Kubernetes mounts secrets.
+priv fn read_option_tree(root: str, given: str) -> Vec<(str, str, str)> needs { std.sys.Fs } fails { Contraindication } {
+    let out: Vec<(str, str, str)> = []
+    for file in std.fs_ops.walk_dir(root) catch { _ => fail refuse("spring.config.import", given, "the directory does not exist") } {
+        if file.is_dir { continue }
+        let key = std.path.relative(root, file.path)
+        // Kubernetes keeps the real files in directories whose names start with two dots.
+        if key.starts_with("..") || key.contains("/..") { continue }
+        let name = key.replace("/", ".")
+        match try read_source(name, file.path) {
+            .Ok(value) => out.push(option_entry(name, trim_line_end(value))),
+            // Other files in the directory are none of our business.
+            .Err(why) => if is_known(uniform(name)) { fail why.clone() },
+        }
+    }
+    out
+}
+
+/// The directories that `path` means, in order. A last segment `*` stands for every directory there.
+priv fn expand_directory(path: str) -> Vec<str> needs { std.sys.Fs } {
+    if !path.ends_with("/*/") { return [path.clone()] }
+    let parent: str = path[..path.len() - 2].clone()
+    let entries = std.sys.Fs.list(parent) catch { _ => return [] }
+    let out: Vec<str> = ["$parent${entry.name}/" for entry in entries if !entry.name.starts_with("..") && is_directory("$parent${entry.name}")]
+    out.sort()
+    out
+}
+
+/// The options at one location, which the option `name` holds.
+priv fn read_location(name: str, given: str) -> Vec<(str, str, str)> needs { std.sys.Fs } fails { Contraindication } {
+    let optional = given.starts_with("optional:")
+    let location: str = if optional { given[9..].clone() } else { given.clone() }
+    // This tool brings the defaults that the original keeps in its class path.
+    if name != "spring.config.import" && location.starts_with("classpath:") { return [] }
+    let is_tree = location.starts_with("configtree:")
+    let path = std.text.strip_prefix(location, if is_tree { "configtree:" } else { "file:" }) ?? location
+    if path.starts_with("///") { path = path[2..].clone() }
+    if !is_tree && path.contains(":") { fail refuse(name, given, "only configtree: and file: are supported") }
+    if is_tree && !path.ends_with("/") { path.push("/") }
+    let out: Vec<(str, str, str)> = []
+    if path.ends_with("/") {
+        let directories = expand_directory(path)
+        if !optional && !directories.any({ directory => is_directory(directory) }) { fail refuse(name, given, "the directory does not exist") }
+        // The last directory wins, so it comes first.
+        for i in 0..directories.len() {
+            let directory = directories[directories.len() - 1 - i]
+            if !is_directory(directory) { continue }
+            if is_tree {
+                out.append_move(read_option_tree(directory, given)?)
+                continue
+            }
+            for file in APPLICATION_FILES { if is_file("$directory$file") { out.append_move(read_option_file("$directory$file")?) } }
+        }
+        return out
+    }
+    if !is_file(path) {
+        if optional { return [] }
+        fail refuse(name, given, "the file does not exist")
+    }
+    if ![".properties", ".yaml", ".yml"].any({ end => path.ends_with(end) }) { fail refuse(name, given, "only .properties, .yaml and .yml files are supported") }
+    read_option_file(path)?
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let _ = std.sys.Fs.stat(path) catch { _ => return false }
+    !is_directory(path)
+}
+
+/// Reads every source that the command line and the variables name.
+pub fn Options.load_sources(mut o: Options) needs { std.sys.Fs } fails { Contraindication } {
+    let name = "spring.application.json"
+    let text = o.get(name) ?? ""
+    if !text.trim().is_empty() {
+        let tree = Tissue.parse(text) catch { _ => Tissue.null() }
+        if !tree.is_object() { fail refuse(name, text, "it is not a JSON object") }
+        let found: Vec<(str, str, str)> = []
+        flatten_options(tree, "", mut found)
+        o.json = move found
+    }
+    let files: Vec<(str, str, str)> = []
+    for source in ["spring.config.import", "spring.config.additional-location", "spring.config.location"] {
+        let locations = o.get_list(source) ?? if source == "spring.config.location" { ["optional:./", "optional:./config/"] } else { [] }
+        // Later locations win, so they come first.
+        for i in 0..locations.len() {
+            let location = locations[locations.len() - 1 - i]
+            if !location.is_empty() { files.append_move(read_location(source, location)?) }
+        }
+    }
+    o.files = move files
+}
