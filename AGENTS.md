@@ -1,3 +1,9 @@
-This is a Blood package (`package.blood` + `.blood` files).
-Run `blood guide` for syntax/laws, `blood guide std` for typed stdlib signatures, and `blood guide list` for all topics.
-Run `blood check` and `blood test` after edits (both auto-sync disk).
+# Hemlock
+
+Hemlock is Keycloak 26.8.4 reimplemented in Blood. Read `docs/architecture.md` before you change code: its rules are requirements.
+
+- This is a Blood workspace (`workspace.blood`, with crates in `crates/*`). Run `blood guide` for syntax, `blood guide std` for the standard library, and `blood guide list` for all topics.
+- Run `blood check` and `blood test` after edits.
+- Keycloak's source is the specification. Clone tag `26.8.4` into `.tmp/ref/keycloak` and read the Java class before you write its Blood equivalent.
+- Put scratch work and git worktrees in `.tmp/`, which Git ignores.
+- Text files are UTF-8 with `\n` line endings, no trailing whitespace, and a final newline. `hk check --all` verifies this.

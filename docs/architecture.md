@@ -1,0 +1,78 @@
+# Architecture
+
+Hemlock is a reimplementation of Keycloak 26.8.4 in Blood. Existing Keycloak clients, realm exports and admin API callers must work unchanged, so every path, parameter, JSON field, claim, error code and cookie on the wire keeps its Keycloak name. The blood names below are for our own code.
+
+This page describes the target design. It does not report what works today.
+
+## Rules
+
+1. **All code is Blood.** Configuration formats such as YAML, HCL, Pkl, SQL and Dockerfiles are the only exceptions.
+2. **Only official packages.** Dependencies come from `std` and Blood's own packages.
+3. **All state is in the database.** A replica keeps nothing that another replica needs: no files, no volumes, no sticky sessions. This covers user sessions, authentication sessions, authorization codes, action tokens, replay caches, login failures, signing keys and job leases.
+4. **Memory holds only disposable copies.** A cache entry must be safe to lose at any moment, and its version in the database decides whether it is current.
+5. **A trap kills the server.** A handler must never index, add or convert request data with an operation that can trap. Use `get_view`, `checked_add` and the other forms that return an error.
+6. **Handlers run on workers.** The reactor thread only answers liveness and routes requests. Database work, hashing and signing run under `http.BodyPlan.Worker`.
+7. **SQL runs on both databases.** Every query works on SQLite and PostgreSQL and is tested on both.
+8. **Secrets never reach logs, errors or metrics labels.**
+
+## Databases and availability
+
+PostgreSQL 19 is the production database, and high availability requires it. SQLite is one local file, so it supports exactly one replica and is for development and single-node use.
+
+Replicas may start, stop and fail in any order:
+
+- One replica at a time applies migrations, under a PostgreSQL advisory lock. The others wait and stay unready.
+- Scheduled jobs take a lease row with an expiry. If the holder dies, another replica takes over when the lease expires.
+- One-time values, such as authorization codes, are consumed by a single conditional `UPDATE` or `DELETE`. The affected row count decides which replica won.
+
+## Ports
+
+| Port | Purpose | Reachable from |
+|---|---|---|
+| 8080 | Public HTTP: realms, admin API, login pages | Istio gateway |
+| 9000 | Management: `/health/started`, `/health/ready`, `/health/live`, `/metrics` | kubelet and Prometheus only |
+
+The public port answers 404 for every management path.
+
+Probes never query the database themselves. A background task checks it and records the result, and the probes read that record, so a stalled database cannot block liveness and make Kubernetes restart healthy replicas.
+
+## Shutdown
+
+`SIGTERM` or `SIGINT` starts these steps:
+
+1. Readiness fails, so Kubernetes stops sending traffic. Liveness still succeeds.
+2. After a short delay for endpoint updates, the public listener closes and open requests finish, up to the drain limit.
+3. The workers stop, this replica releases its job leases, and the database pool closes.
+4. The management port closes last, and the process exits with status 0.
+
+## Logs and metrics
+
+Logs go to stderr. `HEMLOCK_LOG_FORMAT` chooses the format: `ecs` writes one Elastic Common Schema JSON object per line and is the default, and `pretty` writes plain text for people.
+
+Metrics use the Prometheus text format. Route labels are route patterns, never raw paths, so callers cannot create new series.
+
+## Crates
+
+Each crate is laid out like a Rust crate: `crates/<name>/package.blood`, `src/`, and `*_tests.blood` beside the code it tests.
+
+| Crate | Owns | Named for |
+|---|---|---|
+| `heart` | Server binary, configuration, listeners, shutdown | It pumps every request |
+| `pulse` | ECS logs, metrics, health state | The signs of life |
+| `clot` | RSA, elliptic curves, JOSE, password hashing, OTP | It seals |
+| `marrow` | Schema, migrations, repositories, leases | It makes the cells |
+| `plasma` | Realm, client, user, role, group and session types | It carries everything else |
+| `vein` | OpenID Connect and OAuth 2.0 | It carries tokens back |
+| `artery` | SAML 2.0 | It carries assertions out |
+| `capillary` | Docker registry, SCIM, OID4VC and other small protocols | The finest vessels |
+| `antigen` | Authentication flows, authenticators, required actions | It proves self from other |
+| `lymph` | Authorization services, UMA, admin permissions | It decides what is allowed |
+| `graft` | Identity brokering, LDAP and Kerberos federation | It joins foreign tissue |
+| `serum` | Admin REST API, realm import and export | It is what you test and inject |
+| `skin` | Login, account and admin pages, email | It is what people see |
+| `scalpel` | Command-line tools | It operates |
+| `surgeon` | Kubernetes operator | It holds the scalpel |
+
+## Cryptography
+
+Blood's `std.crypto` and `tls` are pre-alpha and unaudited, and their authors say not to use them in production. `clot` adds our own RSA signing and key generation because Blood has none. All of it needs an independent audit before Hemlock protects anything real.
