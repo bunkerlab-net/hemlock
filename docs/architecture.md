@@ -72,8 +72,9 @@ Each crate is laid out like a Rust crate: `crates/<name>/package.blood`, `src/`,
 | `graft` | Identity brokering, LDAP and Kerberos federation | It joins foreign tissue |
 | `serum` | Admin REST API, realm import and export | It is what you test and inject |
 | `skin` | Login, account and admin pages, email | It is what people see |
-| `scalpel` | Command-line tools | It operates |
+| `scalpel` | Command-line tools, including declarative realm configuration in the style of keycloak-config-cli | It operates |
 | `surgeon` | Kubernetes operator | It holds the scalpel |
+| `treadmill` | HTTP load tester behind `scripts/bench.sh` | It puts the heart under stress |
 
 ## Cryptography
 

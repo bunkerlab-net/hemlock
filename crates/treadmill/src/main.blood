@@ -1,0 +1,185 @@
+/// Loads an HTTP server and reports throughput and latency.
+///
+/// Each client owns one keep-alive connection and sends its next request when the last reply
+/// arrives. A slow server therefore receives fewer requests, so compare latency only between runs
+/// with the same number of clients.
+namespace treadmill
+
+priv const IO_LIMIT_BYTES: u64 = 16 * 1024 * 1024
+priv const RETRY_PAUSE_NS: u64 = 10_000_000
+/// The longest wait for the next part of a reply.
+priv const REPLY_LIMIT_NS: u64 = 5_000_000_000
+
+@derive(cli.Command)
+priv struct Args {
+    @cli.Command(last_wins: true, default: "127.0.0.1", value_name: "IPV4", help: "server address") host: str,
+    @cli.Command(last_wins: true, default: "8080", value_name: "PORT", help: "server port") port: u16,
+    @cli.Command(last_wins: true, default: "/", value_name: "PATH", help: "path to GET") path: str,
+    @cli.Command(last_wins: true, default: "32", value_name: "N", help: "concurrent clients, up to 512") clients: u64,
+    @cli.Command(last_wins: true, default: "10", value_name: "S", help: "seconds to run, up to 3600") seconds: u64,
+}
+
+/// What one client measured.
+pub struct Tally {
+    pub latencies_ns: Vec<u64>,
+    /// Replies with a status of 400 or more.
+    pub refused: u64,
+    /// Requests that got no usable reply.
+    pub failed: u64,
+}
+
+@derive(std.Json)
+pub struct Report {
+    pub requests: u64,
+    pub refused: u64,
+    pub failed: u64,
+    pub per_second: f64,
+    pub p50_ms: f64,
+    pub p90_ms: f64,
+    pub p99_ms: f64,
+    pub p999_ms: f64,
+    pub max_ms: f64,
+}
+
+/// The smallest measured value that at least `permille` of the sorted values do not exceed.
+pub fn nearest_rank(sorted: [u64], permille: u64) -> u64 {
+    if sorted.len() == 0 { return 0 }
+    let rank = (sorted.len() * permille + 999) / 1_000
+    sorted[std.num.clamp(rank, 1, sorted.len()) - 1]
+}
+
+priv fn rank_ms(sorted: [u64], permille: u64) -> f64 { nearest_rank(sorted, permille).to_f64() / 1_000_000.0 }
+
+pub fn summarize(tallies: Vec<Tally>, elapsed_ns: u64) -> Report {
+    let all: Vec<u64> = []
+    let refused: u64 = 0
+    let failed: u64 = 0
+    for tally in tallies {
+        for ns in tally.latencies_ns { all.push(ns) }
+        refused += tally.refused
+        failed += tally.failed
+    }
+    all.sort()
+    Report {
+        requests: all.len(),
+        refused,
+        failed,
+        per_second: all.len().to_f64() * 1_000_000_000.0 / std.num.max(elapsed_ns, 1).to_f64(),
+        p50_ms: rank_ms(all, 500),
+        p90_ms: rank_ms(all, 900),
+        p99_ms: rank_ms(all, 990),
+        p999_ms: rank_ms(all, 999),
+        max_ms: rank_ms(all, 1_000),
+    }
+}
+
+/// One connection. Its poller limits how long a reply may take, because a plain read waits forever
+/// on a server that stops answering.
+priv struct Line {
+    fd: std.os.Fd,
+    poller: std.sys.Poller,
+    events: Vec<std.sys.PollEvent>,
+}
+
+priv fn Line.open(addr: std.sys.SocketAddr) -> Line needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 5, nsec: 0 }))?
+    errdefer std.sys.Net.close_quiet(move fd)
+    let poller = std.sys.Poll.open()?
+    errdefer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    Line { fd: move fd, poller: move poller, events: [] }
+}
+
+priv fn Line.close(move l: Line) needs { std.sys.Net, std.sys.Poll } {
+    let Line { fd, poller, events: _ } = move l
+    std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Sends `request` and reads its reply. `rx` holds nothing before or after.
+priv fn exchange(mut line: Line, request: str, mut rx: std.bytes.Bytes) -> Option<Reply> needs { std.sys.Net, std.sys.Poll } {
+    rx.clear()
+    if (try std.sys.Net.send(line.fd, request)).is_err() { return .None }
+    while rx.len() < IO_LIMIT_BYTES {
+        if (std.sys.Poll.wait(mut line.poller, mut line.events, .Some(REPLY_LIMIT_NS)) ?? 0) == 0 { return .None }
+        let got = std.sys.Net.recv_upto(line.fd, mut rx, 65_536) ?? 0
+        if got == 0 { return .None }
+        match parse_reply(rx) {
+            .Partial => {}
+            .Unsupported => return .None,
+            .Complete(reply) => return if reply.len == rx.len() { .Some(reply) } else { .None },
+        }
+    }
+    .None
+}
+
+priv fn pause() {
+    let never = std.sync.WaitFlag.new()
+    let _ = never.wait_timeout(RETRY_PAUSE_NS)
+    std.sync.WaitFlag.close(move never)
+}
+
+/// Sends requests until `deadline_ns` and records how long each took.
+priv fn run_client(addr: std.sys.SocketAddr, request: str, deadline_ns: u64) -> Tally
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let tally = Tally { latencies_ns: [], refused: 0, failed: 0 }
+    let rx = std.bytes.Bytes.with_capacity(65_536)
+    while std.sys.Clock.now() < deadline_ns {
+        let .Ok(line) = try Line.open(addr) else {
+            tally.failed += 1
+            pause()
+            continue
+        }
+        defer Line.close(move line)
+        while true {
+            let start = std.sys.Clock.now()
+            if start >= deadline_ns { break }
+            let .Some(reply) = exchange(mut line, request, mut rx) else {
+                tally.failed += 1
+                break
+            }
+            tally.latencies_ns.push(std.sys.Clock.now().saturating_sub(start))
+            if reply.status >= 400 { tally.refused += 1 }
+            if !reply.keep_alive { break }
+        }
+    }
+    tally
+}
+
+priv fn run_all(addr: std.sys.SocketAddr, request: str, clients: u64, seconds: u64) -> Report
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+{
+    let start = std.sys.Clock.now()
+    let deadline = start + seconds * 1_000_000_000
+    let tallies: Vec<Tally> = scope {
+        let running: Vec<std.tasks.Task<Tally, std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0..clients { running.push_linear(fork { run_client(addr, request, deadline) }) }
+        let done: Vec<Tally> = []
+        Vec.drain_with(move running) { move task => done.push(task.join_ok()) }
+        done
+    }
+    summarize(tallies, std.sys.Clock.now() - start)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args: Args = try { cli.try_parse_env_as<Args>("treadmill", "Loads an HTTP server and reports latency.")? } catch { usage => return cli.report(usage) }
+        let limit = std.tasks.Tasks.carrier_limit()
+        if args.clients == 0 || args.clients > std.num.min(512, limit) || args.seconds == 0 || args.seconds > 3_600 || !args.path.starts_with("/") {
+            std.sys.Stdio.eprintln("treadmill: --clients must be 1 to ${std.num.min(512, limit)}, --seconds 1 to 3600, and --path must start with /")
+            return 2
+        }
+        let ip = std.sys.Ipv4Addr.parse(args.host) catch {
+            _ => {
+                std.sys.Stdio.eprintln("treadmill: --host must be an IPv4 address")
+                return 2
+            }
+        }
+        let addr = std.sys.SocketAddr.v4(ip, args.port)
+        let request = "GET ${args.path} HTTP/1.1\r\nHost: ${args.host}:${args.port}\r\n\r\n"
+        let report = run_all(addr, request, args.clients, args.seconds)
+        std.sys.Stdio.write_out("${std.json.encode(report)}\n") ?? ()
+        if report.failed > 0 || report.refused > 0 || report.requests == 0 { 1 } else { 0 }
+    }
+}
