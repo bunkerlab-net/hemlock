@@ -50,9 +50,9 @@ BLOOD_NO_VERDICT_CACHE=1
 export HEMLOCK_TEST_LDAP_PORT HEMLOCK_TEST_LDAPS_PORT HEMLOCK_TEST_LDAP_CA BLOOD_NO_VERDICT_CACHE
 echo "Testing on OpenLDAP, ports $HEMLOCK_TEST_LDAP_PORT and $HEMLOCK_TEST_LDAPS_PORT"
 
-timeout 300 blood test crates/graft "$@"
+timeout 300 blood test packages/graft "$@"
 
 # The kernel still accepts connections for a paused server, but nobody answers them.
 docker pause "$container" > /dev/null
-HEMLOCK_TEST_LDAP_FROZEN=1 timeout 120 blood test crates/graft -k "frozen OpenLDAP"
+HEMLOCK_TEST_LDAP_FROZEN=1 timeout 120 blood test packages/graft -k "frozen OpenLDAP"
 docker unpause "$container" > /dev/null

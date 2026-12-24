@@ -31,7 +31,7 @@ The customer's answers to [conflicts.md](conflicts.md), given on 2026-12-24.
 
 CONF-06, CONF-07, CONF-10, CONF-13, CONF-14, CONF-17 and CONF-22 to CONF-25 are not decided. Decide each one in the unit that needs it, and record it here.
 
-A realm refuses these keys with a clear message (`crates/stem`), and the customer accepts that:
+A realm refuses these keys with a clear message (`packages/stem`), and the customer accepts that:
 
 - Keys in a Java key store file. The replicas have no files of their own, and the admin API can take the same key as provider `rsa` or `rsa-enc`.
 - RSA keys of 1024 bits, which can be broken. Keycloak still offers them.

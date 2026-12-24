@@ -1,0 +1,457 @@
+namespace heart
+
+priv const SHOW: u32 = 1
+priv const ECHO: u32 = 2
+priv const SLOW: u32 = 3
+
+/// Endpoints of a package that exists only in these tests.
+priv fn probe_taps() -> Vec<Tap> {
+    let all: Vec<Tap> = []
+    connect(mut all, "probe", [
+        aorta.Route { id: SHOW, method: .Get, pattern: "/probe/{name}" },
+        aorta.Route { id: ECHO, method: .Post, pattern: "/probe/{name}/echo", max_body: 64 },
+        aorta.Route { id: SLOW, method: .Get, pattern: "/slow" },
+    ])
+    all
+}
+
+/// What an endpoint learns about its request, one fact per line.
+priv fn describe(visit: aorta.Visit) -> str needs { sql.Db } {
+    let sum = sql"SELECT 40 + 2".scalar<i64>() ?? 0
+    "name=${visit.param(0) ?? "?"}\nclient=${visit.caller.address}\nbase=${visit.frontend(.None).text()}\nid=${visit.request_id}\nsum=$sum\ntail=${visit.header("X-Tail") ?? ""}\nquery=${visit.request.query().len()}\n"
+}
+
+priv fn probe_answer(visit: aorta.Visit) -> aorta.Reply needs { sql.Db } fails { aorta.Fault } {
+    match visit.route {
+        SHOW => aorta.Reply.text(200, describe(visit)),
+        ECHO => {
+            let fields = visit.form()?
+            aorta.Reply.text(200, "${fields.len()} fields")
+        }
+        SLOW => { pause(600); aorta.Reply.text(200, "finished") }
+        _ => fail aorta.Fault.not_found(),
+    }
+}
+
+/// Answers with a real SQLite database in memory.
+priv layer ProbeChamber: Chamber needs { std.sys.Clock } {
+    fn answer(_vessel: str, visit: aorta.Visit) -> aorta.Reply fails { aorta.Fault } {
+        try {
+            provide { sql.sqlite.Memory } { probe_answer(visit)? }
+        } catch {
+            aorta.Fault { status, error, description } => fail aorta.Fault { status, error, description },
+            _ => fail aorta.Fault.of_status(503),
+        }
+    }
+}
+
+priv layer ProbeDatabase(up: bool): DatabaseProbe {
+    fn migrate() -> u64 fails { sql.Error } { if up { 0 } else { fail sql.Error.Connection } }
+    fn is_reachable() -> bool { up }
+}
+
+/// Another replica migrates until `done`.
+priv layer SlowDatabase(done: std.sync.Shared<std.sync.Atomic<bool>>): DatabaseProbe {
+    fn migrate() -> u64 fails { sql.Error } {
+        while !std.sync.Shared.with(done, { flag => flag.load(.Acquire) }) { pause(5) }
+        1
+    }
+    fn is_reachable() -> bool { true }
+}
+
+priv layer ForeignDatabase: DatabaseProbe {
+    fn migrate() -> u64 fails { sql.Error } { fail sql.Error.MigrationMismatch { version: 2 } }
+    fn is_reachable() -> bool { true }
+}
+
+priv layer StopOnFlag(stop: std.sync.Shared<std.sync.Atomic<bool>>): StopRequest {
+    fn wait(_timeout_ns: u64) -> bool {
+        pause(10)
+        std.sync.Shared.with(stop, { flag => flag.load(.Acquire) })
+    }
+}
+
+priv fn raise(stop: std.sync.Shared<std.sync.Atomic<bool>>) { std.sync.Shared.with(stop, { flag => flag.store(true, .Release) }) }
+
+priv fn pause(ms: u64) {
+    let never = std.sync.WaitFlag.new()
+    let _ = never.wait_timeout(ms * 1_000_000)
+    std.sync.WaitFlag.close(move never)
+}
+
+/// Keeps every log message and its text fields.
+priv layer Ledger(lines: std.sync.Shared<std.sync.Mutex<Vec<str>>>): std.Log {
+    fn enabled(_level: std.log.Level, _target: str) -> bool { true }
+    fn emit(_level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let line = msg.clone()
+        for f in fields { if f is .Str(name, value) { line.push(" $name=$value") } }
+        std.sync.Shared.with_mutex(lines, { mut all => all.push(line) })
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = std.log.SpanOpen.into_parts(move open) }
+}
+
+/// Sends `request` and returns everything until the server closes, or `""` when it sends nothing.
+priv fn send(port: u16, request: str) -> str needs { std.sys.Net } {
+    try {
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 10, nsec: 0 }))?
+        defer { std.sys.Net.close(move fd) ?? () }
+        std.sys.Net.send(fd, std.bytes.of_str(request)) ?? ()
+        let got = std.bytes.Bytes.new()
+        while (std.sys.Net.recv_upto(fd, mut got, 65_536) ?? 0) > 0 {}
+        std.text.from_utf8_lossy(got.view_of())
+    } catch { _ => "" }
+}
+
+priv fn head(line: str, headers: str) -> str { "$line HTTP/1.1\r\nHost: a.example\r\n${headers}Connection: close\r\n\r\n" }
+
+priv fn ask(port: u16, line: str, headers: str) -> str needs { std.sys.Net } { send(port, head(line, headers)) }
+
+/// The status of `GET path`, or 0 when the connection fails.
+priv fn status(port: u16, path: str) -> u16 needs { std.sys.Net } { status_of(ask(port, "GET $path", "")) }
+
+priv fn status_of(answer: str) -> u16 {
+    if answer.len() < 12 { return 0 }
+    std.num.parse_u16(answer.split(" ").get(1) ?? "") ?? 0
+}
+
+/// The body of an answer.
+priv fn body_of(answer: str) -> str {
+    let at = answer.find("\r\n\r\n") ?? return ""
+    answer[at + 4..].clone()
+}
+
+/// The value of a line `name=value` in the body of an answer.
+priv fn fact(answer: str, name: str) -> str {
+    for line in body_of(answer).split("\n") { if line.starts_with("$name=") { return line[name.len() + 1..].clone() } }
+    ""
+}
+
+/// Whether `path` answers `want` within 5 seconds.
+priv fn becomes(port: u16, path: str, want: u16) -> bool needs { std.sys.Net } {
+    for _ in 0..100u64 {
+        if status(port, path) == want { return true }
+        pause(50)
+    }
+    false
+}
+
+priv fn open_site() -> aorta.Site fails { aorta.Refusal } {
+    aorta.Site { hostname: aorta.Hostname.new(.None, .None, false, false)?, cors_headers: aorta.allowed_headers([]) }
+}
+
+priv fn plan(site: aorta.Site) -> Plan {
+    Plan {
+        site: site.clone(), taps: probe_taps(), access_log: .None, proxy_protocol: false, replica: "test", workers: 2, max_queued: 64,
+        management_root: site.root.clone(), management_routes: management_routes(true, true), leaflet: Leaflet { yaml: "openapi: x\n", json: "{}" }, shutdown_delay_ms: 0, shutdown_limit_ms: 10_000,
+    }
+}
+
+/// Serves `plan` while `visit` talks to the public and the management port.
+priv fn serving<T>(plan: Plan, database_up: bool, visit: |u16, u16, std.sync.Shared<std.sync.Atomic<bool>>| -> T) -> T
+    needs { std.sys.Host, std.os.Libc, std.tasks.Tasks, std.Log }
+    fails { metrics.Error, Arrest }
+{
+    provide { ProbeDatabase(database_up) } { serving_from(plan, if database_up { "started" } else { "live" }, visit)? }
+}
+
+/// [[serving]] with another database. `visit` starts when the health check `probe` succeeds.
+priv fn serving_from<T>(plan: Plan, probe: str, visit: |u16, u16, std.sync.Shared<std.sync.Atomic<bool>>| -> T) -> T
+    needs { std.sys.Host, std.os.Libc, std.tasks.Tasks, std.Log, DatabaseProbe }
+    fails { metrics.Error, Arrest }
+{
+    provide { http.SseHub.None, pulse.Vitals.Live([]) } {
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        let gates = Gates { plain: .Some(Listener.bind(http.LOOPBACK, 0, 5_000)?), sealed: .None, management: Listener.bind(http.LOOPBACK, 0, 1_000)? }
+        defer Gates.close(move gates)
+        let public_port = port_of(gates.plain).to_u16()
+        let management_port = gates.management.handle.port()
+        let (outcome, seen) = scope {
+            let client = fork {
+                defer raise(stop)
+                let _ = becomes(management_port, "${plan.management_root}health/$probe", 200)
+                visit(public_port, management_port, stop)
+            }
+            let outcome = provide { ProbeChamber, StopOnFlag(stop) } {
+                try { circulate_on(gates, plan)?; "" } catch {
+                    Arrest { message } => message,
+                    http.WorkerLimitExceeded { .. } => "too many workers",
+                }
+            }
+            (outcome, client.join_ok())
+        }
+        if !outcome.is_empty() { fail Arrest { message: outcome } }
+        seen
+    }
+}
+
+test "a route answers on a worker with a database and knows its request" {
+    let facts = provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, std.Log.Null } { serving(plan(open_site()?), true, { public, management, _stop =>
+        let first = ask(public, "GET /probe/a%2Fb", "")
+        let second = ask(public, "GET /probe/x/", "X-Forwarded-For: 192.0.2.9\r\n")
+        (first, second, body_of(ask(management, "GET /metrics", "")))
+    })? }
+    assert status_of(facts.0) == 200
+    assert fact(facts.0, "name") == "a/b"
+    assert fact(facts.0, "client") == "127.0.0.1" && fact(facts.1, "client") == "127.0.0.1"
+    assert fact(facts.0, "base") == "http://a.example/"
+    assert fact(facts.0, "sum") == "42"
+    assert fact(facts.0, "id").starts_with("test-http-") && fact(facts.0, "id") != fact(facts.1, "id")
+    assert facts.0.contains("X-Content-Type-Options: nosniff")
+    assert facts.2.contains("uri=\"/probe/{name}\",status=\"200\"")
+    assert !facts.2.contains("a%2Fb") && !facts.2.contains("probe/x")
+}
+
+test "a replica gets no traffic before its migrations are done" {
+    let done = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move done)
+    let seen = provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, std.Log.Null, SlowDatabase(done) } { serving_from(plan(open_site()?), "live", { public, management, _stop =>
+        let before = (status(management, "/health/started"), status(management, "/health/ready"), status(public, "/probe/a"))
+        raise(done)
+        (before, becomes(management, "/health/ready", 200), status(management, "/health/started"), status(public, "/probe/a"))
+    })? }
+    assert seen == ((503, 503, 503), true, 200, 200)
+}
+
+test "a database of another version stops the server with the reason" {
+    let steps = plan(open_site()?)
+    let reason = provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, std.Log.Null, ForeignDatabase } {
+        try { serving_from(steps, "live", { _public, _management, _stop => "" })? } catch { Arrest { message } => message, _ => "" }
+    }
+    assert reason == "the database has another migration 2 than this version of Hemlock"
+}
+
+test "a stop fails readiness first, finishes open requests, and then closes the port" {
+    let steps = plan(open_site()?)
+    steps.shutdown_delay_ms = 100
+    let seen = provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, std.Log.Null } { serving(steps, true, { public, management, stop =>
+        let ready = becomes(management, "/health/ready", 200) && becomes(management, "/health/started", 200)
+        let during = scope {
+            let slow = fork { status(public, "/slow") }
+            pause(200)
+            raise(stop)
+            let unready = becomes(management, "/health/ready", 503)
+            (unready, status(management, "/health/live"), slow.join_ok())
+        }
+        pause(300)
+        (ready, during, status(public, "/slow"))
+    })? }
+    assert seen == (true, (true, 200, 200), 0)
+}
+
+test "an unreachable database keeps a replica unready but alive" {
+    let seen = provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, std.Log.Null } { serving(plan(open_site()?), false, { _public, management, _stop =>
+        (status(management, "/health/live"), status(management, "/health/ready"), status(management, "/health/started"))
+    })? }
+    assert seen == (200, 503, 503)
+}
+
+test "only trusted proxies may name the client and the base URL" {
+    let forwarded = "X-Forwarded-For: 192.0.2.9, 198.51.100.4\r\nX-Forwarded-Proto: https\r\nX-Forwarded-Host: id.example\r\n"
+    let answers: Vec<(str, str)> = []
+    for trusted in ["127.0.0.1", "10.0.0.0/8"] {
+        let site = open_site()?
+        site.proxy_headers = .XForwarded
+        site.trust = aorta.Trust.of([trusted.clone()])?
+        let answer = provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, std.Log.Null } { serving(plan(site), true, { public, _management, _stop => ask(public, "GET /probe/a", forwarded) })? }
+        answers.push((fact(answer, "client"), fact(answer, "base")))
+    }
+    assert answers[0] == ("192.0.2.9", "https://id.example/")
+    assert answers[1] == ("127.0.0.1", "http://a.example/")
+}
+
+test "requests with long heads get their answers in order" {
+    // Kerberos tickets, client certificates and cookies make such heads.
+    let long = "Host: a.example\r\nAuthorization: Negotiate ${"a".repeat(48_000)}\r\n${"X-Many: 1\r\n".repeat(60)}"
+    let requests: Vec<str> = [
+        "GET /probe/a%2Fb?${"q".repeat(20_000)} HTTP/1.1\r\n${long}X-Tail: one\r\n\r\n",
+        "POST /probe/a/echo HTTP/1.1\r\n${long}Content-Type: application/x-www-form-urlencoded\r\nContent-Length: 7\r\n\r\na=1&b=2",
+        "GET /probe/b HTTP/1.1\r\nHost: a.example\r\nX-Hemlock-Head: 1\r\nX-Tail: two\r\n\r\n",
+        "POST /probe/a/echo HTTP/1.1\r\n${long}Content-Type: application/x-www-form-urlencoded\r\nTransfer-Encoding: chunked\r\n\r\n3\r\na=1\r\n0\r\n\r\n",
+        "GET /robots.txt HTTP/1.1\r\n$long\r\n",
+        "GET /nope HTTP/1.1\r\n${long}Accept: text/html\r\n\r\n",
+        "GET /probe/c HTTP/1.1\r\nHost: a.example\r\nX-Tail: three\r\nConnection: close\r\n\r\n",
+    ]
+    let (together, refused) = provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, std.Log.Null } { serving(plan(open_site()?), true, { public, _management, _stop =>
+        let wide = ask(public, "GET /probe/a?${"q".repeat(33_000)}", "")
+        let deep = ask(public, "GET /probe/a", "Cookie: ${"a".repeat(66_000)}\r\n")
+        (send(public, std.text.join(requests, "")), [status_of(wide), status_of(deep)])
+    })? }
+    let answers = [answer.clone() for answer in together.split("HTTP/1.1 ") if !answer.is_empty()]
+    assert [answer[..3].clone() for answer in answers] == ["200", "200", "200", "200", "200", "404", "200"]
+    assert fact(answers[0], "name") == "a/b" && fact(answers[0], "tail") == "one" && fact(answers[0], "query") == "20000"
+    assert body_of(answers[1]) == "2 fields" && body_of(answers[3]) == "1 fields"
+    assert fact(answers[2], "name") == "b" && fact(answers[2], "tail") == "two"
+    assert body_of(answers[5]) == NOT_FOUND_PAGE
+    assert fact(answers[6], "name") == "c" && fact(answers[6], "tail") == "three"
+    assert refused == [414, 431]
+}
+
+test "the PROXY protocol names the client, and other connections are closed" {
+    let greeted = plan(open_site()?)
+    greeted.proxy_protocol = true
+    let seen = provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, std.Log.Null } { serving(greeted, true, { public, _management, _stop =>
+        let request = head("GET /probe/a", "")
+        (
+            fact(send(public, "PROXY TCP4 192.0.2.7 10.0.0.1 1234 80\r\n$request"), "client"),
+            fact(send(public, "PROXY TCP6 2001:db8::1 ::1 1234 80\r\n$request"), "client"),
+            fact(send(public, "PROXY UNKNOWN\r\n$request"), "client"),
+            send(public, request),
+        )
+    })? }
+    assert seen == ("192.0.2.7", "2001:db8::1", "127.0.0.1", "")
+}
+
+test "the PROXY protocol names the client of every request on a connection" {
+    let greeted = plan(open_site()?)
+    greeted.proxy_protocol = true
+    let answers = provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, std.Log.Null } { serving(greeted, true, { public, _management, _stop =>
+        // The server stops reading the socket while a worker answers the first of two requests that came together.
+        let first = "GET /probe/a HTTP/1.1\r\nHost: a.example\r\n\r\n"
+        send(public, "PROXY TCP4 192.0.2.7 10.0.0.1 1234 80\r\n$first${head("GET /probe/b", "")}")
+    })? }
+    assert answers.count("name=") == 2
+    assert answers.count("client=192.0.2.7\n") == 2
+}
+
+test "requests that match no endpoint get the answers of Keycloak" {
+    let cases: [(str, str, u16, str); 25] = [
+        ("GET /nope", "", 404, "{\"error\":\"Unable to find matching target resource method\"}"),
+        ("GET /health", "", 404, "{\"error\":\"Unable to find matching target resource method\"}"),
+        ("GET /health/live", "", 404, "{\"error\":\"Unable to find matching target resource method\"}"),
+        ("GET /health/ready", "", 404, "{\"error\":\"Unable to find matching target resource method\"}"),
+        ("GET /health/started", "", 404, "{\"error\":\"Unable to find matching target resource method\"}"),
+        ("GET /openapi", "", 404, "{\"error\":\"Unable to find matching target resource method\"}"),
+        ("GET /openapi/ui", "", 404, "{\"error\":\"Unable to find matching target resource method\"}"),
+        ("GET /metrics", "", 404, "{\"error\":\"Unable to find matching target resource method\"}"),
+        ("GET /nope", "Accept: text/html\r\n", 404, NOT_FOUND_PAGE),
+        ("HEAD /nope", "", 404, ""),
+        ("OPTIONS /nope", "", 200, ""),
+        ("OPTIONS /probe/a", "", 200, ""),
+        ("DELETE /probe/a", "", 405, "{\"error\":\"HTTP 405 Method Not Allowed\"}"),
+        ("GET /probe//a", "", 400, "{\"error\":\"missingNormalization\",\"error_description\":\"Request path not normalized\"}"),
+        ("GET /probe/%2e%2e/a", "", 400, "{\"error\":\"missingNormalization\",\"error_description\":\"Request path not normalized\"}"),
+        ("GET /probe/m%61ster", "", 400, "{\"error\":\"missingNormalization\",\"error_description\":\"Request path not normalized\"}"),
+        ("GET /probe/a;b=c", "", 400, "{\"error\":\"invalidCharacter\",\"error_description\":\"Request path contains invalid character ';'\"}"),
+        ("GET /probe/a?b=%00", "", 400, "{\"error\":\"Blocking invalid query parameter value\"}"),
+        ("GET /probe/a?b=%zz", "", 400, "Bad Request\n"),
+        ("GET /probe/%zz", "", 400, "Bad Request\n"),
+        ("GET /x/y.js.map", "", 404, ""),
+        ("POST /nope", "Content-Length: 0\r\n", 404, "{\"error\":\"Unable to find matching target resource method\"}"),
+        ("GET /robots.txt", "", 200, "User-agent: *\nDisallow: /\n"),
+        ("POST /probe/a/echo", "Content-Length: 65\r\n", 413, "Content Too Large\n"),
+        ("POST /nope", "Content-Length: 10485761\r\n", 404, "{\"error\":\"Unable to find matching target resource method\"}"),
+    ]
+    let answers = provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, std.Log.Null } { serving(plan(open_site()?), true, { public, _management, _stop => [ask(public, c.0, c.1) for c in cases] })? }
+    for i in 0..cases.len() {
+        let (line, _, want, body) = cases[i]
+        if status_of(answers[i]) != want || body_of(answers[i]) != body { assert "$line: ${answers[i]}" == "$line: $want $body" }
+    }
+    assert answers[10].contains("Allow: HEAD, POST, GET, OPTIONS")
+    assert !answers[0].contains("X-Frame-Options") && answers[12].contains("X-Frame-Options: SAMEORIGIN")
+}
+
+test "the OpenAPI document is YAML unless the request asks for JSON" {
+    let seen = provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, std.Log.Null } { serving(plan(open_site()?), true, { _public, management, _stop => [
+        ask(management, "GET /openapi", ""),
+        ask(management, "GET /openapi?format=JSON", ""),
+        ask(management, "GET /openapi", "Accept: application/json\r\n"),
+        ask(management, "GET /openapi/?format=yaml", ""),
+    ] })? }
+    assert [body_of(answer) for answer in seen] == ["openapi: x\n", "{}", "{}", "openapi: x\n"]
+    assert seen[0].contains("Content-Type: application/yaml;charset=UTF-8") && seen[1].contains("Content-Type: application/json;charset=UTF-8")
+}
+
+test "every path moves below the relative path" {
+    let site = open_site()?
+    site.root = "/auth/"
+    let seen = provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, std.Log.Null } { serving(plan(site), true, { public, management, _stop =>
+        let home = ask(public, "GET /", "")
+        (
+            (status_of(home), home.contains("Location: /auth\r\n")),
+            fact(ask(public, "GET /auth/probe/a", ""), "base"),
+            body_of(ask(public, "GET /probe/a", "")),
+            (status(public, "/robots.txt"), status(management, "/health/live"), status(management, "/auth/health/live")),
+        )
+    })? }
+    assert seen == ((302, true), "http://a.example/auth/", NOT_FOUND_PAGE, (200, 404, 200))
+}
+
+test "the access log has the client and the path but no secrets" {
+    let lines = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move lines)
+    let logged = plan(open_site()?)
+    logged.access_log = .Some(Journal.new("long", .Some("/robots.txt"), ["User-Agent"])?)
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, Ledger(lines) } {
+        let _ = { serving(logged, true, { public, _management, _stop =>
+            let _ = ask(public, "GET /probe/a?code=hunter2", "Authorization: Bearer hunter2\r\nCookie: S=hunter2\r\nReferer: https://a.example/?code=hunter2\r\nUser-Agent: hunter2\r\nX-Envoy-Original-Path: /a?code=hunter2\r\n")
+            ask(public, "GET /robots.txt", "")
+        })? }
+    }
+    let all = std.sync.Shared.with_mutex(lines, { mut kept => std.text.join(kept, "\n") })
+    assert all.contains("GET /probe/a HTTP/1.1") && all.contains("client.ip=127.0.0.1") && all.contains("authorization: ***")
+    assert !all.contains("hunter2") && !all.contains("/robots.txt")
+}
+
+/// Pieces that broken and hostile requests are made of.
+priv const SHARDS: [str; 26] = [
+    "%", "%2", "%zz", "%00", "%2f", "%2e%2e", "//", "/../", ";", "?", "&", "=", "#", "\0", "\r", "\n", "\r\n", ":", " ", "é",
+    "Host:", "Host: [::1", "Content-Length: -1\r\n", "Content-Length: 99999999999999999999\r\n", "Transfer-Encoding: chunked\r\n", "Cookie: =;=;;\r\n",
+]
+
+priv fn hostile(mut rng: std.rand.Rng) -> std.bytes.Bytes {
+    let seeds: [str; 6] = [
+        "GET /probe/a?b=c&d HTTP/1.1\r\nHost: a.example:80\r\nX-Forwarded-For: 192.0.2.1, [2001:db8::1]:443\r\nX-Forwarded-Port: 443\r\nConnection: close\r\n\r\n",
+        "POST /probe/a/echo HTTP/1.1\r\nHost: a.example\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 9\r\nConnection: close\r\n\r\na=%41&b=c",
+        "POST /probe/a/echo HTTP/1.1\r\nHost: a.example\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\na=b\r\n0\r\n\r\n",
+        "OPTIONS /probe/%E2%82%AC HTTP/1.1\r\nHost: a.example\r\nOrigin: https://a.example\r\nX-Forwarded-Host: b.example, c\r\nConnection: close\r\n\r\n",
+        "HEAD / HTTP/1.0\r\nHost: [::1]:8080\r\nX-Forwarded-Proto: https\r\nX-Forwarded-Prefix: /a\r\n\r\n",
+        "GET http://a.example/probe/a HTTP/1.1\r\nHost: a.example\r\nReferer: https://x/?a\r\nConnection: close\r\n\r\n",
+    ]
+    let seed = seeds[rng.below(6)].clone()
+    if rng.below(4) == 0 { seed = seed.replace("\r\nHost:", "\r\nX-Long: ${"a".repeat(9_000)}\r\nHost:") }
+    let source = std.bytes.of_str(seed)
+    let out = std.bytes.Bytes.new()
+    let cuts = 1 + rng.below(3)
+    let at: u64 = 0
+    for _ in 0..cuts {
+        let next = at + rng.below(source.len() - at + 1)
+        out.push_bytes(source[at..next])
+        match rng.below(4) {
+            0 => out.push_bytes([(rng.next() & 255).to_u8()]),
+            1 => at = std.num.min(next + rng.below(4), source.len()),
+            _ => out.push_bytes(std.bytes.of_str(SHARDS[rng.below(26)])),
+        }
+        at = std.num.max(at, next)
+    }
+    out.push_bytes(source[at..])
+    // Enough line breaks to end any head, so that the server does not wait for more.
+    out.push_bytes(b"\r\n\r\n")
+    out
+}
+
+test "random and mutated requests never stop the server" {
+    let site = open_site()?
+    site.proxy_headers = .XForwarded
+    let logged = plan(site)
+    logged.access_log = .Some(Journal.new("combined", .None, [])?)
+    let alive = provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, std.Log.Null } { serving(logged, true, { public, management, _stop =>
+        let rng = std.rand.seeded(20_261_224)
+        for _ in 0..3_000u64 { cast(public, hostile(mut rng).view_of()) }
+        fact(ask(public, "GET /probe/a", ""), "sum") == "42" && status(management, "/health/live") == 200
+    })? }
+    assert alive
+}
+
+/// Sends `bytes`, ends our side, and reads one answer.
+priv fn cast(port: u16, bytes: [u8]) needs { std.sys.Net } {
+    try {
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 2, nsec: 0 }))?
+        defer { std.sys.Net.close(move fd) ?? () }
+        std.sys.Net.send(fd, bytes)?
+        std.sys.Net.shutdown_write(fd)?
+        let got = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv_upto(fd, mut got, 65_536)?
+    } catch { _ => () }
+}

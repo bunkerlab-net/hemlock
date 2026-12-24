@@ -5,7 +5,7 @@ This file covers Keycloak as a SAML identity provider. Keycloak as a service pro
 ## Bindings
 
 
-| ID | Binding | Does | Java source | Level | Crate | Status |
+| ID | Binding | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | SAML-BIND-01 | HTTP-Redirect | Deflated message in the query; the signature covers the query string (`SigAlg`, `Signature`) | `services/src/main/java/org/keycloak/protocol/saml/SamlService.java` | default | artery | missing |
 | SAML-BIND-02 | HTTP-POST | Base64 message in a form that posts itself; signature inside the XML; see [conflicts.md](conflicts.md) | `services/src/main/java/org/keycloak/protocol/saml/SamlService.java` | default | artery | missing |
@@ -17,7 +17,7 @@ This file covers Keycloak as a SAML identity provider. Keycloak as a service pro
 ## Requests and responses
 
 
-| ID | Feature | Does | Java source | Level | Crate | Status |
+| ID | Feature | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | SAML-MSG-01 | AuthnRequest | Reads `Issuer`, `AssertionConsumerServiceURL`, `ProtocolBinding`, `NameIDPolicy`, `ForceAuthn`, `IsPassive`, `Destination`, `RequestedAuthnContext` | `services/src/main/java/org/keycloak/protocol/saml/SamlService.java` | default | artery | missing |
 | SAML-MSG-02 | Subject in the request | A `NameID` in the request becomes the login hint | `services/src/main/java/org/keycloak/protocol/saml/SamlService.java` | default | artery | missing |
@@ -34,7 +34,7 @@ This file covers Keycloak as a SAML identity provider. Keycloak as a service pro
 ## Name id formats
 
 
-| ID | `saml_name_id_format` | Value | Java source | Level | Crate | Status |
+| ID | `saml_name_id_format` | Value | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | SAML-NAMEID-01 | `username` | User name, format `unspecified`; the default | `services/src/main/java/org/keycloak/protocol/saml/SamlProtocol.java` | default | artery | missing |
 | SAML-NAMEID-02 | `email` | Email address, format `emailAddress` | `services/src/main/java/org/keycloak/protocol/saml/SamlProtocol.java` | default | artery | missing |
@@ -46,7 +46,7 @@ This file covers Keycloak as a SAML identity provider. Keycloak as a service pro
 ## Logout
 
 
-| ID | Variant | Does | Java source | Level | Crate | Status |
+| ID | Variant | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | SAML-LOGOUT-01 | Logout by the client | `LogoutRequest` over redirect, POST, artifact or SOAP; ends the whole session | `services/src/main/java/org/keycloak/protocol/saml/SamlService.java` | default | artery | missing |
 | SAML-LOGOUT-02 | Front-channel logout | Redirects the browser to each SAML client in turn | `services/src/main/java/org/keycloak/protocol/saml/SamlProtocol.java` | default | artery | missing |
@@ -57,7 +57,7 @@ This file covers Keycloak as a SAML identity provider. Keycloak as a service pro
 ## Signature and encryption
 
 
-| ID | Signature algorithm | URI | Java source | Level | Crate | Status |
+| ID | Signature algorithm | URI | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | SAML-SIG-01 | `RSA_SHA256` | `http://www.w3.org/2001/04/xmldsig-more#rsa-sha256`; the default | `saml-core/src/main/java/org/keycloak/saml/SignatureAlgorithm.java` | default | artery | missing |
 | SAML-SIG-02 | `RSA_SHA256_MGF1` | `http://www.w3.org/2007/05/xmldsig-more#sha256-rsa-MGF1` | `saml-core/src/main/java/org/keycloak/saml/SignatureAlgorithm.java` | default | artery | missing |
@@ -67,7 +67,7 @@ This file covers Keycloak as a SAML identity provider. Keycloak as a service pro
 | SAML-SIG-06 | `DSA_SHA1` | `http://www.w3.org/2000/09/xmldsig#dsa-sha1`; for old clients | `saml-core/src/main/java/org/keycloak/saml/SignatureAlgorithm.java` | default | artery | missing |
 
 
-| ID | Option | Values | Java source | Level | Crate | Status |
+| ID | Option | Values | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | SAML-CRYPT-01 | Canonicalization | Exclusive and inclusive C14N 1.0, each with or without comments; exclusive is the default | `services/src/main/java/org/keycloak/protocol/saml/SamlClient.java` | default | artery | missing |
 | SAML-CRYPT-02 | Key name in `KeyInfo` | `KEY_ID`, `CERT_SUBJECT` or `NONE` | `saml-core/src/main/java/org/keycloak/saml/common/util/XmlKeyInfoKeyNameTransformer.java` | default | artery | missing |
@@ -82,7 +82,7 @@ This file covers Keycloak as a SAML identity provider. Keycloak as a service pro
 ## Protocol mappers
 
 
-| ID | Mapper id | Does | Java source | Level | Crate | Status |
+| ID | Mapper id | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | SAML-MAP-01 | `saml-role-list-mapper` | All roles in one attribute, or one attribute for each role | `services/src/main/java/org/keycloak/protocol/saml/mappers/RoleListMapper.java` | default | artery | missing |
 | SAML-MAP-02 | `saml-role-name-mapper` | Rename a role | `services/src/main/java/org/keycloak/protocol/saml/mappers/RoleNameMapper.java` | default | artery | missing |
@@ -102,7 +102,7 @@ This file covers Keycloak as a SAML identity provider. Keycloak as a service pro
 ## Client attributes
 
 
-| ID | Attributes | Does | Java source | Level | Crate | Status |
+| ID | Attributes | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | SAML-ATTR-01 | `saml_assertion_consumer_url_post`, `saml_assertion_consumer_url_redirect`, `saml_artifact_binding_url` | Where the response goes for each binding | `services/src/main/java/org/keycloak/protocol/saml/SamlProtocol.java` | default | artery | missing |
 | SAML-ATTR-02 | `saml_single_logout_service_url_post`, `..._redirect`, `..._artifact`, `..._soap` | Where logout messages go | `services/src/main/java/org/keycloak/protocol/saml/SamlProtocol.java` | default | artery | missing |
@@ -122,7 +122,7 @@ This file covers Keycloak as a SAML identity provider. Keycloak as a service pro
 The admin API offers these at HTTP-CLI-05, for SAML, OIDC and Docker clients.
 
 
-| ID | Provider id | Does | Java source | Level | Crate | Status |
+| ID | Provider id | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | SAML-INST-01 | `saml-sp-descriptor` | SP metadata XML | `services/src/main/java/org/keycloak/protocol/saml/installation/SamlSPDescriptorClientInstallation.java` | default | artery | missing |
 | SAML-INST-02 | `keycloak-saml` | `keycloak-saml.xml` for the SAML adapter | `services/src/main/java/org/keycloak/protocol/saml/installation/KeycloakSamlClientInstallation.java` | default | artery | missing |

@@ -12,7 +12,7 @@ How Keycloak decides what is on:
 
 "Update" says if a running cluster can change the feature with a rolling update.
 
-| ID | Key | Enum entry | Label | Type | Version | Default | Depends on | Update | Java source | Level | Crate | Status |
+| ID | Key | Enum entry | Label | Type | Version | Default | Depends on | Update | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | FEAT-01 | `authorization:v1` | `AUTHORIZATION` | Authorization Service. | DEFAULT | 1 | on |  | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | default | lymph | missing |
 | FEAT-02 | `authzen:v1` | `AUTHZEN` | OpenID AuthZen Authorization. | EXPERIMENTAL | 1 | off |  | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | experimental | lymph | missing |

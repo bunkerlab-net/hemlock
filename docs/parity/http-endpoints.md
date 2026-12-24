@@ -58,7 +58,7 @@ Source: the `*Permissions.java` and `*PermissionsV2.java` classes in `services/s
 
 ## Realm public endpoints
 
-| ID | Method | Path | Does | Parameters | Permission | Java source | Level | Crate | Status |
+| ID | Method | Path | Does | Parameters | Permission | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|---|
 | HTTP-REALM-01 | OPTIONS | `/realms/{realm}` | CORS preflight |  | public | `services/src/main/java/org/keycloak/services/resources/PublicRealmResource.java` `accountPreflight` | default | vein | missing |
 | HTTP-REALM-02 | GET | `/realms/{realm}` | Realm name, `public_key`, `token-service`, `account-service`, `tokens-not-before` |  | public | `services/src/main/java/org/keycloak/services/resources/PublicRealmResource.java` `getRealm` | default | vein | missing |
@@ -81,7 +81,7 @@ Source: the `*Permissions.java` and `*PermissionsV2.java` classes in `services/s
 
 ## OpenID Connect and OAuth 2.0
 
-| ID | Method | Path | Does | Parameters | Permission | Java source | Level | Crate | Status |
+| ID | Method | Path | Does | Parameters | Permission | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|---|
 | HTTP-OIDC-01 | POST | `/realms/{realm}/protocol/openid-connect/auth` | Authorization request sent as a form |  | public | `services/src/main/java/org/keycloak/protocol/oidc/endpoints/AuthorizationEndpoint.java` `buildPost` | default | vein | missing |
 | HTTP-OIDC-02 | GET | `/realms/{realm}/protocol/openid-connect/auth` | Authorization request sent as a query |  | public | `services/src/main/java/org/keycloak/protocol/oidc/endpoints/AuthorizationEndpoint.java` `buildGet` | default | vein | missing |
@@ -117,7 +117,7 @@ Source: the `*Permissions.java` and `*PermissionsV2.java` classes in `services/s
 
 ## Dynamic client registration
 
-| ID | Method | Path | Does | Parameters | Permission | Java source | Level | Crate | Status |
+| ID | Method | Path | Does | Parameters | Permission | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|---|
 | HTTP-REG-01 | POST | `/realms/{realm}/clients-registrations/default` | Create a client from a `ClientRepresentation` |  | registration token | `services/src/main/java/org/keycloak/services/clientregistration/DefaultClientRegistrationProvider.java` `createDefault` | default | vein | missing |
 | HTTP-REG-02 | GET | `/realms/{realm}/clients-registrations/default/{clientId}` | Read a client |  | registration token | `services/src/main/java/org/keycloak/services/clientregistration/DefaultClientRegistrationProvider.java` `getDefault` | default | vein | missing |
@@ -134,7 +134,7 @@ Source: the `*Permissions.java` and `*PermissionsV2.java` classes in `services/s
 
 ## SAML 2.0
 
-| ID | Method | Path | Does | Parameters | Permission | Java source | Level | Crate | Status |
+| ID | Method | Path | Does | Parameters | Permission | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|---|
 | HTTP-SAML-01 | GET | `/realms/{realm}/protocol/saml` | SAML redirect binding: AuthnRequest, LogoutRequest and LogoutResponse; also artifact | `SAMLRequest`, `SAMLResponse`, `RelayState`, `SAMLart` | public | `services/src/main/java/org/keycloak/protocol/saml/SamlService.java` `redirectBinding` | default | artery | missing |
 | HTTP-SAML-02 | POST | `/realms/{realm}/protocol/saml` | SAML POST binding: AuthnRequest, LogoutRequest and LogoutResponse; also artifact | form `SAMLRequest`, form `SAMLResponse`, form `RelayState`, form `SAMLart` | public | `services/src/main/java/org/keycloak/protocol/saml/SamlService.java` `postBinding` | default | artery | missing |
@@ -145,7 +145,7 @@ Source: the `*Permissions.java` and `*PermissionsV2.java` classes in `services/s
 
 ## Login actions
 
-| ID | Method | Path | Does | Parameters | Permission | Java source | Level | Crate | Status |
+| ID | Method | Path | Does | Parameters | Permission | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|---|
 | HTTP-LOGIN-01 | GET | `/realms/{realm}/login-actions/restart` | Restart the login | `auth_session_id`, `client_id`, `tab_id`, `client_data`, `skip_logout` | auth session | `services/src/main/java/org/keycloak/services/resources/LoginActionsService.java` `restartSession` | default | antigen | missing |
 | HTTP-LOGIN-02 | GET | `/realms/{realm}/login-actions/detached-info` | Show an information or error page that is no longer tied to an authentication session | `state_checker` | auth session | `services/src/main/java/org/keycloak/services/resources/LoginActionsService.java` `detachedInfo` | default | antigen | missing |
@@ -167,7 +167,7 @@ Source: the `*Permissions.java` and `*PermissionsV2.java` classes in `services/s
 
 ## Identity brokering
 
-| ID | Method | Path | Does | Parameters | Permission | Java source | Level | Crate | Status |
+| ID | Method | Path | Does | Parameters | Permission | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|---|
 | HTTP-BROKER-01 | OPTIONS | `/realms/{realm}/broker/{provider_alias}/link` | CORS preflight |  | public | `services/src/main/java/org/keycloak/services/resources/IdentityBrokerService.java` `clientIntiatedAccountLinkingPreflight` | default | graft | missing |
 | HTTP-BROKER-02 | GET | `/realms/{realm}/broker/{provider_alias}/link` | Client-initiated account linking (legacy form with `nonce` and `hash`) | `redirect_uri`, `client_id`, `nonce`, `hash` | SSO session and `hash`; account role manage-account or manage-account-links | `services/src/main/java/org/keycloak/services/resources/IdentityBrokerService.java` `clientInitiatedAccountLinking` | deprecated | graft | missing |
@@ -194,7 +194,7 @@ Source: the `*Permissions.java` and `*PermissionsV2.java` classes in `services/s
 
 ## Authorization services protection API
 
-| ID | Method | Path | Does | Parameters | Permission | Java source | Level | Crate | Status |
+| ID | Method | Path | Does | Parameters | Permission | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|---|
 | HTTP-UMA-01 | POST | `/realms/{realm}/authz/protection/permission` | Create a permission ticket for a UMA client |  | PAT | `services/src/main/java/org/keycloak/authorization/protection/permission/PermissionService.java` `create` | default | lymph | missing |
 | HTTP-UMA-02 | POST | `/realms/{realm}/authz/protection/permission/ticket` | Create a permission ticket record for a named requester |  | PAT | `services/src/main/java/org/keycloak/authorization/protection/permission/PermissionTicketService.java` `create` | default | lymph | missing |
@@ -215,14 +215,14 @@ Source: the `*Permissions.java` and `*PermissionsV2.java` classes in `services/s
 
 ## OpenID AuthZEN
 
-| ID | Method | Path | Does | Parameters | Permission | Java source | Level | Crate | Status |
+| ID | Method | Path | Does | Parameters | Permission | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|---|
 | HTTP-AZEN-01 | POST | `/realms/{realm}/authzen/access/v1/evaluation` | Evaluate one access request (subject, resource, action, context) and return `decision` |  | service account token | `authzen/services/src/main/java/org/keycloak/authorization/authzen/AuthZenResource.java` `evaluate` | experimental | lymph | missing |
 | HTTP-AZEN-02 | POST | `/realms/{realm}/authzen/access/v1/evaluations` | Evaluate a batch; `options.evaluations_semantic` is `execute_all`, `deny_on_first_deny` or `permit_on_first_permit` |  | service account token | `authzen/services/src/main/java/org/keycloak/authorization/authzen/AuthZenResource.java` `evaluations` | experimental | lymph | missing |
 
 ## Account
 
-| ID | Method | Path | Does | Parameters | Permission | Java source | Level | Crate | Status |
+| ID | Method | Path | Does | Parameters | Permission | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|---|
 | HTTP-ACCT-01 | GET | `/realms/{realm}/account/{path}` | Account console page for any path |  | public | `services/src/main/java/org/keycloak/services/resources/account/AccountConsole.java` `getMainPage` | default | skin | missing |
 | HTTP-ACCT-02 | GET | `/realms/{realm}/account/index.html` | Redirect to the account console |  | public | `services/src/main/java/org/keycloak/services/resources/account/AccountConsole.java` `getIndexHtmlRedirect` | default | skin | missing |
@@ -265,7 +265,7 @@ Source: the `*Permissions.java` and `*PermissionsV2.java` classes in `services/s
 
 ## Admin API: root, console and realm list
 
-| ID | Method | Path | Does | Parameters | Permission | Java source | Level | Crate | Status |
+| ID | Method | Path | Does | Parameters | Permission | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|---|
 | HTTP-ADM-01 | GET | `/admin` | Redirect to the master realm's console |  | public | `services/src/main/java/org/keycloak/services/resources/admin/AdminRoot.java` `masterRealmAdminConsoleRedirect` | default | serum | missing |
 | HTTP-ADM-02 | GET | `/admin/index.html` | Redirect to the master realm's console |  | public | `services/src/main/java/org/keycloak/services/resources/admin/AdminRoot.java` `masterRealmAdminConsoleRedirectHtml` | default | serum | missing |
@@ -284,7 +284,7 @@ Source: the `*Permissions.java` and `*PermissionsV2.java` classes in `services/s
 
 ## Admin API: realm
 
-| ID | Method | Path | Does | Parameters | Permission | Java source | Level | Crate | Status |
+| ID | Method | Path | Does | Parameters | Permission | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|---|
 | HTTP-RLM-01 | POST | `/admin/realms/{realm}/client-description-converter` | Convert a client description (Keycloak JSON, OIDC metadata or SAML metadata) into a client representation |  | clients:manage | `services/src/main/java/org/keycloak/services/resources/admin/RealmAdminResource.java` `convertClientDescription` | default | serum | missing |
 | HTTP-RLM-02 | GET | `/admin/realms/{realm}/default-default-client-scopes` | Get realm default client scopes |  | clients:view | `services/src/main/java/org/keycloak/services/resources/admin/RealmAdminResource.java` `getDefaultDefaultClientScopes` | default | serum | missing |
@@ -352,7 +352,7 @@ Source: the `*Permissions.java` and `*PermissionsV2.java` classes in `services/s
 
 ## Admin API: authentication
 
-| ID | Method | Path | Does | Parameters | Permission | Java source | Level | Crate | Status |
+| ID | Method | Path | Does | Parameters | Permission | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|---|
 | HTTP-AUTHN-01 | GET | `/admin/realms/{realm}/authentication/form-providers` | List form providers |  | realm:view | `services/src/main/java/org/keycloak/services/resources/admin/AuthenticationManagementResource.java` `getFormProviders` | default | serum | missing |
 | HTTP-AUTHN-02 | GET | `/admin/realms/{realm}/authentication/authenticator-providers` | Get authenticator providers |  | realm:view | `services/src/main/java/org/keycloak/services/resources/admin/AuthenticationManagementResource.java` `getAuthenticatorProviders` | default | serum | missing |
@@ -396,7 +396,7 @@ Source: the `*Permissions.java` and `*PermissionsV2.java` classes in `services/s
 
 ## Admin API: clients
 
-| ID | Method | Path | Does | Parameters | Permission | Java source | Level | Crate | Status |
+| ID | Method | Path | Does | Parameters | Permission | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|---|
 | HTTP-CLI-01 | GET | `/admin/realms/{realm}/clients` | List clients | `clientId`, `viewableOnly`, `search`, `q`, `first`, `max` | clients:list | `services/src/main/java/org/keycloak/services/resources/admin/ClientsResource.java` `getClients` | default | serum | missing |
 | HTTP-CLI-02 | POST | `/admin/realms/{realm}/clients` | Create a client |  | clients:manage; mapper allowlist | `services/src/main/java/org/keycloak/services/resources/admin/ClientsResource.java` `createClient` | default | serum | missing |
@@ -443,7 +443,7 @@ Source: the `*Permissions.java` and `*PermissionsV2.java` classes in `services/s
 
 ## Admin API: client scopes, protocol mappers and scope mappings
 
-| ID | Method | Path | Does | Parameters | Permission | Java source | Level | Crate | Status |
+| ID | Method | Path | Does | Parameters | Permission | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|---|
 | HTTP-SCOPE-01 | GET | `/admin/realms/{realm}/client-scopes`<br>`/admin/realms/{realm}/client-templates` | Get client scopes belonging to the realm |  | client-scopes:list | `services/src/main/java/org/keycloak/services/resources/admin/ClientScopesResource.java` `getClientScopes` | default | serum | missing |
 | HTTP-SCOPE-02 | POST | `/admin/realms/{realm}/client-scopes`<br>`/admin/realms/{realm}/client-templates` | Create a client scope with a unique name |  | clients:manage; mapper allowlist | `services/src/main/java/org/keycloak/services/resources/admin/ClientScopesResource.java` `createClientScope` | default | serum | missing |
@@ -471,7 +471,7 @@ Source: the `*Permissions.java` and `*PermissionsV2.java` classes in `services/s
 
 ## Admin API: roles
 
-| ID | Method | Path | Does | Parameters | Permission | Java source | Level | Crate | Status |
+| ID | Method | Path | Does | Parameters | Permission | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|---|
 | HTTP-ROLE-01 | GET | `/admin/realms/{realm}/roles`<br>`/admin/realms/{realm}/clients/{client-uuid}/roles` | Get all roles for the realm or client | `search`, `first`, `max`, `briefRepresentation` | role:list | `services/src/main/java/org/keycloak/services/resources/admin/RoleContainerResource.java` `getRoles` | default | serum | missing |
 | HTTP-ROLE-02 | POST | `/admin/realms/{realm}/roles`<br>`/admin/realms/{realm}/clients/{client-uuid}/roles` | Create a new role for the realm or client |  | role:manage; role:map-composite for each composite | `services/src/main/java/org/keycloak/services/resources/admin/RoleContainerResource.java` `createRole` | default | serum | missing |
@@ -500,7 +500,7 @@ Source: the `*Permissions.java` and `*PermissionsV2.java` classes in `services/s
 
 ## Admin API: users, groups and role mappings
 
-| ID | Method | Path | Does | Parameters | Permission | Java source | Level | Crate | Status |
+| ID | Method | Path | Does | Parameters | Permission | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|---|
 | HTTP-USER-01 | POST | `/admin/realms/{realm}/users` | Create a new user |  | users:manage, or group:membership of every group in the request; user:reset-password when credentials are sent | `services/src/main/java/org/keycloak/services/resources/admin/UsersResource.java` `createUser` | default | serum | missing |
 | HTTP-USER-02 | GET | `/admin/realms/{realm}/users` | Search users | `search`, `lastName`, `firstName`, `email`, `username`, `emailVerified`, `idpAlias`, `idpUserId`, `first`, `max`, `enabled`, `briefRepresentation`, `exact`, `q`, `createdAfter`, `createdBefore` | users:query | `services/src/main/java/org/keycloak/services/resources/admin/UsersResource.java` `getUsers` | default | serum | missing |
@@ -569,7 +569,7 @@ Source: the `*Permissions.java` and `*PermissionsV2.java` classes in `services/s
 
 ## Admin API: identity providers and user federation
 
-| ID | Method | Path | Does | Parameters | Permission | Java source | Level | Crate | Status |
+| ID | Method | Path | Does | Parameters | Permission | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|---|
 | HTTP-IDP-01 | GET | `/admin/realms/{realm}/identity-provider/providers/{provider_id}` | Read the metadata of an identity provider type |  | idp:view | `services/src/main/java/org/keycloak/services/resources/admin/IdentityProvidersResource.java` `getIdentityProviderFactory` | default | serum | missing |
 | HTTP-IDP-02 | POST | `/admin/realms/{realm}/identity-provider/import-config` | Parse an uploaded identity provider descriptor (multipart) |  | idp:manage | `services/src/main/java/org/keycloak/services/resources/admin/IdentityProvidersResource.java` `importFrom` | default | serum | missing |
@@ -601,7 +601,7 @@ Source: the `*Permissions.java` and `*PermissionsV2.java` classes in `services/s
 
 ## Admin API: authorization services
 
-| ID | Method | Path | Does | Parameters | Permission | Java source | Level | Crate | Status |
+| ID | Method | Path | Does | Parameters | Permission | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|---|
 | HTTP-AZ-01 | PUT | `/admin/realms/{realm}/clients/{client-uuid}/authz/resource-server` | Update the resource server settings |  | authz:manage | `services/src/main/java/org/keycloak/authorization/admin/ResourceServerService.java` `update` | default | lymph | missing |
 | HTTP-AZ-02 | GET | `/admin/realms/{realm}/clients/{client-uuid}/authz/resource-server` | Read the resource server settings |  | authz:view | `services/src/main/java/org/keycloak/authorization/admin/ResourceServerService.java` `findById` | default | lymph | missing |
@@ -639,7 +639,7 @@ Source: the `*Permissions.java` and `*PermissionsV2.java` classes in `services/s
 
 ## Admin API: organizations
 
-| ID | Method | Path | Does | Parameters | Permission | Java source | Level | Crate | Status |
+| ID | Method | Path | Does | Parameters | Permission | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|---|
 | HTTP-ORG-01 | POST | `/admin/realms/{realm}/organizations` | Creates a new organization |  | orgs:manage | `services/src/main/java/org/keycloak/organization/admin/resource/OrganizationsResource.java` `create` | default | serum | missing |
 | HTTP-ORG-02 | GET | `/admin/realms/{realm}/organizations` | Returns a paginated list of organizations filtered according to the specified parameters | `search`, `q`, `exact`, `identityProvider`, `first`, `max`, `briefRepresentation` | orgs:query | `services/src/main/java/org/keycloak/organization/admin/resource/OrganizationsResource.java` `search` | default | serum | missing |
@@ -682,7 +682,7 @@ Source: the `*Permissions.java` and `*PermissionsV2.java` classes in `services/s
 
 ## Admin API: workflows
 
-| ID | Method | Path | Does | Parameters | Permission | Java source | Level | Crate | Status |
+| ID | Method | Path | Does | Parameters | Permission | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|---|
 | HTTP-WF-01 | POST | `/admin/realms/{realm}/workflows` | Create workflow |  | realm-admin | `services/src/main/java/org/keycloak/workflow/admin/resource/WorkflowsResource.java` `create` | default | serum | missing |
 | HTTP-WF-02 | GET | `/admin/realms/{realm}/workflows` | List workflows | `search`, `exact`, `first`, `max` | realm-admin | `services/src/main/java/org/keycloak/workflow/admin/resource/WorkflowsResource.java` `list` | default | serum | missing |
@@ -696,7 +696,7 @@ Source: the `*Permissions.java` and `*PermissionsV2.java` classes in `services/s
 
 ## Admin API: console extension
 
-| ID | Method | Path | Does | Parameters | Permission | Java source | Level | Crate | Status |
+| ID | Method | Path | Does | Parameters | Permission | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|---|
 | HTTP-UI-01 | PUT | `/admin/realms/{realm}/ui-ext` | Update a realm together with the user profile (`upConfig`) |  | realm:manage | `rest/admin-ui-ext/src/main/java/org/keycloak/admin/ui/rest/UIRealmResource.java` `updateRealm` | default | serum | missing |
 | HTTP-UI-02 | GET | `/admin/realms/{realm}/ui-ext/info` | Read realm flags that every realm administrator may see |  | any-admin | `rest/admin-ui-ext/src/main/java/org/keycloak/admin/ui/rest/UIRealmResource.java` `getInfo` | default | serum | missing |
@@ -732,7 +732,7 @@ Source: the `*Permissions.java` and `*PermissionsV2.java` classes in `services/s
 
 ## Client Admin API v2
 
-| ID | Method | Path | Does | Parameters | Permission | Java source | Level | Crate | Status |
+| ID | Method | Path | Does | Parameters | Permission | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|---|
 | HTTP-V2-01 | OPTIONS | `/admin/api/{realmName}/{any}` | CORS preflight for the v2 API |  | public | `rest/admin-v2/api/src/main/java/org/keycloak/admin/api/AdminRootV2.java` `preFlight` | preview | serum | missing |
 | HTTP-V2-02 | GET | `/admin/api/{realmName}/clients/v2` | Get all clients | `fields`, `sort`, `q`, `limit`, `offset` | clients:list | `rest/admin-v2/api/src/main/java/org/keycloak/admin/api/client/ClientsApi.java` `getClients`, implemented by `rest/admin-v2/services/src/main/java/org/keycloak/rest/admin/api/client/DefaultClientsApi.java` | preview | serum | missing |
@@ -744,7 +744,7 @@ Source: the `*Permissions.java` and `*PermissionsV2.java` classes in `services/s
 
 ## SCIM 2.0
 
-| ID | Method | Path | Does | Parameters | Permission | Java source | Level | Crate | Status |
+| ID | Method | Path | Does | Parameters | Permission | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|---|
 | HTTP-SCIM-01 | POST | `/realms/{realm}/scim/v2/{resourceType}` | Create a resource; a body with an `id` is rejected |  | scim: manage | `scim/services/src/main/java/org/keycloak/scim/services/ScimResourceTypeResource.java` `create` | default | capillary | missing |
 | HTTP-SCIM-02 | GET | `/realms/{realm}/scim/v2/{resourceType}/{id}` | Read one resource | `attributes`, `excludedAttributes` | scim: view | `scim/services/src/main/java/org/keycloak/scim/services/ScimResourceTypeResource.java` `get` | default | capillary | missing |
@@ -756,7 +756,7 @@ Source: the `*Permissions.java` and `*PermissionsV2.java` classes in `services/s
 
 ## Shared Signals Framework
 
-| ID | Method | Path | Does | Parameters | Permission | Java source | Level | Crate | Status |
+| ID | Method | Path | Does | Parameters | Permission | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|---|
 | HTTP-SSF-01 | POST | `/realms/{realm}/ssf/transmitter/streams` | Create stream |  | scope ssf.manage | `ssf/transmitter/src/main/java/org/keycloak/ssf/transmitter/resources/SsfStreamManagementResource.java` `createStream` | experimental | capillary | missing |
 | HTTP-SSF-02 | GET | `/realms/{realm}/ssf/transmitter/streams` | Get stream(s) | `stream_id` | scope ssf.read | `ssf/transmitter/src/main/java/org/keycloak/ssf/transmitter/resources/SsfStreamManagementResource.java` `getStream` | experimental | capillary | missing |
@@ -791,7 +791,7 @@ Source: the `*Permissions.java` and `*PermissionsV2.java` classes in `services/s
 
 ## OID4VC issuance
 
-| ID | Method | Path | Does | Parameters | Permission | Java source | Level | Crate | Status |
+| ID | Method | Path | Does | Parameters | Permission | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|---|
 | HTTP-VC-01 | POST | `/realms/{realm}/protocol/oid4vc/nonce` | Issue a `c_nonce`, and a DPoP nonce header |  | public | `services/src/main/java/org/keycloak/protocol/oid4vc/issuance/OID4VCIssuerEndpoint.java` `getCNonce` | preview | capillary | missing |
 | HTTP-VC-02 | OPTIONS | `/realms/{realm}/protocol/oid4vc/create-credential-offer` | CORS preflight |  | public | `services/src/main/java/org/keycloak/protocol/oid4vc/issuance/OID4VCIssuerEndpoint.java` `createCredentialOfferPreflight` | experimental | capillary | missing |
@@ -802,7 +802,7 @@ Source: the `*Permissions.java` and `*PermissionsV2.java` classes in `services/s
 
 ## Docker registry
 
-| ID | Method | Path | Does | Parameters | Permission | Java source | Level | Crate | Status |
+| ID | Method | Path | Does | Parameters | Permission | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|---|
 | HTTP-DOCK-01 | GET | `/realms/{realm}/protocol/docker-v2/auth` | Docker registry token endpoint (`account`, `service`, `scope` query parameters) |  | user credentials (Basic) | `services/src/main/java/org/keycloak/protocol/docker/DockerEndpoint.java` `build` | disabled | capillary | missing |
 
@@ -810,7 +810,7 @@ Source: the `*Permissions.java` and `*PermissionsV2.java` classes in `services/s
 
 `{resourceType}` in the SCIM paths is one of these. Source root: `scim/model/src/main/java/org/keycloak/scim/model`.
 
-| ID | Resource type | Does | Java source | Level | Crate | Status |
+| ID | Resource type | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | HTTP-SCIMRT-01 | `Users` | Users with the core and enterprise user schemas; writable | `scim/model/src/main/java/org/keycloak/scim/model/user/UserResourceTypeProviderFactory.java` | default | capillary | missing |
 | HTTP-SCIMRT-02 | `Groups` | Groups and their members; writable | `scim/model/src/main/java/org/keycloak/scim/model/group/GroupResourceTypeProviderFactory.java` | default | capillary | missing |
@@ -822,7 +822,7 @@ Source: the `*Permissions.java` and `*PermissionsV2.java` classes in `services/s
 
 HTTP-REALM-05 serves each alias at `/realms/{realm}/.well-known/{alias}`. HTTP-REALM-07 also serves the aliases marked "root" at `/.well-known/{alias}/realms/{realm}`.
 
-| ID | Alias | Root | Does | Java source | Level | Crate | Status |
+| ID | Alias | Root | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|
 | HTTP-WK-01 | `openid-configuration` | no | OIDC discovery; fields are in [oidc.md](oidc.md) | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProviderFactory.java` | default | vein | missing |
 | HTTP-WK-02 | `oauth-authorization-server` | yes | OAuth 2.0 server metadata, same fields as OIDC discovery | `services/src/main/java/org/keycloak/protocol/oauth2/OAuth2WellKnownProviderFactory.java` | default | vein | missing |
@@ -837,7 +837,7 @@ HTTP-REALM-05 serves each alias at `/realms/{realm}/.well-known/{alias}`. HTTP-R
 
 Quarkus adds these routes, so they have no JAX-RS annotation. They answer on port 9000 below `http-management-relative-path`. If the management interface is off, they move to the public port.
 
-| ID | Method | Path | Does | Java source | Level | Crate | Status |
+| ID | Method | Path | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|
 | HTTP-MGMT-01 | GET | `/` | HTML list of the enabled management endpoints | `quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/KeycloakRecorder.java` | default | heart | done |
 | HTTP-MGMT-02 | GET | `/health` | All health checks as JSON with `status` and `checks`; needs `health-enabled` | `quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/configuration/mappers/HealthPropertyMappers.java` | disabled | heart | done |
@@ -852,7 +852,7 @@ Quarkus adds these routes, so they have no JAX-RS annotation. They answer on por
 
 These filters and handlers have no path of their own, but a client can notice them.
 
-| ID | Rule | Java source | Level | Crate | Status |
+| ID | Rule | Java source | Level | Package | Status |
 |---|---|---|---|---|---|
 | HTTP-RULE-01 | A path that is not normalized answers 400 with `{"error":"missingNormalization"}` | `quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/services/RejectNonNormalizedPathFilter.java` | default | heart | done |
 | HTTP-RULE-02 | A path with `;` answers 400 with `{"error":"invalidCharacter"}` | `quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/services/RejectNonNormalizedPathFilter.java` | default | heart | done |

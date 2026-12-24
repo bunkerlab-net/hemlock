@@ -4,7 +4,7 @@ Everything Keycloak shows to people. Templates are FreeMarker files in `themes/s
 
 ## Login pages
 
-| ID | Template | Shows | Java source | Level | Crate | Status |
+| ID | Template | Shows | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | PAGE-LOGIN-01 | `template.ftl` | Page frame: logo, realm name, language menu, messages, "try another way" | `themes/src/main/resources/theme/base/login/template.ftl` | default | skin | missing |
 | PAGE-LOGIN-02 | `login.ftl` | User name and password, "remember me", identity providers | `themes/src/main/resources/theme/base/login/login.ftl` | default | skin | missing |
@@ -62,7 +62,7 @@ Everything Keycloak shows to people. Templates are FreeMarker files in `themes/s
 
 ## Other pages
 
-| ID | Page | Shows | Java source | Level | Crate | Status |
+| ID | Page | Shows | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | PAGE-OTHER-01 | Welcome page | `/`: create the first admin from localhost, or a link to the console | `themes/src/main/resources/theme/keycloak/welcome/index.ftl` | default | skin | missing |
 | PAGE-OTHER-02 | Status iframe | `login-status-iframe.html`, checks the session cookie | `services/src/main/resources/org/keycloak/protocol/oidc/endpoints/login-status-iframe.ftl` | default | skin | missing |
@@ -75,7 +75,7 @@ Everything Keycloak shows to people. Templates are FreeMarker files in `themes/s
 
 These files are JavaScript. [conflicts.md](conflicts.md) lists what can replace each one.
 
-| ID | Script | Does | Java source | Level | Crate | Status |
+| ID | Script | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | PAGE-JS-01 | `authChecker.js` | Notices a login in another tab and an expired session | `themes/src/main/resources/theme/base/login/resources/js/authChecker.js` | default | skin | missing |
 | PAGE-JS-02 | `common.js` | Message formats and small helpers | `themes/src/main/resources/theme/base/login/resources/js/common.js` | default | skin | missing |
@@ -95,7 +95,7 @@ These files are JavaScript. [conflicts.md](conflicts.md) lists what can replace 
 
 Each has an HTML and a text form and a subject message.
 
-| ID | Template | Sent | Java source | Level | Crate | Status |
+| ID | Template | Sent | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | PAGE-MAIL-01 | `template.ftl` | HTML frame for the others | `themes/src/main/resources/theme/base/email/html/template.ftl` | default | skin | missing |
 | PAGE-MAIL-02 | `email-verification.ftl` | Link to verify the email address | `themes/src/main/resources/theme/base/email/html/email-verification.ftl` | default | skin | missing |
@@ -119,7 +119,7 @@ Each has an HTML and a text form and a subject message.
 
 ## Themes and messages
 
-| ID | Feature | Does | Java source | Level | Crate | Status |
+| ID | Feature | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | PAGE-THEME-01 | Theme types | `login`, `account`, `admin`, `email`, `welcome`, `common` | `server-spi/src/main/java/org/keycloak/theme/Theme.java` | default | skin | missing |
 | PAGE-THEME-02 | Theme inheritance | `theme.properties` with `parent`, `import`, `styles`, `scripts`, `locales`, `darkMode` | `services/src/main/java/org/keycloak/theme/DefaultThemeManager.java` | default | skin | missing |
@@ -134,7 +134,7 @@ Each has an HTML and a text form and a subject message.
 
 A React application in Keycloak. It uses the account REST API, rows HTTP-ACCT.
 
-| ID | Page | Shows | Java source | Level | Crate | Status |
+| ID | Page | Shows | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | PAGE-ACCT-01 | Personal info | Profile form from the user profile configuration, language, delete account | `js/apps/account-ui/src/routes.tsx` | default | skin | missing |
 | PAGE-ACCT-02 | Signing in | Credentials: add, remove, order, label | `js/apps/account-ui/src/routes.tsx` | default | skin | missing |
@@ -151,7 +151,7 @@ A React application in Keycloak. It uses the account REST API, rows HTTP-ACCT.
 
 A React application in Keycloak. It uses the admin REST API. One row for each `routes` file.
 
-| ID | Area | Pages | Java source | Level | Crate | Status |
+| ID | Area | Pages | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | PAGE-ADMIN-01 | Dashboard | Server info, provider list, realm overview | `js/apps/admin-ui/src/dashboard/routes.ts` | default | skin | missing |
 | PAGE-ADMIN-02 | Realms | List and create | `js/apps/admin-ui/src/realm/routes.ts` | default | skin | missing |

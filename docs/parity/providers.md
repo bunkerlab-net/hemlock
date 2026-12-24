@@ -6,7 +6,7 @@ Provider types that have no place in the other files: small protocols, storage, 
 
 The endpoints are HTTP-VC, the grant is OIDC-GRANT-09 and the mappers are OIDC-VCMAP.
 
-| ID | Part | Does | Java source | Level | Crate | Status |
+| ID | Part | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | PRV-VC-01 | Format `jwt_vc_json` | Signed JWT credential | `services/src/main/java/org/keycloak/protocol/oid4vc/issuance/credentialbuilder/JwtCredentialBuilderFactory.java`, `services/src/main/java/org/keycloak/protocol/oid4vc/issuance/signing/JwtCredentialSignerFactory.java` | preview | capillary | missing |
 | PRV-VC-02 | Format `dc+sd-jwt` | SD-JWT credential with decoys and visible claims | `services/src/main/java/org/keycloak/protocol/oid4vc/issuance/credentialbuilder/SdJwtCredentialBuilderFactory.java`, `services/src/main/java/org/keycloak/protocol/oid4vc/issuance/signing/SdJwtCredentialSignerFactory.java` | preview | capillary | missing |
@@ -21,7 +21,7 @@ The endpoints are HTTP-VC, the grant is OIDC-GRANT-09 and the mappers are OIDC-V
 
 The endpoints are HTTP-SSF.
 
-| ID | Part | Does | Java source | Level | Crate | Status |
+| ID | Part | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | PRV-SSF-01 | Events | CAEP `session-revoked` and `credential-change`; RISC `account-disabled`, `account-enabled`, `account-purged`; stream `verification` and `stream-updated` | `ssf/core/src/main/java/org/keycloak/ssf/event/DefaultSsfEventProviderFactory.java` | experimental | capillary | missing |
 | PRV-SSF-02 | Event tokens | Signed security event tokens with a subject format for each receiver | `ssf/transmitter/src/main/java/org/keycloak/ssf/transmitter/event/SecurityEventTokenEncoder.java`, `ssf/transmitter/src/main/java/org/keycloak/ssf/transmitter/event/SsfUserSubjectFormats.java` | experimental | capillary | missing |
@@ -35,7 +35,7 @@ The endpoints are HTTP-SSF.
 
 The endpoints are HTTP-SCIM and the resource types are HTTP-SCIMTYPE.
 
-| ID | Part | Does | Java source | Level | Crate | Status |
+| ID | Part | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | PRV-SCIM-01 | Filters | SCIM filter language as a database query | `scim/core/src/main/java/org/keycloak/scim/filter/FilterUtils.java`, `scim/model/src/main/java/org/keycloak/scim/model/filter/ScimJPAPredicateProvider.java` | default | capillary | missing |
 | PRV-SCIM-02 | Patch | `add`, `replace` and `remove` with paths | `scim/core/src/main/java/org/keycloak/scim/protocol/request/PatchRequest.java` | default | capillary | missing |
@@ -44,7 +44,7 @@ The endpoints are HTTP-SCIM and the resource types are HTTP-SCIMTYPE.
 
 ## Realm resource extensions
 
-| ID | Provider | Does | Java source | Level | Crate | Status |
+| ID | Provider | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | PRV-EXT-01 | Device endpoint | `/realms/{realm}/device` | `services/src/main/java/org/keycloak/protocol/oidc/grants/device/endpoints/DeviceEndpointFactory.java` | default | vein | missing |
 | PRV-EXT-02 | AuthZEN | `/realms/{realm}/authzen` | `authzen/services/src/main/java/org/keycloak/authorization/authzen/AuthZenRealmResourceProviderFactory.java` | experimental | lymph | missing |
@@ -57,7 +57,7 @@ The endpoints are HTTP-SCIM and the resource types are HTTP-SCIMTYPE.
 
 These come from JAR files with `META-INF/keycloak-scripts.json`, so no service file lists them. They need the feature `scripts`. See [conflicts.md](conflicts.md), CONF-08.
 
-| ID | Provider | Does | Java source | Level | Crate | Status |
+| ID | Provider | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | PRV-SCRIPT-01 | Script authenticator, `script-{file}` | Flow step with `authenticate` and `action` functions | `services/src/main/java/org/keycloak/authentication/authenticators/browser/DeployedScriptAuthenticatorFactory.java`, `services/src/main/java/org/keycloak/authentication/authenticators/browser/ScriptBasedAuthenticatorFactory.java` | preview | antigen | missing |
 | PRV-SCRIPT-02 | Script OIDC mapper, `script-{file}` | Claim value from a script | `services/src/main/java/org/keycloak/protocol/oidc/mappers/DeployedScriptOIDCProtocolMapper.java`, `services/src/main/java/org/keycloak/protocol/oidc/mappers/ScriptBasedOIDCProtocolMapper.java` | preview | vein | missing |
@@ -68,7 +68,7 @@ These come from JAR files with `META-INF/keycloak-scripts.json`, so no service f
 
 All state goes in SQLite or PostgreSQL. Keycloak has 75 JPA entities; run `grep -rl '^@Entity' --include=*.java model/jpa/src/main` for the list.
 
-| ID | Store | Holds | Java source | Level | Crate | Status |
+| ID | Store | Holds | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | PRV-STORE-01 | Realms | Realm settings, attributes, default groups and scopes | `model/jpa/src/main/java/org/keycloak/models/jpa/JpaRealmProviderFactory.java`, `model/jpa/src/main/java/org/keycloak/models/jpa/entities/RealmEntity.java` | default | marrow | missing |
 | PRV-STORE-02 | Clients | Clients, attributes, redirect URIs, scope mappings | `model/jpa/src/main/java/org/keycloak/models/jpa/JpaClientProviderFactory.java` | default | marrow | missing |
@@ -96,7 +96,7 @@ All state goes in SQLite or PostgreSQL. Keycloak has 75 JPA entities; run `grep 
 
 Replicas are stateless, so most of these need no equivalent. The rows show what a client could notice.
 
-| ID | Provider | Does | Java source | Level | Crate | Status |
+| ID | Provider | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | PRV-CACHE-01 | Realm, user, authorization and organization cache | Model caches with changes sent to all replicas | `model/infinispan/src/main/java/org/keycloak/models/cache/infinispan/InfinispanCacheRealmProviderFactory.java`, `model/infinispan/src/main/java/org/keycloak/models/cache/infinispan/InfinispanUserCacheProviderFactory.java`, `model/infinispan/src/main/java/org/keycloak/models/cache/infinispan/authorization/InfinispanCacheStoreFactoryProviderFactory.java`, `model/infinispan/src/main/java/org/keycloak/models/cache/infinispan/organization/InfinispanOrganizationProviderFactory.java`, `model/infinispan/src/main/java/org/keycloak/models/cache/infinispan/idp/InfinispanIdentityProviderStorageProviderFactory.java` | default | plasma | missing |
 | PRV-CACHE-02 | Public key cache | Keys from `jwks_uri`, with a minimum time between requests | `model/infinispan/src/main/java/org/keycloak/keys/infinispan/InfinispanPublicKeyStorageProviderFactory.java`, `model/infinispan/src/main/java/org/keycloak/keys/infinispan/InfinispanCachePublicKeyProviderFactory.java` | default | graft | missing |
@@ -113,7 +113,7 @@ Replicas are stateless, so most of these need no equivalent. The rows show what 
 
 Each provider reads the certificate of the client from another place. See [conflicts.md](conflicts.md).
 
-| ID | Provider id | Reads | Java source | Level | Crate | Status |
+| ID | Provider id | Reads | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | PRV-X509-01 | `quarkus` | TLS connection | `quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/integration/web/VertxClientCertificateLookupFactory.java` | default | heart | missing |
 | PRV-X509-02 | `default` | TLS connection, older variant | `services/src/main/java/org/keycloak/services/x509/DefaultClientCertificateLookupFactory.java` | default | heart | missing |
@@ -126,7 +126,7 @@ Each provider reads the certificate of the client from another place. See [confl
 
 ## Server services
 
-| ID | Service | Does | Java source | Level | Crate | Status |
+| ID | Service | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | PRV-SRV-01 | Host name | Front-end, back-end and admin URLs | `services/src/main/java/org/keycloak/url/HostnameV2ProviderFactory.java` | default | heart | done |
 | PRV-SRV-02 | Cookies | See DEF-COOKIE | `services/src/main/java/org/keycloak/cookie/DefaultCookieProviderFactory.java` | default | heart | done |
@@ -160,7 +160,7 @@ Each provider reads the certificate of the client from another place. See [confl
 
 Keycloak lets Java code replace or add providers for each of these. See [conflicts.md](conflicts.md).
 
-| ID | Module | Count | Extension points | Java source | Level | Crate | Status |
+| ID | Module | Count | Extension points | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|
 | PRV-SPI-01 | `federation/ldap` | 1 | `LDAPStorageMapperSpi` | `federation/ldap/src/main/resources/META-INF/services/org.keycloak.provider.Spi` | default | heart | missing |
 | PRV-SPI-02 | `model/infinispan` | 5 | `InfinispanConnectionSpi`, `CacheRemoteConfigProviderSpi`, `JGroupsCertificateProviderSpi`, `CacheEmbeddedConfigProviderSpi`, `InfinispanTransactionSpi` | `model/infinispan/src/main/resources/META-INF/services/org.keycloak.provider.Spi` | default | heart | missing |

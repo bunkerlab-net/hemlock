@@ -1,7 +1,7 @@
 #!/bin/sh
 # Checks `suture` against a real Keycloak with the import files of keycloak-config-cli.
 #
-# Usage: scripts/test-suture.sh [CASE...]   (default: every file in crates/suture/acceptance/cases)
+# Usage: scripts/test-suture.sh [CASE...]   (default: every file in packages/suture/acceptance/cases)
 #
 # KCC_CHECKOUT  a checkout of keycloak-config-cli 6.6.0 (required)
 # KEYCLOAK_URL  a server to use instead of starting one; its realms named in the cases are deleted
@@ -20,12 +20,12 @@ KEYCLOAK_USER=${KEYCLOAK_USER:-admin}
 KEYCLOAK_PASSWORD=${KEYCLOAK_PASSWORD:-assay-$$-secret}
 
 # `suture` is a library, so the runner is built in a workspace of its own.
-mkdir -p "$work/crates"
-rsync -a --delete "$root/crates/suture/" "$work/crates/suture/"
-rsync -a --delete "$root/crates/suture/acceptance/" "$work/crates/assay/"
+mkdir -p "$work/packages"
+rsync -a --delete "$root/packages/suture/" "$work/packages/suture/"
+rsync -a --delete "$root/packages/suture/acceptance/" "$work/packages/assay/"
 cat >"$work/workspace.blood" <<EOF
 Workspace {
-    members: ["crates/*"]
+    members: ["packages/*"]
     $(grep 'toolchain:' "$root/workspace.blood")
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }
@@ -76,7 +76,7 @@ export ASSAY_ORIGINAL="docker run --rm --network host --memory 1g -e KEYCLOAK_PA
 ASSAY_PORT=18481 "$work/assay" serve "$files/src/test/resources/import-files" &
 server=$!
 
-if [ "$#" -eq 0 ]; then set -- "$root"/crates/suture/acceptance/cases/*.yaml; fi
+if [ "$#" -eq 0 ]; then set -- "$root"/packages/suture/acceptance/cases/*.yaml; fi
 mode=rounds
 if [ "${ASSAY_RECORD:-}" = 1 ]; then mode=record; fi
 timeout "${ASSAY_TIMEOUT:-3000}" "$work/assay" "$mode" "$@"

@@ -6,7 +6,7 @@ Realm data and the rules around it. The REST endpoints are in [http-endpoints.md
 
 Every field of `RealmRepresentation` is in one of these rows. The same JSON is the realm export format.
 
-| ID | Fields | Does | Java source | Level | Crate | Status |
+| ID | Fields | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | ADM-REALM-01 | `id`, `realm`, `displayName`, `displayNameHtml`, `enabled`, `notBefore`, `keycloakVersion`, `attributes` | Identity and free attributes | `core/src/main/java/org/keycloak/representations/idm/RealmRepresentation.java` | default | plasma | missing |
 | ADM-REALM-02 | `accessTokenLifespan`, `accessTokenLifespanForImplicitFlow`, `ssoSessionIdleTimeout`, `ssoSessionMaxLifespan`, `ssoSessionIdleTimeoutRememberMe`, `ssoSessionMaxLifespanRememberMe` | Token and session limits | `core/src/main/java/org/keycloak/representations/idm/RealmRepresentation.java` | default | plasma | missing |
@@ -37,7 +37,7 @@ Every field of `RealmRepresentation` is in one of these rows. The same JSON is t
 
 ## Clients, users, groups and roles
 
-| ID | Object | Does | Java source | Level | Crate | Status |
+| ID | Object | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | ADM-MODEL-01 | Client | Every field of `ClientRepresentation`: URLs, switches for flows, secret, attributes, flow overrides, scopes, mappers, authorization settings | `core/src/main/java/org/keycloak/representations/idm/ClientRepresentation.java` | default | plasma | missing |
 | ADM-MODEL-02 | Client secret rotation | Old secret stays valid for a time; driven by the `secret-rotation` executor | `services/src/main/java/org/keycloak/protocol/oidc/OIDCClientSecretConfigWrapper.java` | default | vein | missing |
@@ -55,7 +55,7 @@ Every field of `RealmRepresentation` is in one of these rows. The same JSON is t
 
 ## User profile validators
 
-| ID | Validator id | Checks | Java source | Level | Crate | Status |
+| ID | Validator id | Checks | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | ADM-VAL-01 | `length` | Least and greatest length, with trimming | `server-spi-private/src/main/java/org/keycloak/validate/validators/LengthValidator.java` | default | plasma | missing |
 | ADM-VAL-02 | `integer` | Whole number in a range | `server-spi-private/src/main/java/org/keycloak/validate/validators/IntegerValidator.java` | default | plasma | missing |
@@ -80,7 +80,7 @@ Every field of `RealmRepresentation` is in one of these rows. The same JSON is t
 
 A profile is a list of executors. A policy applies profiles to clients that meet all its conditions. Global profiles come with the server; realm ones are in the realm attributes.
 
-| ID | Condition | True if | Java source | Level | Crate | Status |
+| ID | Condition | True if | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | ADM-COND-01 | `any-client` | Always | `services/src/main/java/org/keycloak/services/clientpolicy/condition/AnyClientConditionFactory.java` | default | vein | missing |
 | ADM-COND-02 | `client-access-type` | The client is `confidential`, `public` or `bearer-only` | `services/src/main/java/org/keycloak/services/clientpolicy/condition/ClientAccessTypeConditionFactory.java` | default | vein | missing |
@@ -97,7 +97,7 @@ A profile is a list of executors. A policy applies profiles to clients that meet
 | ADM-COND-13 | `grant-type` | The grant type matches | `services/src/main/java/org/keycloak/services/clientpolicy/condition/GrantTypeConditionFactory.java` | default | vein | missing |
 | ADM-COND-14 | `identity-provider-alias` | The assertion or token comes from the given provider | `services/src/main/java/org/keycloak/services/clientpolicy/condition/IdentityProviderConditionFactory.java` | default | vein | missing |
 
-| ID | Executor | Does | Java source | Level | Crate | Status |
+| ID | Executor | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | ADM-EXEC-01 | `secure-response-type` | Only secure response types, optionally with a detached signature ID token | `services/src/main/java/org/keycloak/services/clientpolicy/executor/SecureResponseTypeExecutorFactory.java` | default | vein | missing |
 | ADM-EXEC-02 | `secure-request-object` | Signed request objects with `exp`, `nbf` and all parameters | `services/src/main/java/org/keycloak/services/clientpolicy/executor/SecureRequestObjectExecutorFactory.java` | default | vein | missing |
@@ -141,7 +141,7 @@ A profile is a list of executors. A policy applies profiles to clients that meet
 | ADM-EXEC-40 | `may-act` | Refuse subject tokens with `may_act` | `services/src/main/java/org/keycloak/services/clientpolicy/executor/RejectMayActClaimExecutorFactory.java` | preview | vein | missing |
 | ADM-EXEC-41 | `client-id-metadata-document` | Rules for client id metadata documents | `services/src/main/java/org/keycloak/protocol/oauth2/cimd/clientpolicy/executor/ClientIdMetadataDocumentExecutorFactory.java` | experimental | vein | missing |
 
-| ID | Global profile | For | Java source | Level | Crate | Status |
+| ID | Global profile | For | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | ADM-PROF-01 | `fapi-1-baseline` | FAPI 1 baseline | `services/src/main/resources/keycloak-default-client-profiles.json` | default | vein | missing |
 | ADM-PROF-02 | `fapi-1-advanced` | FAPI 1 advanced | `services/src/main/resources/keycloak-default-client-profiles.json` | default | vein | missing |
@@ -156,7 +156,7 @@ A profile is a list of executors. A policy applies profiles to clients that meet
 
 ## Authorization services
 
-| ID | Policy type | Grants if | Java source | Level | Crate | Status |
+| ID | Policy type | Grants if | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | ADM-POL-01 | `role` | The user has the roles; each can be required; optional fetch of roles | `authz/policy/common/src/main/java/org/keycloak/authorization/policy/provider/role/RolePolicyProviderFactory.java` | default | lymph | missing |
 | ADM-POL-02 | `user` | The user is listed | `authz/policy/common/src/main/java/org/keycloak/authorization/policy/provider/user/UserPolicyProviderFactory.java` | default | lymph | missing |
@@ -171,7 +171,7 @@ A profile is a list of executors. A policy applies profiles to clients that meet
 | ADM-POL-11 | `resource` | Permission on resources or a resource type | `authz/policy/common/src/main/java/org/keycloak/authorization/policy/provider/permission/ResourcePolicyProviderFactory.java` | default | lymph | missing |
 | ADM-POL-12 | `scope` | Permission on scopes | `authz/policy/common/src/main/java/org/keycloak/authorization/policy/provider/permission/ScopePolicyProviderFactory.java` | default | lymph | missing |
 
-| ID | Feature | Does | Java source | Level | Crate | Status |
+| ID | Feature | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | ADM-AUTHZ-01 | Resource server | `policyEnforcementMode` `ENFORCING`, `PERMISSIVE`, `DISABLED`; `decisionStrategy`; `allowRemoteResourceManagement` | `core/src/main/java/org/keycloak/representations/idm/authorization/ResourceServerRepresentation.java` | default | lymph | missing |
 | ADM-AUTHZ-02 | Resources | Name, type, URIs, scopes, owner, attributes, `ownerManagedAccess` | `core/src/main/java/org/keycloak/representations/idm/authorization/ResourceRepresentation.java` | default | lymph | missing |
@@ -186,7 +186,7 @@ A profile is a list of executors. A policy applies profiles to clients that meet
 
 Version 2 is on per realm with `adminPermissionsEnabled`. It uses the internal client `admin-permissions`. All role checks run first; a permission can only add rights.
 
-| ID | Resource type | Scopes | Java source | Level | Crate | Status |
+| ID | Resource type | Scopes | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | ADM-FGAP-01 | `Clients` | `view`, `manage`, `map-roles`, `map-roles-client-scope`, `map-roles-composite` | `server-spi-private/src/main/java/org/keycloak/authorization/fgap/AdminPermissionsSchema.java` | default | lymph | missing |
 | ADM-FGAP-02 | `Groups` | `view`, `manage`, `manage-membership`, `manage-membership-of-members`, `manage-members`, `view-members`, `impersonate-members`, `delegate-members` | `server-spi-private/src/main/java/org/keycloak/authorization/fgap/AdminPermissionsSchema.java` | default | lymph | missing |
@@ -197,7 +197,7 @@ Version 2 is on per realm with `adminPermissionsEnabled`. It uses the internal c
 
 ## Events
 
-| ID | Feature | Does | Java source | Level | Crate | Status |
+| ID | Feature | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | ADM-EVT-01 | User event types | 131 values of `EventType`; most names also have an `_ERROR` form | `server-spi-private/src/main/java/org/keycloak/events/EventType.java` | default | plasma | missing |
 | ADM-EVT-02 | Not saved by default | `REFRESH_TOKEN`, `INTROSPECT_TOKEN`, `USER_INFO_REQUEST`, `CLIENT_INFO`, `PUSHED_AUTHORIZATION_REQUEST` and others with `saveByDefault` false | `server-spi-private/src/main/java/org/keycloak/events/EventType.java` | default | plasma | missing |
@@ -215,7 +215,7 @@ Version 2 is on per realm with `adminPermissionsEnabled`. It uses the internal c
 
 ## Organizations
 
-| ID | Feature | Does | Java source | Level | Crate | Status |
+| ID | Feature | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | ADM-ORG-01 | Organization | Name, alias (fixed after creation), description, redirect URL, attributes, enabled | `model/jpa/src/main/java/org/keycloak/organization/jpa/JpaOrganizationProviderFactory.java` | default | plasma | missing |
 | ADM-ORG-02 | Domains | Email domains with a `verified` mark; wildcard domains | `core/src/main/java/org/keycloak/representations/idm/OrganizationDomainRepresentation.java` | default | plasma | missing |
@@ -228,13 +228,13 @@ Version 2 is on per realm with `adminPermissionsEnabled`. It uses the internal c
 
 ## Workflows
 
-| ID | Feature | Does | Java source | Level | Crate | Status |
+| ID | Feature | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | ADM-WF-01 | Definition | JSON or YAML: `name`, `on`, `if`, `schedule`, `concurrency`, `steps` with `uses`, `with`, `after`, `priority` | `model/jpa/src/main/java/org/keycloak/models/workflow/DefaultWorkflowProviderFactory.java` | default | plasma | missing |
 | ADM-WF-02 | State | Next step and time for each resource | `model/jpa/src/main/java/org/keycloak/models/workflow/JpaWorkflowStateProviderFactory.java` | default | marrow | missing |
 | ADM-WF-03 | Runner | A scheduled task runs due steps in batches | `services/src/main/java/org/keycloak/models/workflow/WorkflowRunnerScheduledTask.java` | default | plasma | missing |
 
-| ID | Event | Starts when | Java source | Level | Crate | Status |
+| ID | Event | Starts when | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | ADM-WFEVT-01 | `user-authenticated` | A user logs in, optionally at a given client | `model/jpa/src/main/java/org/keycloak/models/workflow/events/UserAuthenticatedWorkflowEventFactory.java` | default | plasma | missing |
 | ADM-WFEVT-02 | `user-created` | A user is created | `model/jpa/src/main/java/org/keycloak/models/workflow/events/UserCreatedWorkflowEventFactory.java` | default | plasma | missing |
@@ -247,14 +247,14 @@ Version 2 is on per realm with `adminPermissionsEnabled`. It uses the internal c
 | ADM-WFEVT-09 | `client-authenticated` | A client authenticates | `model/jpa/src/main/java/org/keycloak/models/workflow/events/ClientAuthenticatedWorkflowEventFactory.java` | default | plasma | missing |
 | ADM-WFEVT-10 | `client-created` | A client is created | `model/jpa/src/main/java/org/keycloak/models/workflow/events/ClientCreatedWorkflowEventFactory.java` | default | plasma | missing |
 
-| ID | Condition | True if | Java source | Level | Crate | Status |
+| ID | Condition | True if | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | ADM-WFCOND-01 | `is-member-of` | The user is in a group | `model/jpa/src/main/java/org/keycloak/models/workflow/conditions/GroupMembershipWorkflowConditionFactory.java` | default | plasma | missing |
 | ADM-WFCOND-02 | `has-identity-provider-link` | The user is linked to a provider | `model/jpa/src/main/java/org/keycloak/models/workflow/conditions/IdentityProviderWorkflowConditionFactory.java` | default | plasma | missing |
 | ADM-WFCOND-03 | `has-user-attribute` | The user has an attribute value | `model/jpa/src/main/java/org/keycloak/models/workflow/conditions/UserAttributeWorkflowConditionFactory.java` | default | plasma | missing |
 | ADM-WFCOND-04 | `has-role` | The user has a role | `model/jpa/src/main/java/org/keycloak/models/workflow/conditions/RoleWorkflowConditionFactory.java` | default | plasma | missing |
 
-| ID | Step | Does | Java source | Level | Crate | Status |
+| ID | Step | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | ADM-WFSTEP-01 | `restart` | Start the workflow again | `model/jpa/src/main/java/org/keycloak/models/workflow/RestartWorkflowStepProviderFactory.java` | default | plasma | missing |
 | ADM-WFSTEP-02 | `notify-user` | Send an email from a template | `services/src/main/java/org/keycloak/models/workflow/NotifyUserStepProviderFactory.java` | default | plasma | missing |
@@ -275,7 +275,7 @@ Version 2 is on per realm with `adminPermissionsEnabled`. It uses the internal c
 
 ## Import and export
 
-| ID | Feature | Does | Java source | Level | Crate | Status |
+| ID | Feature | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | ADM-IMP-01 | Realm import by API | `POST /admin/realms` with a full representation | `services/src/main/java/org/keycloak/services/managers/RealmManager.java` | default | serum | missing |
 | ADM-IMP-02 | Import at start | `--import-realm` reads files and skips realms that exist | `quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/cli/command/ImportRealmMixin.java` | default | scalpel | missing |

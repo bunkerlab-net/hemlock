@@ -5,7 +5,7 @@ Two ways to use users from elsewhere. An identity provider sends the user to ano
 ## Identity providers
 
 
-| ID | Provider id | Does | Java source | Level | Crate | Status |
+| ID | Provider id | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | FED-IDP-01 | `oidc` | Any OpenID Connect provider | `services/src/main/java/org/keycloak/broker/oidc/OIDCIdentityProviderFactory.java` | default | graft | missing |
 | FED-IDP-02 | `keycloak-oidc` | Another Keycloak; also reads roles from the access token and accepts `k_logout` | `services/src/main/java/org/keycloak/broker/oidc/KeycloakOIDCIdentityProviderFactory.java` | default | graft | missing |
@@ -20,7 +20,7 @@ Two ways to use users from elsewhere. An identity provider sends the user to ano
 ## Social providers
 
 
-| ID | Provider id | Does | Special options | Java source | Level | Crate | Status |
+| ID | Provider id | Does | Special options | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|
 | FED-SOC-01 | `facebook` | Facebook | `fetchedFields` | `services/src/main/java/org/keycloak/social/facebook/FacebookIdentityProviderFactory.java` | default | graft | missing |
 | FED-SOC-02 | `paypal` | PayPal | `sandbox` | `services/src/main/java/org/keycloak/social/paypal/PayPalIdentityProviderFactory.java` | default | graft | missing |
@@ -38,7 +38,7 @@ Two ways to use users from elsewhere. An identity provider sends the user to ano
 ## Settings and behaviour
 
 
-| ID | Settings | Does | Java source | Level | Crate | Status |
+| ID | Settings | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | FED-CFG-01 | `alias`, `displayName`, `enabled`, `guiOrder`, `hideOnLogin`, `showInAccountConsole` | Appearance | `server-spi/src/main/java/org/keycloak/models/IdentityProviderModel.java` | default | graft | missing |
 | FED-CFG-02 | `firstBrokerLoginFlowAlias`, `postBrokerLoginFlowAlias` | Flows after the external login | `server-spi/src/main/java/org/keycloak/models/IdentityProviderModel.java` | default | graft | missing |
@@ -67,7 +67,7 @@ Two ways to use users from elsewhere. An identity provider sends the user to ano
 | FED-CFG-25 | Trust material: `useX509`, `trustedCertificates`, `requiredExtendedKeyUsages`, JWKS URL or public key | Keys for `default-trust` | `services/src/main/java/org/keycloak/broker/trust/DefaultTrustIdentityProviderConfig.java` | default | graft | missing |
 
 
-| ID | Feature | Does | Java source | Level | Crate | Status |
+| ID | Feature | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | FED-BRK-01 | First login | Create or link the local user through the first broker login flow | `services/src/main/java/org/keycloak/services/resources/IdentityBrokerService.java` | default | graft | missing |
 | FED-BRK-02 | Account linking | From the account console, by `kc_action=idp_link:<alias>`, or by the legacy link endpoint | `services/src/main/java/org/keycloak/broker/provider/IdpLinkAction.java` | default | graft | missing |
@@ -79,7 +79,7 @@ Two ways to use users from elsewhere. An identity provider sends the user to ano
 ## Identity provider mappers
 
 
-| ID | Mapper id | Does | Java source | Level | Crate | Status |
+| ID | Mapper id | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | FED-MAP-01 | `oidc-hardcoded-group-idp-mapper` | Fixed group; works for every provider | `services/src/main/java/org/keycloak/broker/provider/HardcodedGroupMapper.java` | default | graft | missing |
 | FED-MAP-02 | `oidc-hardcoded-role-idp-mapper` | Fixed role; works for every provider | `services/src/main/java/org/keycloak/broker/provider/HardcodedRoleMapper.java` | default | graft | missing |
@@ -113,7 +113,7 @@ Two ways to use users from elsewhere. An identity provider sends the user to ano
 ## User storage providers
 
 
-| ID | Provider id | Does | Java source | Level | Crate | Status |
+| ID | Provider id | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | FED-UST-01 | `ldap` | LDAP v3 directories, Active Directory included | `federation/ldap/src/main/java/org/keycloak/storage/ldap/LDAPStorageProviderFactory.java` | default | graft | missing |
 | FED-UST-02 | `kerberos` | Kerberos tickets without a directory | `federation/kerberos/src/main/java/org/keycloak/federation/kerberos/KerberosFederationProviderFactory.java` | default | graft | missing |
@@ -121,7 +121,7 @@ Two ways to use users from elsewhere. An identity provider sends the user to ano
 | FED-UST-04 | `ipatuura` | Users of an IPA-Tuura bridge, over SCIM | `federation/ipatuura/src/main/java/org/keycloak/ipatuura_user_spi/IpatuuraUserStorageProviderFactory.java` | experimental | graft | missing |
 
 
-| ID | Feature | Does | Java source | Level | Crate | Status |
+| ID | Feature | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | FED-STOR-01 | Several providers | Local users first, then the providers by priority; the id of a user that is not imported starts with `f:` | `model/storage-private/src/main/java/org/keycloak/storage/UserStorageManager.java` | default | graft | missing |
 | FED-STOR-02 | Import mode | `importEnabled` copies users into the database; without it, users are read each time and extra data goes to federated storage | `model/storage/src/main/java/org/keycloak/storage/UserStorageProviderModel.java` | default | graft | missing |
@@ -132,7 +132,7 @@ Two ways to use users from elsewhere. An identity provider sends the user to ano
 ## LDAP
 
 
-| ID | Feature | Settings | Java source | Level | Crate | Status |
+| ID | Feature | Settings | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | FED-LDAP-01 | Connection | `connectionUrl`, `startTls`, `useTruststoreSpi`, `connectionTimeout`, `readTimeout`, `connectionPooling`, `referral` | `federation/ldap/src/main/java/org/keycloak/storage/ldap/LDAPStorageProviderFactory.java` | default | graft | missing |
 | FED-LDAP-02 | Bind | `authType` `simple` or `none`, `bindDn`, `bindCredential` with vault values | `federation/ldap/src/main/java/org/keycloak/storage/ldap/LDAPStorageProviderFactory.java` | default | graft | missing |
@@ -151,7 +151,7 @@ Two ways to use users from elsewhere. An identity provider sends the user to ano
 | FED-LDAP-15 | Metrics | LDAP request metrics | `federation/ldap/src/main/java/org/keycloak/storage/ldap/idm/store/ldap/LDAPContextManager.java` | experimental | graft | missing |
 
 
-| ID | LDAP mapper id | Does | Java source | Level | Crate | Status |
+| ID | LDAP mapper id | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | FED-LMAP-01 | `user-attribute-ldap-mapper` | LDAP attribute to a user attribute; default value, read-only, binary with base64 or UUID | `federation/ldap/src/main/java/org/keycloak/storage/ldap/mappers/UserAttributeLDAPStorageMapperFactory.java` | default | graft | missing |
 | FED-LMAP-02 | `full-name-ldap-mapper` | One attribute to first and last name | `federation/ldap/src/main/java/org/keycloak/storage/ldap/mappers/FullNameLDAPStorageMapperFactory.java` | default | graft | missing |
@@ -169,7 +169,7 @@ Two ways to use users from elsewhere. An identity provider sends the user to ano
 ## Kerberos
 
 
-| ID | Feature | Settings | Java source | Level | Crate | Status |
+| ID | Feature | Settings | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | FED-KRB-01 | SPNEGO login | `Negotiate` header, service ticket checked with a key table | `federation/kerberos/src/main/java/org/keycloak/federation/kerberos/impl/SPNEGOAuthenticator.java` | default | graft | missing |
 | FED-KRB-02 | Realm settings | `kerberosRealm`, `allowedKerberosRealms`, `serverPrincipal`, `keyTab`, `krbPrincipalAttribute`, `debug` | `common/src/main/java/org/keycloak/common/constants/KerberosConstants.java` | default | graft | missing |

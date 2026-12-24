@@ -1,6 +1,6 @@
 # Parity with Keycloak 26.8.4
 
-Everything Keycloak 26.8.4 does, one row for each item, with the place in its source and the crate that will do it in Hemlock. The rows come from the source tree and not from memory or from Keycloak's documentation.
+Everything Keycloak 26.8.4 does, one row for each item, with the place in its source and the package that will do it in Hemlock. The rows come from the source tree and not from memory or from Keycloak's documentation.
 
 | File | Contents | Rows |
 |---|---|---|
@@ -33,16 +33,16 @@ Three more files plan the work:
   - `preview` and `experimental`: off until someone turns the feature on.
   - `disabled`: supported, but off until someone turns it on.
   - `deprecated`: still works, but Keycloak plans to remove it.
-- **Crate** is the owner in Hemlock.
+- **Package** is the owner in Hemlock.
 - **Status** starts as `missing` for every row that Hemlock has to do. It becomes `done` when the item works like Keycloak and has a test. 138 rows have `n/a`: 133 options and commands, 4 providers and 1 request rule that have no meaning in Hemlock. Each of these rows gives its reason. The customer can change that.
 
 A row that says `missing` tells nothing about the current code. Someone may have written it already without comparing it with the row. Some rows stay `missing` because Blood cannot do them today. They say why.
 
-## Crates
+## Packages
 
 [architecture.md](../architecture.md) names the owner for most areas. These owners are proposals, because it does not mention the area:
 
-| Area | Proposed crate |
+| Area | Proposed package |
 |---|---|
 | Organizations and the workflow engine | `plasma`, with their REST API in `serum` |
 | Client policies, client registration | `vein` |

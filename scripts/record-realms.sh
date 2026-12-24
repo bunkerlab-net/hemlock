@@ -2,7 +2,7 @@
 # Records what Keycloak 26.8.4 puts in new realms, for the tests of `stem`. Run it again when the
 # reference version changes, and read the difference. Needs Docker, curl, jq and OpenSSL.
 #
-# It writes these files to crates/stem/testdata:
+# It writes these files to packages/stem/testdata:
 #
 #   master.json        The master realm after a first start with both kinds of administrator
 #   sprout.json        A second realm, made with nothing but its name
@@ -18,7 +18,7 @@ set -euo pipefail
 
 image=quay.io/keycloak/keycloak:26.8.4@sha256:d6fa62cdbf02f731d58ecc23d26dc90d3696a7bd839d6452189ad19b454bb165
 cd "$(dirname "$0")/.."
-out=crates/stem/testdata
+out=packages/stem/testdata
 name="hemlock-record-$$"
 work=$(mktemp -d)
 

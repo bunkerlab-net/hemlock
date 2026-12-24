@@ -4,7 +4,7 @@ Group `k8s.keycloak.org`. The names of custom resources, fields, labels and cond
 
 ## Custom resources
 
-| ID | Kind | Version | Does | Java source | Level | Crate | Status |
+| ID | Kind | Version | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|
 | OPER-CRD-01 | `Keycloak` | `v2beta1`, stored; `v2alpha1`, served with a deprecation warning | Runs a server | `operator/src/main/java/org/keycloak/operator/crds/v2beta1/deployment/Keycloak.java` | default | surgeon | missing |
 | OPER-CRD-02 | `KeycloakRealmImport` | `v2beta1`, stored; `v2alpha1`, served with a deprecation warning | Imports one realm with a job | `operator/src/main/java/org/keycloak/operator/crds/v2beta1/realmimport/KeycloakRealmImport.java` | default | surgeon | missing |
@@ -13,7 +13,7 @@ Group `k8s.keycloak.org`. The names of custom resources, fields, labels and cond
 
 ## Keycloak resource fields
 
-| ID | Field of `spec` | Does | Java source | Level | Crate | Status |
+| ID | Field of `spec` | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | OPER-SPEC-01 | `instances` | Number of replicas; also the scale subresource | `operator/src/main/java/org/keycloak/operator/crds/v2beta1/deployment/KeycloakSpec.java` | default | surgeon | missing |
 | OPER-SPEC-02 | `image`, `startOptimized`, `imagePullSecrets` | Server image | `operator/src/main/java/org/keycloak/operator/crds/v2beta1/deployment/KeycloakSpec.java` | default | surgeon | missing |
@@ -44,7 +44,7 @@ Group `k8s.keycloak.org`. The names of custom resources, fields, labels and cond
 
 ## Objects and behaviour
 
-| ID | Object | Does | Java source | Level | Crate | Status |
+| ID | Object | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | OPER-CTL-01 | Stateful set | Runs the server with probes, mounts, options and a rolling or full restart | `operator/src/main/java/org/keycloak/operator/controllers/KeycloakDeploymentDependentResource.java`, `operator/src/main/java/org/keycloak/operator/controllers/KeycloakDistConfigurator.java` | default | surgeon | missing |
 | OPER-CTL-02 | Service and discovery service | `{name}-service` and headless `{name}-discovery` | `operator/src/main/java/org/keycloak/operator/controllers/KeycloakServiceDependentResource.java`, `operator/src/main/java/org/keycloak/operator/controllers/KeycloakDiscoveryServiceDependentResource.java` | default | surgeon | missing |

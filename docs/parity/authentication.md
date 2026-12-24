@@ -5,7 +5,7 @@ Authenticators, form actions, required actions, flows, credentials and password 
 ## Flow engine
 
 
-| ID | Feature | Does | Java source | Level | Crate | Status |
+| ID | Feature | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | AUTH-ENG-01 | Flow types | `basic-flow` holds authenticators and subflows, `form-flow` holds form actions, `client-flow` holds client authenticators | `services/src/main/java/org/keycloak/authentication/AuthenticationProcessor.java` | default | antigen | missing |
 | AUTH-ENG-02 | Requirements | `REQUIRED`, `ALTERNATIVE`, `CONDITIONAL` (subflows only) and `DISABLED`; alternatives are ignored next to a required execution | `services/src/main/java/org/keycloak/authentication/DefaultAuthenticationFlow.java` | default | antigen | missing |
@@ -24,7 +24,7 @@ Authenticators, form actions, required actions, flows, credentials and password 
 ## Authenticators
 
 
-| ID | Provider id | Does | Configuration | Java source | Level | Crate | Status |
+| ID | Provider id | Does | Configuration | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|
 | AUTH-EXE-01 | `auth-cookie` | Accept the SSO cookie |  | `services/src/main/java/org/keycloak/authentication/authenticators/browser/CookieAuthenticatorFactory.java` | default | antigen | missing |
 | AUTH-EXE-02 | `auth-username-password-form` | User name and password page; with passkeys on, also offers a passkey |  | `services/src/main/java/org/keycloak/authentication/authenticators/browser/UsernamePasswordFormFactory.java` | default | antigen | missing |
@@ -75,7 +75,7 @@ The client authenticators are in [oidc.md](oidc.md). Script authenticators from 
 ## Registration form
 
 
-| ID | Provider id | Does | Configuration | Java source | Level | Crate | Status |
+| ID | Provider id | Does | Configuration | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|
 | AUTH-FORM-01 | `registration-page-form` | The registration page, which runs the form actions below |  | `services/src/main/java/org/keycloak/authentication/forms/RegistrationPage.java` | default | antigen | missing |
 | AUTH-FORM-02 | `registration-user-creation` | Validate the user profile and create the user; must be first |  | `services/src/main/java/org/keycloak/authentication/forms/RegistrationUserCreation.java` | default | antigen | missing |
@@ -89,7 +89,7 @@ The client authenticators are in [oidc.md](oidc.md). Script authenticators from 
 The defaults in a new realm are in [defaults.md](defaults.md). "AIA" means that a client can start the action with `kc_action`. Every action takes `max_auth_age`, 300 seconds by default.
 
 
-| ID | Alias | Does | AIA | Configuration | Java source | Level | Crate | Status |
+| ID | Alias | Does | AIA | Configuration | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|
 | AUTH-REQ-01 | `UPDATE_PASSWORD` | Set a new password | yes |  | `services/src/main/java/org/keycloak/authentication/requiredactions/UpdatePassword.java` | default | antigen | missing |
 | AUTH-REQ-02 | `UPDATE_PROFILE` | Edit the profile | yes |  | `services/src/main/java/org/keycloak/authentication/requiredactions/UpdateProfile.java` | default | antigen | missing |
@@ -112,7 +112,7 @@ The defaults in a new realm are in [defaults.md](defaults.md). "AIA" means that 
 `typ` is the JWT type that `/login-actions/action-token` uses to choose a handler.
 
 
-| ID | `typ` | Does | Java source | Level | Crate | Status |
+| ID | `typ` | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | AUTH-TOK-01 | `reset-credentials` | Continue the reset credentials flow | `services/src/main/java/org/keycloak/authentication/actiontoken/resetcred/ResetCredentialsActionTokenHandler.java` | default | antigen | missing |
 | AUTH-TOK-02 | `execute-actions` | Run the required actions that an administrator sent by email | `services/src/main/java/org/keycloak/authentication/actiontoken/execactions/ExecuteActionsActionTokenHandler.java` | default | antigen | missing |
@@ -127,7 +127,7 @@ The defaults in a new realm are in [defaults.md](defaults.md). "AIA" means that 
 Flow aliases and execution order are exact. Priority is in parentheses. Entries marked with a feature exist only if the feature is on when the realm is created. In the master realm, the organization subflows are missing.
 
 
-| ID | Alias | Type | Default executions | Java source | Level | Crate | Status |
+| ID | Alias | Type | Default executions | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|
 | AUTH-FLOW-01 | `browser` | `basic-flow` | `auth-cookie` ALTERNATIVE (10)<br>`auth-spnego` DISABLED (20)<br>`identity-provider-redirector` ALTERNATIVE (25)<br>subflow `Organization` ALTERNATIVE (26), feature `organization`<br>subflow `forms` ALTERNATIVE (30) | `server-spi-private/src/main/java/org/keycloak/models/utils/DefaultAuthenticationFlows.java` | default | stem | done |
 | AUTH-FLOW-02 | `Organization` | `basic-flow` | subflow `Browser - Conditional Organization` CONDITIONAL (10) | `server-spi-private/src/main/java/org/keycloak/models/utils/DefaultAuthenticationFlows.java` | default | stem | done |
@@ -156,7 +156,7 @@ Flow aliases and execution order are exact. Priority is in parentheses. Entries 
 `type`, `secretData` and `credentialData` are part of user exports, so the JSON inside them must match Keycloak.
 
 
-| ID | Type | Does | Provider | Java source | Level | Crate | Status |
+| ID | Type | Does | Provider | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|
 | AUTH-CRED-01 | `password` | One password for each user, with history | `keycloak-password` | `services/src/main/java/org/keycloak/credential/PasswordCredentialProviderFactory.java` | default | antigen | missing |
 | AUTH-CRED-02 | `otp` | TOTP or HOTP secret with digits, period, algorithm and counter; several per user | `keycloak-otp` | `services/src/main/java/org/keycloak/credential/OTPCredentialProviderFactory.java` | default | antigen | missing |
@@ -165,7 +165,7 @@ Flow aliases and execution order are exact. Priority is in parentheses. Entries 
 | AUTH-CRED-05 | `recovery-authn-codes` | Hashed recovery codes and the next one to use | `keycloak-recovery-authn-codes` | `services/src/main/java/org/keycloak/credential/RecoveryAuthnCodesCredentialProviderFactory.java` | default | antigen | missing |
 
 
-| ID | Application id | Does | Java source | Level | Crate | Status |
+| ID | Application id | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | AUTH-OTPAPP-01 | `freeotp` | Listed on the setup page if the OTP policy works with FreeOTP | `services/src/main/java/org/keycloak/authentication/otp/FreeOTPProvider.java` | default | antigen | missing |
 | AUTH-OTPAPP-02 | `google` | Listed if the policy works with Google Authenticator | `services/src/main/java/org/keycloak/authentication/otp/GoogleAuthenticatorProvider.java` | default | antigen | missing |
@@ -174,7 +174,7 @@ Flow aliases and execution order are exact. Priority is in parentheses. Entries 
 ## Password hashing
 
 
-| ID | Algorithm | Parameters | Java source | Level | Crate | Status |
+| ID | Algorithm | Parameters | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | AUTH-HASH-01 | `argon2` | Default outside FIPS: Argon2id 1.3, 7168 KB, 5 iterations, parallelism 1, 32 bytes, 16 byte salt | `crypto/default/src/main/java/org/keycloak/crypto/hash/Argon2PasswordHashProviderFactory.java` | default | clot | missing |
 | AUTH-HASH-02 | `pbkdf2-sha512` | 210000 iterations | `server-spi-private/src/main/java/org/keycloak/credential/hash/Pbkdf2Sha512PasswordHashProviderFactory.java` | default | clot | missing |
@@ -188,7 +188,7 @@ A login with a hash that does not match the current policy stores a new hash.
 The realm field `passwordPolicy` holds them as `id(value) and id(value)`. Several rows set a rule for the login, not for the password text.
 
 
-| ID | Policy id | Does | Default value | Java source | Level | Crate | Status |
+| ID | Policy id | Does | Default value | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|
 | AUTH-PWD-01 | `length` | Least length | `8` | `server-spi-private/src/main/java/org/keycloak/policy/LengthPasswordPolicyProviderFactory.java` | default | antigen | missing |
 | AUTH-PWD-02 | `maxLength` | Greatest length | `64` | `server-spi-private/src/main/java/org/keycloak/policy/MaximumLengthPasswordPolicyProviderFactory.java` | default | antigen | missing |

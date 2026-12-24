@@ -334,7 +334,7 @@ Evidence: Blood has no package for ASN.1, X.509 creation, PKCS#12, JKS, ZIP, YAM
 
 Options:
 
-1. Write each one in the crate that needs it, and only the needed part.
+1. Write each one in the package that needs it, and only the needed part.
 2. Write PKCS#12 but not JKS, because Java itself moved to PKCS#12.
 3. Leave out the rare ones: JKS, XPath, the Docker Compose ZIP.
 

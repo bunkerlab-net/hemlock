@@ -39,7 +39,7 @@ Probes never query the database themselves. A background task checks it and reco
 
 ## Endpoints
 
-A crate declares its endpoints as a table and answers them with one function. It depends on `aorta` and never on `heart`:
+A package declares its endpoints as a table and answers them with one function. It depends on `aorta` and never on `heart`:
 
 ```blood
 pub const REALM: u32 = 1
@@ -55,26 +55,26 @@ pub fn answer(visit: aorta.Visit) -> aorta.Reply needs { sql.Db } fails { aorta.
 }
 ```
 
-`crates/heart/src/vessels.blood` lists each crate once. `heart` then does the rest: it checks the path, limits the body, runs `answer` on a worker with a database, counts the request under its pattern, turns a `Fault` into Keycloak's error JSON, and adds the browser headers. A `Visit` has the path and query parameters, the JSON or form body, the client address, the base URLs, the cookies and a request id that is unique across replicas.
+`packages/heart/src/vessels.blood` lists each package once. `heart` then does the rest: it checks the path, limits the body, runs `answer` on a worker with a database, counts the request under its pattern, turns a `Fault` into Keycloak's error JSON, and adds the browser headers. A `Visit` has the path and query parameters, the JSON or form body, the client address, the base URLs, the cookies and a request id that is unique across replicas.
 
 Anyone can send `X-Forwarded-*` headers, so only `aorta.Caller` may read them. Use `visit.caller.address` for the client and `visit.frontend(...)` for URLs.
 
 ### The OpenAPI document
 
-Each route describes itself in its `operation` field: an id, a tag, a summary, the parameters, the body, the answers and what a caller must show. JSON types describe themselves with `@derive(std.Json, aorta.Described)`, which reads the same names as the JSON code and takes the descriptions from the doc comments. A route refers to a type by name, `aorta.Content { schema: .Named("Realm") }`, and the crate adds its types in `pub fn describe(mut atlas: aorta.Atlas)`.
+Each route describes itself in its `operation` field: an id, a tag, a summary, the parameters, the body, the answers and what a caller must show. JSON types describe themselves with `@derive(std.Json, aorta.Described)`, which reads the same names as the JSON code and takes the descriptions from the doc comments. A route refers to a type by name, `aorta.Content { schema: .Named("Realm") }`, and the package adds its types in `pub fn describe(mut atlas: aorta.Atlas)`.
 
-`aorta.openapi` makes an OpenAPI 3.1 document from both ports, and `heart.openapi()` returns the one for all endpoints of this version. Tests in `crates/heart/src/atlas_tests.blood` fail if a listener has a route that is in no table, or if a description is missing or refers to an unknown type. See [API description](#api-description) for how people get it.
+`aorta.openapi` makes an OpenAPI 3.1 document from both ports, and `heart.openapi()` returns the one for all endpoints of this version. Tests in `packages/heart/src/atlas_tests.blood` fail if a listener has a route that is in no table, or if a description is missing or refers to an unknown type. See [API description](#api-description) for how people get it.
 
 ## Features
 
-`crates/aorta/src/genome.blood` has one row for each feature of Keycloak, with its level and dependencies. When a unit finishes a feature, it sets `present: true` in that row. From then on Keycloak's default applies, and administrators can switch it. Until then the server refuses to start if someone turns the feature on.
+`packages/aorta/src/genome.blood` has one row for each feature of Keycloak, with its level and dependencies. When a unit finishes a feature, it sets `present: true` in that row. From then on Keycloak's default applies, and administrators can switch it. Until then the server refuses to start if someone turns the feature on.
 
 - An endpoint that belongs to a feature names it: `aorta.Route { ..., gene: .Some(.Docker) }`. It answers 404 while the feature is off.
 - Other code asks `aorta.Genome.is_on(.Docker)`.
 
 ## Settings
 
-`heart.settings()` in `crates/heart/src/config.blood` lists every setting with its help text and default. `hemlock start --help` prints it, and a `HEMLOCK_*` variable that is not in it stops the server. A new setting needs one line there, one field in `Config`, and a test for a bad value.
+`heart.settings()` in `packages/heart/src/config.blood` lists every setting with its help text and default. `hemlock start --help` prints it, and a `HEMLOCK_*` variable that is not in it stops the server. A new setting needs one line there, one field in `Config`, and a test for a bad value.
 
 ## Shutdown
 
@@ -106,7 +106,7 @@ There is one binary and one image, `hemlock`. It is the server and the admin too
 | `admin` | The commands of `kcadm.sh` | Admin API |
 | `openapi` | Prints the API description | Nothing |
 
-`start`, `apply` and `openapi` work today. The others arrive with the crates that do the work. The server reads its settings from the environment only, and `hemlock start --help` lists them. `hemlock apply` takes its options from the places that keycloak-config-cli reads, which [its page](../crates/suture/README.md) lists.
+`start`, `apply` and `openapi` work today. The others arrive with the packages that do the work. The server reads its settings from the environment only, and `hemlock start --help` lists them. `hemlock apply` takes its options from the places that keycloak-config-cli reads, which [its page](../packages/suture/README.md) lists.
 
 ## API description
 
@@ -122,7 +122,7 @@ Scalar is one JavaScript file, 1.4 MB compressed, with the MIT licence. The imag
 
 Every page is written anew in Blood with one blood-themed design of our own: the sign-in pages, the account console and the admin console. Copy no templates, components, stylesheets, scripts, images or layouts from Keycloak. Read its frontend only to learn what a page must be able to do.
 
-Keep the names that other software depends on: URLs, form fields, element ids and message keys. The message texts and their translations are also Keycloak's, and `crates/skin/NOTICE` credits them.
+Keep the names that other software depends on: URLs, form fields, element ids and message keys. The message texts and their translations are also Keycloak's, and `packages/skin/NOTICE` credits them.
 
 ## Consoles
 
@@ -134,14 +134,14 @@ The admin and account consoles are Blood compiled to WebAssembly, built on `ui` 
 
 A small test view, with one text field and one button, is 232 KB compressed.
 
-## Crates
+## Packages
 
-Each crate is laid out like a Rust crate: `crates/<name>/package.blood`, `src/`, and `*_tests.blood` beside the code it tests.
+Each package is laid out like a Rust crate: `packages/<name>/package.blood`, `src/`, and `*_tests.blood` beside the code it tests.
 
-| Crate | Owns | Named for |
+| Package | Owns | Named for |
 |---|---|---|
 | `hemlock` | The one binary: command line, help, and nothing else | The poison itself |
-| `heart` | Server behind `hemlock start`: settings, listeners, the list of routes from all crates, shutdown | It pumps every request |
+| `heart` | Server behind `hemlock start`: settings, listeners, the list of routes from all packages, shutdown | It pumps every request |
 | `aorta` | What all endpoints share: routes, requests and replies, base URLs, proxy and origin rules, browser headers, cookies, features | Every request leaves the heart through it |
 | `pulse` | ECS logs, metrics, health state | The signs of life |
 | `clot` | RSA, elliptic curves, JOSE, password hashing, OTP | It seals |

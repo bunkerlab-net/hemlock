@@ -11,7 +11,7 @@ Two rules apply to all units:
 
 ## Foundation
 
-| Unit | Name | Crate | Needs | Rows | Items | How to test it alone |
+| Unit | Name | Package | Needs | Rows | Items | How to test it alone |
 |---|---|---|---|---|---|---|
 | U01 | Settings and features | `heart` |  | 140 | CFG-FEAT, CFG-SPI, CFG-KS, CFG-SEC, FEAT | Parse valid and invalid values; each feature gives the right level and dependencies |
 | U02 | Server and ports | `heart` | U01 | 75 | CFG-HTTP, CFG-MGMT, CFG-HEALTH, CFG-ACC, CFG-SRV, HTTP-MGMT-01 to 05, HTTP-RULE-01 to 06, HTTP-RULE-08 to 11, HTTP-RULE-14, PRV-SRV-08, PRV-SRV-09 | Send broken requests; watch probes during start, a frozen database and shutdown |
@@ -26,7 +26,7 @@ Two rules apply to all units:
 
 ## Realm data
 
-| Unit | Name | Crate | Needs | Rows | Items | How to test it alone |
+| Unit | Name | Package | Needs | Rows | Items | How to test it alone |
 |---|---|---|---|---|---|---|
 | U11 | Realms, clients, roles and groups | `plasma` | U09 | 40 | ADM-REALM, ADM-MODEL-01, ADM-MODEL-03, ADM-MODEL-05, ADM-MODEL-09 to 10, PRV-STORE-01 to 05, PRV-CACHE-01, PRV-CACHE-04, PRV-SRV-17 to 18 | Round trip of every JSON field; composite roles with cycles |
 | U12 | Users and user profile | `plasma` | U11, U08 | 27 | ADM-MODEL-06 to 08, ADM-MODEL-11, ADM-VAL, DEF-PROF, PRV-STORE-06 | Validators with hostile text; search on both databases |
@@ -36,7 +36,7 @@ Two rules apply to all units:
 
 ## Login
 
-| Unit | Name | Crate | Needs | Rows | Items | How to test it alone |
+| Unit | Name | Package | Needs | Rows | Items | How to test it alone |
 |---|---|---|---|---|---|---|
 | U16 | Pages, themes and languages | `skin` | U11, U04 | 41 | PAGE-THEME, PAGE-LOGIN-01, PAGE-LOGIN-37 to 40, PAGE-LOGIN-44 to 53, PAGE-JS-01 to 06, PAGE-JS-08 to 09, PAGE-JS-12 to 13, PRV-SRV-19, PRV-SRV-21 to 23, HTTP-REALM-16 to 18, ADM-MODEL-12 | Escape hostile text in all pages; every locale has a value for each key |
 | U17 | Flow engine and password login | `antigen` | U16, U14, U10, U15 | 39 | AUTH-ENG-01 to 11, AUTH-EXE-01 to 04, AUTH-EXE-08 to 14, AUTH-EXE-16 to 17, AUTH-EXE-32, AUTH-EXE-38 to 40, AUTH-CRED-01, PAGE-LOGIN-02 to 04, PAGE-LOGIN-24 to 25, HTTP-LOGIN-01 to 04, PRV-SRV-16 | Walk through each flow with a cookie jar, two tabs and an expired session |
@@ -48,7 +48,7 @@ Two rules apply to all units:
 
 ## OpenID Connect
 
-| Unit | Name | Crate | Needs | Rows | Items | How to test it alone |
+| Unit | Name | Package | Needs | Rows | Items | How to test it alone |
 |---|---|---|---|---|---|---|
 | U23 | Code flow and tokens | `vein` | U17, U13 | 80 | OIDC-GRANT-01, OIDC-GRANT-04 to 05, OIDC-REQ-01 to 04, OIDC-REQ-08 to 10, OIDC-REQ-16 to 17, OIDC-RM-01 to 03, OIDC-RT, OIDC-CLAIM, OIDC-ERR, OIDC-TOKEN-01 to 04, OIDC-TOKEN-06 to 08, OIDC-TOKEN-18, OIDC-CAUTH-01, HTTP-OIDC-01 to 04, HTTP-OIDC-17 to 19, HTTP-REALM-01 to 03, PAGE-OTHER-05 | Run a real client library login; use a code twice; compare claims with Keycloak |
 | U24 | Scopes, mappers and consent | `vein` | U23 | 43 | OIDC-SCOPE, OIDC-MAP, OIDC-TOKEN-15, OIDC-TOKEN-17, PAGE-LOGIN-22, HTTP-LOGIN-15 | Compare the claims of each mapper in the four targets |
@@ -64,7 +64,7 @@ Two rules apply to all units:
 
 ## Administration
 
-| Unit | Name | Crate | Needs | Rows | Items | How to test it alone |
+| Unit | Name | Package | Needs | Rows | Items | How to test it alone |
 |---|---|---|---|---|---|---|
 | U34 | Admin access and realms | `serum` | U25 | 42 | HTTP-ADM-03 to 05, HTTP-ADM-12 to 14, HTTP-RLM-08 to 10, HTTP-RLM-13 to 22, HTTP-RLM-25 to 28, HTTP-RLM-31 to 39, HTTP-RLM-41 to 46, HTTP-RLM-60 to 61, HTTP-RULE-12, PRV-EXT-04 | Each admin role sees only what Keycloak shows |
 | U35 | Admin: clients, scopes and roles | `serum` | U34 | 93 | HTTP-CLI-01 to 25, HTTP-CLI-28 to 42, HTTP-SCOPE, HTTP-ROLE, HTTP-RLM-02 to 07 | Run the Java admin client against it |
@@ -76,14 +76,14 @@ Two rules apply to all units:
 
 ## SAML
 
-| Unit | Name | Crate | Needs | Rows | Items | How to test it alone |
+| Unit | Name | Package | Needs | Rows | Items | How to test it alone |
 |---|---|---|---|---|---|---|
 | U41 | XML signatures and encryption | `artery` | U06 | 15 | SAML-SIG, SAML-CRYPT | Signature wrapping attacks, entity bombs, documents signed by other tools |
 | U42 | SAML identity provider | `artery` | U41, U17 | 70 | SAML-BIND, SAML-MSG, SAML-NAMEID, SAML-ATTR, SAML-MAP, SAML-LOGOUT, SAML-INST, HTTP-SAML, PAGE-LOGIN-41 | Log in with another SAML product for each binding |
 
 ## Federation
 
-| Unit | Name | Crate | Needs | Rows | Items | How to test it alone |
+| Unit | Name | Package | Needs | Rows | Items | How to test it alone |
 |---|---|---|---|---|---|---|
 | U43 | Broker core and OIDC providers | `graft` | U21, U25 | 93 | FED-IDP-01 to 03, FED-IDP-08 to 09, FED-CFG-01 to 16, FED-CFG-25, FED-MAP-01 to 11, FED-BRK-01 to 03, FED-BRK-05 to 06, AUTH-EXE-07, AUTH-EXE-22 to 29, AUTH-TOK-04, AUTH-REQ-14, OIDC-REQ-15, PAGE-LOGIN-13, PAGE-LOGIN-18 to 21, PAGE-MAIL-07, HTTP-LOGIN-11 to 14, HTTP-BROKER-01 to 09, HTTP-BROKER-16 to 18, HTTP-IDP-01 to 19, PRV-STORE-08, PRV-CACHE-05 | Two Hemlock realms as provider and client; mix-up and replay |
 | U44 | Social and workload providers | `graft` | U43 | 27 | FED-SOC, FED-MAP-20 to 28, FED-IDP-06 to 07, FED-CFG-23 to 24, HTTP-BROKER-14 to 15 | A fake server for each provider with recorded answers |
@@ -93,7 +93,7 @@ Two rules apply to all units:
 
 ## Authorization
 
-| Unit | Name | Crate | Needs | Rows | Items | How to test it alone |
+| Unit | Name | Package | Needs | Rows | Items | How to test it alone |
 |---|---|---|---|---|---|---|
 | U48 | Policy engine | `lymph` | U35 | 52 | ADM-AUTHZ-01 to 03, ADM-AUTHZ-07 to 08, ADM-POL, HTTP-AZ, PRV-STORE-10, PRV-SRV-27 | Truth tables for strategies and logic; policies that refer to each other |
 | U49 | UMA | `lymph` | U48 | 22 | ADM-AUTHZ-04 to 06, HTTP-UMA, HTTP-WK-03, OIDC-GRANT-03, OIDC-TOKEN-11 | Ask, approve and use a ticket; tickets of another user |
@@ -102,21 +102,21 @@ Two rules apply to all units:
 
 ## Organizations and workflows
 
-| Unit | Name | Crate | Needs | Rows | Items | How to test it alone |
+| Unit | Name | Package | Needs | Rows | Items | How to test it alone |
 |---|---|---|---|---|---|---|
 | U52 | Organizations | `plasma` | U43, U36 | 54 | ADM-ORG, HTTP-ORG, FED-BRK-04, AUTH-EXE-30, AUTH-EXE-42, AUTH-TOK-06, OIDC-TOKEN-16, PAGE-LOGIN-26, PAGE-MAIL-08, PRV-STORE-09 | Invite, join and leave; a member of two organizations |
 | U53 | Workflows | `plasma` | U15, U36, U20 | 44 | ADM-WF, ADM-WFEVT, ADM-WFCOND, ADM-WFSTEP, ADM-EVT-12, HTTP-WF, PAGE-MAIL-10 | Two replicas and a fake clock; each step runs once |
 
 ## Consoles
 
-| Unit | Name | Crate | Needs | Rows | Items | How to test it alone |
+| Unit | Name | Package | Needs | Rows | Items | How to test it alone |
 |---|---|---|---|---|---|---|
 | U54 | Account API and console | `skin` | U21, U24 | 49 | HTTP-ACCT, PAGE-ACCT, PRV-SRV-24 | A user reads and changes only their own data; needs a decision on CONF-04 |
 | U55 | Admin console and welcome page | `skin` | U38, U48, U46 | 62 | PAGE-ADMIN, HTTP-ADM-01 to 02, HTTP-ADM-06 to 11, HTTP-UI, PRV-EXT-03, HTTP-REALM-13 to 15, PAGE-OTHER-01 | One browser test for each area; needs a decision on CONF-03 |
 
 ## Small protocols
 
-| Unit | Name | Crate | Needs | Rows | Items | How to test it alone |
+| Unit | Name | Package | Needs | Rows | Items | How to test it alone |
 |---|---|---|---|---|---|---|
 | U56 | Docker registry | `capillary` | U26 | 4 | PRV-EXT-06, HTTP-DOCK, AUTH-EXE-35, OIDC-VCMAP-01 | `docker login` and `pull` against a registry |
 | U57 | SCIM | `capillary` | U36 | 16 | PRV-SCIM, HTTP-SCIM, HTTP-SCIMRT | Filter parser with hostile input; PATCH cases of RFC 7644 |
@@ -126,7 +126,7 @@ Two rules apply to all units:
 
 ## Kubernetes and extensions
 
-| Unit | Name | Crate | Needs | Rows | Items | How to test it alone |
+| Unit | Name | Package | Needs | Rows | Items | How to test it alone |
 |---|---|---|---|---|---|---|
 | U61 | Operator | `surgeon` | U38, U40 | 43 | OPER-CRD, OPER-SPEC, OPER-CTL | A test cluster: create, change, update and delete each resource |
 | U62 | Multi-site | `marrow` | U10 | 2 | PRV-CACHE-07, HTTP-REALM-10 | Needs a decision on CONF-21 |

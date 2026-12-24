@@ -12,7 +12,7 @@ Keycloak reads an option from the command line (`--db-url`), the environment (`K
 
 ## First administrator
 
-| ID | Option | Does | Default | Set at | Becomes in Hemlock | Java source | Level | Crate | Status |
+| ID | Option | Does | Default | Set at | Becomes in Hemlock | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|---|
 | CFG-ADMIN-01 | `bootstrap-admin-password` | Password of the temporary first administrator, used only when the master realm is created |  | start | `HEMLOCK_BOOTSTRAP_ADMIN_PASSWORD` | `quarkus/config-api/src/main/java/org/keycloak/config/BootstrapAdminOptions.java` | default | heart | missing |
 | CFG-ADMIN-02 | `bootstrap-admin-username` | Name of the temporary first administrator | `temp-admin` | start | `HEMLOCK_BOOTSTRAP_ADMIN_USERNAME` | `quarkus/config-api/src/main/java/org/keycloak/config/BootstrapAdminOptions.java` | default | heart | missing |
@@ -22,7 +22,7 @@ Keycloak reads an option from the command line (`--db-url`), the environment (`K
 
 ## Caches
 
-| ID | Option | Does | Default | Set at | Becomes in Hemlock | Java source | Level | Crate | Status |
+| ID | Option | Does | Default | Set at | Becomes in Hemlock | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|---|
 | CFG-CACHE-01 | `cache` | Cache type: `ispn` or `local` |  | start | n/a: no cluster cache; replicas share only the database | `quarkus/config-api/src/main/java/org/keycloak/config/CachingOptions.java` | default | marrow | n/a |
 | CFG-CACHE-02 | `cache-stack` | JGroups discovery stack |  | start | n/a: no cluster cache; replicas share only the database | `quarkus/config-api/src/main/java/org/keycloak/config/CachingOptions.java` | default | marrow | n/a |
@@ -51,7 +51,7 @@ Keycloak reads an option from the command line (`--db-url`), the environment (`K
 
 ## Configuration key store
 
-| ID | Option | Does | Default | Set at | Becomes in Hemlock | Java source | Level | Crate | Status |
+| ID | Option | Does | Default | Set at | Becomes in Hemlock | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|---|
 | CFG-KS-01 | `config-keystore` | Read options from a Java key store |  | start | n/a: use environment variables from Kubernetes secrets | `quarkus/config-api/src/main/java/org/keycloak/config/ConfigKeystoreOptions.java` | default | heart | n/a |
 | CFG-KS-02 | `config-keystore-password` | Password of that key store |  | start | n/a: see `config-keystore` | `quarkus/config-api/src/main/java/org/keycloak/config/ConfigKeystoreOptions.java` | default | heart | n/a |
@@ -59,7 +59,7 @@ Keycloak reads an option from the command line (`--db-url`), the environment (`K
 
 ## Database
 
-| ID | Option | Does | Default | Set at | Becomes in Hemlock | Java source | Level | Crate | Status |
+| ID | Option | Does | Default | Set at | Becomes in Hemlock | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|---|
 | CFG-DB-01 | `db-dialect` (hidden) | Hibernate dialect |  | build | n/a: no Hibernate | `quarkus/config-api/src/main/java/org/keycloak/config/DatabaseOptions.java` | default | marrow | n/a |
 | CFG-DB-02 | `db-driver` | JDBC driver class |  | build | n/a: no JDBC | `quarkus/config-api/src/main/java/org/keycloak/config/DatabaseOptions.java` | default | marrow | n/a |
@@ -93,7 +93,7 @@ Keycloak reads an option from the command line (`--db-url`), the environment (`K
 
 ## Event metrics
 
-| ID | Option | Does | Default | Set at | Becomes in Hemlock | Java source | Level | Crate | Status |
+| ID | Option | Does | Default | Set at | Becomes in Hemlock | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|---|
 | CFG-EVT-01 | `event-metrics-user-enabled` | Count user events as metrics | `false` | build | `HEMLOCK_EVENT_METRICS_USER_ENABLED` | `quarkus/config-api/src/main/java/org/keycloak/config/EventOptions.java` | default | pulse | missing |
 | CFG-EVT-02 | `event-metrics-user-tags` | Metric labels: `realm`, `idp`, `clientId` | `realm` | start | `HEMLOCK_EVENT_METRICS_USER_TAGS` | `quarkus/config-api/src/main/java/org/keycloak/config/EventOptions.java` | default | pulse | missing |
@@ -101,7 +101,7 @@ Keycloak reads an option from the command line (`--db-url`), the environment (`K
 
 ## Export
 
-| ID | Option | Does | Default | Set at | Becomes in Hemlock | Java source | Level | Crate | Status |
+| ID | Option | Does | Default | Set at | Becomes in Hemlock | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|---|
 | CFG-EXP-01 | `file` | Export: write one file |  | start | flag `--file` of the export command | `quarkus/config-api/src/main/java/org/keycloak/config/ExportOptions.java` | default | scalpel | missing |
 | CFG-EXP-02 | `dir` | Export: write a directory |  | start | flag `--dir` of the export command | `quarkus/config-api/src/main/java/org/keycloak/config/ExportOptions.java` | default | scalpel | missing |
@@ -111,7 +111,7 @@ Keycloak reads an option from the command line (`--db-url`), the environment (`K
 
 ## Features
 
-| ID | Option | Does | Default | Set at | Becomes in Hemlock | Java source | Level | Crate | Status |
+| ID | Option | Does | Default | Set at | Becomes in Hemlock | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|---|
 | CFG-FEAT-01 | `features` | Features to turn on, or `preview` |  | build | `HEMLOCK_FEATURES` | `quarkus/config-api/src/main/java/org/keycloak/config/FeatureOptions.java` | default | heart | done |
 | CFG-FEAT-02 | `features-disabled` | Features to turn off |  | build | `HEMLOCK_FEATURES_DISABLED` | `quarkus/config-api/src/main/java/org/keycloak/config/FeatureOptions.java` | default | heart | done |
@@ -119,13 +119,13 @@ Keycloak reads an option from the command line (`--db-url`), the environment (`K
 
 ## Health
 
-| ID | Option | Does | Default | Set at | Becomes in Hemlock | Java source | Level | Crate | Status |
+| ID | Option | Does | Default | Set at | Becomes in Hemlock | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|---|
 | CFG-HEALTH-01 | `health-enabled` | Serve the health endpoints | `false` | build | `HEMLOCK_HEALTH_ENABLED` (on by default, because the probes need them) | `quarkus/config-api/src/main/java/org/keycloak/config/HealthOptions.java` | default | heart | done |
 
 ## Hostname
 
-| ID | Option | Does | Default | Set at | Becomes in Hemlock | Java source | Level | Crate | Status |
+| ID | Option | Does | Default | Set at | Becomes in Hemlock | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|---|
 | CFG-HOST-01 | `hostname` | Public host name or base URL |  | start | `HEMLOCK_HOSTNAME` | `quarkus/config-api/src/main/java/org/keycloak/config/HostnameV2Options.java` | default | heart | done |
 | CFG-HOST-02 | `hostname-admin` | Base URL of the admin console |  | start | `HEMLOCK_HOSTNAME_ADMIN` | `quarkus/config-api/src/main/java/org/keycloak/config/HostnameV2Options.java` | default | heart | done |
@@ -135,7 +135,7 @@ Keycloak reads an option from the command line (`--db-url`), the environment (`K
 
 ## Access log
 
-| ID | Option | Does | Default | Set at | Becomes in Hemlock | Java source | Level | Crate | Status |
+| ID | Option | Does | Default | Set at | Becomes in Hemlock | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|---|
 | CFG-ACC-01 | `http-access-log-enabled` | Write an access log | `false` | start | `HEMLOCK_HTTP_ACCESS_LOG_ENABLED` | `quarkus/config-api/src/main/java/org/keycloak/config/HttpAccessLogOptions.java` | default | pulse | done |
 | CFG-ACC-02 | `http-access-log-pattern` | `common`, `combined`, `long` or a custom pattern | `common` | start | `HEMLOCK_HTTP_ACCESS_LOG_PATTERN` (with the tokens for client, request, status, size, time and request headers; cookies and query strings have none) | `quarkus/config-api/src/main/java/org/keycloak/config/HttpAccessLogOptions.java` | default | pulse | done |
@@ -149,7 +149,7 @@ Keycloak reads an option from the command line (`--db-url`), the environment (`K
 
 ## HTTP listener
 
-| ID | Option | Does | Default | Set at | Becomes in Hemlock | Java source | Level | Crate | Status |
+| ID | Option | Does | Default | Set at | Becomes in Hemlock | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|---|
 | CFG-HTTP-01 | `http-enabled` | Serve plain HTTP | `false` | start | `HEMLOCK_HTTP_ENABLED` (on by default, because Istio ends TLS) | `quarkus/config-api/src/main/java/org/keycloak/config/HttpOptions.java` | default | heart | done |
 | CFG-HTTP-02 | `http-host` | Bind address |  | start | `HEMLOCK_HTTP_HOST` | `quarkus/config-api/src/main/java/org/keycloak/config/HttpOptions.java` | default | heart | done |
@@ -180,7 +180,7 @@ Keycloak reads an option from the command line (`--db-url`), the environment (`K
 
 ## Import
 
-| ID | Option | Does | Default | Set at | Becomes in Hemlock | Java source | Level | Crate | Status |
+| ID | Option | Does | Default | Set at | Becomes in Hemlock | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|---|
 | CFG-IMP-01 | `file` | Import: read one file |  | start | flag `--file` of the import command | `quarkus/config-api/src/main/java/org/keycloak/config/ImportOptions.java` | default | scalpel | missing |
 | CFG-IMP-02 | `dir` | Import: read a directory |  | start | flag `--dir` of the import command | `quarkus/config-api/src/main/java/org/keycloak/config/ImportOptions.java` | default | scalpel | missing |
@@ -188,7 +188,7 @@ Keycloak reads an option from the command line (`--db-url`), the environment (`K
 
 ## Logging
 
-| ID | Option | Does | Default | Set at | Becomes in Hemlock | Java source | Level | Crate | Status |
+| ID | Option | Does | Default | Set at | Becomes in Hemlock | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|---|
 | CFG-LOG-01 | `log` | Log handlers: `console`, `file`, `syslog` | `console` | start | n/a: logs go to stderr only, and the platform stores them | `quarkus/config-api/src/main/java/org/keycloak/config/LoggingOptions.java` | default | pulse | n/a |
 | CFG-LOG-02 | `log-level` | Root level, or a list of `category:level` | `info` | start | `HEMLOCK_LOG_LEVEL` | `quarkus/config-api/src/main/java/org/keycloak/config/LoggingOptions.java` | default | pulse | missing |
@@ -241,7 +241,7 @@ Keycloak reads an option from the command line (`--db-url`), the environment (`K
 
 ## Management interface
 
-| ID | Option | Does | Default | Set at | Becomes in Hemlock | Java source | Level | Crate | Status |
+| ID | Option | Does | Default | Set at | Becomes in Hemlock | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|---|
 | CFG-MGMT-01 | `http-management-enabled` (hidden) | Hidden placeholder; the value is ignored |  | build | n/a: no effect in Keycloak | `quarkus/config-api/src/main/java/org/keycloak/config/ManagementOptions.java` | default | heart | n/a |
 | CFG-MGMT-02 | `http-management-health-enabled` | Serve health on the management port | `true` | build | n/a: the management port always serves health | `quarkus/config-api/src/main/java/org/keycloak/config/ManagementOptions.java` | default | heart | n/a |
@@ -266,20 +266,20 @@ Keycloak reads an option from the command line (`--db-url`), the environment (`K
 
 ## Metrics
 
-| ID | Option | Does | Default | Set at | Becomes in Hemlock | Java source | Level | Crate | Status |
+| ID | Option | Does | Default | Set at | Becomes in Hemlock | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|---|
 | CFG-MET-01 | `metrics-enabled` | Serve `/metrics` | `false` | build | `HEMLOCK_METRICS_ENABLED` (on by default) | `quarkus/config-api/src/main/java/org/keycloak/config/MetricsOptions.java` | default | pulse | missing |
 
 ## OpenAPI
 
-| ID | Option | Does | Default | Set at | Becomes in Hemlock | Java source | Level | Crate | Status |
+| ID | Option | Does | Default | Set at | Becomes in Hemlock | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|---|
 | CFG-OAPI-01 | `openapi-enabled` | Serve the OpenAPI document | `false` | build | `HEMLOCK_OPENAPI_ENABLED` (needs the feature `openapi`, as in Keycloak) | `quarkus/config-api/src/main/java/org/keycloak/config/OpenApiOptions.java` | experimental | heart | done |
 | CFG-OAPI-02 | `openapi-ui-enabled` | Serve the page that renders it, Scalar in place of Swagger UI | `false` | build | `HEMLOCK_OPENAPI_UI_ENABLED` | `quarkus/config-api/src/main/java/org/keycloak/config/OpenApiOptions.java` | experimental | heart | missing |
 
 ## Reverse proxy
 
-| ID | Option | Does | Default | Set at | Becomes in Hemlock | Java source | Level | Crate | Status |
+| ID | Option | Does | Default | Set at | Becomes in Hemlock | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|---|
 | CFG-PROXY-01 | `proxy-headers` | `forwarded` or `xforwarded` headers to trust |  | start | `HEMLOCK_PROXY_HEADERS` | `quarkus/config-api/src/main/java/org/keycloak/config/ProxyOptions.java` | default | heart | done |
 | CFG-PROXY-02 | `proxy-protocol-enabled` | Read the HAProxy PROXY protocol | `false` | start | `HEMLOCK_PROXY_PROTOCOL_ENABLED` | `quarkus/config-api/src/main/java/org/keycloak/config/ProxyOptions.java` | default | heart | done |
@@ -287,19 +287,19 @@ Keycloak reads an option from the command line (`--db-url`), the environment (`K
 
 ## Security
 
-| ID | Option | Does | Default | Set at | Becomes in Hemlock | Java source | Level | Crate | Status |
+| ID | Option | Does | Default | Set at | Becomes in Hemlock | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|---|
 | CFG-SEC-01 | `fips-mode` | `disabled`, `non-strict` or `strict` | `disabled` | build | n/a: no certified cryptographic module, see [conflicts.md](conflicts.md) | `quarkus/config-api/src/main/java/org/keycloak/config/SecurityOptions.java` | default | clot | n/a |
 
 ## Server start
 
-| ID | Option | Does | Default | Set at | Becomes in Hemlock | Java source | Level | Crate | Status |
+| ID | Option | Does | Default | Set at | Becomes in Hemlock | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|---|
 | CFG-SRV-01 | `server-async-bootstrap` | Open the listeners before the bootstrap ends |  | start | n/a: the listeners always open first and readiness reports the bootstrap | `quarkus/config-api/src/main/java/org/keycloak/config/ServerOptions.java` | default | heart | n/a |
 
 ## Telemetry
 
-| ID | Option | Does | Default | Set at | Becomes in Hemlock | Java source | Level | Crate | Status |
+| ID | Option | Does | Default | Set at | Becomes in Hemlock | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|---|
 | CFG-TEL-01 | `telemetry-endpoint` | OpenTelemetry collector for all signals | `http://localhost:4317` | start | `HEMLOCK_TELEMETRY_ENDPOINT` | `quarkus/config-api/src/main/java/org/keycloak/config/TelemetryOptions.java` | default | pulse | missing |
 | CFG-TEL-02 | `telemetry-service-name` | Service name for all signals | `keycloak` | start | `HEMLOCK_TELEMETRY_SERVICE_NAME` | `quarkus/config-api/src/main/java/org/keycloak/config/TelemetryOptions.java` | default | pulse | missing |
@@ -321,7 +321,7 @@ Keycloak reads an option from the command line (`--db-url`), the environment (`K
 
 ## Tracing
 
-| ID | Option | Does | Default | Set at | Becomes in Hemlock | Java source | Level | Crate | Status |
+| ID | Option | Does | Default | Set at | Becomes in Hemlock | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|---|
 | CFG-TRC-01 | `tracing-enabled` | Export traces | `false` | build | `HEMLOCK_TRACING_ENABLED` | `quarkus/config-api/src/main/java/org/keycloak/config/TracingOptions.java` | default | pulse | missing |
 | CFG-TRC-02 | `tracing-endpoint` | Collector for traces | `http://localhost:4317` | start | `HEMLOCK_TRACING_ENDPOINT` | `quarkus/config-api/src/main/java/org/keycloak/config/TracingOptions.java` | default | pulse | missing |
@@ -338,7 +338,7 @@ Keycloak reads an option from the command line (`--db-url`), the environment (`K
 
 ## Transactions
 
-| ID | Option | Does | Default | Set at | Becomes in Hemlock | Java source | Level | Crate | Status |
+| ID | Option | Does | Default | Set at | Becomes in Hemlock | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|---|
 | CFG-TX-01 | `transaction-xa-enabled-<datasource>` | XA for a named data source | `true` | build | n/a: named data sources serve Java extensions only | `quarkus/config-api/src/main/java/org/keycloak/config/TransactionOptions.java` | default | marrow | n/a |
 | CFG-TX-02 | `transaction-xa-enabled` | XA transactions | `false` | build | n/a: one database, so no distributed transactions | `quarkus/config-api/src/main/java/org/keycloak/config/TransactionOptions.java` | default | marrow | n/a |
@@ -347,7 +347,7 @@ Keycloak reads an option from the command line (`--db-url`), the environment (`K
 
 ## Outgoing TLS
 
-| ID | Option | Does | Default | Set at | Becomes in Hemlock | Java source | Level | Crate | Status |
+| ID | Option | Does | Default | Set at | Becomes in Hemlock | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|---|
 | CFG-TRUST-01 | `truststore-paths` | Extra trusted certificates: files or directories |  | start | `HEMLOCK_TRUSTSTORE_PATHS` (PEM; PKCS12 needs a decoder) | `quarkus/config-api/src/main/java/org/keycloak/config/TruststoreOptions.java` | default | heart | missing |
 | CFG-TRUST-02 | `truststore-kubernetes-enabled` | Trust the Kubernetes and OpenShift service CA | `true` | start | `HEMLOCK_TRUSTSTORE_KUBERNETES_ENABLED` | `quarkus/config-api/src/main/java/org/keycloak/config/TruststoreOptions.java` | default | heart | missing |
@@ -355,7 +355,7 @@ Keycloak reads an option from the command line (`--db-url`), the environment (`K
 
 ## Vault
 
-| ID | Option | Does | Default | Set at | Becomes in Hemlock | Java source | Level | Crate | Status |
+| ID | Option | Does | Default | Set at | Becomes in Hemlock | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|---|
 | CFG-VAULT-01 | `vault` | Vault type: `file` or `keystore` |  | build | `HEMLOCK_VAULT` (`file` only) | `quarkus/config-api/src/main/java/org/keycloak/config/VaultOptions.java` | default | heart | missing |
 | CFG-VAULT-02 | `vault-dir` | Directory with one file for each secret |  | start | `HEMLOCK_VAULT_DIR` | `quarkus/config-api/src/main/java/org/keycloak/config/VaultOptions.java` | default | heart | missing |
@@ -368,7 +368,7 @@ Keycloak reads an option from the command line (`--db-url`), the environment (`K
 `kc.sh` runs these. The binary that replaces it is part of `scalpel`, except for the server itself, which is `heart`.
 
 
-| ID | Command | Does | Options | Becomes in Hemlock | Java source | Level | Crate | Status |
+| ID | Command | Does | Options | Becomes in Hemlock | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|
 | CLI-KC-01 | `start` | Start the server in production mode; refuses to start without a hostname or TLS setup | `--optimized`, `--import-realm`, `--dry-run`, all server options | the server binary | `quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/cli/command/Start.java` | default | heart | missing |
 | CLI-KC-02 | `start-dev` | Start in development mode: HTTP on, hostname not strict, theme caches off | `--import-realm`, `--dry-run`, all server options | `HEMLOCK_PROFILE=dev` | `quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/cli/command/StartDev.java` | default | heart | missing |
@@ -393,7 +393,7 @@ Keycloak reads an option from the command line (`--db-url`), the environment (`K
 Users run this program in scripts. Its commands and output are part of the contract.
 
 
-| ID | Command | Does | Options | Java source | Level | Crate | Status |
+| ID | Command | Does | Options | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|
 | CLI-ADM-01 | `config credentials` | Log in and store the session in a file | `--server`, `--realm`, `--user`, `--password`, `--client`, `--secret`, `--keystore`, `--storepass`, `--keypass`, `--alias`, `--status`, `--config` | `integration/client-cli/admin-cli/src/main/java/org/keycloak/client/admin/cli/commands/ConfigCredentialsCmd.java` | default | scalpel | missing |
 | CLI-ADM-02 | `config truststore` | Store the trust store to use | `--trustpass`, `-d` | `integration/client-cli/admin-cli/src/main/java/org/keycloak/client/admin/cli/commands/ConfigTruststoreCmd.java` | default | scalpel | missing |
@@ -416,7 +416,7 @@ Users run this program in scripts. Its commands and output are part of the contr
 ## Client registration CLI (`kcreg.sh`)
 
 
-| ID | Command | Does | Options | Java source | Level | Crate | Status |
+| ID | Command | Does | Options | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|
 | CLI-REG-01 | `config credentials` | Log in and store the session | as in `kcadm.sh` | `integration/client-cli/admin-cli/src/main/java/org/keycloak/client/registration/cli/commands/ConfigCredentialsCmd.java` | default | scalpel | missing |
 | CLI-REG-02 | `config initial-token` | Store an initial access token | `--delete` | `integration/client-cli/admin-cli/src/main/java/org/keycloak/client/registration/cli/commands/ConfigInitialTokenCmd.java` | default | scalpel | missing |
@@ -435,7 +435,7 @@ Users run this program in scripts. Its commands and output are part of the contr
 Keycloak also reads `spi-<spi>--<provider>--<option>`, or `KC_SPI_<SPI>__<PROVIDER>__<OPTION>` in the environment. Hemlock keeps the same shape with the prefix `HEMLOCK_SPI_`. A row is one provider with its options and defaults.
 
 
-| ID | SPI and provider | Options and defaults | Becomes in Hemlock | Java source | Level | Crate | Status |
+| ID | SPI and provider | Options and defaults | Becomes in Hemlock | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|
 | CFG-SPI-01 | `admin` | `audience-check-enabled`=`true`: admin API tokens need the admin API audience and scope | keep | `services/src/main/java/org/keycloak/services/resources/admin/AdminRoot.java` | default | serum | missing |
 | CFG-SPI-02 | `password-hashing`, `argon2` | `version`=`1.3`, `type`=`id`, `hash-length`=`32`, `memory`=`7168`, `iterations`=`5`, `parallelism`=`1`, `cpu-cores` | keep | `crypto/default/src/main/java/org/keycloak/crypto/hash/Argon2PasswordHashProviderFactory.java` | default | clot | missing |

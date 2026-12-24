@@ -3,7 +3,7 @@ if k8s_context() != 'kind-hemlock':
 
 # The database is named hemlock, so Tilt would hide that word in every log line.
 secret_settings(disable_scrub=True)
-docker_build('ghcr.io/bunkerlab-net/hemlock', '.', only=['LICENSE', 'crates', 'package.lock', 'workspace.blood'])
+docker_build('ghcr.io/bunkerlab-net/hemlock', '.', only=['LICENSE', 'packages', 'package.lock', 'workspace.blood'])
 # The dependency command writes to charts/, so watching the whole chart would never settle.
 for path in ['deploy/helm/hemlock/Chart.yaml', 'deploy/helm/hemlock/values.yaml', 'deploy/helm/hemlock/templates', 'deploy/kind/values.yaml']:
     watch_file(path)

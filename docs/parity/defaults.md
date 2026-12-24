@@ -4,7 +4,7 @@ What a new realm and the master realm contain. Clients, tests and exports depend
 
 ## Realm fields
 
-| ID | Field | New realm | Master realm, if different | Java source | Level | Crate | Status |
+| ID | Field | New realm | Master realm, if different | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|
 | DEF-REALM-01 | `accessTokenLifespan` | 300 | 60 | `model/storage-private/src/main/java/org/keycloak/storage/datastore/DefaultExportImportManager.java`, `services/src/main/java/org/keycloak/services/managers/ApplianceBootstrap.java` | default | stem | done |
 | DEF-REALM-02 | `accessTokenLifespanForImplicitFlow` | 900 |  | `model/storage-private/src/main/java/org/keycloak/storage/datastore/DefaultExportImportManager.java` | default | stem | done |
@@ -38,7 +38,7 @@ What a new realm and the master realm contain. Clients, tests and exports depend
 
 ## Roles
 
-| ID | Role | Where | Content | Java source | Level | Crate | Status |
+| ID | Role | Where | Content | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|
 | DEF-ROLE-01 | `default-roles-{realm}` | Realm role; every new user gets it | Composite of `offline_access`, `uma_authorization`, `account:view-profile`, `account:manage-account` | `services/src/main/java/org/keycloak/services/managers/RealmManager.java` | default | stem | done |
 | DEF-ROLE-02 | `offline_access` | Realm role | Allows offline tokens | `server-spi-private/src/main/java/org/keycloak/models/utils/KeycloakModelUtils.java` | default | stem | done |
@@ -58,7 +58,7 @@ Descriptions are message keys such as `${role_view-profile}`.
 
 ## Clients
 
-| ID | Client | Settings | Java source | Level | Crate | Status |
+| ID | Client | Settings | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | DEF-CLI-01 | `account` | Public; root `${authBaseUrl}`; base `/realms/{realm}/account/`; redirect `/realms/{realm}/account/*`; full scope off; `post.logout.redirect.uris`=`+` | `services/src/main/java/org/keycloak/services/managers/RealmManager.java` | default | stem | done |
 | DEF-CLI-02 | `account-console` | Public; same URLs; PKCE `S256`; direct grant off; full scope off; scope mappings `account:manage-account` and `account:view-groups`; mapper `audience resolve` | `services/src/main/java/org/keycloak/services/managers/RealmManager.java` | default | stem | done |
@@ -77,7 +77,7 @@ A client without explicit values gets: enabled, protocol `openid-connect`, publi
 
 "Token" says if the scope name is in the `scope` claim. "Consent" says if the consent page shows it.
 
-| ID | Scope | Assigned | Token | Consent | Mappers | Java source | Level | Crate | Status |
+| ID | Scope | Assigned | Token | Consent | Mappers | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|---|
 | DEF-SCOPE-01 | `profile` | default | yes | yes | `full name`, `family name`, `given name`, `middle name`, `nickname`, `username`, `profile`, `picture`, `website`, `gender`, `birthdate`, `zoneinfo`, `locale`, `updated at` | `services/src/main/java/org/keycloak/protocol/oidc/OIDCLoginProtocolFactory.java` | default | stem | done |
 | DEF-SCOPE-02 | `email` | default | yes | yes | `email`, `email verified` | `services/src/main/java/org/keycloak/protocol/oidc/OIDCLoginProtocolFactory.java` | default | stem | done |
@@ -104,7 +104,7 @@ A client without explicit values gets: enabled, protocol `openid-connect`, publi
 
 "A", "I", "U" and "N" mean access token, ID token, UserInfo and introspection.
 
-| ID | Mapper | Claim | Source | In | Java source | Level | Crate | Status |
+| ID | Mapper | Claim | Source | In | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|
 | DEF-MAP-01 | `username` | `preferred_username` | user attribute `username` | A, I, U, N | `services/src/main/java/org/keycloak/protocol/oidc/OIDCLoginProtocolFactory.java` | default | stem | done |
 | DEF-MAP-02 | `full name` | `name` | first and last name | A, I, U, N | `services/src/main/java/org/keycloak/protocol/oidc/OIDCLoginProtocolFactory.java` | default | stem | done |
@@ -129,7 +129,7 @@ A client without explicit values gets: enabled, protocol `openid-connect`, publi
 
 The flows are in [authentication.md](authentication.md), rows AUTH-FLOW. A new realm has all eight top-level flows, and each binding points to the flow of the same purpose.
 
-| ID | Required action | Name | Enabled | Default action | Priority | Java source | Level | Crate | Status |
+| ID | Required action | Name | Enabled | Default action | Priority | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|---|
 | DEF-REQ-01 | `TERMS_AND_CONDITIONS` | Terms and Conditions | no | no | 20 | `server-spi-private/src/main/java/org/keycloak/models/utils/DefaultRequiredActions.java` | default | stem | done |
 | DEF-REQ-02 | `UPDATE_PROFILE` | Update Profile | yes | no | 40 | `server-spi-private/src/main/java/org/keycloak/models/utils/DefaultRequiredActions.java` | default | stem | done |
@@ -151,7 +151,7 @@ The flows are in [authentication.md](authentication.md), rows AUTH-FLOW. A new r
 
 The first four exist in a new realm, each with priority 100. The others are types that an administrator can add.
 
-| ID | Provider id | In a new realm | Does | Java source | Level | Crate | Status |
+| ID | Provider id | In a new realm | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|
 | DEF-KEY-01 | `rsa-generated` | yes, use `SIG`, `RS256`, 2048 bits | Generates an RSA signing key and certificate | `services/src/main/java/org/keycloak/keys/GeneratedRsaKeyProviderFactory.java` | default | stem | done |
 | DEF-KEY-02 | `rsa-enc-generated` | yes, use `ENC`, `RSA-OAEP` | Generates an RSA encryption key | `services/src/main/java/org/keycloak/keys/GeneratedRsaEncKeyProviderFactory.java` | default | stem | done |
@@ -166,7 +166,7 @@ The first four exist in a new realm, each with priority 100. The others are type
 
 ## Client registration policies
 
-| ID | Name | For | Settings | Java source | Level | Crate | Status |
+| ID | Name | For | Settings | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|
 | DEF-REGPOL-01 | `Trusted Hosts` | anonymous | both checks on, no hosts, so nobody can register | `services/src/main/java/org/keycloak/services/clientregistration/policy/DefaultClientRegistrationPolicies.java` | default | vein | missing |
 | DEF-REGPOL-02 | `Consent Required` | anonymous |  | `services/src/main/java/org/keycloak/services/clientregistration/policy/DefaultClientRegistrationPolicies.java` | default | vein | missing |
@@ -181,7 +181,7 @@ The first four exist in a new realm, each with priority 100. The others are type
 
 `admin` and `user` can view and edit all four attributes. The group `user-metadata` exists and is empty.
 
-| ID | Attribute | Required for | Validators | Java source | Level | Crate | Status |
+| ID | Attribute | Required for | Validators | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|
 | DEF-PROF-01 | `username` | built in | `length` 3 to 255, `username-prohibited-characters`, `up-username-not-idn-homograph` | `services/src/main/resources/org/keycloak/userprofile/config/keycloak-default-user-profile.json` | default | plasma | missing |
 | DEF-PROF-02 | `email` | `user` | `email`, `length` up to 255 | `services/src/main/resources/org/keycloak/userprofile/config/keycloak-default-user-profile.json` | default | plasma | missing |
@@ -192,7 +192,7 @@ The first four exist in a new realm, each with priority 100. The others are type
 
 All cookies have the path `/realms/{realm}/`, except `WELCOME_STATE_CHECKER`. `Secure` is set if the request is HTTPS or from localhost. In an insecure context, `SameSite=None` becomes `SameSite=Lax`.
 
-| ID | Cookie | SameSite | HttpOnly | Max age | Does | Java source | Level | Crate | Status |
+| ID | Cookie | SameSite | HttpOnly | Max age | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|---|
 | DEF-COOKIE-01 | `AUTH_SESSION_ID` | None | yes | session | Signed id of the running login | `server-spi-private/src/main/java/org/keycloak/cookie/CookieType.java` | default | antigen | missing |
 | DEF-COOKIE-02 | `KC_AUTH_SESSION_HASH` | None | no | 60 | Lets the login page notice another tab | `server-spi-private/src/main/java/org/keycloak/cookie/CookieType.java` | default | antigen | missing |
@@ -209,7 +209,7 @@ All cookies have the path `/realms/{realm}/`, except `WELCOME_STATE_CHECKER`. `S
 
 `browserSecurityHeaders` in the realm holds these values, and an administrator can change them.
 
-| ID | Header | Realm key | Default | On | Java source | Level | Crate | Status |
+| ID | Header | Realm key | Default | On | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|
 | DEF-HDR-01 | `Strict-Transport-Security` | `strictTransportSecurity` | `max-age=31536000; includeSubDomains` | all responses | `server-spi-private/src/main/java/org/keycloak/models/BrowserSecurityHeaders.java` | default | heart | done |
 | DEF-HDR-02 | `X-Frame-Options` | `xFrameOptions` | `SAMEORIGIN` | HTML and REST | `server-spi-private/src/main/java/org/keycloak/models/BrowserSecurityHeaders.java` | default | heart | done |
@@ -221,7 +221,7 @@ All cookies have the path `/realms/{realm}/`, except `WELCOME_STATE_CHECKER`. `S
 
 ## Master realm bootstrap
 
-| ID | Item | Value | Java source | Level | Crate | Status |
+| ID | Item | Value | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | DEF-BOOT-01 | Realm | Name `master`, created at the first start | `services/src/main/java/org/keycloak/services/managers/ApplianceBootstrap.java` | default | stem | done |
 | DEF-BOOT-02 | Temporary admin user | `temp-admin` unless configured, attribute `is_temporary_admin`=`true`, realm role `admin` | `services/src/main/java/org/keycloak/services/managers/ApplianceBootstrap.java` | default | stem | done |
