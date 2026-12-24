@@ -30,6 +30,17 @@ Hemlock's pods are the only ones that may connect. Traffic to the database isn't
 
 Empty passwords are generated once and stored in the Secret. Helm keeps this Secret after an uninstall, like the volume that has the same password. To remove all data, delete both. Tools that render the chart without access to the cluster, such as Argo CD, generate a new password each time, so set the passwords there, or create the Secret yourself and set `postgresql.auth.createSecret=false`.
 
+A volume made with a Debian image of PostgreSQL doesn't open with the Alpine image, because the files belong to user 999. To keep using such a volume, stay on that image:
+
+```yaml
+postgresql:
+  image: {tag: "19.0"}
+  podSecurityContext: {fsGroup: 999, supplementalGroups: [999]}
+  securityContext: {runAsUser: 999, runAsGroup: 999}
+```
+
+To move the data, make a dump with `pg_dump` while the Debian image runs, restore it into a new volume with the Alpine image, and check the result before you delete the old volume.
+
 | Name | Description | Default |
 | --- | --- | --- |
 | `postgresql.enabled` | Install PostgreSQL with this release. | `false` |
