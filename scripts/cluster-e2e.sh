@@ -26,9 +26,9 @@ cleanup() {
   scripts/cluster-down.sh || exit 1
 }
 
-image=hemlock:e2e
+image=ghcr.io/bunkerlab-net/hemlock:e2e
 docker build -q -t "$image" .
-docker build -q --build-arg ENTRY=treadmill.main -t treadmill:e2e .
+docker build -q --build-arg ENTRY=treadmill.main -t localhost/treadmill:e2e .
 docker image inspect "$image" --format 'Image size: {{.Size}} bytes'
 start=$SECONDS
 scripts/cluster-up.sh
@@ -36,7 +36,7 @@ scratch=$(mktemp -d .tmp/e2e.XXXXXX)
 trap cleanup EXIT
 k apply -f deploy/kind/probes.yaml
 app apply -f deploy/kind/postgres.yaml
-kind load docker-image --name hemlock "$image" treadmill:e2e
+kind load docker-image --name hemlock "$image" localhost/treadmill:e2e
 app rollout status deployment/postgres --timeout=180s
 # Treadmill sends its IPv4 destination as Host. Keep the population fixed for fault tests.
 gateway=$(k -n istio-system get service istio-ingressgateway -o jsonpath='{.spec.clusterIP}')
@@ -97,7 +97,7 @@ load_failed=0
 under_load() {
   local name=$1 seconds=$2 report draining code
   shift 2
-  k run "$name" --restart=Never --image=treadmill:e2e --image-pull-policy=Never -- \
+  k run "$name" --restart=Never --image=localhost/treadmill:e2e --image-pull-policy=Never -- \
     --host "$gateway" --port 80 --path /robots.txt --clients 32 --seconds "$seconds"
   k wait --for=condition=Ready "pod/$name" --timeout=30s
   # Let all connections warm up before disrupting the deployment.

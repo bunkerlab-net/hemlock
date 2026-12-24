@@ -28,8 +28,8 @@ The Secret must contain the complete PostgreSQL connection URL. The chart reject
 
 | Name | Description | Default |
 | --- | --- | --- |
-| `image.registry` | Image registry. | `""` |
-| `image.repository` | Image repository. | `hemlock` |
+| `image.registry` | Image registry. | `ghcr.io` |
+| `image.repository` | Image repository. | `bunkerlab-net/hemlock` |
 | `image.tag` | Image tag. | `local` |
 | `image.digest` | SHA-256 digest instead of a tag. | `""` |
 | `image.pullPolicy` | Image pull policy. | `IfNotPresent` |

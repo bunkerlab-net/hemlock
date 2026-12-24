@@ -45,7 +45,7 @@ measure() {
 HEMLOCK_DB_URL="sqlite:$work/bench.db" measure SQLite
 
 if docker info >/dev/null 2>&1; then
-    container=$(docker run -d --rm -e POSTGRES_USER=hemlock -e POSTGRES_PASSWORD=bench -p 127.0.0.1::5432 postgres:19-alpine)
+    container=$(docker run -d --rm -e POSTGRES_USER=hemlock -e POSTGRES_PASSWORD=bench -p 127.0.0.1::5432 docker.io/postgres:19-alpine)
     for _ in $(seq 60); do
         if docker exec "$container" pg_isready -q -h 127.0.0.1 -U hemlock; then break; fi
         sleep 0.5

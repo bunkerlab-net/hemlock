@@ -34,15 +34,15 @@ On the local cluster, use the following commands **instead of Tilt**:
 
 ```sh
 export KUBECONFIG="$PWD/.tmp/kind-hemlock.yaml"
-docker build -t hemlock:local .
-kind load docker-image --name hemlock hemlock:local
+docker build -t ghcr.io/bunkerlab-net/hemlock:local .
+kind load docker-image --name hemlock ghcr.io/bunkerlab-net/hemlock:local
 kubectl --context kind-hemlock apply -f deploy/kind/postgres.yaml
 kubectl --context kind-hemlock -n hemlock rollout status deployment/postgres
 helm --kube-context kind-hemlock install hemlock deploy/helm/hemlock \
   --namespace hemlock --set logFormat=pretty --wait
 ```
 
-For other clusters, set `image.registry`, `image.repository`, `image.digest`, and `gateway.host`. The chart defaults to `ecs` logs. Create `hemlock-db` in the release namespace with the PostgreSQL 19 connection URL in key `url`, or set `database.existingSecret` and `database.existingSecretKey`. Never pass a URL to Helm.
+For other clusters, set `image.digest` and `gateway.host`. Use the digest of a release, because the registry deletes older images of single commits. The chart defaults to `ecs` logs. Create `hemlock-db` in the release namespace with the PostgreSQL 19 connection URL in key `url`, or set `database.existingSecret` and `database.existingSecretKey`. Never pass a URL to Helm.
 
 The chart supports only PostgreSQL. For SQLite, run the binary directly. See the [chart parameters](../deploy/helm/hemlock/README.md).
 
