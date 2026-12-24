@@ -29,12 +29,12 @@ Open `http://hemlock.localhost:8080/robots.txt`. Stop Tilt and the port forward,
 SQLite needs no other server, but it supports one replica only. Hemlock creates the file if it doesn't exist. Keep it on a volume:
 
 ```sh
-docker run --rm -it -p 8080:8080 -v hemlock:/data \
+docker run --rm -it -p 8080:8080 -v hemlock:/home/hemlock \
   -e HEMLOCK_DB_URL=sqlite:hemlock.sqlite -e HEMLOCK_LOG_FORMAT=pretty \
   ghcr.io/bunkerlab-net/hemlock:latest
 ```
 
-`/data` is the working directory and belongs to the server's user, 65532. Everything else in the image belongs to root, so a file directly in `/` can't be created. `sqlite:hemlock.sqlite` is relative to the working directory, and `sqlite:/data/hemlock.sqlite` and `sqlite:///data/hemlock.sqlite` are absolute.
+The server runs as the user `hemlock`, number 65532, and never as root. `/home/hemlock` is its home and working directory. Everything else in the image belongs to root, so a file directly in `/` can't be created. `sqlite:hemlock.sqlite` is relative to the working directory, and `sqlite:/home/hemlock/hemlock.sqlite` and `sqlite:///home/hemlock/hemlock.sqlite` are absolute.
 
 ## Install the chart
 
