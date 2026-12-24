@@ -845,8 +845,8 @@ Quarkus adds these routes, so they have no JAX-RS annotation. They answer on por
 | HTTP-MGMT-04 | GET | `/health/ready` | Readiness: bootstrap done, database connections healthy, cluster healthy | `quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/services/health/KeycloakReadyHealthCheck.java` | disabled | heart | missing |
 | HTTP-MGMT-05 | GET | `/health/started` | Startup checks | `quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/configuration/mappers/HealthPropertyMappers.java` | disabled | heart | missing |
 | HTTP-MGMT-06 | GET | `/metrics` | Metrics in Prometheus or OpenMetrics text; needs `metrics-enabled` | `quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/configuration/mappers/MetricsPropertyMappers.java` | disabled | pulse | missing |
-| HTTP-MGMT-07 | GET | `/openapi` | OpenAPI document of the v2 admin API; needs `openapi-enabled` | `quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/KeycloakRecorder.java` | experimental | heart | missing |
-| HTTP-MGMT-08 | GET | `/openapi/ui` | Swagger UI; needs `openapi-ui-enabled` | `quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/KeycloakRecorder.java` | experimental | heart | missing |
+| HTTP-MGMT-07 | GET | `/openapi` | OpenAPI document of the v2 admin API, in Hemlock of the whole API; needs `openapi-enabled` | `quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/KeycloakRecorder.java` | experimental | heart | missing |
+| HTTP-MGMT-08 | GET | `/openapi/ui` | Swagger UI, in Hemlock Scalar; needs `openapi-ui-enabled` | `quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/KeycloakRecorder.java` | experimental | heart | missing |
 
 ## Rules for every request
 

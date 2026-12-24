@@ -34,7 +34,7 @@ Three more files plan the work:
   - `disabled`: supported, but off until someone turns it on.
   - `deprecated`: still works, but Keycloak plans to remove it.
 - **Crate** is the owner in Hemlock.
-- **Status** starts as `missing` for every row that Hemlock has to do. It becomes `done` when the item works like Keycloak and has a test. 133 rows have `n/a`: 131 options and commands and 2 providers that have no meaning in Hemlock. Each of these rows gives its reason. The customer can change that.
+- **Status** starts as `missing` for every row that Hemlock has to do. It becomes `done` when the item works like Keycloak and has a test. 132 rows have `n/a`: 130 options and commands and 2 providers that have no meaning in Hemlock. Each of these rows gives its reason. The customer can change that.
 
 The status does not say what the current code does. Nobody compared existing Hemlock code with these rows yet.
 

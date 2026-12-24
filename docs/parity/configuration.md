@@ -275,7 +275,7 @@ Keycloak reads an option from the command line (`--db-url`), the environment (`K
 | ID | Option | Does | Default | Set at | Becomes in Hemlock | Java source | Level | Crate | Status |
 |---|---|---|---|---|---|---|---|---|---|
 | CFG-OAPI-01 | `openapi-enabled` | Serve the OpenAPI document | `false` | build | `HEMLOCK_OPENAPI_ENABLED` | `quarkus/config-api/src/main/java/org/keycloak/config/OpenApiOptions.java` | experimental | heart | missing |
-| CFG-OAPI-02 | `openapi-ui-enabled` | Serve Swagger UI | `false` | build | n/a: Swagger UI is a JavaScript application, see [conflicts.md](conflicts.md) | `quarkus/config-api/src/main/java/org/keycloak/config/OpenApiOptions.java` | experimental | heart | n/a |
+| CFG-OAPI-02 | `openapi-ui-enabled` | Serve the page that renders it, Scalar in place of Swagger UI | `false` | build | `HEMLOCK_OPENAPI_UI_ENABLED` | `quarkus/config-api/src/main/java/org/keycloak/config/OpenApiOptions.java` | experimental | heart | missing |
 
 ## Reverse proxy
 

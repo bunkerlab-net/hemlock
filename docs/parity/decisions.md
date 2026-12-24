@@ -13,6 +13,8 @@ The customer's answers to [conflicts.md](conflicts.md), given on 2026-12-24.
 | CONF-11 | Write the server side of Kerberos (SPNEGO) in Blood, for AES tickets only. |
 | CONF-20 | Hemlock has its own schema. Realms move by export and import, and a tool also copies a Keycloak PostgreSQL database directly. |
 | CONF-26 | Only `HEMLOCK_*` setting names. |
+| CONF-27 | Generate `openapi.yml` and `openapi.json` from the routes, for the whole API. Keycloak describes only its v2 admin API. Scalar renders them in place of Swagger UI, unchanged, and delivered by our own server. |
+| Command line | One `hemlock` binary is the server and the admin tools, with `--help` on every level. It imports, exports, and applies configuration as code. |
 
 ## Proposed to the customer, who did not object
 
@@ -27,4 +29,4 @@ The customer's answers to [conflicts.md](conflicts.md), given on 2026-12-24.
 
 ## Open
 
-CONF-06, CONF-07, CONF-10, CONF-13, CONF-14, CONF-17, CONF-22 to CONF-25 and CONF-27 are not decided. Decide each one in the unit that needs it, and record it here.
+CONF-06, CONF-07, CONF-10, CONF-13, CONF-14, CONF-17 and CONF-22 to CONF-25 are not decided. Decide each one in the unit that needs it, and record it here.

@@ -6,7 +6,7 @@ This page describes the target design. It does not report what works today.
 
 ## Rules
 
-1. **All code is Blood.** Configuration formats such as YAML, HCL, Pkl, SQL and Dockerfiles, and small shell scripts, are the exceptions. So are the JavaScript loader of Blood's `ui.web`, shipped unchanged, and one small JavaScript file of our own, for what a browser offers no other way to do. [decisions.md](parity/decisions.md) says exactly when.
+1. **All code is Blood.** Configuration formats such as YAML, HCL, Pkl, SQL and Dockerfiles, and small shell scripts, are the exceptions. So are the JavaScript loader of Blood's `ui.web` and Scalar, both shipped unchanged, and one small JavaScript file of our own, for what a browser offers no other way to do. [decisions.md](parity/decisions.md) says exactly when.
 2. **Only official packages.** Dependencies come from `std` and Blood's own packages.
 3. **All state is in the database.** A replica keeps nothing that another replica needs: no files, no volumes, no sticky sessions. This covers user sessions, authentication sessions, authorization codes, action tokens, replay caches, login failures, signing keys and job leases.
 4. **Memory holds only disposable copies.** A cache entry must be safe to lose at any moment, and its version in the database decides whether it is current.
@@ -64,8 +64,19 @@ There is one binary and one image, `hemlock`. It is the server and the admin too
 | `apply` | Configuration as code: brings a server to the state of the given files, with the options of keycloak-config-cli | Admin API |
 | `bootstrap-admin` | Creates a temporary administrator | Database |
 | `admin` | The commands of `kcadm.sh` | Admin API |
+| `openapi` | Prints the API description | Nothing |
 
 `start` works today. The others arrive with the crates that do the work. The server reads its settings from the environment only, and `hemlock start --help` lists them.
+
+## API description
+
+The server generates its OpenAPI document from the same route list that it serves, so the two cannot differ. A test lists every route without a description.
+
+- `hemlock openapi --format yaml|json` prints it, as `openapi.yml` or `openapi.json`.
+- `/openapi` on the management port serves it, as in Keycloak, when `HEMLOCK_OPENAPI_ENABLED` is on.
+- `/openapi/ui` renders it with [Scalar](https://scalar.com), when `HEMLOCK_OPENAPI_UI_ENABLED` is on. Both are off by default.
+
+Scalar is one JavaScript file, 1.4 MB compressed, with the MIT licence. The image build downloads a fixed version and checks its SHA-256, and our server delivers it. The page must never contact another server: Scalar can send requests through its own proxy, which would show it admin tokens. So the page sets no proxy and no web fonts, and its Content-Security-Policy allows connections only to Hemlock.
 
 ## Consoles
 
