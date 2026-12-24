@@ -31,8 +31,20 @@ The customer's answers to [conflicts.md](conflicts.md), given on 2026-12-24.
 
 CONF-06, CONF-07, CONF-10, CONF-13, CONF-14, CONF-17 and CONF-22 to CONF-25 are not decided. Decide each one in the unit that needs it, and record it here.
 
-Until CONF-17 and CONF-24 are decided, a realm refuses these keys with a clear message (`crates/stem`):
+A realm refuses these keys with a clear message (`crates/stem`), and the customer accepts that:
 
-- Ed448 keys, because Blood has no Ed448. Ed25519 works.
 - Keys in a Java key store file. The replicas have no files of their own, and the admin API can take the same key as provider `rsa` or `rsa-enc`.
 - RSA keys of 1024 bits, which can be broken. Keycloak still offers them.
+
+## Post-quantum cryptography
+
+The customer wants Ed448, which Keycloak has, and post-quantum algorithms, which Keycloak plans for version 27. `clot` contains both, because Blood has neither.
+
+| Use | Decision |
+|---|---|
+| Signed tokens | Add ML-DSA-44, ML-DSA-65 and ML-DSA-87 as [RFC 9964](https://www.rfc-editor.org/rfc/rfc9964.html) defines them, with their own realm key provider. New realms still sign with RS256, because most clients can't check ML-DSA yet. |
+| Security keys and passkeys | Accept ML-DSA in the unit that adds WebAuthn (U22). |
+| Encrypted tokens | Wait. ML-KEM has only an [unfinished draft](https://datatracker.ietf.org/doc/draft-ietf-jose-hpke-pq-pqt/). |
+| TLS | Wait for Blood, which doesn't offer X25519MLKEM768 yet. A gateway in front of Hemlock can offer it to browsers. |
+
+Keycloak has no names for the new provider and its settings yet. Follow Keycloak 27 when it is released.
