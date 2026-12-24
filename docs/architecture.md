@@ -82,7 +82,7 @@ Scalar is one JavaScript file, 1.4 MB compressed, with the MIT licence. The imag
 
 Every page is written anew in Blood with one blood-themed design of our own: the sign-in pages, the account console and the admin console. Copy no templates, components, stylesheets, scripts, images or layouts from Keycloak. Read its frontend only to learn what a page must be able to do.
 
-Keep the names that other software depends on: URLs, form fields, element ids and message keys.
+Keep the names that other software depends on: URLs, form fields, element ids and message keys. The message texts and their translations are also Keycloak's, and `crates/skin/NOTICE` credits them.
 
 ## Consoles
 
