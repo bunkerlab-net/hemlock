@@ -1,0 +1,185 @@
+namespace artery
+
+/// The text of the first `NameID` and the relay state, or the name of the refusal.
+priv fn redirect_verdict(query: str, rules: Rules) -> str needs { Crossmatcher } {
+    let read = try read_redirect(query, REDIRECT_LIMITS)
+    match move read {
+        .Err(e) => "$e".replace("Occlusion.", "").replace(" { 0: ", " ").replace(" }", ""),
+        .Ok(r) => {
+            let state = match r.relay_state { .Some(text) => "/$text", .None => "" }
+            match try r.crossmatch(rules) {
+                .Ok(m) => "${name_id_in(m.element())}$state",
+                .Err(e) => "$e".replace("Rejection.", ""),
+            }
+        }
+    }
+}
+
+priv fn query_of(url: str) -> str {
+    let mark: Option<u64> = try url.find("?")
+    url[(mark ?? 0) + 1..].clone()
+}
+
+test "redirects that other software signed" {
+    provide { DonorCrossmatcher(RSA_N) } {
+        // The signature covers the parameters exactly as they were encoded.
+        assert redirect_verdict(REDIRECT_SHA256, Rules {}) == "zo\u{EB}/a/b c"
+        assert redirect_verdict(REDIRECT_SHA1, Rules { allow_sha1: true }) == "zo\u{EB}/a/b c"
+        assert redirect_verdict(REDIRECT_SHA1, Rules {}) == "WeakAlgorithm"
+        assert redirect_verdict(REDIRECT_SHA256.replace("%2f", "%2F"), Rules {}) == "SignatureMismatch"
+        assert redirect_verdict(REDIRECT_SHA256.replace("a%2fb+c", "a%2fb"), Rules {}) == "SignatureMismatch"
+        // The order on the wire does not matter, and neither do unrelated parameters.
+        let parts = split(REDIRECT_SHA256, '&')
+        assert parts.len() == 4
+        assert redirect_verdict("utm=1&${parts[3]}&${parts[1]}&utm=2&${parts[0]}&&${parts[2]}", Rules {}) == "zo\u{EB}/a/b c"
+    }
+}
+
+test "a redirect names its key in an extension" {
+    let query = REDIRECT_SHA256
+    provide { HintReader("kid-7", []) } {
+        // `HintReader` wants a certificate as well, which this binding has no place for.
+        assert redirect_verdict(query, Rules {}) == "SignatureMismatch"
+    }
+    provide { NameReader("kid-7") } { assert redirect_verdict(query, Rules {}) == "zo\u{EB}/a/b c" }
+    provide { NameReader("kid-8") } { assert redirect_verdict(query, Rules {}) == "SignatureMismatch" }
+    assert Document.new(key_extension("kid-7")).to_str() == "<kckey:KeyInfo xmlns:kckey=\"urn:keycloak:ext:key:1.0\" MessageSigningKeyId=\"kid-7\"/>"
+}
+
+/// Accepts any signature whose key has this name.
+priv layer NameReader(name: str): Crossmatcher {
+    fn matches(hint: KeyHint, _algorithm: SignatureAlgorithm, _message: [u8], _signature: [u8]) -> bool { hint.key_name is .Some(n) && n == name }
+}
+
+test "our own redirects" {
+    provide { DonorCrossmatcher(RSA_N), DonorSealer } {
+        let states: [Option<str>] = [.None, .Some(""), .Some("a&b=c d+e/\u{E9}#%")]
+        for algorithm in [SignatureAlgorithm.EcdsaSha256, SignatureAlgorithm.EcdsaSha512, SignatureAlgorithm.RsaSha256Mgf1] {
+            for state in states {
+                for parcel in [Parcel.Request, Parcel.Response] {
+                    let url = signed_redirect_url("https://sp/acs", sample("alice"), parcel, state, algorithm)?
+                    let shown = match state { .Some(text) => "alice/$text", .None => "alice" }
+                    assert url.starts_with("https://sp/acs?${parcel.parameter()}=")
+                    assert redirect_verdict(query_of(url), Rules {}) == shown
+                }
+            }
+        }
+        assert (try signed_redirect_url("https://sp", sample("a"), .Request, .None, .RsaSha1)) is .Err(.WeakAlgorithm)
+        let unsigned = query_of(redirect_url("https://sp/acs", sample("alice"), .Response, .Some("s")))
+        assert redirect_verdict(unsigned, Rules {}) == "Unsigned"
+        let read = read_redirect(unsigned, REDIRECT_LIMITS)?
+        assert read.parcel == .Response && read.relay_state == .Some("s")
+        assert first_name(read.into_document()) == "alice"
+    }
+}
+
+test "a signed redirect does not cover up a bad signature in its message" {
+    provide { DonorCrossmatcher(RSA_N), DonorSealer } {
+        let good = seal_children(sample("alice"), ASSERTION_NS, "Assertion", P256_SEALING)?
+        let bad = parse(good.to_str().replace("alice", "admin"), Limits {})?
+        assert redirect_verdict(query_of(signed_redirect_url("https://sp", good, .Response, .None, .EcdsaSha256)?), Rules {}) == "alice"
+        assert redirect_verdict(query_of(signed_redirect_url("https://sp", bad, .Response, .None, .EcdsaSha256)?), Rules {}) == "DigestMismatch"
+    }
+}
+
+test "the endpoint keeps its own parameters and loses ours" {
+    let url = redirect_url("http://a:8080/acs?x=1?&SAMLRequest=old&%52elayState=old&%53%41MLResponse=o&SigAlg&Signature=s&y=%26#top", sample("alice"), .Request, .Some("RS1"))
+    assert url.starts_with("http://a:8080/acs?x=1?&y=%26&SAMLRequest=")
+    assert url.ends_with("&RelayState=RS1#top")
+    let read = read_redirect(query_of(url.replace("#top", "")), REDIRECT_LIMITS)?
+    assert read.relay_state == .Some("RS1")
+    assert redirect_url("https://a?", sample("x"), .Request, .None).starts_with("https://a?SAMLRequest=")
+    assert redirect_url("https://a#f", sample("x"), .Request, .None).starts_with("https://a?SAMLRequest=")
+}
+
+test "a parameter that occurs twice is refused, however it is spelled" {
+    provide { DonorCrossmatcher(RSA_N), DonorSealer } {
+        let good = query_of(signed_redirect_url("https://sp", sample("attacker"), .Response, .Some("state"), .EcdsaSha256)?)
+        let crafted = split(query_of(redirect_url("https://sp", sample("victim"), .Response, .None)), '&')[0]
+        let value = crafted.replace("SAMLResponse=", "")
+        assert redirect_verdict(good, Rules {}) == "attacker/state"
+        for name in ["SAMLResponse", "%53AMLResponse", "SAML%52esponse"] {
+            assert redirect_verdict(good.replace("SAMLResponse=", "$name="), Rules {}) == "attacker/state"
+            assert redirect_verdict("$name=$value&$good", Rules {}) == "Repeated SAMLResponse"
+            assert redirect_verdict("$good&$name=$value", Rules {}) == "Repeated SAMLResponse"
+        }
+        assert redirect_verdict("%52elayState=other&$good", Rules {}) == "Repeated RelayState"
+        assert redirect_verdict("$good&SigAlg=x", Rules {}) == "Repeated SigAlg"
+        assert redirect_verdict("$good&Signatur%65=x", Rules {}) == "Repeated Signature"
+        assert redirect_verdict("SAMLRequest=$value&$good", Rules {}) == "TwoMessages"
+        assert redirect_verdict("$crafted&${good.replace("SAMLResponse", "Other")}", Rules {}) == "SignatureMismatch"
+        // Adding or taking away the relay state breaks the signature.
+        let bare = query_of(signed_redirect_url("https://sp", sample("attacker"), .Response, .None, .EcdsaSha256)?)
+        assert redirect_verdict("$bare&RelayState=x", Rules {}) == "SignatureMismatch"
+        assert redirect_verdict(good.replace("&RelayState=state", ""), Rules {}) == "SignatureMismatch"
+    }
+}
+
+test "damaged redirects" {
+    provide { DonorCrossmatcher(RSA_N), DonorSealer } {
+        let good = query_of(signed_redirect_url("https://sp", sample("alice"), .Response, .None, .EcdsaSha256)?)
+        assert redirect_verdict("", Rules {}) == "NoMessage"
+        assert redirect_verdict("RelayState=x&SAMLrequest=y", Rules {}) == "NoMessage"
+        assert redirect_verdict("SAMLRequest=%zz", Rules {}) == "BadEncoding SAMLRequest"
+        assert redirect_verdict("SAMLRequest=!!!!", Rules {}) == "BadEncoding SAMLRequest"
+        assert redirect_verdict("SAMLResponse=AAAA", Rules {}) == "BadCompression"
+        assert redirect_verdict(good.replace("Signature=", "Signature=%21"), Rules {}) == "BadEncoding Signature"
+        assert redirect_verdict(good.replace("&Signature=", "&X="), Rules {}) == "Unsigned"
+        assert redirect_verdict(good.replace("&SigAlg=", "&X="), Rules {}) == "Unsigned"
+        assert redirect_verdict(good.replace("ecdsa-sha256", "hmac-sha256"), Rules {}) == "UnsupportedAlgorithm"
+        assert redirect_verdict(good.replace("&Signature=", "&Signature=&X="), Rules {}) == "SignatureMismatch"
+    }
+}
+
+test "a small redirect cannot grow into a large document" {
+    // One mebibyte of white space compresses to about a kilobyte.
+    let bomb = std.compress.deflate.deflate(std.text.repeat(" ", 1_048_576))
+    assert bomb.len() < 2000
+    let query = "SAMLRequest="
+    std.enc.push_percent(mut query, base64(bomb), .Component)
+    assert (try read_redirect(query, REDIRECT_LIMITS)) is .Err(.BadCompression)
+    let laughs = "<!DOCTYPE a [<!ENTITY b \"bbbb\"><!ENTITY c \"&b;&b;\">]><a>&c;</a>"
+    let entity_query = "SAMLRequest="
+    std.enc.push_percent(mut entity_query, base64(std.compress.deflate.deflate(laughs)), .Component)
+    assert (try read_redirect(entity_query, REDIRECT_LIMITS)) is .Err(.BadXml(_))
+}
+
+test "the form of the POST binding" {
+    let page = post_form("https://sp/acs?a=1&b='\"<>", sample("alice"), .Response, .Some("\"><script>alert('1')</script>&"))
+    let value = post_value(sample("alice"))
+    assert page == "<HTML><HEAD><TITLE>Authentication Redirect</TITLE></HEAD><BODY Onload=\"document.forms[0].submit()\"><FORM METHOD=\"POST\" ACTION=\"https://sp/acs?a=1&amp;b=&apos;&quot;&lt;&gt;\"><p>Redirecting, please wait.</p><INPUT TYPE=\"HIDDEN\" NAME=\"SAMLResponse\" VALUE=\"$value\"/><INPUT TYPE=\"HIDDEN\" NAME=\"RelayState\" VALUE=\"&quot;&gt;&lt;script&gt;alert(&apos;1&apos;)&lt;/script&gt;&amp;\"/><NOSCRIPT><P>JavaScript is disabled. We strongly recommend to enable it. Click the button below to continue.</P><INPUT TYPE=\"SUBMIT\" VALUE=\"CONTINUE\" /></NOSCRIPT></FORM></BODY></HTML>"
+    assert !post_form("https://sp", sample("alice"), .Request, .None).contains("RelayState")
+
+    assert first_name(read_post(value, .Response, Limits {})?) == "alice"
+    // Some senders break the lines or drop the padding.
+    let broken = "${value[0..40]}\r\n${value[40..]}\n"
+    assert first_name(read_post(broken.replace("=", ""), .Response, Limits {})?) == "alice"
+    assert (try read_post("%", .Request, Limits {})) is .Err(.BadEncoding(name)) && name == "SAMLRequest"
+    assert (try read_post("", .Request, Limits {})) is .Err(.BadXml(_))
+    assert (try read_post(value, .Response, Limits { bytes: 100 })) is .Err(.BadXml(_))
+}
+
+test "artifacts" {
+    provide { std.sys.Random.Live } {
+        let artifact = Artifact.mint("https://idp.example/realms/r", 0)?
+        let text = artifact.to_str()
+        assert text.len() == 60 && text.starts_with("AAQAA")
+        let .Some(back) = Artifact.from_str(text) else { assert false; return }
+        assert back == artifact
+        assert back.source_id == Artifact.source_of("https://idp.example/realms/r")
+        // Whoever guesses the handle gets the message.
+        assert Artifact.mint("https://idp.example/realms/r", 0)?.to_str() != text
+        assert Artifact.from_str(Artifact.mint("x", 65535)?.to_str()) is .Some(last) && last.endpoint_index == 65535
+    }
+    // SHA-1("abc"), from FIPS 180.
+    assert Artifact.identifier("abc") == base64(unhex("a9993e364706816aba3e25717850c26c9cd0d89d"))
+    let bytes: Vec<u8> = Vec.filled<u8>(44, 1)
+    bytes[0] = 0
+    assert Artifact.from_str(base64(bytes)) is .None
+    bytes[1] = 4
+    assert Artifact.from_str(base64(bytes)) is .Some(_)
+    bytes.push(1)
+    assert Artifact.from_str(base64(bytes)) is .None
+    assert Artifact.from_str("") is .None
+    assert Artifact.from_str("\u{E9}") is .None
+}

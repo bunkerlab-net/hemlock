@@ -1,0 +1,379 @@
+/// A strict parser on top of Blood's `xml` scanner.
+///
+/// The scanner checks characters, names and markup one token at a time. This file adds what it leaves
+/// to its caller: nesting, one root, namespaces, entities, line endings, encodings and limits.
+namespace artery
+
+/// Bounds on one document. The defaults fit every SAML message; raise them only for metadata.
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    pub bytes: u64 = 1_048_576,
+    pub depth: u64 = 64,
+    /// Elements, text runs, comments and instructions together.
+    pub nodes: u64 = 50_000,
+    /// Attributes on one element, including `xmlns`.
+    pub attributes: u64 = 64,
+    /// Namespace declarations in scope at one place.
+    pub namespaces: u64 = 128,
+    /// The length of one name or namespace URI. The tree stores the namespace with every element, so
+    /// a long one would multiply.
+    pub name_bytes: u64 = 512,
+}
+
+/// Why a document was refused, and at which byte.
+@derive(Copy, Eq, Show)
+pub struct Lesion {
+    pub at: u64,
+    pub kind: LesionKind,
+}
+
+@derive(Copy, Eq, Show)
+pub enum LesionKind {
+    TooLarge,
+    TooDeep,
+    TooManyNodes,
+    TooManyAttributes,
+    TooManyNamespaces,
+    NameTooLong,
+    /// Not UTF-8, ASCII, ISO-8859-1 or ISO-8859-2.
+    UnsupportedEncoding,
+    /// Any `<!DOCTYPE`, because it is the way in for entity attacks.
+    Doctype,
+    /// A reference to anything but a character or one of the five built-in entities.
+    UnknownEntity,
+    UnboundPrefix,
+    /// A reserved prefix or namespace, `xmlns:p=""`, or a name with a misplaced colon.
+    BadNamespace,
+    DuplicateAttribute,
+    MismatchedTag,
+    /// No root, two roots, or text outside the root.
+    NotOneRoot,
+    Malformed,
+}
+
+/// The upper half of ISO-8859-2, from byte 0xA0.
+priv const LATIN2: [u16; 96] = [
+    0x00A0, 0x0104, 0x02D8, 0x0141, 0x00A4, 0x013D, 0x015A, 0x00A7, 0x00A8, 0x0160, 0x015E, 0x0164, 0x0179, 0x00AD, 0x017D, 0x017B,
+    0x00B0, 0x0105, 0x02DB, 0x0142, 0x00B4, 0x013E, 0x015B, 0x02C7, 0x00B8, 0x0161, 0x015F, 0x0165, 0x017A, 0x02DD, 0x017E, 0x017C,
+    0x0154, 0x00C1, 0x00C2, 0x0102, 0x00C4, 0x0139, 0x0106, 0x00C7, 0x010C, 0x00C9, 0x0118, 0x00CB, 0x011A, 0x00CD, 0x00CE, 0x010E,
+    0x0110, 0x0143, 0x0147, 0x00D3, 0x00D4, 0x0150, 0x00D6, 0x00D7, 0x0158, 0x016E, 0x00DA, 0x0170, 0x00DC, 0x00DD, 0x0162, 0x00DF,
+    0x0155, 0x00E1, 0x00E2, 0x0103, 0x00E4, 0x013A, 0x0107, 0x00E7, 0x010D, 0x00E9, 0x0119, 0x00EB, 0x011B, 0x00ED, 0x00EE, 0x010F,
+    0x0111, 0x0144, 0x0148, 0x00F3, 0x00F4, 0x0151, 0x00F6, 0x00F7, 0x0159, 0x016F, 0x00FA, 0x0171, 0x00FC, 0x00FD, 0x0163, 0x02D9,
+]
+
+priv fn refuse(at: u64, kind: LesionKind) fails { Lesion } { fail Lesion { at, kind } }
+
+priv fn is_space(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' }
+
+priv fn is_blank(bytes: [u8]) -> bool { std.slice.all(bytes) { b => is_space(b) } }
+
+/// The value of `name="..."` in an XML declaration.
+priv fn pseudo_attribute(declaration: str, name: str) -> Option<str> {
+    let at = (try declaration.find(name)).ok()?
+    let rest = declaration[at + name.len()..].trim()
+    if !rest.starts_with("=") { return .None }
+    let value = rest[1..].trim()
+    let quote = if value.starts_with("\"") { "\"" } else if value.starts_with("'") { "'" } else { return .None }
+    let end = (try value.find_from(quote, 1)).ok()?
+    .Some(value[1..end].clone())
+}
+
+/// `bytes` as UTF-8, or `.None` when they already are and need no copy.
+priv fn transcode(bytes: [u8]) -> Option<Vec<u8>> fails { Lesion } {
+    if !std.bytes.starts_with(bytes, b"<?xml") || bytes.len < 6 || !is_space(bytes[5]) { return .None }
+    let end: u64 = 5
+    while end < bytes.len && bytes[end] != '>' { end += 1 }
+    let declaration = std.text.from_utf8_slice(bytes[0..end]) catch { std.Malformed { at } => fail Lesion { at, kind: .Malformed } }
+    let .Some(encoding) = pseudo_attribute(declaration, "encoding") else { return .None }
+    let latin2 = match std.text.ascii_lower_str(encoding) {
+        "utf-8" | "utf8" | "us-ascii" | "ascii" => return .None,
+        "iso-8859-1" | "latin1" => false,
+        "iso-8859-2" | "latin2" => true,
+        _ => fail Lesion { at: 0, kind: .UnsupportedEncoding },
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(bytes.len + 64)
+    for b in bytes {
+        let _ = out.push_scalar(if latin2 && b >= 0xA0 { LATIN2[(b - 0xA0).to_u64()].to_u32() } else { b.to_u32() })
+    }
+    .Some(move out)
+}
+
+/// Appends the character that the reference at `raw[at] == '&'` names, and returns the index after it.
+priv fn push_reference(mut out: Vec<u8>, raw: [u8], at: u64, base: u64) -> u64 fails { Lesion } {
+    // The longest valid reference is `&#x10FFFF;`. Leading zeros may lengthen it, within reason.
+    let end = at + 1
+    while end < raw.len && raw[end] != ';' {
+        if end - at > 16 { refuse(base + at, .UnknownEntity)? }
+        end += 1
+    }
+    if end >= raw.len { refuse(base + at, .UnknownEntity)? }
+    let name = raw[at + 1..end]
+    if name.len >= 2 && name[0] == '#' {
+        let hex = name[1] == 'x'
+        let digits = if hex { name[2..] } else { name[1..] }
+        if digits.len == 0 { refuse(base + at, .UnknownEntity)? }
+        let code: u64 = 0
+        for d in digits {
+            let digit = std.enc.HEX_VALUES[d.to_u64()].to_u64()
+            if digit > 15 || (!hex && digit > 9) { refuse(base + at, .UnknownEntity)? }
+            code = code * if hex { 16 } else { 10 } + digit
+            if code > 0x10FFFF { refuse(base + at, .UnknownEntity)? }
+        }
+        if !is_xml_char(code.to_u32()) { refuse(base + at, .UnknownEntity)? }
+        let _ = out.push_scalar(code.to_u32())
+    } else if std.bytes.eq(name, b"amp") { out.push_byte('&') }
+    else if std.bytes.eq(name, b"lt") { out.push_byte('<') }
+    else if std.bytes.eq(name, b"gt") { out.push_byte('>') }
+    else if std.bytes.eq(name, b"quot") { out.push_byte('"') }
+    else if std.bytes.eq(name, b"apos") { out.push_byte('\'') }
+    else { refuse(base + at, .UnknownEntity)? }
+    end + 1
+}
+
+/// The scalars XML 1.0 allows.
+priv fn is_xml_char(c: u32) -> bool {
+    c == 0x9 || c == 0xA || c == 0xD || (c >= 0x20 && c <= 0xD7FF) || (c >= 0xE000 && c <= 0xFFFD) || (c >= 0x10000 && c <= 0x10FFFF)
+}
+
+@derive(Copy, Eq)
+priv enum Content { Text, Literal, Value }
+
+/// Decodes one run: line endings become `\n` (XML 1.0 §2.11), references are resolved outside a
+/// `Literal`, and white space in an attribute `Value` becomes spaces (§3.3.3).
+priv fn decode_run(raw: [u8], base: u64, content: Content) -> str fails { Lesion } {
+    let out: Vec<u8> = Vec.with_capacity<u8>(raw.len)
+    let i: u64 = 0
+    let from: u64 = 0
+    while i < raw.len {
+        let b = raw[i]
+        let special = b == '\r' || (b == '&' && content != .Literal) || (content == .Value && (b == '\n' || b == '\t' || b == '<'))
+        if !special { i += 1; continue }
+        out.push_bytes(raw[from..i])
+        if b == '&' {
+            i = push_reference(mut out, raw, i, base)?
+        } else if b == '<' {
+            refuse(base + i, .Malformed)?
+        } else {
+            i += if b == '\r' && i + 1 < raw.len && raw[i + 1] == '\n' { 2 } else { 1 }
+            out.push_byte(if content == .Value { ' ' } else { '\n' })
+        }
+        from = i
+    }
+    out.push_bytes(raw[from..])
+    out.into_str() catch { std.Malformed { at } => fail Lesion { at: base + at, kind: .Malformed } }
+}
+
+/// Splits a qualified name into prefix and local part.
+priv fn split_name(raw: [u8], at: u64, limits: Limits) -> (str, str) fails { Lesion } {
+    if raw.len > limits.name_bytes { refuse(at, .NameTooLong)? }
+    let name = std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => fail Lesion { at, kind: .Malformed } }
+    let .Ok(colon) = try name.find(":") else { return ("", move name) }
+    let local = name[colon + 1..]
+    if colon == 0 || local.is_empty() || local.contains(":") || !starts_name(local) { refuse(at, .BadNamespace)? }
+    (name[0..colon].clone(), local.clone())
+}
+
+/// Whether a local part may start a name. The scanner checked the qualified name only.
+priv fn starts_name(local: str) -> bool {
+    let first = local.byte(0)
+    if first < 0x80 { return !(first >= '0' && first <= '9') && first != '-' && first != '.' }
+    let c = std.text.decode_char(local, 0).c
+    c != 0xB7 && !(c >= 0x0300 && c <= 0x036F) && c != 0x203F && c != 0x2040
+}
+
+/// Checks a namespace declaration against Namespaces in XML 1.0 §3. Returns false for a redundant
+/// `xmlns:xml`, which is legal and says nothing.
+priv fn declares(prefix: str, uri: str, at: u64) -> bool fails { Lesion } {
+    let xml = uri == XML_NS
+    if prefix == "xml" && xml { return false }
+    if prefix == "xml" || xml || prefix == "xmlns" || uri == "http://www.w3.org/2000/xmlns/" || (uri.is_empty() && !prefix.is_empty()) {
+        refuse(at, .BadNamespace)?
+    }
+    true
+}
+
+priv fn resolve(scope: [Declaration], prefix: str, at: u64) -> str fails { Lesion } {
+    if prefix == "xml" { return XML_NS }
+    match binding(scope, prefix) {
+        .Some(uri) => uri.to_owned(),
+        .None => if prefix.is_empty() { "" } else { fail Lesion { at, kind: .UnboundPrefix } },
+    }
+}
+
+/// An element whose end tag has not been seen yet.
+priv struct OpenElement {
+    element: Element,
+    /// Text since the last child. CDATA borders do not show in the tree.
+    text: str,
+    /// How many declarations were in scope outside it.
+    outer: u64,
+}
+
+priv fn OpenElement.end_text(mut o: OpenElement) {
+    if o.text.is_empty() { return }
+    let text = std.mem.take(mut o.text)
+    o.element.children.push(.Text(move text))
+}
+
+/// Opens the element of a start tag, and adds its declarations to `scope`.
+priv fn open_element(token: xml.Token, buf: [u8], mut scope: Vec<Declaration>, limits: Limits) -> OpenElement fails { Lesion } {
+    let outer = scope.len()
+    let at = token.start
+    let (prefix, name) = split_name(token.qualified(buf), at, limits)?
+    if prefix == "xmlns" { refuse(at, .BadNamespace)? }
+    let declarations: Vec<Declaration> = []
+    let attributes: Vec<Attribute> = []
+    let it = token.attrs(buf)
+    while it.next(buf) is .Some(raw) {
+        let (attr_prefix, attr_name) = split_name(raw.qualified(buf), raw.name_start, limits)?
+        let value = decode_run(raw.raw_value(buf), raw.value_start, .Value)?
+        if attr_prefix == "xmlns" || (attr_prefix.is_empty() && attr_name == "xmlns") {
+            let declared = if attr_prefix.is_empty() { "" } else { move attr_name }
+            if value.len() > limits.name_bytes { refuse(raw.value_start, .NameTooLong)? }
+            if !declares(declared, value, raw.name_start)? { continue }
+            if declarations.any({ d => d.prefix == declared }) { refuse(raw.name_start, .DuplicateAttribute)? }
+            if scope.len() >= limits.namespaces { refuse(raw.name_start, .TooManyNamespaces)? }
+            scope.push(Declaration { prefix: declared.clone(), uri: value.clone() })
+            declarations.push(Declaration { prefix: move declared, uri: move value })
+        } else {
+            attributes.push(Attribute { prefix: move attr_prefix, name: move attr_name, uri: "", value: move value })
+        }
+    }
+    let i: u64 = 0
+    while i < attributes.len() {
+        if !attributes[i].prefix.is_empty() {
+            let uri = resolve(scope, attributes[i].prefix, at)?
+            attributes[i].uri = move uri
+        }
+        for j in 0..i {
+            // Two prefixes for one namespace make the same attribute.
+            if attributes[j].name == attributes[i].name && attributes[j].uri == attributes[i].uri {
+                refuse(at, .DuplicateAttribute)?
+            }
+        }
+        i += 1
+    }
+    let uri = resolve(scope, prefix, at)?
+    let element = Element { prefix: move prefix, name: move name, uri: move uri, declarations: move declarations, attributes: move attributes, children: [] }
+    OpenElement { element: move element, text: "", outer }
+}
+
+/// Where parsed nodes go.
+priv struct Growth {
+    open: Vec<OpenElement>,
+    before: Vec<Node>,
+    root: Option<Element>,
+    after: Vec<Node>,
+    nodes: u64,
+}
+
+priv fn Growth.count(mut g: Growth, at: u64, limits: Limits) fails { Lesion } {
+    g.nodes += 1
+    if g.nodes > limits.nodes { refuse(at, .TooManyNodes)? }
+}
+
+/// Adds a finished node to the innermost open element, or beside the root.
+priv fn Growth.add(mut g: Growth, move node: Node) {
+    let depth = g.open.len()
+    if depth > 0 {
+        g.open[depth - 1].end_text()
+        g.open[depth - 1].element.children.push(move node)
+    }
+    else if g.root is .Some(_) { g.after.push(move node) }
+    else { g.before.push(move node) }
+}
+
+/// Adds text to the innermost open element.
+priv fn Growth.add_text(mut g: Growth, text: str, at: u64, limits: Limits) fails { Lesion } {
+    let depth = g.open.len()
+    if depth == 0 { refuse(at, .NotOneRoot)? }
+    g.count(at, limits)?
+    g.open[depth - 1].text.push(text)
+}
+
+priv fn Growth.close(mut g: Growth, move done: OpenElement, mut scope: Vec<Declaration>) {
+    done.end_text()
+    let OpenElement { element, outer, .. } = move done
+    scope.truncate(outer)
+    if g.open.is_empty() { g.root = .Some(move element) } else { g.add(.Element(move element)) }
+}
+
+/// Parses a whole document.
+pub fn parse(bytes: [u8], limits: Limits) -> Document fails { Lesion } { parse_within(bytes, limits, [])? }
+
+/// Parses a document whose surroundings already bind `outer`. A decrypted element may rely on the
+/// declarations around its ciphertext.
+priv fn parse_within(bytes: [u8], limits: Limits, outer: [Declaration]) -> Document fails { Lesion } {
+    if bytes.len > limits.bytes { refuse(limits.bytes, .TooLarge)? }
+    let text = if std.bytes.starts_with(bytes, b"\xEF\xBB\xBF") { bytes[3..] } else { bytes }
+    let converted = transcode(text)?
+    // Transcoding can double the length. `open_element` finds duplicates, because the scanner reports
+    // them like any other bad attribute and does not know namespaces.
+    let options = xml.Options { max_token_bytes: bytes.len * 2 + 1, max_attributes: limits.attributes, reject_duplicate_attrs: false }
+    let scanner = xml.Scanner.with_options(options)
+    match converted {
+        .Some(utf8) => scanner.push(utf8),
+        .None => scanner.push(text),
+    }
+    scanner.finish()
+
+    let scope: Vec<Declaration> = outer.to_vec()
+    let growth = Growth { open: [], before: [], root: .None, after: [], nodes: 0 }
+    loop {
+        let step = scanner.next() catch {
+            xml.Error.TooManyAttributes { at, .. } => fail Lesion { at, kind: .TooManyAttributes },
+            xml.Error.TooLarge { at, .. } => fail Lesion { at, kind: .TooLarge },
+            xml.Error.Malformed { at, .. } | xml.Error.Truncated { at } | xml.Error.WrongState { at } => fail Lesion { at, kind: .Malformed },
+        }
+        let .Token { token } = step else { break }
+        let buf = scanner.buffer()
+        let at = token.start
+        match token.kind {
+            .StartTag | .EmptyTag => {
+                if growth.open.is_empty() && growth.root is .Some(_) { refuse(at, .NotOneRoot)? }
+                if growth.open.len() >= limits.depth { refuse(at, .TooDeep)? }
+                growth.count(at, limits)?
+                let opened = open_element(token, buf, mut scope, limits)?
+                if token.kind == .EmptyTag { growth.close(move opened, mut scope) } else { growth.open.push(move opened) }
+            }
+            .EndTag => {
+                let .Some(opened) = growth.open.try_pop() else { return refuse_document(at, .MismatchedTag)? }
+                let (prefix, name) = split_name(token.qualified(buf), at, limits)?
+                if opened.element.prefix != prefix || opened.element.name != name { refuse(at, .MismatchedTag)? }
+                growth.close(move opened, mut scope)
+            }
+            .Text => {
+                let raw = token.content(buf)
+                if !growth.open.is_empty() { growth.add_text(decode_run(raw, at, .Text)?, at, limits)? }
+                else if !is_blank(raw) { refuse(at, .NotOneRoot)? }
+            }
+            .Cdata => {
+                growth.add_text(decode_run(token.content(buf), at, .Literal)?, at, limits)?
+            }
+            .Comment => {
+                growth.count(at, limits)?
+                growth.add(.Comment(decode_run(token.content(buf), at, .Literal)?))
+            }
+            .Pi => {
+                let target = std.text.from_utf8_slice(token.qualified(buf)) catch { std.Malformed { .. } => fail Lesion { at, kind: .Malformed } }
+                if std.text.ascii_lower_str(target) == "xml" {
+                    // Only the XML declaration may use this name, and only at the very start.
+                    if at != 0 || target != "xml" { refuse(at, .Malformed)? }
+                    continue
+                }
+                if target.len() > limits.name_bytes { refuse(at, .NameTooLong)? }
+                if target.contains(":") { refuse(at, .BadNamespace)? }
+                growth.count(at, limits)?
+                let data = decode_run(token.content(buf), at, .Literal)?
+                growth.add(.Instruction { target: move target, data: data.trim_start() })
+            }
+            .Declaration => refuse(at, .Doctype)?
+        }
+    }
+    let Growth { open, before, root, after, .. } = move growth
+    if !open.is_empty() { refuse(bytes.len, .MismatchedTag)? }
+    let .Some(element) = move root else { return refuse_document(bytes.len, .NotOneRoot)? }
+    Document { before: move before, root: move element, after: move after, inherited: [] }
+}
+
+priv fn refuse_document(at: u64, kind: LesionKind) -> Document fails { Lesion } { fail Lesion { at, kind } }

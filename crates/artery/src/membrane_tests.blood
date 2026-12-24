@@ -1,0 +1,227 @@
+/// A slow AES for the tests, because std has neither CBC nor AES-192. The FIPS 197 and GCM vectors
+/// below check it. It is not constant time, so nothing but tests may use it.
+namespace artery
+
+priv fn gf_double(b: u8) -> u8 {
+    let wide = b.to_u64() << 1
+    let reduced = if wide > 0xFF { wide ^ 0x11B } else { wide }
+    reduced.to_u8()
+}
+
+priv fn gf_multiply(a: u8, b: u8) -> u8 {
+    let out: u8 = 0
+    let term = a
+    for bit in 0..8u64 {
+        if (b.to_u64() >> bit) & 1 == 1 { out = out ^ term }
+        term = gf_double(term)
+    }
+    out
+}
+
+/// The S-box of FIPS 197 §5.1.1, computed instead of typed.
+priv fn aes_sbox() -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..256u64 {
+        // The inverse in GF(2^8) is the 254th power.
+        let inverse: u8 = 1
+        for _ in 0..254 { inverse = gf_multiply(inverse, i.to_u8()) }
+        let wide = inverse.to_u64()
+        let sum = wide ^ (wide << 1) ^ (wide << 2) ^ (wide << 3) ^ (wide << 4)
+        out.push((((sum ^ (sum >> 8)) & 0xFF) ^ 0x63).to_u8())
+    }
+    out
+}
+
+priv struct Aes {
+    sbox: Vec<u8>,
+    inverse: Vec<u8>,
+    /// All round keys, 16 bytes each.
+    schedule: Vec<u8>,
+}
+
+priv fn Aes.new(key: [u8]) -> Aes {
+    let sbox = aes_sbox()
+    let inverse = Vec.filled<u8>(256, 0)
+    for i in 0..256u64 { inverse[sbox[i].to_u64()] = i.to_u8() }
+    let schedule = key.to_vec()
+    let rounds = key.len / 4 + 6
+    let round_constant: u8 = 1
+    while schedule.len() < 16 * (rounds + 1) {
+        let at = schedule.len()
+        let word: [u8; 4] = [schedule[at - 4], schedule[at - 3], schedule[at - 2], schedule[at - 1]]
+        if at % key.len == 0 {
+            word = [sbox[word[1].to_u64()] ^ round_constant, sbox[word[2].to_u64()], sbox[word[3].to_u64()], sbox[word[0].to_u64()]]
+            round_constant = gf_double(round_constant)
+        } else if key.len == 32 && at % 32 == 16 {
+            word = [sbox[word[0].to_u64()], sbox[word[1].to_u64()], sbox[word[2].to_u64()], sbox[word[3].to_u64()]]
+        }
+        for i in 0..4u64 { schedule.push(schedule[at - key.len + i] ^ word[i]) }
+    }
+    Aes { sbox: move sbox, inverse: move inverse, schedule: move schedule }
+}
+
+priv fn Aes.add_key(a: Aes, mut state: [u8; 16], round: u64) {
+    for i in 0..16u64 { state[i] = state[i] ^ a.schedule[16 * round + i] }
+}
+
+priv fn mix(state: [u8; 16], by: [u8; 4]) -> [u8; 16] {
+    let out: [u8; 16] = [0; 16]
+    for i in 0..16u64 {
+        for k in 0..4u64 { out[i] = out[i] ^ gf_multiply(state[i / 4 * 4 + (i + k) % 4], by[k]) }
+    }
+    out
+}
+
+priv fn Aes.encrypt(a: Aes, move state: [u8; 16]) -> [u8; 16] {
+    let rounds = a.schedule.len() / 16 - 1
+    a.add_key(mut state, 0)
+    for round in 1..=rounds {
+        let shifted: [u8; 16] = [0; 16]
+        for i in 0..16u64 { shifted[i] = a.sbox[state[(i + 4 * (i % 4)) % 16].to_u64()] }
+        state = if round < rounds { mix(shifted, [2, 3, 1, 1]) } else { shifted }
+        a.add_key(mut state, round)
+    }
+    state
+}
+
+priv fn Aes.decrypt(a: Aes, move state: [u8; 16]) -> [u8; 16] {
+    let rounds = a.schedule.len() / 16 - 1
+    let round = rounds
+    while round > 0 {
+        a.add_key(mut state, round)
+        if round < rounds { state = mix(state, [14, 11, 13, 9]) }
+        let shifted: [u8; 16] = [0; 16]
+        for i in 0..16u64 { shifted[(i + 4 * (i % 4)) % 16] = a.inverse[state[i].to_u64()] }
+        state = shifted
+        round -= 1
+    }
+    a.add_key(mut state, 0)
+    state
+}
+
+priv fn block_at(bytes: [u8], at: u64) -> [u8; 16] {
+    let out: [u8; 16] = [0; 16]
+    for i in 0..std.num.min(16, bytes.len - at) { out[i] = bytes[at + i] }
+    out
+}
+
+priv fn cbc(key: [u8], iv: [u8], input: [u8], encrypting: bool) -> Vec<u8> {
+    let aes = Aes.new(key)
+    let chain = block_at(iv, 0)
+    let out: Vec<u8> = []
+    for n in 0..input.len / 16 {
+        let block = block_at(input, 16 * n)
+        let result = if encrypting {
+            let mixed = block
+            for i in 0..16u64 { mixed[i] = mixed[i] ^ chain[i] }
+            aes.encrypt(mixed)
+        } else {
+            let opened = aes.decrypt(block)
+            for i in 0..16u64 { opened[i] = opened[i] ^ chain[i] }
+            opened
+        }
+        chain = if encrypting { result } else { block }
+        out.push_bytes(result)
+    }
+    out
+}
+
+/// One GHASH step: `(y ^ block) * h` in GF(2^128).
+priv fn ghash(mut y: [u8; 16], block: [u8; 16], h: [u8; 16]) {
+    let out: [u8; 16] = [0; 16]
+    let term = h
+    for bit in 0..128u64 {
+        if ((y[bit / 8] ^ block[bit / 8]).to_u64() >> (7 - bit % 8)) & 1 == 1 {
+            for i in 0..16u64 { out[i] = out[i] ^ term[i] }
+        }
+        let carry: u64 = 0
+        for i in 0..16u64 {
+            let b = term[i].to_u64()
+            term[i] = ((b >> 1) | (carry << 7)).to_u8()
+            carry = b & 1
+        }
+        if carry == 1 { term[0] = term[0] ^ 0xE1 }
+    }
+    y = out
+}
+
+priv fn gcm_counter(iv: [u8], n: u64) -> [u8; 16] {
+    let out = block_at(iv, 0)
+    out[14] = (n / 256).to_u8()
+    out[15] = (n % 256).to_u8()
+    out
+}
+
+/// The tag over `sealed`, without associated data.
+priv fn gcm_tag(aes: Aes, iv: [u8], sealed: [u8]) -> [u8; 16] {
+    let h = aes.encrypt([0; 16])
+    let y: [u8; 16] = [0; 16]
+    for n in 0..(sealed.len + 15) / 16 { ghash(mut y, block_at(sealed, 16 * n), h) }
+    let lengths: [u8; 16] = [0; 16]
+    let bits = sealed.len * 8
+    for i in 0..4u64 { lengths[15 - i] = ((bits >> (8 * i)) & 0xFF).to_u8() }
+    ghash(mut y, lengths, h)
+    let mask = aes.encrypt(gcm_counter(iv, 1))
+    for i in 0..16u64 { y[i] = y[i] ^ mask[i] }
+    y
+}
+
+priv fn gcm_stream(aes: Aes, iv: [u8], input: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..input.len {
+        if i % 16 == 0 {
+            let pad_block = aes.encrypt(gcm_counter(iv, 2 + i / 16))
+            for k in 0..std.num.min(16, input.len - i) { out.push(input[i + k] ^ pad_block[k]) }
+        }
+    }
+    out
+}
+
+priv layer DonorMembrane: Membrane {
+    fn encrypt(cipher: Cipher, key: [u8], iv: [u8], plain: [u8]) -> Vec<u8> fails { Impermeable } {
+        if !cipher.is_authenticated() { return cbc(key, iv, plain, true) }
+        let aes = Aes.new(key)
+        let out = gcm_stream(aes, iv, plain)
+        let tag = gcm_tag(aes, iv, out)
+        out.push_bytes(tag)
+        out
+    }
+    fn decrypt(cipher: Cipher, key: [u8], iv: [u8], sealed: [u8]) -> Option<Vec<u8>> {
+        if !cipher.is_authenticated() { return .Some(cbc(key, iv, sealed, false)) }
+        let aes = Aes.new(key)
+        let body = sealed[0..sealed.len - 16]
+        if !std.bytes.eq(gcm_tag(aes, iv, body), sealed[sealed.len - 16..]) { return .None }
+        .Some(gcm_stream(aes, iv, body))
+    }
+}
+
+test "the test AES is AES" {
+    // FIPS 197, appendix C.
+    let plain = block_at(unhex("00112233445566778899aabbccddeeff"), 0)
+    let vectors: [(str, str); 3] = [
+        ("000102030405060708090a0b0c0d0e0f", "69c4e0d86a7b0430d8cdb78070b4c55a"),
+        ("000102030405060708090a0b0c0d0e0f1011121314151617", "dda97ca4864cdfe06eaf70a0ec0d7191"),
+        ("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", "8ea2b7ca516745bfeafc49904b496089"),
+    ]
+    for v in vectors {
+        let aes = Aes.new(unhex(v.0))
+        let sealed = aes.encrypt(plain)
+        assert std.enc.hex_str(sealed) == v.1
+        assert aes.decrypt(sealed) == plain
+    }
+    // SP 800-38A F.2.1, first two blocks.
+    let key = unhex("2b7e151628aed2a6abf7158809cf4f3c")
+    let iv = unhex("000102030405060708090a0b0c0d0e0f")
+    let sealed = cbc(key, iv, unhex("6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51"), true)
+    assert std.enc.hex_str(sealed) == "7649abac8119b246cee98e9b12e9197d5086cb9b507219ee95db113a917678b2"
+    // The GCM specification, test case 3.
+    provide { DonorMembrane } {
+        let gcm_key = unhex("feffe9928665731c6d6a8f9467308308")
+        let gcm_iv = unhex("cafebabefacedbaddecaf888")
+        let text = unhex("d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b391aafd255")
+        let out = Membrane.encrypt(.Aes128Gcm, gcm_key, gcm_iv, text)?
+        assert std.enc.hex_str(out)
+            == "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091473f59854d5c2af327cd64a62cf35abd2ba6fab4"
+        assert Membrane.decrypt(.Aes128Gcm, gcm_key, gcm_iv, out) is .Some(back) && back == text
+    }
+}

@@ -1,0 +1,291 @@
+/// How SAML messages travel through a browser: in a redirect, in a form, or as an artifact.
+namespace artery
+
+/// Limits for a message in a redirect, whose text was compressed. The size is Keycloak's default.
+pub const REDIRECT_LIMITS: Limits = Limits {
+    bytes: 131_072, depth: 64, nodes: 50_000, attributes: 64, namespaces: 128, name_bytes: 512,
+}
+/// Every parameter that the redirect binding defines.
+priv const RESERVED: [str; 5] = ["SAMLRequest", "SAMLResponse", "RelayState", "SigAlg", "Signature"]
+
+/// Which parameter carries the message.
+@derive(Copy, Eq, Show)
+pub enum Parcel { Request, Response }
+
+pub fn Parcel.parameter(p: Parcel) -> str { if p == .Request { "SAMLRequest" } else { "SAMLResponse" } }
+
+/// Why no message could be taken out of a request.
+@derive(Eq, Show)
+pub enum Occlusion {
+    /// Neither `SAMLRequest` nor `SAMLResponse`.
+    NoMessage,
+    /// Both of them.
+    TwoMessages,
+    /// Two readers could each take a different one, so a signature would prove nothing.
+    Repeated(str),
+    BadEncoding(str),
+    /// The compressed message is damaged or grows past the limit.
+    BadCompression,
+    BadXml(Lesion),
+}
+
+/// The extension that names the signing key of a redirect message, whose signature has no `KeyInfo`.
+/// Keycloak's `saml.server.signature.keyinfo.ext` adds it.
+pub fn key_extension(key_id: str) -> Element { Element.new("kckey", "KeyInfo", KEYCLOAK_KEY_NS).with_attribute("MessageSigningKeyId", key_id) }
+
+priv fn key_id_of(message: Element) -> Option<str> {
+    match message.child(PROTOCOL_NS, "Extensions") {
+        .Some(extensions) => match extensions.child(KEYCLOAK_KEY_NS, "KeyInfo") {
+            .Some(info) => optional_attribute(info, "MessageSigningKeyId"),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn push_parameter(mut query: str, name: str, value: str) {
+    if !query.is_empty() { query.push("&") }
+    query.push(name)
+    query.push("=")
+    std.enc.push_percent(mut query, value, .Component)
+}
+
+/// `endpoint` without the parameters of this binding, ready for more to be appended, and its fragment.
+priv fn clean_endpoint(endpoint: str) -> (str, str) {
+    let bytes: [u8] = endpoint
+    let end: u64 = 0
+    while end < bytes.len && bytes[end] != '#' { end += 1 }
+    let mark: u64 = 0
+    while mark < end && bytes[mark] != '?' { mark += 1 }
+    let out = "${endpoint[0..mark]}?"
+    if mark < end {
+        for pair in split(endpoint[mark + 1..end], '&') {
+            let (name, _) = split_pair(pair)
+            let plain = decoded(name) ?? ""
+            if std.slice.any(RESERVED, { r => r == plain }) { continue }
+            out.push("$pair&")
+        }
+    }
+    (move out, endpoint[end..].clone())
+}
+
+/// The parameters in the order that the signature covers, and the endpoint they go to.
+priv fn redirect_parts(endpoint: str, message: Document, parcel: Parcel, relay_state: Option<str>) -> (str, str, str) {
+    let (address, fragment) = clean_endpoint(endpoint)
+    let signed = ""
+    push_parameter(mut signed, parcel.parameter(), base64(std.compress.deflate.deflate(message.to_bytes())))
+    if relay_state is .Some(state) { push_parameter(mut signed, "RelayState", state) }
+    (move address, move signed, move fragment)
+}
+
+priv fn join_redirect(move address: str, query: str, fragment: str) -> str {
+    address.push(query)
+    address.push(fragment)
+    address
+}
+
+/// The address that takes the browser to `endpoint` with an unsigned message.
+pub fn redirect_url(endpoint: str, message: Document, parcel: Parcel, relay_state: Option<str>) -> str {
+    let (address, query, fragment) = redirect_parts(endpoint, message, parcel, relay_state)
+    join_redirect(move address, query, fragment)
+}
+
+/// The same with a signature in the query. Do not sign the message itself for this binding, because
+/// the address would grow too long for some browsers (SAML bindings §3.4.4.1).
+pub fn signed_redirect_url(endpoint: str, message: Document, parcel: Parcel, relay_state: Option<str>, algorithm: SignatureAlgorithm) -> str
+    needs { Sealer } fails { Unsealed }
+{
+    if algorithm == .RsaSha1 { fail Unsealed.WeakAlgorithm }
+    let (address, query, fragment) = redirect_parts(endpoint, message, parcel, relay_state)
+    push_parameter(mut query, "SigAlg", algorithm.uri())
+    let signature = Sealer.seal(algorithm, query)?
+    push_parameter(mut query, "Signature", base64(signature))
+    join_redirect(move address, query, fragment)
+}
+
+priv fn split(text: str, separator: u8) -> Vec<str> {
+    let bytes: [u8] = text
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..=bytes.len {
+        if i == bytes.len || bytes[i] == separator {
+            if i > from { out.push(text[from..i].clone()) }
+            from = i + 1
+        }
+    }
+    out
+}
+
+/// The raw name and the raw value of one parameter.
+priv fn split_pair(pair: str) -> (str, str) {
+    let at: Option<u64> = try pair.find("=")
+    match at {
+        .Some(i) => (pair[0..i].clone(), pair[i + 1..].clone()),
+        .None => (pair.clone(), ""),
+    }
+}
+
+priv fn decoded(raw: str) -> Option<str> {
+    let out = ""
+    let done: Option<()> = try std.enc.push_percent_decode_form(mut out, raw)
+    if done is .None { return .None }
+    .Some(out)
+}
+
+/// A message from the redirect binding.
+@derive(Eq, Show)
+pub struct Redirected {
+    pub parcel: Parcel,
+    pub relay_state: Option<str>,
+    priv document: Document,
+    priv signed: str,
+    priv algorithm: Option<str>,
+    priv signature: Option<Vec<u8>>,
+}
+
+/// The message before its signature was checked. Use it to find the issuer and its keys.
+pub fn Redirected.unverified(r: Redirected) -> view Element from { r } { r.document.unverified() }
+
+/// Takes the message for a sender that need not sign.
+pub fn Redirected.into_document(move r: Redirected) -> Document {
+    let Redirected { document, .. } = move r
+    document
+}
+
+/// Takes the message out of a raw query string. `limits.bytes` bounds the message after inflation.
+///
+/// The signature covers the parameters as they were encoded, so their raw text is kept and nothing
+/// but this one reading decides which parameter counts.
+pub fn read_redirect(query: str, limits: Limits) -> Redirected fails { Occlusion } {
+    // Raw values, in the order of `RESERVED`.
+    let raw: Vec<Option<str>> = [.None, .None, .None, .None, .None]
+    for pair in split(query, '&') {
+        let (name, value) = split_pair(pair)
+        // Names are compared after decoding, or `%53AMLRequest` would hide a second message.
+        let .Some(plain) = decoded(name) else { continue }
+        for i in 0..RESERVED.len {
+            if plain != RESERVED[i] { continue }
+            if raw[i] is .Some(_) { fail Occlusion.Repeated(plain) }
+            raw[i] = .Some(value.clone())
+        }
+    }
+    if raw[0] is .Some(_) && raw[1] is .Some(_) { fail Occlusion.TwoMessages }
+    let parcel: Parcel = if raw[0] is .Some(_) { .Request } else { .Response }
+    let message = match raw[if parcel == .Request { 0 } else { 1 }] { .Some(text) => text.clone(), .None => fail Occlusion.NoMessage }
+
+    let signed = "${parcel.parameter()}=$message"
+    let relay_state: Option<str> = .None
+    if raw[2] is .Some(state) {
+        signed.push("&RelayState=$state")
+        relay_state = .Some(decode_value(state, "RelayState")?)
+    }
+    let algorithm: Option<str> = .None
+    if raw[3] is .Some(uri) {
+        signed.push("&SigAlg=$uri")
+        algorithm = .Some(decode_value(uri, "SigAlg")?)
+    }
+    let signature: Option<Vec<u8>> = .None
+    if raw[4] is .Some(value) {
+        signature = unbase64(decode_value(value, "Signature")?)
+        if signature is .None { fail Occlusion.BadEncoding("Signature") }
+    }
+
+    let .Some(compressed) = unbase64(decode_value(message, parcel.parameter())?) else { fail Occlusion.BadEncoding(parcel.parameter()) }
+    let bytes = std.compress.deflate.inflate(compressed, std.compress.deflate.Options { max_out: limits.bytes }) catch { _ => fail Occlusion.BadCompression }
+    let document = parse(bytes, limits) catch { Lesion { at, kind } => fail Occlusion.BadXml(Lesion { at, kind }) }
+    Redirected { parcel, relay_state: move relay_state, document: move document, signed: move signed, algorithm: move algorithm, signature: move signature }
+}
+
+priv fn decode_value(raw: str, name: str) -> str fails { Occlusion } {
+    match decoded(raw) {
+        .Some(text) => text,
+        .None => fail Occlusion.BadEncoding(name.clone()),
+    }
+}
+
+/// Verifies the signature in the query, which covers the message and the relay state. Signatures in the
+/// message itself are not needed, but every one must be good.
+pub fn Redirected.crossmatch(move r: Redirected, rules: Rules) -> Matched needs { Crossmatcher } fails { Rejection } {
+    let .Some(signature) = r.signature else { fail Rejection.Unsigned }
+    let .Some(uri) = r.algorithm else { fail Rejection.Unsigned }
+    let .Some(algorithm) = SignatureAlgorithm.from_uri(uri) else { fail Rejection.UnsupportedAlgorithm }
+    if algorithm == .RsaSha1 && !rules.allow_sha1 { fail Rejection.WeakAlgorithm }
+    let hint = KeyHint { key_name: key_id_of(r.unverified()) }
+    if !Crossmatcher.matches(hint, algorithm, r.signed, signature) { fail Rejection.SignatureMismatch }
+    let line = root_bloodline(r.document)
+    let root = r.into_document().into_unverified()
+    check_unique_ids(root)?
+    check_signatures(root, mut line, rules, MAX_SIGNED_DEPTH)?
+    strip_comments(mut root)
+    Matched { document: excise(move root, line), algorithm }
+}
+
+priv fn push_html(mut out: str, text: str) {
+    out.push(text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&apos;"))
+}
+
+priv fn push_input(mut out: str, name: str, value: str) {
+    out.push("<INPUT TYPE=\"HIDDEN\" NAME=\"$name\" VALUE=\"")
+    push_html(mut out, value)
+    out.push("\"/>")
+}
+
+/// The value of `SAMLRequest` or `SAMLResponse` in a form.
+pub fn post_value(message: Document) -> str { base64(message.to_bytes()) }
+
+/// Keycloak's page that posts the message to `endpoint` as soon as it loads.
+pub fn post_form(endpoint: str, message: Document, parcel: Parcel, relay_state: Option<str>) -> str {
+    let out = "<HTML><HEAD><TITLE>Authentication Redirect</TITLE></HEAD><BODY Onload=\"document.forms[0].submit()\"><FORM METHOD=\"POST\" ACTION=\""
+    push_html(mut out, endpoint)
+    out.push("\"><p>Redirecting, please wait.</p>")
+    push_input(mut out, parcel.parameter(), post_value(message))
+    if relay_state is .Some(state) { push_input(mut out, "RelayState", state) }
+    out.push("<NOSCRIPT><P>JavaScript is disabled. We strongly recommend to enable it. Click the button below to continue.</P><INPUT TYPE=\"SUBMIT\" VALUE=\"CONTINUE\" /></NOSCRIPT></FORM></BODY></HTML>")
+    out
+}
+
+/// Reads the value of `SAMLRequest` or `SAMLResponse` from a form.
+pub fn read_post(value: str, parcel: Parcel, limits: Limits) -> Document fails { Occlusion } {
+    let .Some(bytes) = unbase64(value) else { fail Occlusion.BadEncoding(parcel.parameter()) }
+    parse(bytes, limits) catch { Lesion { at, kind } => fail Occlusion.BadXml(Lesion { at, kind }) }
+}
+
+/// A type 4 artifact (SAML bindings §3.6.4): a reference that the receiver exchanges for the message.
+@derive(Eq)
+pub struct Artifact {
+    /// Which `ArtifactResolutionService` of the sender knows the message.
+    pub endpoint_index: u16,
+    /// The SHA-1 of the sender's entity ID. The format requires SHA-1, and nothing relies on its
+    /// strength.
+    pub source_id: Vec<u8>,
+    /// Random. Whoever knows it can fetch the message.
+    priv handle: Vec<u8>,
+}
+
+pub fn Artifact.source_of(entity_id: str) -> Vec<u8> { std.crypto.sha1(entity_id).to_vec() }
+
+/// The Base64 of the source ID: Keycloak's `saml.artifact.binding.identifier` client attribute.
+pub fn Artifact.identifier(entity_id: str) -> str { base64(Artifact.source_of(entity_id)) }
+
+/// A new artifact from `entity_id`.
+pub fn Artifact.mint(entity_id: str, endpoint_index: u16) -> Artifact needs { std.sys.Random } fails { std.os.Errno } {
+    Artifact { endpoint_index, source_id: Artifact.source_of(entity_id), handle: std.sys.Random.bytes(20)? }
+}
+
+/// The value of `SAMLart`.
+pub fn Artifact.to_str(a: Artifact) -> str {
+    let out: Vec<u8> = [0, 4, (a.endpoint_index / 256).to_u8(), (a.endpoint_index % 256).to_u8()]
+    out.push_bytes(a.source_id)
+    out.push_bytes(a.handle)
+    base64(out)
+}
+
+pub fn Artifact.from_str(text: str) -> Option<Artifact> {
+    let bytes = unbase64(text)?
+    if bytes.len() != 44 || bytes[0] != 0 || bytes[1] != 4 { return .None }
+    .Some(Artifact {
+        endpoint_index: bytes[2].to_u16() * 256 + bytes[3].to_u16(),
+        source_id: bytes[4..24].to_vec(),
+        handle: bytes[24..44].to_vec(),
+    })
+}

@@ -1,0 +1,601 @@
+/// Enveloped XML signatures.
+///
+/// Signature wrapping works because a verifier says "valid" and its caller then reads some other
+/// element. Here verification consumes the document and returns only the element that was signed, and
+/// the bytes that were hashed come from that returned element. The caller has nothing else to read.
+///
+/// The keys stay behind two services, which `clot` implements.
+namespace artery
+
+pub const DSIG_NS: str = "http://www.w3.org/2000/09/xmldsig#"
+priv const ENVELOPED: str = "http://www.w3.org/2000/09/xmldsig#enveloped-signature"
+priv const EXCLUSIVE_NS: str = "http://www.w3.org/2001/10/xml-exc-c14n#"
+/// A long prefix list costs time for every element, before the signature is known to be good.
+priv const MAX_PREFIXES: u64 = 32
+/// How deep signed elements may nest in signed elements. An artifact response with a response with an
+/// assertion makes three. Each level hashes everything below it again.
+priv const MAX_SIGNED_DEPTH: u64 = 4
+
+@derive(Copy, Eq, Show)
+pub enum Digest { Sha1, Sha256, Sha384, Sha512 }
+
+pub fn Digest.uri(d: Digest) -> str {
+    match d {
+        .Sha1 => "http://www.w3.org/2000/09/xmldsig#sha1",
+        .Sha256 => "http://www.w3.org/2001/04/xmlenc#sha256",
+        .Sha384 => "http://www.w3.org/2001/04/xmldsig-more#sha384",
+        .Sha512 => "http://www.w3.org/2001/04/xmlenc#sha512",
+    }
+}
+
+pub fn Digest.from_uri(uri: str) -> Option<Digest> {
+    let all: [Digest; 4] = [.Sha1, .Sha256, .Sha384, .Sha512]
+    for d in all {
+        if d.uri() == uri { return .Some(d) }
+    }
+    .None
+}
+
+pub fn Digest.of(d: Digest, bytes: [u8]) -> Vec<u8> {
+    match d {
+        .Sha1 => std.crypto.sha1(bytes).to_vec(),
+        .Sha256 => std.crypto.sha256(bytes).to_vec(),
+        .Sha384 => std.crypto.sha384(bytes).to_vec(),
+        .Sha512 => std.crypto.sha512(bytes).to_vec(),
+    }
+}
+
+/// The `Mgf1` variants are RSASSA-PSS with a salt as long as the digest.
+@derive(Copy, Eq, Show)
+pub enum SignatureAlgorithm { RsaSha1, RsaSha256, RsaSha512, RsaSha256Mgf1, RsaSha512Mgf1, EcdsaSha256, EcdsaSha384, EcdsaSha512 }
+
+priv const ALGORITHMS: [SignatureAlgorithm; 8] = [
+    .RsaSha1, .RsaSha256, .RsaSha512, .RsaSha256Mgf1, .RsaSha512Mgf1, .EcdsaSha256, .EcdsaSha384, .EcdsaSha512,
+]
+
+pub fn SignatureAlgorithm.uri(a: SignatureAlgorithm) -> str {
+    match a {
+        .RsaSha1 => "http://www.w3.org/2000/09/xmldsig#rsa-sha1",
+        .RsaSha256 => "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256",
+        .RsaSha512 => "http://www.w3.org/2001/04/xmldsig-more#rsa-sha512",
+        .RsaSha256Mgf1 => "http://www.w3.org/2007/05/xmldsig-more#sha256-rsa-MGF1",
+        .RsaSha512Mgf1 => "http://www.w3.org/2007/05/xmldsig-more#sha512-rsa-MGF1",
+        .EcdsaSha256 => "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256",
+        .EcdsaSha384 => "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha384",
+        .EcdsaSha512 => "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha512",
+    }
+}
+
+pub fn SignatureAlgorithm.from_uri(uri: str) -> Option<SignatureAlgorithm> {
+    for a in ALGORITHMS {
+        if a.uri() == uri { return .Some(a) }
+    }
+    .None
+}
+
+/// The name in Keycloak's `saml.signature.algorithm`. Keycloak has no names for ECDSA, so those
+/// follow its pattern.
+pub fn SignatureAlgorithm.from_config(name: str) -> Option<SignatureAlgorithm> {
+    match name {
+        "RSA_SHA1" => .Some(.RsaSha1),
+        "RSA_SHA256" => .Some(.RsaSha256),
+        "RSA_SHA512" => .Some(.RsaSha512),
+        "RSA_SHA256_MGF1" => .Some(.RsaSha256Mgf1),
+        "RSA_SHA512_MGF1" => .Some(.RsaSha512Mgf1),
+        "ECDSA_SHA256" => .Some(.EcdsaSha256),
+        "ECDSA_SHA384" => .Some(.EcdsaSha384),
+        "ECDSA_SHA512" => .Some(.EcdsaSha512),
+        _ => .None,
+    }
+}
+
+/// The hash inside the signature. We use the same one for the reference.
+pub fn SignatureAlgorithm.digest(a: SignatureAlgorithm) -> Digest {
+    match a {
+        .RsaSha1 => .Sha1,
+        .RsaSha256 | .RsaSha256Mgf1 | .EcdsaSha256 => .Sha256,
+        .EcdsaSha384 => .Sha384,
+        .RsaSha512 | .RsaSha512Mgf1 | .EcdsaSha512 => .Sha512,
+    }
+}
+
+/// Why a document could not be signed.
+@derive(Copy, Eq, Show)
+pub enum Unsealed {
+    /// The element has no `ID` to refer to.
+    MissingId,
+    AlreadySigned,
+    /// RSA-SHA1 is only for verifying old partners.
+    WeakAlgorithm,
+    /// The key refused, for example because it is the wrong type.
+    KeyFailure,
+}
+
+/// Signs with the one private key its layer holds.
+pub shareable service Sealer {
+    /// The signature over `message`, which is not hashed yet. ECDSA signatures are `r || s`, each
+    /// padded to the size of the curve, as XML-DSig and JOSE both use.
+    fn seal(algorithm: SignatureAlgorithm, message: [u8]) -> Vec<u8> fails { Unsealed }
+}
+
+/// What a signature says about its key. The sender wrote it, so it may only choose between keys that
+/// are trusted already.
+@derive(Eq, Show)
+pub struct KeyHint {
+    pub key_name: Option<str> = .None,
+    /// The first certificate, in DER.
+    pub certificate: Option<Vec<u8>> = .None,
+}
+
+/// Verifies with the public keys its layer trusts for one sender.
+pub shareable service Crossmatcher {
+    /// Whether a trusted key made `signature` over `message`. The formats are those of `Sealer`. A
+    /// key must refuse algorithms of another key type.
+    fn matches(hint: KeyHint, algorithm: SignatureAlgorithm, message: [u8], signature: [u8]) -> bool
+}
+
+/// Which name `KeyInfo` carries: Keycloak's `saml.server.signature.keyinfo.xmlSigKeyInfoKeyNameTransformer`.
+@derive(Copy, Eq, Show)
+pub enum KeyNaming { Nothing, KeyId, CertSubject }
+
+pub fn KeyNaming.from_config(name: str) -> Option<KeyNaming> {
+    match name {
+        "NONE" => .Some(.Nothing),
+        "KEY_ID" => .Some(.KeyId),
+        "CERT_SUBJECT" => .Some(.CertSubject),
+        _ => .None,
+    }
+}
+
+/// `cert_subject` is the subject as Java prints it, such as `CN=demo, O=Example`.
+pub fn KeyNaming.key_name(n: KeyNaming, key_id: str, cert_subject: Option<str>) -> Option<str> {
+    match n {
+        .Nothing => .None,
+        .KeyId => .Some(key_id.clone()),
+        .CertSubject => cert_subject.clone(),
+    }
+}
+
+/// The key inside `KeyInfo`.
+@derive(Eq, Show)
+pub enum KeyBody {
+    Omitted,
+    /// DER.
+    Certificate(Vec<u8>),
+    /// Big-endian numbers without leading zeros. Keycloak writes this when a key has no certificate.
+    Rsa { modulus: Vec<u8>, exponent: Vec<u8> },
+}
+
+@derive(Eq, Show)
+pub struct Sealing {
+    pub algorithm: SignatureAlgorithm = .RsaSha256,
+    /// How `SignedInfo` is canonicalized. The signed element always uses the exclusive form.
+    pub canonicalization: Canonicalization = .Exclusive,
+    pub key_name: Option<str> = .None,
+    pub key: KeyBody = .Omitted,
+}
+
+priv fn base64(bytes: [u8]) -> str { std.enc.base64_str(bytes, .Standard) }
+
+/// Decodes base64 the way Java's MIME decoder does for well-meant input: white space may be anywhere
+/// and padding may be missing.
+priv fn unbase64(text: str) -> Option<Vec<u8>> {
+    let bytes: [u8] = text
+    let digits: Vec<u8> = Vec.with_capacity<u8>(bytes.len)
+    for b in bytes {
+        if !is_space(b) { digits.push(b) }
+    }
+    let padding: u64 = 0
+    while padding < 2 && !digits.is_empty() && digits[digits.len() - 1] == '=' {
+        digits.truncate(digits.len() - 1)
+        padding += 1
+    }
+    if digits.contains('=') { return .None }
+    (try std.enc.base64_decode_vec_with(digits, .StandardNoPad, .Lenient)).ok()
+}
+
+priv fn dsig(name: str) -> Element { Element.new("dsig", name, DSIG_NS) }
+
+priv fn dsig_algorithm(name: str, uri: str) -> Element { dsig(name).with_attribute("Algorithm", uri) }
+
+priv fn signed_info(id: str, digest: str, sealing: Sealing) -> Element {
+    let transforms = dsig("Transforms")
+        .with_child(dsig_algorithm("Transform", ENVELOPED))
+        .with_child(dsig_algorithm("Transform", Canonicalization.Exclusive.uri()))
+    let reference = dsig("Reference")
+        .with_attribute("URI", "#$id")
+        .with_child(transforms)
+        .with_child(dsig_algorithm("DigestMethod", sealing.algorithm.digest().uri()))
+        .with_child(dsig("DigestValue").with_text(digest))
+    dsig("SignedInfo")
+        .with_child(dsig_algorithm("CanonicalizationMethod", sealing.canonicalization.uri()))
+        .with_child(dsig_algorithm("SignatureMethod", sealing.algorithm.uri()))
+        .with_child(reference)
+}
+
+/// `certificate` is Base64.
+priv fn x509_data(prefix: str, certificate: str) -> Element {
+    Element.new(prefix, "X509Data", DSIG_NS).with_child(Element.new(prefix, "X509Certificate", DSIG_NS).with_text(certificate))
+}
+
+priv fn key_info(sealing: Sealing) -> Option<Element> {
+    let info = dsig("KeyInfo")
+    if sealing.key_name is .Some(name) { info = info.with_child(dsig("KeyName").with_text(name)) }
+    match sealing.key {
+        .Omitted => {}
+        .Certificate(der) => info = info.with_child(x509_data("dsig", base64(der))),
+        .Rsa { modulus, exponent } => {
+            let value = dsig("RSAKeyValue")
+                .with_child(dsig("Modulus").with_text(base64(modulus)))
+                .with_child(dsig("Exponent").with_text(base64(exponent)))
+            info = info.with_child(dsig("KeyValue").with_child(value))
+        }
+    }
+    if info.children.is_empty() { .None } else { .Some(move info) }
+}
+
+/// Where Keycloak puts the signature: after the element's own `Issuer`, or first.
+priv fn signature_place(e: Element) -> u64 {
+    for i in 0..e.children.len() {
+        if e.children[i].as_element() is .Some(child) && child.named(ASSERTION_NS, "Issuer") { return i + 1 }
+    }
+    0
+}
+
+/// The canonical bytes of `SignedInfo`, which sits inside `signature` inside `e`.
+priv fn signed_info_bytes(info: Element, signature: Element, e: Element, line: Bloodline, method: Canonicalization, prefixes: [str]) -> Vec<u8> {
+    let inner = Bloodline { scope: line.scope.clone(), xml: line.xml.clone() }
+    enter_bloodline(mut inner, e)
+    enter_bloodline(mut inner, signature)
+    canonicalize(excise(info.clone(), inner), method, prefixes)
+}
+
+priv fn seal_element(move e: Element, line: Bloodline, sealing: Sealing) -> Element needs { Sealer } fails { Unsealed } {
+    if sealing.algorithm == .RsaSha1 { fail Unsealed.WeakAlgorithm }
+    let id = match e.attribute("ID") {
+        .Some(value) if !value.is_empty() => value.to_owned(),
+        _ => fail Unsealed.MissingId,
+    }
+    if e.child(DSIG_NS, "Signature") is .Some(_) { fail Unsealed.AlreadySigned }
+    // The exclusive form does not depend on the surroundings, so it needs no bloodline.
+    let place = signature_place(e)
+    let alone = Document { before: [], root: move e, after: [], inherited: [] }
+    let digest = sealing.algorithm.digest().of(canonicalize(alone, .Exclusive, []))
+    let whole = alone.into_unverified()
+    let info = signed_info(id, base64(digest), sealing)
+    let signature = dsig("Signature").with_declaration("dsig", DSIG_NS)
+    let value = Sealer.seal(sealing.algorithm, signed_info_bytes(info, signature, whole, line, sealing.canonicalization, []))?
+    signature = signature.with_child(info).with_child(dsig("SignatureValue").with_text(base64(value)))
+    if key_info(sealing) is .Some(keys) { signature = signature.with_child(keys.clone()) }
+    whole.children.insert(place, .Element(move signature)) ?? ()
+    whole
+}
+
+/// Signs the root element, which needs an `ID`.
+pub fn seal(move d: Document, sealing: Sealing) -> Document needs { Sealer } fails { Unsealed } {
+    let line = root_bloodline(d)
+    let Document { before, root, after, inherited } = move d
+    let sealed = seal_element(move root, line, sealing)?
+    Document { before: move before, root: move sealed, after: move after, inherited: move inherited }
+}
+
+/// Signs every child of the root with this name, such as each assertion in a response.
+pub fn seal_children(move d: Document, uri: str, name: str, sealing: Sealing) -> Document needs { Sealer } fails { Unsealed } {
+    let line = root_bloodline(d)
+    let Document { before, root, after, inherited } = move d
+    enter_bloodline(mut line, root)
+    let children = std.mem.take(mut root.children)
+    for node in move children {
+        match move node {
+            .Element(child) => {
+                let done = if child.named(uri, name) { seal_element(move child, line, sealing)? } else { move child }
+                root.children.push(.Element(move done))
+            }
+            other => root.children.push(move other),
+        }
+    }
+    Document { before: move before, root: move root, after: move after, inherited: move inherited }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Rules {
+    /// Accept RSA-SHA1 and SHA-1 digests. Only for a partner that cannot do better.
+    pub allow_sha1: bool = false,
+}
+
+/// Why a signature was refused. Log it, but do not show it to the sender.
+@derive(Copy, Eq, Show)
+pub enum Rejection {
+    /// The element has no signature of its own.
+    Unsigned,
+    /// An element has more than one signature, or signed elements nest too deep.
+    TooManySignatures,
+    /// Two elements share an ID.
+    DuplicateId,
+    /// An element with the expected name sits somewhere unsigned.
+    StrayElement,
+    /// The signature is about something other than the element that holds it.
+    WrongReference,
+    /// Anything but one enveloped-signature transform and one exclusive canonicalization.
+    ForbiddenTransform,
+    UnsupportedAlgorithm,
+    WeakAlgorithm,
+    Malformed,
+    /// No trusted key made this signature.
+    SignatureMismatch,
+    /// The element changed after it was signed.
+    DigestMismatch,
+}
+
+/// An element whose signature is good, without that signature and without comments. This is what the
+/// sender signed, except for `Element.declarations`: the exclusive form leaves out a namespace that no
+/// name uses, so anyone may have added one.
+@derive(Eq, Show)
+pub struct Matched {
+    priv document: Document,
+    priv algorithm: SignatureAlgorithm,
+}
+
+pub fn Matched.element(m: Matched) -> view Element from { m } { m.document.unverified() }
+
+pub fn Matched.algorithm(m: Matched) -> SignatureAlgorithm { m.algorithm }
+
+/// The signed element as a document, to check a signature nested in it or to decrypt a part of it.
+pub fn Matched.into_document(move m: Matched) -> Document {
+    let Matched { document, .. } = move m
+    document
+}
+
+/// The element children of `e`, which may hold nothing else but white space and comments.
+priv fn strict_elements(e: Element) -> Vec<view Element> from { e } fails { Rejection } {
+    let out: Vec<view Element> = []
+    for i in 0..e.children.len() {
+        match e.children[i] {
+            .Text(text) => if !is_blank(text) { fail Rejection.Malformed }
+            .Comment(_) | .Element(_) => {}
+            .Instruction { .. } => fail Rejection.Malformed,
+        }
+        if e.children[i].as_element() is .Some(child) { out.push(move child) }
+    }
+    out
+}
+
+priv fn algorithm_of(e: Element) -> str fails { Rejection } {
+    match e.attribute("Algorithm") {
+        .Some(uri) => uri.to_owned(),
+        .None => fail Rejection.Malformed,
+    }
+}
+
+/// The prefix list inside a canonicalization method or transform.
+priv fn prefix_list(method: Canonicalization, e: Element) -> Vec<str> fails { Rejection } {
+    let parts = strict_elements(e)?
+    if parts.is_empty() { return [] }
+    if parts.len() > 1 || !method.is_exclusive() || !parts[0].named(EXCLUSIVE_NS, "InclusiveNamespaces") || parts[0].has_child_elements() {
+        fail Rejection.ForbiddenTransform
+    }
+    let list = match parts[0].attribute("PrefixList") {
+        .Some(text) => words(text),
+        .None => fail Rejection.Malformed,
+    }
+    if list.len() > MAX_PREFIXES { fail Rejection.Malformed }
+    list
+}
+
+/// Splits a white space separated list.
+priv fn words(text: str) -> Vec<str> {
+    let bytes: [u8] = text
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..=bytes.len {
+        if i == bytes.len || is_space(bytes[i]) {
+            if i > from { out.push(text[from..i].clone()) }
+            from = i + 1
+        }
+    }
+    out
+}
+
+/// What a `Signature` element says.
+priv struct Claim {
+    canonicalization: Canonicalization,
+    prefixes: Vec<str>,
+    algorithm: SignatureAlgorithm,
+    reference: str,
+    transform: Canonicalization,
+    transform_prefixes: Vec<str>,
+    digest: Digest,
+    digest_value: Vec<u8>,
+    signature: Vec<u8>,
+    hint: KeyHint,
+}
+
+/// The canonicalization that the transforms ask for. The enveloped-signature transform must come
+/// first. Without a second transform, Canonical XML 1.0 applies (XML-DSig §4.4.3.2).
+priv fn read_transforms(e: Element) -> (Canonicalization, Vec<str>) fails { Rejection } {
+    let list = strict_elements(e)?
+    for t in list {
+        if !t.named(DSIG_NS, "Transform") { fail Rejection.Malformed }
+    }
+    if list.is_empty() || list.len() > 2 || algorithm_of(list[0])? != ENVELOPED || list[0].has_child_elements() { fail Rejection.ForbiddenTransform }
+    if list.len() == 1 { return (.Inclusive, []) }
+    let method = match Canonicalization.from_uri(algorithm_of(list[1])?) {
+        .Some(m) if m.is_exclusive() => m,
+        _ => fail Rejection.ForbiddenTransform,
+    }
+    // A reference to an ID never includes comments (XML-DSig §4.4.3.3), so both exclusive methods
+    // give the same bytes here.
+    (Canonicalization.Exclusive, prefix_list(method, list[1])?)
+}
+
+priv fn read_hint(info: Element) -> KeyHint {
+    let key_name: Option<str> = match info.child(DSIG_NS, "KeyName") {
+        .Some(name) => .Some(name.text().trim()),
+        .None => .None,
+    }
+    let certificate: Option<Vec<u8>> = match info.child(DSIG_NS, "X509Data") {
+        .Some(data) => match data.child(DSIG_NS, "X509Certificate") {
+            .Some(cert) => unbase64(cert.text()),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    KeyHint { key_name: move key_name, certificate: move certificate }
+}
+
+priv fn read_claim(signature: Element, rules: Rules) -> Claim fails { Rejection } {
+    // An `Object` can hide a second document, and nothing in SAML needs one.
+    let parts = strict_elements(signature)?
+    if parts.len() < 2 || parts.len() > 3 || !parts[0].named(DSIG_NS, "SignedInfo") || !parts[1].named(DSIG_NS, "SignatureValue") {
+        fail Rejection.Malformed
+    }
+    // A signature in `KeyInfo` would go unchecked, because nothing below the signature is returned.
+    if parts.len() == 3 && (!parts[2].named(DSIG_NS, "KeyInfo") || contains_element(parts[2], DSIG_NS, "Signature")) { fail Rejection.Malformed }
+    if parts[1].has_child_elements() { fail Rejection.Malformed }
+
+    let info = strict_elements(parts[0])?
+    if info.len() != 3 || !info[0].named(DSIG_NS, "CanonicalizationMethod") || !info[1].named(DSIG_NS, "SignatureMethod")
+        || !info[2].named(DSIG_NS, "Reference") { fail Rejection.Malformed }
+    let .Some(canonicalization) = Canonicalization.from_uri(algorithm_of(info[0])?) else { fail Rejection.UnsupportedAlgorithm }
+    let .Some(algorithm) = SignatureAlgorithm.from_uri(algorithm_of(info[1])?) else { fail Rejection.UnsupportedAlgorithm }
+    if info[1].has_child_elements() { fail Rejection.UnsupportedAlgorithm }
+
+    let reference = strict_elements(info[2])?
+    if reference.len() != 3 || !reference[0].named(DSIG_NS, "Transforms") || !reference[1].named(DSIG_NS, "DigestMethod")
+        || !reference[2].named(DSIG_NS, "DigestValue") || reference[2].has_child_elements() { fail Rejection.Malformed }
+    let (transform, transform_prefixes) = read_transforms(reference[0])?
+    // Elements in here would be canonicalized before anyone knows the sender.
+    if reference[1].has_child_elements() { fail Rejection.UnsupportedAlgorithm }
+    let .Some(digest) = Digest.from_uri(algorithm_of(reference[1])?) else { fail Rejection.UnsupportedAlgorithm }
+    if !rules.allow_sha1 && (digest == .Sha1 || algorithm == .RsaSha1) { fail Rejection.WeakAlgorithm }
+
+    let .Some(digest_value) = unbase64(reference[2].text()) else { fail Rejection.Malformed }
+    let .Some(value) = unbase64(parts[1].text()) else { fail Rejection.Malformed }
+    Claim {
+        canonicalization,
+        prefixes: prefix_list(canonicalization, info[0])?,
+        algorithm,
+        reference: match info[2].attribute("URI") { .Some(uri) => uri.to_owned(), .None => fail Rejection.WrongReference },
+        transform,
+        transform_prefixes: move transform_prefixes,
+        digest,
+        digest_value: move digest_value,
+        signature: move value,
+        hint: if parts.len() == 3 { read_hint(parts[2]) } else { KeyHint {} },
+    }
+}
+
+/// Removes comments, which no accepted transform covers.
+priv fn strip_comments(mut e: Element) {
+    let children = std.mem.take(mut e.children)
+    for node in move children {
+        match move node {
+            .Element(child) => {
+                strip_comments(mut child)
+                e.children.push(.Element(move child))
+            }
+            .Comment(_) => {}
+            other => e.children.push(move other),
+        }
+    }
+}
+
+/// Verifies the signature of `e` and every one below it. `depth` is how many more levels may be signed.
+priv fn crossmatch_element(move e: Element, line: Bloodline, rules: Rules, depth: u64) -> Matched needs { Crossmatcher } fails { Rejection } {
+    if depth == 0 { fail Rejection.TooManySignatures }
+    let at: Option<u64> = .None
+    for i in 0..e.children.len() {
+        if e.children[i].as_element() is .Some(child) && child.named(DSIG_NS, "Signature") {
+            if at is .Some(_) { fail Rejection.TooManySignatures }
+            at = .Some(i)
+        }
+    }
+    let .Some(place) = at else { fail Rejection.Unsigned }
+    // Taking the signature out is the enveloped-signature transform.
+    let taken = e.children.try_remove(place)
+    let .Some(.Element(signature)) = move taken else { fail Rejection.Unsigned }
+    let claim = read_claim(signature, rules)?
+    let expected = match e.attribute("ID") { .Some(id) => "#$id", .None => "" }
+    if expected.len() < 2 || claim.reference != expected { fail Rejection.WrongReference }
+    let .Some(info) = signature.child(DSIG_NS, "SignedInfo") else { fail Rejection.Malformed }
+    // The signature comes first, so that an unknown sender cannot make us hash a large element.
+    let message = signed_info_bytes(info, signature, e, line, claim.canonicalization, claim.prefixes)
+    if !Crossmatcher.matches(claim.hint, claim.algorithm, message, claim.signature) { fail Rejection.SignatureMismatch }
+
+    let document = excise(move e, line)
+    let digest = claim.digest.of(canonicalize(document, claim.transform, claim.transform_prefixes))
+    if !std.crypto.ct_eq(digest, claim.digest_value) { fail Rejection.DigestMismatch }
+    let inside = root_bloodline(document)
+    check_signatures(document.root, mut inside, rules, depth - 1)?
+    strip_comments(mut document.root)
+    Matched { document: move document, algorithm: claim.algorithm }
+}
+
+/// Verifies every signature in `e`, as Keycloak does. One bad signature spoils the whole message, even
+/// where a good one covers it.
+priv fn check_signatures(e: Element, mut line: Bloodline, rules: Rules, depth: u64) needs { Crossmatcher } fails { Rejection } {
+    if e.child(DSIG_NS, "Signature") is .Some(_) {
+        let _ = crossmatch_element(e.clone(), line, rules, depth)?
+        return
+    }
+    let outer = mark_bloodline(line)
+    enter_bloodline(mut line, e)
+    for node in e.children {
+        if node is .Element(child) { check_signatures(child, mut line, rules, depth)? }
+    }
+    leave_bloodline(mut line, outer)
+}
+
+/// Collects every attribute that names an element in SAML, XML-DSig, XML-Enc or XML itself.
+priv fn collect_ids(e: Element, mut ids: Vec<str>) {
+    for a in e.attributes {
+        if (a.uri.is_empty() && (a.name == "ID" || a.name == "Id")) || (a.uri == XML_NS && a.name == "id") { ids.push(a.value.clone()) }
+    }
+    for node in e.children {
+        if node is .Element(child) { collect_ids(child, mut ids) }
+    }
+}
+
+priv fn check_unique_ids(root: Element) fails { Rejection } {
+    let ids: Vec<str> = []
+    collect_ids(root, mut ids)
+    ids.sort()
+    for i in 1..std.num.max(ids.len(), 1) {
+        if ids[i] == ids[i - 1] { fail Rejection.DuplicateId }
+    }
+}
+
+priv fn contains_element(e: Element, uri: str, name: str) -> bool {
+    e.named(uri, name) || e.children.any { node => node is .Element(child) && contains_element(child, uri, name) }
+}
+
+/// Verifies the signature of the root element. The signature must be a child of the root and refer to
+/// the root by its `ID`. Every other signature in the document must be good as well.
+pub fn crossmatch(move d: Document, rules: Rules) -> Matched needs { Crossmatcher } fails { Rejection } {
+    check_unique_ids(d.unverified())?
+    let line = root_bloodline(d)
+    crossmatch_element(d.into_unverified(), line, rules, MAX_SIGNED_DEPTH)?
+}
+
+/// Verifies every child of the root with this name, such as the assertions of an unsigned response.
+/// Each must carry its own signature, there must be at least one, and no element with this name may
+/// sit in another child. Every other signature in the document must be good as well.
+pub fn crossmatch_children(move d: Document, uri: str, name: str, rules: Rules) -> Vec<Matched> needs { Crossmatcher } fails { Rejection } {
+    check_unique_ids(d.unverified())?
+    let line = root_bloodline(d)
+    let root = d.into_unverified()
+    if root.named(uri, name) { fail Rejection.StrayElement }
+    if root.child(DSIG_NS, "Signature") is .Some(_) { check_signatures(root, mut line, rules, MAX_SIGNED_DEPTH)? }
+    enter_bloodline(mut line, root)
+    let out: Vec<Matched> = []
+    let children = std.mem.take(mut root.children)
+    for node in move children {
+        if move node is .Element(child) {
+            if child.named(uri, name) { out.push(crossmatch_element(move child, line, rules, MAX_SIGNED_DEPTH)?) }
+            else if contains_element(child, uri, name) { fail Rejection.StrayElement }
+            else { check_signatures(child, mut line, rules, MAX_SIGNED_DEPTH)? }
+        }
+    }
+    if out.is_empty() { fail Rejection.Unsigned }
+    out
+}
