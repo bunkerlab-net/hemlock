@@ -24,6 +24,18 @@ KUBECONFIG="$PWD/.tmp/kind-hemlock.yaml" kubectl --context kind-hemlock \
 
 Open `http://hemlock.localhost:8080/robots.txt`. Stop Tilt and the port forward, then run `scripts/cluster-down.sh`. To test rollouts and database failure instead, run `scripts/cluster-e2e.sh` with no existing `hemlock` cluster. It creates and removes its own cluster.
 
+## Run one container with SQLite
+
+SQLite needs no other server, but it supports one replica only. Hemlock creates the file if it doesn't exist. Keep it on a volume:
+
+```sh
+docker run --rm -it -p 8080:8080 -v hemlock:/data \
+  -e HEMLOCK_DB_URL=sqlite:hemlock.sqlite -e HEMLOCK_LOG_FORMAT=pretty \
+  ghcr.io/bunkerlab-net/hemlock:latest
+```
+
+`/data` is the working directory and belongs to the server's user, 65532. Everything else in the image belongs to root, so a file directly in `/` can't be created. `sqlite:hemlock.sqlite` is relative to the working directory, and `sqlite:/data/hemlock.sqlite` and `sqlite:///data/hemlock.sqlite` are absolute.
+
 ## Install the chart
 
 Use Kubernetes 1.33 or later with native sidecars, Istio sidecar injection, the metrics API, and a CNI or controller that enforces `NetworkPolicy`. The chart uses Istio `Gateway` and `VirtualService` with the existing `istio: ingressgateway` deployment. This avoids separate Gateway API CRDs and limits retries to reads.
@@ -44,7 +56,7 @@ helm --kube-context kind-hemlock install hemlock deploy/helm/hemlock \
 
 For other clusters, set `image.digest` and `gateway.host`. Use the digest of a release, because the registry deletes older images of single commits. The chart defaults to `ecs` logs. Create `hemlock-db` in the release namespace with the PostgreSQL 19 connection URL in key `url`, or set `database.existingSecret` and `database.existingSecretKey`. Never pass a URL to Helm.
 
-The chart supports only PostgreSQL. For SQLite, run the binary directly. See the [chart parameters](../deploy/helm/hemlock/README.md).
+The chart supports only PostgreSQL. See the [chart parameters](../deploy/helm/hemlock/README.md).
 
 ## Scrape metrics
 

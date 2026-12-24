@@ -38,13 +38,16 @@ RUN --mount=type=cache,target=/root/.cache/blood,sharing=locked \
     loader=$(readelf -l /hemlock | awk '/interpreter:/ {print substr($NF, 1, length($NF)-1)}'); \
     install -D "$libs/${loader##*/}" "/runtime$loader"; \
     mkdir -p /runtime/lib; \
-    cp -L "$libs/libc.so.6" "$libs/libm.so.6" /runtime/lib/
+    cp -L "$libs/libc.so.6" "$libs/libm.so.6" /runtime/lib/; \
+    # The server does not run as root, so SQLite files need a folder of their own.
+    install -d -o 65532 -g 65532 -m 700 /runtime/data
 
 FROM scratch
 COPY --from=build /runtime/ /
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
 COPY --from=build /hemlock /hemlock
 USER 65532:65532
+WORKDIR /data
 EXPOSE 8080 9000
 ENTRYPOINT ["/hemlock"]
 CMD ["start"]
