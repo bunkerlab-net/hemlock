@@ -1,4 +1,5 @@
-/// Key files: PKCS#8 (RFC 5958), PKCS#1 (RFC 8017), SEC1 (RFC 5915) and SubjectPublicKeyInfo.
+/// Key files: PKCS#8 (RFC 5958, RFC 8410, RFC 9881), PKCS#1 (RFC 8017), SEC1 (RFC 5915) and
+/// SubjectPublicKeyInfo.
 namespace clot
 
 priv fn malformed() -> Error { Error.BadKey { why: "the DER is malformed" } }
@@ -14,6 +15,18 @@ priv fn curve_from_oid(oid: [u8]) -> Curve fails { Error } {
     else { fail Error.Unsupported { what: "an elliptic curve other than P-256, P-384 and P-521" } }
 }
 
+/// The identifier of an ML-DSA key, and of its signature in a certificate.
+fn ml_dsa_oid(set: MlDsa) -> Vec<u8> {
+    match set { .Dsa44 => std.slice.to_vec(OID_ML_DSA_44), .Dsa65 => std.slice.to_vec(OID_ML_DSA_65), .Dsa87 => std.slice.to_vec(OID_ML_DSA_87) }
+}
+
+fn ml_dsa_from_oid(oid: [u8]) -> Option<MlDsa> {
+    if std.bytes.eq(oid, OID_ML_DSA_44) { .Some(.Dsa44) }
+    else if std.bytes.eq(oid, OID_ML_DSA_65) { .Some(.Dsa65) }
+    else if std.bytes.eq(oid, OID_ML_DSA_87) { .Some(.Dsa87) }
+    else { .None }
+}
+
 /// The AlgorithmIdentifier of a key.
 priv fn algorithm_der(kind: KeyKind) -> Vec<u8> {
     let body: Vec<u8> = []
@@ -21,7 +34,9 @@ priv fn algorithm_der(kind: KeyKind) -> Vec<u8> {
         .Rsa { .. } => { der_push(mut body, DER_OID, OID_RSA); der_push(mut body, DER_NULL, "") }
         .Ec { curve } => { der_push(mut body, DER_OID, OID_EC); der_push(mut body, DER_OID, curve_oid(curve)) }
         .Ed25519 => der_push(mut body, DER_OID, OID_ED25519)
+        .Ed448 => der_push(mut body, DER_OID, OID_ED448)
         .X25519 => der_push(mut body, DER_OID, OID_X25519)
+        .MlDsa { set } => der_push(mut body, DER_OID, ml_dsa_oid(set))
     }
     let out: Vec<u8> = []
     der_push(mut out, DER_SEQUENCE, body)
@@ -29,7 +44,7 @@ priv fn algorithm_der(kind: KeyKind) -> Vec<u8> {
 }
 
 @derive(Copy)
-priv enum KeyAlgorithm { Rsa, Ec(Curve), Ed25519, X25519 }
+priv enum KeyAlgorithm { Rsa, Ec(Curve), Ed25519, Ed448, X25519, MlDsa(MlDsa) }
 
 /// Reads an AlgorithmIdentifier that names a kind of key.
 priv fn read_algorithm(mut r: tls.DerReader, src: [u8]) -> KeyAlgorithm fails { tls.BadDer, Error } {
@@ -43,10 +58,14 @@ priv fn read_algorithm(mut r: tls.DerReader, src: [u8]) -> KeyAlgorithm fails { 
         .Ec(curve_from_oid(span_of(src, der_body(mut inner, src, DER_OID)?))?)
     } else if std.bytes.eq(oid, OID_ED25519) {
         .Ed25519
+    } else if std.bytes.eq(oid, OID_ED448) {
+        .Ed448
     } else if std.bytes.eq(oid, OID_X25519) {
         .X25519
+    } else if ml_dsa_from_oid(oid) is .Some(set) {
+        .MlDsa(set)
     } else {
-        fail Error.Unsupported { what: "a key that is not RSA, EC, Ed25519 or X25519" }
+        fail Error.Unsupported { what: "a key that is not RSA, EC, Ed25519, Ed448, X25519 or ML-DSA" }
     }
     inner.finish()?
     found
@@ -62,15 +81,22 @@ priv fn rsa_public_der(key: RsaPublic) -> Vec<u8> {
     out
 }
 
+/// The key without its algorithm, as the BIT STRING of key files holds it.
+priv fn public_bits(p: Platelet) -> Vec<u8> {
+    match p.body {
+        .Rsa(key) => rsa_public_der(key)
+        .Ec { point, .. } => point.clone()
+        .Ed25519(key) => std.slice.to_vec(key)
+        .Ed448(key) => key.clone()
+        .X25519(key) => std.slice.to_vec(key)
+        .MlDsa { key, .. } => key.clone()
+    }
+}
+
 /// The key as SubjectPublicKeyInfo, which Java returns from `PublicKey.getEncoded`.
 pub fn Platelet.to_spki(p: Platelet) -> Vec<u8> {
     let body = algorithm_der(p.kind())
-    match p.body {
-        .Rsa(key) => der_push_bits(mut body, rsa_public_der(key))
-        .Ec { point, .. } => der_push_bits(mut body, point)
-        .Ed25519(key) => der_push_bits(mut body, key)
-        .X25519(key) => der_push_bits(mut body, key)
-    }
+    der_push_bits(mut body, public_bits(p))
     let out: Vec<u8> = []
     der_push(mut out, DER_SEQUENCE, body)
     out
@@ -93,7 +119,9 @@ pub fn Platelet.from_spki(der: [u8]) -> Platelet fails { Error } {
             }
             .Ec(curve) => Platelet.ec(curve, bits)?
             .Ed25519 => Platelet.ed25519(bits)?
+            .Ed448 => Platelet.ed448(bits)?
             .X25519 => Platelet.x25519(bits)?
+            .MlDsa(set) => Platelet.ml_dsa(set, bits)?
         }
     } catch {
         tls.BadDer { .. } => fail malformed()
@@ -119,7 +147,7 @@ pub fn Platelet.key_id(p: Platelet) -> str { std.enc.base64_str(std.crypto.sha25
 
 /// An empty buffer that never moves while a key of this size is written, so no copy stays behind.
 priv fn secret_buffer(t: Thrombin) -> Vec<u8> {
-    let size: u64 = match t.body { .Rsa(key) => 6 * key.public.n.len() + 128, _ => 512 }
+    let size: u64 = match t.body { .Rsa(key) => 6 * key.public.n.len() + 128, .MlDsa { expanded, .. } => expanded.len() + 128, _ => 512 }
     Vec.with_capacity<u8>(size)
 }
 
@@ -129,7 +157,8 @@ priv fn push_limbs(mut out: Vec<u8>, limbs: [u64]) {
     wipe_bytes(mut number)
 }
 
-/// `RSAPrivateKey` for an RSA key and `ECPrivateKey` for an EC key.
+/// What PKCS#8 wraps: `RSAPrivateKey`, `ECPrivateKey`, or the seed. An ML-DSA key is written as its
+/// seed, the form that RFC 9881 recommends, and in expanded form only when nobody knows the seed.
 priv fn push_inner(t: Thrombin, mut out: Vec<u8>, with_curve: bool) {
     let body = secret_buffer(t)
     match t.body {
@@ -159,7 +188,11 @@ priv fn push_inner(t: Thrombin, mut out: Vec<u8>, with_curve: bool) {
             der_push(mut out, DER_SEQUENCE, body)
         }
         .Ed25519(seed) => der_push(mut out, DER_OCTET_STRING, seed)
+        .Ed448(seed) => der_push(mut out, DER_OCTET_STRING, seed)
         .X25519(seed) => der_push(mut out, DER_OCTET_STRING, seed)
+        .MlDsa { seed, expanded, .. } => {
+            if seed.is_empty() { der_push(mut out, DER_OCTET_STRING, expanded) } else { der_push(mut out, 0x80, seed) }
+        }
     }
     wipe_bytes(mut body)
 }
@@ -259,16 +292,27 @@ priv fn read_pkcs8(der: [u8]) -> Thrombin fails { tls.BadDer, Error } {
     if version > 1 { fail Error.BadKey { why: "the PKCS#8 key has an unknown version" } }
     let algorithm = read_algorithm(mut r, der)?
     let inner = span_of(der, der_body(mut r, der, DER_OCTET_STRING)?)
-    // Optional attributes and a copy of the public key may follow. Neither is needed.
     if r.peek(der) is .Some(0xa0) { let _ = r.next(der)? }
-    if r.peek(der) is .Some(0x81) { let _ = r.next(der)? }
+    let copy: Option<std.bytes.Span> = if r.peek(der) is .Some(0x81) { .Some(der_body(mut r, der, 0x81)?) } else { .None }
     r.finish()?
-    match algorithm {
+    let key = match algorithm {
         .Rsa => read_pkcs1(inner)?
         .Ec(curve) => read_sec1(inner, .Some(curve))?
         .Ed25519 => Thrombin.from_ed25519(read_seed(inner)?)?
+        .Ed448 => Thrombin.from_ed448(read_seed(inner)?)?
         .X25519 => Thrombin.from_x25519(read_seed(inner)?)?
+        .MlDsa(set) => read_ml_dsa(inner, set)?
     }
+    if copy is .Some(bits) {
+        // A BIT STRING starts with the number of unused bits, which is 0.
+        let own: Vec<u8> = [0]
+        own.push_bytes(public_bits(key.public()))
+        if !std.bytes.eq(span_of(der, bits), own) {
+            key.wipe()
+            fail Error.BadKey { why: "the public key in the file does not belong to the private key" }
+        }
+    }
+    move key
 }
 
 /// The seed of RFC 8410, which is an OCTET STRING inside the OCTET STRING.
@@ -277,6 +321,28 @@ priv fn read_seed(der: [u8]) -> [u8] from { der } fails { tls.BadDer } {
     let seed = der_body(mut r, der, DER_OCTET_STRING)?
     r.finish()?
     span_of(der, seed)
+}
+
+/// The three forms of RFC 9881, section 6: the seed, the expanded key, or both. The tag tells which.
+priv fn read_ml_dsa(der: [u8], set: MlDsa) -> Thrombin fails { tls.BadDer, Error } {
+    let r = tls.DerReader.new(der)
+    if r.peek(der) is .Some(0x80) {
+        let seed = der_body(mut r, der, 0x80)?
+        r.finish()?
+        return Thrombin.from_ml_dsa(set, span_of(der, seed))?
+    }
+    if r.peek(der) is .Some(0x04) { return Thrombin.from_expanded(set, read_seed(der)?)? }
+    let both = der_open(der)?
+    let seed = der_body(mut both, der, DER_OCTET_STRING)?
+    let expanded = der_body(mut both, der, DER_OCTET_STRING)?
+    both.finish()?
+    let key = Thrombin.from_ml_dsa(set, span_of(der, seed))?
+    let same = if key.body is .MlDsa { expanded: own, .. } { std.crypto.ct_eq(own, span_of(der, expanded)) } else { false }
+    if !same {
+        key.wipe()
+        fail Error.BadKey { why: "the seed and the expanded ML-DSA key differ" }
+    }
+    move key
 }
 
 /// Reads a private key in PKCS#8, PKCS#1 or SEC1, whichever it is.

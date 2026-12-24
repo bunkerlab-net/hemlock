@@ -7,7 +7,11 @@ enum PrivateBody {
     Ec { curve: Curve, d: Vec<u8> },
     /// The 32-byte seed.
     Ed25519(Vec<u8>),
+    /// The 57-byte seed.
+    Ed448(Vec<u8>),
     X25519(Vec<u8>),
+    /// The expanded key, and the 32-byte seed. The seed is empty when a key file did not have it.
+    MlDsa { set: MlDsa, seed: Vec<u8>, expanded: Vec<u8> },
 }
 
 /// A private key and its public half. It is linear: the compiler refuses code that drops it without
@@ -27,7 +31,9 @@ pub fn Thrombin.wipe(move t: Thrombin) {
         .Rsa(key) => key.wipe()
         .Ec { d, .. } => wipe_bytes(mut d)
         .Ed25519(seed) => wipe_bytes(mut seed)
+        .Ed448(seed) => wipe_bytes(mut seed)
         .X25519(seed) => wipe_bytes(mut seed)
+        .MlDsa { seed, expanded, .. } => { wipe_bytes(mut seed); wipe_bytes(mut expanded) }
     }
 }
 
@@ -62,6 +68,18 @@ pub fn Thrombin.generate_ed25519() -> Thrombin needs { std.sys.Random } fails { 
     Thrombin.from_ed25519(seed)?
 }
 
+pub fn Thrombin.generate_ed448() -> Thrombin needs { std.sys.Random } fails { Error } {
+    let seed = entropy(ED448_LEN)?
+    defer wipe_bytes(mut seed)
+    Thrombin.from_ed448(seed)?
+}
+
+pub fn Thrombin.generate_ml_dsa(set: MlDsa) -> Thrombin needs { std.sys.Random } fails { Error } {
+    let seed = entropy(MLDSA_SEED)?
+    defer wipe_bytes(mut seed)
+    Thrombin.from_ml_dsa(set, seed)?
+}
+
 pub fn Thrombin.generate_x25519() -> Thrombin needs { std.sys.Random } fails { Error } {
     let seed = entropy(32)?
     defer wipe_bytes(mut seed)
@@ -88,6 +106,23 @@ fn Thrombin.from_ed25519(seed: [u8]) -> Thrombin fails { Error } {
     Thrombin { body: .Ed25519(std.slice.to_vec(seed)), public: Platelet { body: .Ed25519(std.crypto.ed25519_public_slice(seed)) } }
 }
 
+fn Thrombin.from_ed448(seed: [u8]) -> Thrombin fails { Error } {
+    if seed.len != ED448_LEN { fail Error.BadKey { why: "an Ed448 seed must have 57 bytes" } }
+    Thrombin { body: .Ed448(std.slice.to_vec(seed)), public: Platelet { body: .Ed448(ed448_public(seed)) } }
+}
+
+fn Thrombin.from_ml_dsa(set: MlDsa, seed: [u8]) -> Thrombin fails { Error } {
+    if seed.len != MLDSA_SEED { fail Error.BadKey { why: "an ML-DSA seed must have 32 bytes" } }
+    let (key, expanded) = set.expand(seed)
+    Thrombin { body: .MlDsa { set, seed: std.slice.to_vec(seed), expanded }, public: Platelet { body: .MlDsa { set, key } } }
+}
+
+/// An ML-DSA key whose seed is unknown.
+fn Thrombin.from_expanded(set: MlDsa, expanded: [u8]) -> Thrombin fails { Error } {
+    let .Some(key) = set.public_of(expanded) else { fail Error.BadKey { why: "the parts of the ML-DSA key do not belong together" } }
+    Thrombin { body: .MlDsa { set, seed: [], expanded: std.slice.to_vec(expanded) }, public: Platelet { body: .MlDsa { set, key } } }
+}
+
 fn Thrombin.from_x25519(seed: [u8]) -> Thrombin fails { Error } {
     let k = array_32(seed)?
     let public = std.crypto.x25519_public(k)
@@ -103,32 +138,42 @@ pub fn Thrombin.is_sound(t: Thrombin) -> bool {
 
 /// Signs a message. ECDSA signatures come out as `r || s`, as JOSE and XML signatures want them.
 pub fn Thrombin.sign(t: Thrombin, seal: Seal, message: [u8]) -> Vec<u8> needs { std.sys.Random } fails { Error } {
-    let hash = seal.hash()
-    let n = hash.len()
     let digest: [u8; 64] = [0; 64]
     match t.body {
         .Rsa(key) => {
-            if !(seal is .RS256 | .RS384 | .RS512 | .PS256 | .PS384 | .PS512) { fail Error.Unsupported { what: "this algorithm with an RSA key" } }
+            let .Some(hash) = seal.hash() else { fail Error.Unsupported { what: "this algorithm with an RSA key" } }
+            let n = hash.len()
             tls.hash_into(hash, message, mut digest[0..n])
             let random = entropy(SEED_LEN + n)?
             defer wipe_bytes(mut random)
-            if seal is .RS256 | .RS384 | .RS512 {
-                key.sign_pkcs1(hash, digest[0..n], random)?
-            } else {
-                key.sign_pss(hash, digest[0..n], random[SEED_LEN..SEED_LEN + n], random[0..SEED_LEN])?
+            match seal {
+                .RS256 | .RS384 | .RS512 => key.sign_pkcs1(hash, digest[0..n], random)?
+                .PS256 | .PS384 | .PS512 => key.sign_pss(hash, digest[0..n], random[SEED_LEN..SEED_LEN + n], random[0..SEED_LEN])?
+                _ => fail Error.Unsupported { what: "this algorithm with an RSA key" }
             }
         }
         .Ec { curve, d } => {
-            let .Some(wanted) = seal.curve() else { fail Error.Unsupported { what: "this algorithm with an EC key" } }
-            if wanted != curve { fail Error.Unsupported { what: "this algorithm on this curve" } }
-            tls.hash_into(hash, message, mut digest[0..n])
-            curve.sign(d, hash, digest[0..n])?
+            if seal.curve() is .Some(wanted) && wanted == curve && seal.hash() is .Some(hash) {
+                let n = hash.len()
+                tls.hash_into(hash, message, mut digest[0..n])
+                curve.sign(d, hash, digest[0..n])?
+            } else { fail Error.Unsupported { what: "this algorithm on this curve" } }
         }
         .Ed25519(seed) => {
             if !(seal is .EdDSA) { fail Error.Unsupported { what: "this algorithm with an Ed25519 key" } }
             std.slice.to_vec(std.crypto.ed25519_sign_slice(seed, message))
         }
+        .Ed448(seed) => {
+            if !(seal is .EdDSA) { fail Error.Unsupported { what: "this algorithm with an Ed448 key" } }
+            ed448_sign(seed, t.public.point() ?? [], message)
+        }
         .X25519(_) => fail Error.Unsupported { what: "signing with an X25519 key" }
+        .MlDsa { set, expanded, .. } => {
+            if seal != .MlDsa(set) { fail Error.Unsupported { what: "this algorithm with this ML-DSA key" } }
+            let random = entropy(32)?
+            defer wipe_bytes(mut random)
+            set.sign(expanded, message, random)?
+        }
     }
 }
 

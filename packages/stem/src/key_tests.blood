@@ -144,7 +144,10 @@ test "settings of a key are refused with the words of Keycloak" {
         assert refusal("nothing", []) == "Invalid provider type or no such provider"
         // Not in Keycloak: see `docs/parity/decisions.md`.
         assert refusal("java-keystore", []).starts_with("Keys from a key store file")
-        assert refusal("eddsa-generated", [("eddsaEllipticCurveKey", "Ed448")]).starts_with("The curve Ed448")
+        assert refusal("eddsa-generated", [("eddsaEllipticCurveKey", "X448")]) == "'Elliptic Curve' should be Ed25519 or Ed448"
+        // From Keycloak's main branch, because 26.8.4 has no such provider.
+        assert refusal("mldsa-generated", [("algorithm", "ML-DSA-512")]) == "'Algorithm' should be ML-DSA-44, ML-DSA-65 or ML-DSA-87"
+        assert refusal("mldsa-generated", [("privateKey", "nonsense")]) == "Failed to load ML-DSA key"
     }
 }
 
@@ -169,6 +172,103 @@ test "saving a key again keeps it unless its size or curve changed" {
         secret.config = .Some(move sizes)
         prepare("grove", mut secret)?
         assert setting(secret, "secret") != bytes && setting(secret, "kid") != kid
+
+        let round = fresh("e", "eddsa-generated", [])?
+        let old = setting(round, "eddsaPrivateKey")
+        assert setting(round, "eddsaEllipticCurveKey") == "Ed25519"
+        let larger = with_setting(move round, "eddsaEllipticCurveKey", "Ed448")
+        prepare("grove", mut larger)?
+        let new = setting(larger, "eddsaPrivateKey")
+        assert new != old && clot.Platelet.from_pem(setting(larger, "eddsaPublicKey"))?.kind() == .Ed448
+        prepare("grove", mut larger)?
+        assert setting(larger, "eddsaPrivateKey") == new
+    }
+}
+
+@derive(plasma.Transfuse)
+struct Goldilocks {
+    key: Option<plasma.ComponentExport> = .None,
+    metadata: Option<plasma.KeyMetadata> = .None,
+    access_token: Option<str> = .None,
+    id_token: Option<str> = .None,
+}
+
+test "an Ed448 key of Keycloak is the same key here, and its tokens verify" {
+    provide { std.sys.Host } {
+        let theirs = plasma.decode<Goldilocks>(std.sys.Fs.read_text("packages/stem/testdata/goldilocks.json")?)?
+        let own = theirs.key ?? plasma.ComponentExport {}
+        let ring = ring_of([plasma.Component { id: own.id.clone(), provider_id: own.provider_id.clone(), config: own.config.clone() }])
+        defer ring.wipe()
+        assert ring.broken.is_empty() && ring.keys().len() == 1
+        assert plasma.encode(plasma.KeysMetadata { keys: ring.metadata(NOW).keys }) == plasma.encode(plasma.KeysMetadata { keys: .Some([theirs.metadata ?? plasma.KeyMetadata {}]) })
+        let (access, identity) = (theirs.access_token ?? "", theirs.id_token ?? "")
+        let _ = ring.verify(clot.Jws.parse(access)?)?
+        let token = clot.Jws.parse(identity)?
+        let claims = std.bytes.to_str(ring.verify(token)?)?
+        assert claims.contains("\"at_hash\":\"${ring.keys()[0].half_hash(access) ?? "none"}\"")
+    }
+}
+
+test "an ML-DSA key has the settings that Keycloak's main branch gives it" {
+    provide { std.sys.Host } {
+        for set in [clot.MlDsa.Dsa44, .Dsa65, .Dsa87] {
+            let name = set.name()
+            // Without an algorithm it is ML-DSA-65.
+            let own = if set is .Dsa65 { fresh("k", "mldsa-generated", [])? } else { fresh("k", "mldsa-generated", [("algorithm", name.clone())])? }
+            assert setting(own, "algorithm") == name && !is_secret("publicKey") && is_secret("privateKey")
+            let before = plasma.encode(own)
+            prepare("grove", mut own)?
+            assert plasma.encode(own) == before
+            let ring = ring_of([own.clone()])
+            defer ring.wipe()
+            let .Some(described) = (ring.metadata(NOW).keys ?? []).get_cloned(0) else { fail std.NotFound {} }
+            assert described.type == .Some("AKP") && described.algorithm == .Some(name.clone()) && described.certificate.is_none()
+            assert described.public_key == .Some(setting(own, "publicKey"))
+            let read = clot.Jws.parse(ring.keys()[0].sign(clot.JwsHeader { seal: .RS256 }, "{}")?)?
+            assert read.header.seal.name() == name && (try ring.verify(read)).is_ok()
+            // The key of one size under the name of another.
+            let wrong = with_setting(move own, "algorithm", if set is .Dsa44 { "ML-DSA-65" } else { "ML-DSA-44" })
+            let refused = ring_of([wrong.clone()])
+            defer refused.wipe()
+            assert refused.keys().len() == 0
+            assert (try { prepare("grove", mut wrong)?; "" } catch { stem.Refused { message } => message.clone(), _ => "clot" }) == "Failed to load ML-DSA key"
+        }
+    }
+}
+
+test "a certificate among the settings of a key that has none is ignored, as in Keycloak" {
+    provide { std.sys.Host } {
+        let foreign = setting(fresh("ec", "ecdsa-generated", [("ecGenerateCertificate", "true")])?, "certificate")
+        assert !foreign.is_empty()
+        for provider in ["eddsa-generated", "mldsa-generated", "hmac-generated", "aes-generated"] {
+            for text in [foreign.clone(), "nonsense"] {
+                let ring = ring_of([with_setting(fresh("k", provider, [])?, "certificate", text)])
+                defer ring.wipe()
+                assert (provider.clone(), ring.keys().len()) == (provider.clone(), 1)
+                assert ring.keys()[0].certificate.is_none()
+            }
+        }
+    }
+}
+
+test "a realm with keys of every size signs with the one that is asked for" {
+    provide { std.sys.Host } {
+        let all: Vec<plasma.Component> = [
+            fresh("a", "eddsa-generated", [("eddsaEllipticCurveKey", "Ed448"), ("priority", "9")])?, fresh("b", "eddsa-generated", [("priority", "8")])?,
+            fresh("c", "mldsa-generated", [("algorithm", "ML-DSA-44")])?, fresh("d", "mldsa-generated", [("algorithm", "ML-DSA-87")])?,
+            fresh("e", "mldsa-generated", [("algorithm", "ML-DSA-87"), ("priority", "5"), ("active", "false")])?,
+        ]
+        let ring = ring_of(all)
+        defer ring.wipe()
+        assert ring.active(.Sig, "EdDSA", NOW) is .Some(key) && key.provider == "a"
+        assert ring.active(.Sig, "ML-DSA-44", NOW) is .Some(key) && key.provider == "c"
+        // The passive one goes first, but it may only check.
+        assert ring.active(.Sig, "ML-DSA-87", NOW) is .Some(key) && key.provider == "d"
+        assert ring.active(.Sig, "ML-DSA-65", NOW).is_none() && ring.active(.Enc, "ML-DSA-44", NOW).is_none()
+        for key in ring.keys() {
+            let read = clot.Jws.parse(key.sign(clot.JwsHeader { seal: .RS256 }, "{}")?)?
+            assert (try ring.verify(read)).is_ok()
+        }
     }
 }
 
@@ -176,7 +276,8 @@ test "a key for every algorithm can be made when it is missing" {
     provide { std.sys.Host } {
         // The RSA ones take a second each here, and `rsa-generated` is made in other tests.
         for case in [(plasma.KeyUse.Sig, "HS256"), (plasma.KeyUse.Sig, "HS384"), (plasma.KeyUse.Sig, "HS512"), (plasma.KeyUse.Sig, "ES256"), (plasma.KeyUse.Sig, "ES384"),
-            (plasma.KeyUse.Sig, "ES512"), (plasma.KeyUse.Sig, "EdDSA"), (plasma.KeyUse.Enc, "AES"), (plasma.KeyUse.Enc, "ECDH-ES"), (plasma.KeyUse.Enc, "ECDH-ES+A128KW"),
+            (plasma.KeyUse.Sig, "ES512"), (plasma.KeyUse.Sig, "EdDSA"), (plasma.KeyUse.Sig, "ML-DSA-44"), (plasma.KeyUse.Sig, "ML-DSA-65"), (plasma.KeyUse.Sig, "ML-DSA-87"),
+            (plasma.KeyUse.Enc, "AES"), (plasma.KeyUse.Enc, "ECDH-ES"), (plasma.KeyUse.Enc, "ECDH-ES+A128KW"),
             (plasma.KeyUse.Enc, "ECDH-ES+A192KW"), (plasma.KeyUse.Enc, "ECDH-ES+A256KW")] {
             let .Some(own) = fallback(case.0, case.1) else { fail std.NotFound {} }
             assert own.name == .Some("fallback-${case.1}") && setting(own, "priority") == "-100"
@@ -243,10 +344,13 @@ test "a component whose key is of another kind does not load" {
         let rsa = plasma.Component { id: .Some("x"), provider_id: .Some("rsa"), config: .Some(stem.singles([("privateKey", private.clone())])) }
         let curve = with_setting(ec.clone(), "ecdsaEllipticCurveKey", "P-384")
         let edwards = plasma.Component { id: .Some("y"), provider_id: .Some("eddsa-generated"), config: .Some(stem.singles([("eddsaPrivateKey", private)])) }
-        let agree = plasma.Component { id: .Some("z"), provider_id: .Some("ecdh-generated"), config: .Some(stem.singles([("ecdhPrivateKey", ed), ("ecdhAlgorithm", "ECDH-ES")])) }
+        let agree = plasma.Component { id: .Some("z"), provider_id: .Some("ecdh-generated"), config: .Some(stem.singles([("ecdhPrivateKey", ed.clone()), ("ecdhAlgorithm", "ECDH-ES")])) }
         let odd = with_setting(fresh("mac", "hmac-generated", [])?, "algorithm", "nope")
-        let ring = ring_of([rsa, curve, edwards, agree, odd])
+        // An Ed25519 key that claims to be on the other curve, and one that claims to be a lattice.
+        let round = plasma.Component { id: .Some("e"), provider_id: .Some("eddsa-generated"), config: .Some(stem.singles([("eddsaPrivateKey", ed.clone()), ("eddsaEllipticCurveKey", "Ed448")])) }
+        let lattice = plasma.Component { id: .Some("l"), provider_id: .Some("mldsa-generated"), config: .Some(stem.singles([("privateKey", ed)])) }
+        let ring = ring_of([rsa, curve, edwards, agree, odd, round, lattice])
         defer ring.wipe()
-        assert ring.keys().len() == 0 && ring.broken.len() == 5
+        assert ring.keys().len() == 0 && ring.broken.len() == 7
     }
 }

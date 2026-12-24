@@ -54,4 +54,12 @@ The customer wants Ed448, which Keycloak has, and post-quantum algorithms, which
 | Encrypted tokens | Wait. ML-KEM has only an [unfinished draft](https://datatracker.ietf.org/doc/draft-ietf-jose-hpke-pq-pqt/). |
 | TLS | Wait for Blood, which doesn't offer X25519MLKEM768 yet. A gateway in front of Hemlock can offer it to browsers. |
 
-Keycloak has no names for the new provider and its settings yet. Follow Keycloak 27 when it is released.
+This is more than Keycloak 26.8.4 offers:
+
+- The provider is `mldsa-generated` with the settings `algorithm` (`ML-DSA-44`, `ML-DSA-65` or `ML-DSA-87`, and `ML-DSA-65` if unset), `privateKey` and `publicKey`. These are the names on [Keycloak's main branch](https://github.com/keycloak/keycloak/pull/55099), which no release has yet. Compare them again when Keycloak 27 is released.
+- The algorithm of a stored key cannot change. Add a new key instead.
+- Keycloak's main branch hides the provider behind an experimental feature. Hemlock has no switch for it: nothing changes until an administrator adds such a key or gives a client the algorithm.
+- `vein` must not offer ML-DSA on its own. The discovery document names it only for a realm that has such a key, and a client that registers itself can choose it only there.
+- Keycloak 26.8.4 cannot use a realm export that has such a key, and it cannot check a token that such a key signed.
+
+An access token of a user with Keycloak's default claims has about 1,300 characters with RS256, 1,100 with Ed448, 4,200 with ML-DSA-44, 5,300 with ML-DSA-65 and 7,100 with ML-DSA-87. Browsers refuse cookies of more than 4,096 bytes, and many gateways and application servers refuse header lines or heads of more than 8 KB. Check them before a client gets one of these algorithms.

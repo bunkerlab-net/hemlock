@@ -1,0 +1,393 @@
+/// Ed448 (RFC 8032, section 5.2) with an empty context, which Blood does not provide.
+///
+/// Points are projective and use the complete formulas of the RFC. They have no special cases, so
+/// scalar multiplication takes the same steps for every scalar.
+namespace clot
+
+/// Bytes in a private key, in a public key and in each half of a signature.
+const ED448_LEN: u64 = 57
+
+/// Bytes in the hash, and in a signature.
+priv const DOUBLE: u64 = 114
+
+/// `dom4(0, "")`: what the RFC puts in front of everything that is hashed for a signature.
+priv const DOMAIN: str = "SigEd448\u{0}\u{0}"
+
+// A field element is any number below 2^448, least significant limb first, modulo the prime
+// `p = 2^448 - 2^224 - 1`. `gf_canonical` brings it below `p`.
+
+/// `2^224 + 1`, which is `2^448` modulo `p`.
+priv const FOLD: [u64; 7] = [1, 0, 0, 0x1_0000_0000, 0, 0, 0]
+priv const ONE: [u64; 7] = [1, 0, 0, 0, 0, 0, 0]
+
+/// The curve is `x^2 + y^2 = 1 + d * x^2 * y^2` with `d = -39081`.
+priv const MINUS_D: u64 = 39081
+
+priv const BASE_X: [u64; 7] = [0x2626a82bc70cc05e, 0x433b80e18b00938e, 0x12ae1af72ab66511, 0xea6de324a3d3a464, 0x9e146570470f1767, 0x221d15a622bf36da, 0x4f1970c66bed0ded]
+priv const BASE_Y: [u64; 7] = [0x9808795bf230fa14, 0xfdbd132c4ed7c8ad, 0x3ad3ff1ce67c39c4, 0x87789c1e05a0c2d7, 0x4bea73736ca39840, 0x8876203756c9c762, 0x693f46716eb6bc24]
+
+/// The order of the base point.
+priv const ORDER: [u64; 7] = [0x2378c292ab5844f3, 0x216cc2728dc58f55, 0xc44edb49aed63690, 0xffffffff7cca23e9, 0xffffffffffffffff, 0xffffffffffffffff, 0x3fffffffffffffff]
+
+/// Adds `carry * 2^448`, for a carry below 2^32. The first step can only carry when it leaves a
+/// small number, so the second step never does.
+@inline(always)
+priv fn gf_fold(mut a: [u64; 7], carry: u64) {
+    let more = carry
+    for _: u64 in 0..2 {
+        let extra: [u64; 7] = [more, 0, 0, more << 32, 0, 0, 0]
+        more = limbs_add(mut a, extra, 7)
+    }
+}
+
+@inline
+priv fn gf_add(a: [u64; 7], b: [u64; 7]) -> [u64; 7] {
+    let out = a
+    let carry = limbs_add(mut out, b, 7)
+    gf_fold(mut out, carry)
+    out
+}
+
+/// `a - b`. A borrow stands for `2^448` too much, and taking that away can borrow once more.
+@inline
+priv fn gf_sub(a: [u64; 7], b: [u64; 7]) -> [u64; 7] {
+    let out = a
+    let borrow = limbs_sub(mut out, b, 7)
+    for _: u64 in 0..2 {
+        let extra: [u64; 7] = [borrow, 0, 0, borrow << 32, 0, 0, 0]
+        borrow = limbs_sub(mut out, extra, 7)
+    }
+    out
+}
+
+/// The top half `h` counts `h * (2^224 + 1)`. The bits of `h` from 224 up leave the top again, so
+/// they count once more in both places.
+@inline
+priv fn gf_reduce(w: [u64; 14]) -> [u64; 7] {
+    let low: [u64; 7] = [0; 7]
+    let high: [u64; 7] = [0; 7]
+    for i: u64 in 0..7 { low[i] = w[i]; high[i] = w[i + 7] }
+    // `high` from bit 224 up.
+    let t0 = (high[3] >> 32) | (high[4] << 32)
+    let t1 = (high[4] >> 32) | (high[5] << 32)
+    let t2 = (high[5] >> 32) | (high[6] << 32)
+    let t3 = high[6] >> 32
+    let turned: [u64; 7] = [
+        t0, t1, t2, t3 | (high[0] << 32), (high[0] >> 32) | (high[1] << 32), (high[1] >> 32) | (high[2] << 32), (high[2] >> 32) | (high[3] << 32),
+    ]
+    let again: [u64; 7] = [0, 0, 0, t0 << 32, (t0 >> 32) | (t1 << 32), (t1 >> 32) | (t2 << 32), (t2 >> 32) | (t3 << 32)]
+    let carry = limbs_add(mut low, high, 7)
+    carry += limbs_add(mut low, turned, 7)
+    carry += limbs_add(mut low, again, 7)
+    gf_fold(mut low, carry)
+    low
+}
+
+@inline
+priv fn gf_mul(a: [u64; 7], b: [u64; 7]) -> [u64; 7] {
+    let w: [u64; 14] = [0; 14]
+    limbs_mul(mut w, a, b, 7)
+    gf_reduce(w)
+}
+
+@inline
+priv fn gf_square(a: [u64; 7]) -> [u64; 7] {
+    let w: [u64; 14] = [0; 14]
+    limbs_sqr(mut w, a, 7)
+    gf_reduce(w)
+}
+
+/// `a` times a number below 2^32.
+@inline
+priv fn gf_scale(a: [u64; 7], m: u64) -> [u64; 7] {
+    let out: [u64; 7] = [0; 7]
+    let carry = add_mul_row(mut out, a, m, 7)
+    gf_fold(mut out, carry)
+    out
+}
+
+priv fn gf_square_times(a: [u64; 7], n: u64) -> [u64; 7] {
+    let out = a
+    for _ in 0..n { out = gf_square(out) }
+    out
+}
+
+/// `a` to the power `(p - 3) / 4 = 2^446 - 2^222 - 1`. `ones_n` is `a` to the power `2^n - 1`.
+priv fn gf_root_power(a: [u64; 7]) -> [u64; 7] {
+    let ones_2 = gf_mul(gf_square(a), a)
+    let ones_3 = gf_mul(gf_square(ones_2), a)
+    let ones_6 = gf_mul(gf_square_times(ones_3, 3), ones_3)
+    let ones_9 = gf_mul(gf_square_times(ones_6, 3), ones_3)
+    let ones_18 = gf_mul(gf_square_times(ones_9, 9), ones_9)
+    let ones_36 = gf_mul(gf_square_times(ones_18, 18), ones_18)
+    let ones_37 = gf_mul(gf_square(ones_36), a)
+    let ones_74 = gf_mul(gf_square_times(ones_37, 37), ones_37)
+    let ones_111 = gf_mul(gf_square_times(ones_74, 37), ones_37)
+    let ones_222 = gf_mul(gf_square_times(ones_111, 111), ones_111)
+    let ones_223 = gf_mul(gf_square(ones_222), a)
+    gf_mul(gf_square_times(ones_223, 223), ones_222)
+}
+
+/// `1/a`, as the power `p - 2`.
+priv fn gf_invert(a: [u64; 7]) -> [u64; 7] { gf_mul(gf_square_times(gf_root_power(a), 2), a) }
+
+/// Brings `a` below `p`. Adding `2^224 + 1` carries exactly when `a` is not below `p`.
+priv fn gf_canonical(mut a: [u64; 7]) {
+    let less = a
+    let carry = limbs_add(mut less, FOLD, 7)
+    limbs_copy_if(carry, mut a, less, 7)
+}
+
+/// The point `(x/z, y/z)`. `z` is never 0.
+struct Point448 {
+    priv x: [u64; 7],
+    priv y: [u64; 7],
+    priv z: [u64; 7],
+}
+
+priv fn Point448.neutral() -> Point448 { Point448 { x: [0; 7], y: ONE, z: ONE } }
+
+fn Point448.wipe(mut p: Point448) {
+    std.mem.volatile_zero_slice(mut p.x)
+    std.mem.volatile_zero_slice(mut p.y)
+    std.mem.volatile_zero_slice(mut p.z)
+}
+
+/// The addition of RFC 8032, section 5.2.4. `d` is negative, so `f` and `g` change places.
+priv fn add_448(p: Point448, q: Point448) -> Point448 {
+    let a = gf_mul(p.z, q.z)
+    let b = gf_square(a)
+    let c = gf_mul(p.x, q.x)
+    let d = gf_mul(p.y, q.y)
+    let e = gf_scale(gf_mul(c, d), MINUS_D)
+    let f = gf_add(b, e)
+    let g = gf_sub(b, e)
+    let h = gf_mul(gf_add(p.x, p.y), gf_add(q.x, q.y))
+    Point448 {
+        x: gf_mul(gf_mul(a, f), gf_sub(gf_sub(h, c), d)),
+        y: gf_mul(gf_mul(a, g), gf_sub(d, c)),
+        z: gf_mul(f, g),
+    }
+}
+
+/// The doubling of the same section.
+priv fn double_448(p: Point448) -> Point448 {
+    let b = gf_square(gf_add(p.x, p.y))
+    let c = gf_square(p.x)
+    let d = gf_square(p.y)
+    let e = gf_add(c, d)
+    let h = gf_square(p.z)
+    let j = gf_sub(e, gf_add(h, h))
+    Point448 { x: gf_mul(gf_sub(b, e), j), y: gf_mul(e, gf_sub(c, d)), z: gf_mul(e, j) }
+}
+
+/// The multiples 0 to 15 of a point.
+priv fn multiples_448(p: Point448) -> Vec<Point448> {
+    let table: Vec<Point448> = Vec.with_capacity<Point448>(16)
+    table.push(Point448.neutral())
+    table.push(Point448 { x: p.x, y: p.y, z: p.z })
+    for i: u64 in 2..16 {
+        let next = if i & 1 == 0 { double_448(table[i >> 1]) } else { add_448(table[i - 1], p) }
+        table.push(move next)
+    }
+    table
+}
+
+/// Reads one entry of the table, touching every entry.
+priv fn pick_448(table: Vec<Point448>, index: u64) -> Point448 {
+    let wanted = index.black_box()
+    let out = Point448 { x: [0; 7], y: [0; 7], z: [0; 7] }
+    for i: u64 in 0..16 {
+        let mask = std.crypto.ct_mask_u64(std.crypto.ct_is_zero_u64(wanted ^ i))
+        for j: u64 in 0..7 {
+            out.x[j] = out.x[j] | (table[i].x[j] & mask)
+            out.y[j] = out.y[j] | (table[i].y[j] & mask)
+            out.z[j] = out.z[j] | (table[i].z[j] & mask)
+        }
+    }
+    out
+}
+
+/// `k * base` in constant time.
+priv fn mul_base_448(k: [u64; 7]) -> Point448 {
+    let table = multiples_448(Point448 { x: BASE_X, y: BASE_Y, z: ONE })
+    let acc = Point448.neutral()
+    for step: u64 in 0..112 {
+        if step > 0 { for _: u64 in 0..4 { acc = double_448(acc) } }
+        let entry = pick_448(table, nibble(k, 111 - step))
+        acc = add_448(acc, entry)
+        entry.wipe()
+    }
+    acc
+}
+
+/// `a * base + b * q`, sharing the doublings. Signature checks use it, on public values.
+priv fn mul_pair_448(a: [u64; 7], q: Point448, b: [u64; 7]) -> Point448 {
+    let table_base = multiples_448(Point448 { x: BASE_X, y: BASE_Y, z: ONE })
+    let table_q = multiples_448(q)
+    let acc = Point448.neutral()
+    for step: u64 in 0..112 {
+        if step > 0 { for _: u64 in 0..4 { acc = double_448(acc) } }
+        acc = add_448(acc, table_base[nibble(a, 111 - step)])
+        acc = add_448(acc, table_q[nibble(b, 111 - step)])
+    }
+    acc
+}
+
+/// Reads up to 56 bytes, least significant first.
+priv fn load_448(bytes: [u8]) -> [u64; 7] requires bytes.len <= 56 {
+    let out: [u64; 7] = [0; 7]
+    for i in 0..bytes.len { out[i >> 3] = out[i >> 3] | (bytes[i].to_u64() << (8 * (i & 7))) }
+    out
+}
+
+priv fn store_448(x: [u64; 7], mut out: [u8]) requires out.len >= 56 {
+    for i: u64 in 0..7 { std.bytes.store_u64_le_slice(mut out, 8 * i, x[i]) }
+}
+
+/// Writes a point as `y` with the lowest bit of `x` on top.
+priv fn encode_448(p: Point448, mut out: [u8]) requires out.len == ED448_LEN {
+    let inverse = gf_invert(p.z)
+    let x = gf_mul(p.x, inverse)
+    let y = gf_mul(p.y, inverse)
+    gf_canonical(mut x)
+    gf_canonical(mut y)
+    store_448(y, mut out)
+    out[56] = ((x[0] & 1) << 7).to_u8()
+    std.mem.volatile_zero_slice(mut inverse)
+}
+
+/// Reads a point as RFC 8032, section 5.2.3 wants it. Only the one shortest encoding is accepted.
+priv fn decode_448(bytes: [u8]) -> Option<Point448> {
+    if bytes.len != ED448_LEN || bytes[56] & 0x7f != 0 { return .None }
+    let sign = (bytes[56] >> 7).to_u64()
+    let y = load_448(bytes[0..56])
+    let least = y
+    gf_canonical(mut least)
+    if limbs_eq(least, y, 7) == 0 { return .None }
+    // x^2 = u / v, with u = y^2 - 1 and v = d y^2 - 1. Negating both keeps `d` positive.
+    let square = gf_square(y)
+    let u = gf_sub(ONE, square)
+    let v = gf_add(gf_scale(square, MINUS_D), ONE)
+    let uv = gf_mul(u, v)
+    let u3v = gf_mul(gf_square(u), uv)
+    let u5v3 = gf_mul(u3v, gf_square(uv))
+    let x = gf_mul(u3v, gf_root_power(u5v3))
+    let check = gf_mul(v, gf_square(x))
+    gf_canonical(mut check)
+    gf_canonical(mut u)
+    if limbs_eq(check, u, 7) == 0 { return .None }
+    gf_canonical(mut x)
+    if limbs_is_zero(x, 7) == 1 && sign == 1 { return .None }
+    if x[0] & 1 != sign { x = gf_sub([0; 7], x) }
+    .Some(Point448 { x, y, z: ONE })
+}
+
+/// Whether these bytes are a public key: a point on the curve, and none of the four whose order is
+/// so small that a signature under them proves nothing.
+fn ed448_public_valid(bytes: [u8]) -> bool {
+    let .Some(p) = decode_448(bytes) else { return false }
+    let four = double_448(double_448(p))
+    gf_canonical(mut four.x)
+    limbs_is_zero(four.x, 7) == 0
+}
+
+/// A hash as a number modulo the order.
+priv fn scalar_448(order: Ring, hash: [u8], mut w: [u64]) -> [u64; 7] requires hash.len == DOUBLE {
+    // Three digits in base 2^448, which is what `enter` multiplies by. It also takes numbers above
+    // the order, so entering and leaving reduces a digit.
+    let out = load_448(hash[112..114])
+    for i: u64 in 0..2 {
+        order.enter(mut out, mut w)
+        let digit = load_448(hash[56 - 56 * i..112 - 56 * i])
+        order.enter(mut digit, mut w)
+        order.leave(mut digit, mut w)
+        order.add(mut out, digit)
+        std.mem.volatile_zero_slice(mut digit)
+    }
+    out
+}
+
+/// The private scalar, and the prefix that makes nonces, from the hash of the private key.
+priv fn expand_448(seed: [u8], mut hash: [u8]) -> [u64; 7] requires seed.len == ED448_LEN && hash.len == DOUBLE {
+    std.crypto.shake256_into(seed, mut hash)
+    let s = load_448(hash[0..56])
+    s[0] = s[0] & ~3u64
+    s[6] = s[6] | (1u64 << 63)
+    s
+}
+
+/// The public key of a private key.
+fn ed448_public(seed: [u8]) -> Vec<u8> requires seed.len == ED448_LEN {
+    let hash: [u8; 114] = [0; 114]
+    let s = expand_448(seed, mut hash)
+    let point = mul_base_448(s)
+    let out: Vec<u8> = Vec.zeroed_u8(ED448_LEN)
+    encode_448(point, mut out)
+    point.wipe()
+    std.mem.volatile_zero(mut hash)
+    std.mem.volatile_zero_slice(mut s)
+    out
+}
+
+/// Signs a message. `public` must be the public key of `seed`: two signatures of one message under
+/// different public keys would reveal the private key.
+fn ed448_sign(seed: [u8], public: [u8], message: [u8]) -> Vec<u8> requires seed.len == ED448_LEN && public.len == ED448_LEN {
+    let order = Ring.new(ORDER)
+    let w = order.scratch()
+    let hash: [u8; 114] = [0; 114]
+    let s = expand_448(seed, mut hash)
+
+    let nonce: [u8; 114] = [0; 114]
+    let sponge = std.crypto.Shake256.new()
+    sponge.update(DOMAIN)
+    sponge.update(hash[57..114])
+    sponge.update(message)
+    sponge.finish_into_wipe(mut nonce)
+    let r = scalar_448(order, nonce, mut w)
+
+    let out: Vec<u8> = Vec.zeroed_u8(DOUBLE)
+    let point = mul_base_448(r)
+    encode_448(point, mut out[0..57])
+    point.wipe()
+    let k = challenge_448(order, out[0..57], public, message, mut w)
+    // `s` in Montgomery form makes the product with `k` a plain number.
+    order.enter(mut s, mut w)
+    order.mul_by(mut s, k, mut w)
+    order.add(mut s, r)
+    store_448(s, mut out[57..114])
+
+    wipe_limbs(mut w)
+    std.mem.volatile_zero(mut hash)
+    std.mem.volatile_zero(mut nonce)
+    std.mem.volatile_zero_slice(mut s)
+    std.mem.volatile_zero_slice(mut r)
+    out
+}
+
+priv fn challenge_448(order: Ring, r: [u8], public: [u8], message: [u8], mut w: [u64]) -> [u64; 7] {
+    let hash: [u8; 114] = [0; 114]
+    let sponge = std.crypto.Shake256.new()
+    sponge.update(DOMAIN)
+    sponge.update(r)
+    sponge.update(public)
+    sponge.update(message)
+    sponge.finish_into_wipe(mut hash)
+    scalar_448(order, hash, mut w)
+}
+
+/// Whether the signature is valid. It computes `R` from the rest and compares the bytes, so a
+/// signature has exactly one accepted form (RFC 8032, section 5.2.7, without the factor 4).
+fn ed448_verify(public: [u8], message: [u8], signature: [u8]) -> bool {
+    if signature.len != DOUBLE || signature[113] != 0 { return false }
+    let s = load_448(signature[57..113])
+    if limbs_less(s, ORDER, 7) == 0 { return false }
+    let .Some(a) = decode_448(public) else { return false }
+    a.x = gf_sub([0; 7], a.x)
+    let order = Ring.new(ORDER)
+    let w = order.scratch()
+    let k = challenge_448(order, signature[0..57], public, message, mut w)
+    let want: [u8; 57] = [0; 57]
+    encode_448(mul_pair_448(s, a, k), mut want)
+    std.bytes.eq(want, signature[0..57])
+}

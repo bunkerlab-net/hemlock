@@ -61,13 +61,18 @@ let is_valid = ring.with { keys => (try keys.verify(token)).is_ok() }
   components through `marrow`, which leaves the secrets out.
 - Log `keys.broken`. It names keys that could not be loaded, and why, without their contents.
 - Making an RSA key takes 0.1 to 0.2 s. Never do it inside a transaction.
+- `key.half_hash(token)` is the `at_hash` of a token that this key signed.
+- An ML-DSA signature has 2,420 to 4,627 bytes. Check the header limits of everything between a client
+  and its services before a client gets such tokens.
 - To retire a key, first add the new one, then set `active` to `false` on the old one. It still checks
   tokens. Delete it when the last of them has expired.
 
 ## Differences from Keycloak
 
-- `java-keystore`, Ed448 and RSA with 1024 bits are refused: see
+- `java-keystore` and RSA with 1024 bits are refused: see
   [decisions.md](../../docs/parity/decisions.md).
+- `mldsa-generated` makes keys for ML-DSA, with the names and settings of Keycloak's main branch.
+  Keycloak 26.8.4 has no such provider. New realms do not get such a key.
 - A key that a realm makes for `ECDH-ES` stores which algorithm it is for. Keycloak forgets that.
 - The certificate of an EC key is stored. Keycloak makes a new one each time that it loads the key.
 - Certificates are X.509 version 3. Keycloak writes version 1.

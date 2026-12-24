@@ -11,9 +11,10 @@
 #   grove.json         A realm whose name needs encoding, with one key provider of every kind
 #   grove-keys.json    What `GET /admin/realms/{realm}/keys` says about the keys of that realm
 #   few.json           Requests that set a few things in a new realm, and what the admin API then shows
+#   goldilocks.json    A key with Ed448, what the admin API says about it, and two tokens that it signed
 #
-# Secrets are masked, except in the grove, because the tests load the keys there. They were made for
-# this and protect nothing.
+# Secrets are masked, except in the grove and in goldilocks.json, because the tests load the keys there.
+# They were made for this and protect nothing.
 set -euo pipefail
 
 image=quay.io/keycloak/keycloak:26.8.4@sha256:d6fa62cdbf02f731d58ecc23d26dc90d3696a7bd839d6452189ad19b454bb165
@@ -153,4 +154,20 @@ done << 'EOF' | jq --slurp . > "$out/few.json"
 {"realm":"few-role","defaultRole":{"name":"mine","description":"d"}}
 {"realm":"few-others","internationalizationEnabled":true,"supportedLocales":["de","en"],"defaultLocale":"de","bruteForceProtected":true,"failureFactor":3,"passwordPolicy":"length(8)","eventsListeners":["email"],"enabledEventTypes":["LOGIN"],"defaultSignatureAlgorithm":"ES256","loginTheme":"x","notBefore":5,"displayName":""}
 EOF
+
+# A key with Ed448, and a user's tokens that it signed.
+admin POST "" '{"realm":"goldilocks","enabled":true}'
+grove=goldilocks key ed448 eddsa-generated '{"priority":"200","eddsaEllipticCurveKey":"Ed448"}'
+admin POST /goldilocks/clients '{"clientId":"spoon","enabled":true,"publicClient":true,"directAccessGrantsEnabled":true,"attributes":{"access.token.signed.response.alg":"EdDSA","id.token.signed.response.alg":"EdDSA"}}'
+admin POST /goldilocks/users '{"username":"bear","enabled":true,"email":"bear@example.org","firstName":"B","lastName":"Ear","credentials":[{"type":"password","value":"porridge"}]}'
+curl --fail --silent --show-error "$url/realms/goldilocks/protocol/openid-connect/token" --data grant_type=password --data client_id=spoon \
+    --data username=bear --data password=porridge --data scope=openid > "$work/tokens.json"
+admin GET /goldilocks/keys > "$work/keys.json"
+export_realms "$work/goldilocks"
+jq --slurpfile keys "$work/keys.json" --slurpfile tokens "$work/tokens.json" '{
+    key: (.components["org.keycloak.keys.KeyProvider"][] | select(.providerId == "eddsa-generated")),
+    metadata: ($keys[0].keys[] | select(.algorithm == "EdDSA")),
+    accessToken: $tokens[0].access_token,
+    idToken: $tokens[0].id_token
+}' "$work/goldilocks/goldilocks-realm.json" > "$out/goldilocks.json"
 echo "Recorded realms in $out"

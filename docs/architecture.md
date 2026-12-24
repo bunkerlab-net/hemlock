@@ -144,7 +144,7 @@ Each package is laid out like a Rust crate: `packages/<name>/package.blood`, `sr
 | `heart` | Server behind `hemlock start`: settings, listeners, the list of routes from all packages, shutdown | It pumps every request |
 | `aorta` | What all endpoints share: routes, requests and replies, base URLs, proxy and origin rules, browser headers, cookies, features | Every request leaves the heart through it |
 | `pulse` | ECS logs, metrics, health state | The signs of life |
-| `clot` | RSA, elliptic curves, JOSE, password hashing, OTP | It seals |
+| `clot` | RSA, elliptic curves, ML-DSA, JOSE, password hashing, OTP | It seals |
 | `marrow` | Schema, migrations, repositories, leases | It makes the cells |
 | `plasma` | Realm, client, user, role, group and session types | It carries everything else |
 | `stem` | What a new realm contains, realm keys, the first start | Every other cell grows from stem cells |
@@ -167,4 +167,4 @@ Each package is laid out like a Rust crate: `packages/<name>/package.blood`, `sr
 
 ## Cryptography
 
-Blood's `std.crypto` and `tls` are pre-alpha and unaudited, and their authors say not to use them in production. `clot` adds our own RSA signing and key generation because Blood has none. All of it needs an independent audit before Hemlock protects anything real.
+Blood's `std.crypto` and `tls` are pre-alpha and unaudited, and their authors say not to use them in production. `clot` adds our own RSA signing and key generation, P-521, Ed448 and ML-DSA, because Blood has none. All of it needs an independent audit before Hemlock protects anything real.

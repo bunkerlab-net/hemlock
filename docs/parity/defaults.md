@@ -159,10 +159,12 @@ The first four exist in a new realm, each with priority 100. The others are type
 | DEF-KEY-04 | `aes-generated` | yes, 32 bytes | Key for internal encrypted values | `services/src/main/java/org/keycloak/keys/GeneratedAesKeyProviderFactory.java` | default | stem | done |
 | DEF-KEY-05 | `ecdsa-generated` | no | P-256, P-384 or P-521 signing key | `services/src/main/java/org/keycloak/keys/GeneratedEcdsaKeyProviderFactory.java` | default | stem | done |
 | DEF-KEY-06 | `ecdh-generated` | no | Key agreement key | `services/src/main/java/org/keycloak/keys/GeneratedEcdhKeyProviderFactory.java` | default | stem | done |
-| DEF-KEY-07 | `eddsa-generated` | no | Ed25519 or Ed448 key | `services/src/main/java/org/keycloak/keys/GeneratedEddsaKeyProviderFactory.java` | default | clot | missing |
+| DEF-KEY-07 | `eddsa-generated` | no | Ed25519 or Ed448 key | `services/src/main/java/org/keycloak/keys/GeneratedEddsaKeyProviderFactory.java` | default | stem | done |
 | DEF-KEY-08 | `rsa` | no | Uploaded signing key in PEM | `services/src/main/java/org/keycloak/keys/ImportedRsaKeyProviderFactory.java` | default | stem | done |
 | DEF-KEY-09 | `rsa-enc` | no | Uploaded encryption key in PEM | `services/src/main/java/org/keycloak/keys/ImportedRsaEncKeyProviderFactory.java` | default | stem | done |
 | DEF-KEY-10 | `java-keystore` | no | Key from a key store file on the server | `services/src/main/java/org/keycloak/keys/JavaKeystoreKeyProviderFactory.java` | default | clot | missing |
+
+Hemlock also has `mldsa-generated` for ML-DSA keys. Keycloak 26.8.4 does not: see [decisions.md](decisions.md).
 
 ## Client registration policies
 

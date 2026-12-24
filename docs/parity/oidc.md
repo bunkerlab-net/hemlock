@@ -387,7 +387,7 @@ The mapper ids that start with `script-` come from JAR files and need the `scrip
 | OIDC-JWE-14 | `SHA-256` | Hash for `at_hash` and others | `services/src/main/java/org/keycloak/crypto/SHA256HashProviderFactory.java` | default | clot | missing |
 | OIDC-JWE-15 | `SHA-384` | Hash | `services/src/main/java/org/keycloak/crypto/SHA384HashProviderFactory.java` | default | clot | missing |
 | OIDC-JWE-16 | `SHA-512` | Hash | `services/src/main/java/org/keycloak/crypto/SHA512HashProviderFactory.java` | default | clot | missing |
-| OIDC-JWE-17 | `SHAKE256` | Hash for Ed448 | `services/src/main/java/org/keycloak/crypto/SHAKE256HashProviderFactory.java` | default | clot | missing |
+| OIDC-JWE-17 | `SHAKE256` | Hash for Ed448 | `services/src/main/java/org/keycloak/crypto/SHAKE256HashProviderFactory.java` | default | clot | done |
 
 ## Client attributes
 
