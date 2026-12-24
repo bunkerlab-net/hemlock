@@ -5,7 +5,8 @@ if k8s_context() != 'kind-hemlock':
 secret_settings(disable_scrub=True)
 docker_build('ghcr.io/bunkerlab-net/hemlock', '.', only=['LICENSE', 'packages', 'package.lock', 'workspace.blood'])
 # The dependency command writes to charts/, so watching the whole chart would never settle.
-for path in ['deploy/helm/hemlock/Chart.yaml', 'deploy/helm/hemlock/values.yaml', 'deploy/helm/hemlock/templates', 'deploy/kind/values.yaml']:
+for path in ['deploy/helm/hemlock/Chart.yaml', 'deploy/helm/hemlock/values.yaml', 'deploy/helm/hemlock/templates', 'deploy/kind/values.yaml',
+             'deploy/mailpit/Chart.yaml']:
     watch_file(path)
 local(['helm', 'dependency', 'update', 'deploy/helm/hemlock'])
 # A server dry run reads the generated database password back from the cluster.
@@ -17,3 +18,8 @@ for object in objects:
     object['metadata'].setdefault('namespace', 'hemlock')
 k8s_yaml(encode_yaml_stream(objects))
 k8s_resource('hemlock', resource_deps=['hemlock-postgresql'])
+
+# Mailpit catches the mails. In the cluster its address is mailpit-smtp, port 25.
+local(['helm', 'dependency', 'update', 'deploy/mailpit'])
+k8s_yaml(local(['helm', 'template', 'mailpit', 'deploy/mailpit', '--namespace', 'hemlock']))
+k8s_resource('mailpit', port_forwards=port_forward(8025, name='Mails'))

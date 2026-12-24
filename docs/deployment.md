@@ -22,6 +22,8 @@ KUBECONFIG="$PWD/.tmp/kind-hemlock.yaml" kubectl --context kind-hemlock \
   -n istio-system port-forward service/istio-ingressgateway 8080:80
 ```
 
+Tilt also starts [Mailpit](https://mailpit.axllent.org), a mail server that keeps every mail and delivers none. Read the mails at `http://localhost:8025`. In a realm's email settings, use the host `mailpit-smtp` and port `25`, without encryption or login. Mailpit is for local development and isn't part of the Hemlock chart. In production, use your own mail server or a service such as Amazon SES.
+
 Open `http://hemlock.localhost:8080/robots.txt`. Stop Tilt and the port forward, then run `scripts/cluster-down.sh`. To test rollouts and database failure instead, run `scripts/cluster-e2e.sh` with no existing `hemlock` cluster. It creates and removes its own cluster.
 
 ## Run one container with SQLite
