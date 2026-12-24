@@ -11,7 +11,7 @@ The customer's answers to [conflicts.md](conflicts.md), given on 2026-12-24.
 | Sign-in pages | Login, registration, password reset, one-time codes and consent are real HTML forms from the server, styled to match the consoles. In a browser, `ui` has no password field, turns off autocomplete and has no HTML form, so existing scripts and password managers would fail. |
 | Design | All pages share one blood-themed design. Use the frontend design skill when you build them. |
 | Features | Every feature that Keycloak 26.8.4 has on by default is on by default in Hemlock too. The unit that finishes one turns it on in `packages/aorta/src/genome.blood`. The first release waits until the start log names no missing feature. |
-| CONF-11 | Write the server side of Kerberos (SPNEGO) in Blood, for AES tickets only. |
+| CONF-11 | Write Kerberos in Blood, for AES only: login with a browser's ticket (SPNEGO), and the check of a typed password against the Kerberos server (KDC). A password counts only after the KDC also gave a ticket for Hemlock that opens with our own key table, so a false KDC cannot let anyone in. |
 | CONF-20 | Hemlock has its own schema. Realms move by export and import, and a tool also copies a Keycloak PostgreSQL database directly. |
 | CONF-26 | Only `HEMLOCK_*` setting names. |
 | CONF-27 | Generate `openapi.yml` and `openapi.json` from the routes, for the whole API. Keycloak describes only its v2 admin API. Scalar renders them in place of Swagger UI, unchanged, and delivered by our own server. |

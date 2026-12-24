@@ -89,7 +89,7 @@ Two rules apply to all units:
 | U44 | Social and workload providers | `graft` | U43 | 27 | FED-SOC, FED-MAP-20 to 28, FED-IDP-06 to 07, FED-CFG-23 to 24, HTTP-BROKER-14 to 15 | A fake server for each provider with recorded answers |
 | U45 | SAML providers | `graft` | U43, U42 | 16 | FED-IDP-04, FED-CFG-17 to 21, FED-MAP-14 to 19, HTTP-BROKER-10 to 13 | Unsigned, wrongly signed and replayed assertions |
 | U46 | LDAP | `graft` | U12, U05 | 43 | FED-UST-01, FED-LDAP, FED-LMAP, FED-STOR, PRV-STORE-07, HTTP-IDP-20 to 27, PRV-EXT-05 | A test directory; filter injection; server down during a login |
-| U47 | Kerberos and SSSD | `graft` | U46 | 9 | FED-UST-02 to 04, FED-KRB, AUTH-EXE-06 | Recorded tickets and a keytab; needs decisions on CONF-11 and CONF-12 |
+| U47 | Kerberos and SSSD | `graft` | U46 | 9 | FED-UST-02 to 04, FED-KRB, AUTH-EXE-06 | Recorded tickets and a keytab; a real KDC, a false one, and one that is down |
 
 ## Authorization
 
