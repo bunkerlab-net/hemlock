@@ -41,8 +41,8 @@ if [[ $version != "${own#hemlock }"* ]]; then
     echo "The binary calls itself \"$own\", so it cannot be released as $version" >&2
     exit 1
 fi
-HEMLOCK_DB_URL="sqlite:$work/smoke.db" HEMLOCK_HTTP_PORT=0 HEMLOCK_HTTP_MANAGEMENT_PORT=19000 HEMLOCK_SHUTDOWN_DELAY_MS=0 \
-    "$work/hemlock" start 2>"$work/server.log" &
+HEMLOCK_DB_URL="sqlite:$work/smoke.db" HEMLOCK_HOSTNAME=localhost HEMLOCK_HTTP_PORT=0 HEMLOCK_HTTP_MANAGEMENT_PORT=19000 HEMLOCK_SHUTDOWN_DELAY_MS=0 \
+    HEMLOCK_FEATURES=openapi HEMLOCK_OPENAPI_ENABLED=true "$work/hemlock" start 2>"$work/server.log" &
 server=$!
 for _ in $(seq 100); do
     if curl -fs -m 1 -o /dev/null http://127.0.0.1:19000/health/ready; then break; fi
@@ -52,6 +52,13 @@ if ! curl -fsS -m 2 -o /dev/null http://127.0.0.1:19000/health/ready; then
     cat "$work/server.log" >&2
     exit 1
 fi
+for format in yaml json; do
+    "$work/hemlock" openapi --format "$format" > "$work/openapi.$format"
+    if ! curl -fsS -m 2 "http://127.0.0.1:19000/openapi?format=$format" | cmp - "$work/openapi.$format"; then
+        echo "The server and the command describe the API differently in $format" >&2
+        exit 1
+    fi
+done
 kill -TERM "$server"
 wait "$server"
 server=

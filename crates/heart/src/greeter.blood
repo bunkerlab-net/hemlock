@@ -1,0 +1,114 @@
+/// The PROXY protocol, versions 1 and 2: a proxy that does not speak HTTP sends the address of the
+/// client before the first byte of the request.
+namespace heart
+
+priv const V2_SIGNATURE: [u8; 12] = [13, 10, 13, 10, 0, 13, 10, 81, 85, 73, 84, 10]
+/// The longest header of version 1, with its line break.
+priv const V1_MAX: u64 = 107
+/// Version 2 may carry extensions, but none that we know needs more.
+priv const V2_MAX: u64 = 4_096
+
+@derive(Eq, Show)
+pub enum Greeting {
+    /// The header is not complete yet.
+    Partial,
+    Invalid,
+    /// The header takes `len` bytes. A health check of the proxy names no client.
+    Whole { len: u64, client: Option<aorta.Peer> },
+}
+
+pub fn read_greeting(bytes: [u8]) -> Greeting {
+    let n = bytes.len()
+    if n == 0 { return .Partial }
+    if bytes[0] == 'P' { return read_v1(bytes) }
+    let known = std.num.min(n, 12)
+    if bytes[..known] != V2_SIGNATURE[..known] { return .Invalid }
+    if n < 16 { return .Partial }
+    let len = 16 + bytes[14].to_u64() * 256 + bytes[15].to_u64()
+    if bytes[12] >> 4 != 2 || bytes[12] & 15 > 1 || len > V2_MAX { return .Invalid }
+    if n < len { return .Partial }
+    let is_local = bytes[12] & 15 == 0
+    if is_local { return .Whole { len, client: .None } }
+    let client: Option<aorta.Peer> = match bytes[13] {
+        0x11 if len >= 28 => .Some(.V4(std.sys.Ipv4Addr.from_octets([bytes[16], bytes[17], bytes[18], bytes[19]]))),
+        0x21 if len >= 52 => {
+            let octets: [u8; 16] = [0; 16]
+            for i in 0..16u64 { octets[i] = bytes[16 + i] }
+            .Some(.V6(std.sys.Ipv6Addr.from_octets(octets)))
+        }
+        0x11 | 0x21 => return .Invalid,
+        _ => .None,
+    }
+    .Whole { len, client }
+}
+
+priv fn read_v1(bytes: [u8]) -> Greeting {
+    let limit = std.num.min(bytes.len(), V1_MAX)
+    let end = std.bytes.find_byte(bytes, 0, limit, 10)
+    if end == limit { return if limit == V1_MAX { .Invalid } else { .Partial } }
+    if end == 0 || bytes[end - 1] != 13 { return .Invalid }
+    let line = std.bytes.to_str(bytes[..end - 1]) ?? return .Invalid
+    let words = line.split(" ")
+    let len = end + 1
+    if words.len() < 2 || words[0] != "PROXY" { return .Invalid }
+    if words[1] == "UNKNOWN" { return .Whole { len, client: .None } }
+    if words.len() != 6 { return .Invalid }
+    let client: Option<aorta.Peer> = match words[1] {
+        "TCP4" => .Some(.V4(std.sys.Ipv4Addr.parse(words[2]) ?? return .Invalid)),
+        "TCP6" => .Some(.V6(std.sys.Ipv6Addr.parse(words[2]) ?? return .Invalid)),
+        _ => return .Invalid,
+    }
+    .Whole { len, client }
+}
+
+priv fn forget(move pending: std.sync.Mutex<Map<i32, std.bytes.Bytes>>) { let _ = std.sync.Mutex.into_inner(move pending) }
+
+/// Reads the header of each new connection. A connection without one is closed.
+pub layer Greeter: std.sys.Net needs { std.sys.Net, Antechamber } {
+    /// What arrived so far, by socket, until the header is complete.
+    let pending: std.sync.Mutex<Map<i32, std.bytes.Bytes>> = std.sync.Mutex.new(Map.new<i32, std.bytes.Bytes>())
+    defer forget(move pending)
+
+    fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        let fd = std.sys.Net.accept_nonblocking(listener)?
+        let raw = fd.borrow().raw_fd()
+        pending.with { mut p => p.insert(raw, std.bytes.Bytes.new()) }
+        move fd
+    }
+
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        let raw = fd.borrow().raw_fd()
+        let early = pending.with { mut p => p.remove(raw) }
+        let .Some(seen) = move early else { return std.sys.Net.recv_upto(fd, mut into, max_bytes)? }
+        let got = std.sys.Net.recv_upto(fd, mut seen, max_bytes) catch {
+            e => {
+                // Nothing has arrived, or the connection failed. The header may still come.
+                pending.with { mut p => p.insert(raw, seen) }
+                fail e
+            }
+        }
+        if got == 0 { return 0 }
+        match read_greeting(seen) {
+            .Partial => {
+                pending.with { mut p => p.insert(raw, seen) }
+                fail std.sys.io(.WouldBlock, "the PROXY protocol header is not complete")
+            }
+            .Invalid => fail std.sys.io(.Invalid, "the connection does not start with a PROXY protocol header"),
+            .Whole { len, client } => {
+                if client is .Some(peer) { Antechamber.introduced(raw, peer) }
+                let rest = seen.len() - len
+                if rest == 0 { fail std.sys.io(.WouldBlock, "the request has not arrived") }
+                into.push_bytes(seen.view_range(len, seen.len()))
+                rest
+            }
+        }
+    }
+
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let raw = fd.borrow().raw_fd()
+        pending.with { mut p => { let _ = p.remove(raw) } }
+        std.sys.Net.close(move fd)?
+    }
+
+    ..
+}

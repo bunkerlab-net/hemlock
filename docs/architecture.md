@@ -30,11 +30,51 @@ Replicas may start, stop and fail in any order:
 | Port | Purpose | Reachable from |
 |---|---|---|
 | 8080 | Public HTTP: realms, admin API, login pages | Istio gateway |
-| 9000 | Management: `/health/started`, `/health/ready`, `/health/live`, `/metrics` | kubelet and Prometheus only |
+| 8443 | Public HTTPS, only when a certificate is set | Clients, without a gateway |
+| 9000 | Management: `/health/started`, `/health/ready`, `/health/live`, `/metrics`, and `/openapi` if it is on | kubelet and Prometheus only |
 
 The public port answers 404 for every management path.
 
 Probes never query the database themselves. A background task checks it and records the result, and the probes read that record, so a stalled database cannot block liveness and make Kubernetes restart healthy replicas.
+
+## Endpoints
+
+A crate declares its endpoints as a table and answers them with one function. It depends on `aorta` and never on `heart`:
+
+```blood
+pub const REALM: u32 = 1
+pub const ROUTES: [aorta.Route; 1] = [
+    aorta.Route { id: REALM, method: .Get, pattern: "/realms/{realm}" },
+]
+
+pub fn answer(visit: aorta.Visit) -> aorta.Reply needs { sql.Db } fails { aorta.Fault } {
+    match visit.route {
+        REALM => show(visit)?,
+        _ => fail aorta.Fault.not_found(),
+    }
+}
+```
+
+`crates/heart/src/vessels.blood` lists each crate once. `heart` then does the rest: it checks the path, limits the body, runs `answer` on a worker with a database, counts the request under its pattern, turns a `Fault` into Keycloak's error JSON, and adds the browser headers. A `Visit` has the path and query parameters, the JSON or form body, the client address, the base URLs, the cookies and a request id that is unique across replicas.
+
+Anyone can send `X-Forwarded-*` headers, so only `aorta.Caller` may read them. Use `visit.caller.address` for the client and `visit.frontend(...)` for URLs.
+
+### The OpenAPI document
+
+Each route describes itself in its `operation` field: an id, a tag, a summary, the parameters, the body, the answers and what a caller must show. JSON types describe themselves with `@derive(std.Json, aorta.Described)`, which reads the same names as the JSON code and takes the descriptions from the doc comments. A route refers to a type by name, `aorta.Content { schema: .Named("Realm") }`, and the crate adds its types in `pub fn describe(mut atlas: aorta.Atlas)`.
+
+`aorta.openapi` makes an OpenAPI 3.1 document from both ports, and `heart.openapi()` returns the one for all endpoints of this version. Tests in `crates/heart/src/atlas_tests.blood` fail if a listener has a route that is in no table, or if a description is missing or refers to an unknown type. See [API description](#api-description) for how people get it.
+
+## Features
+
+`crates/aorta/src/genome.blood` has one row for each feature of Keycloak, with its level and dependencies. When a unit finishes a feature, it sets `present: true` in that row. From then on Keycloak's default applies, and administrators can switch it. Until then the server refuses to start if someone turns the feature on.
+
+- An endpoint that belongs to a feature names it: `aorta.Route { ..., gene: .Some(.Docker) }`. It answers 404 while the feature is off.
+- Other code asks `aorta.Genome.is_on(.Docker)`.
+
+## Settings
+
+`heart.settings()` in `crates/heart/src/config.blood` lists every setting with its help text and default. `hemlock start --help` prints it, and a `HEMLOCK_*` variable that is not in it stops the server. A new setting needs one line there, one field in `Config`, and a test for a bad value.
 
 ## Shutdown
 
@@ -66,14 +106,14 @@ There is one binary and one image, `hemlock`. It is the server and the admin too
 | `admin` | The commands of `kcadm.sh` | Admin API |
 | `openapi` | Prints the API description | Nothing |
 
-`start` works today. The others arrive with the crates that do the work. The server reads its settings from the environment only, and `hemlock start --help` lists them.
+`start` and `openapi` work today. The others arrive with the crates that do the work. The server reads its settings from the environment only, and `hemlock start --help` lists them.
 
 ## API description
 
-The server generates its OpenAPI document from the same route lists that it serves, so the two cannot differ. There is one list for the public port and one for the management port, whose paths carry their own server URL. A test compares both lists with what the listeners register, and names every route without a description.
+The server generates its OpenAPI document from the same route lists that it serves, so the two cannot differ. There is one list for the public port and one for the management port, whose paths carry their own server URL. The document is the same for every server of a version: it also has the endpoints whose feature is off, and host, port and path prefix are variables.
 
-- `hemlock openapi --format yaml|json` prints it, as `openapi.yml` or `openapi.json`.
-- `/openapi` on the management port serves it, as in Keycloak, when `HEMLOCK_OPENAPI_ENABLED` is on.
+- `hemlock openapi --format yaml|json` prints it, for `openapi.yml` or `openapi.json`.
+- `/openapi` on the management port serves it, as in Keycloak, with the feature `openapi` and `HEMLOCK_OPENAPI_ENABLED=true`: YAML, or JSON with `?format=json`. `scripts/build-binary.sh` compares it with the output of the command.
 - `/openapi/ui` renders it with [Scalar](https://scalar.com), when `HEMLOCK_OPENAPI_UI_ENABLED` is on. Both are off by default.
 
 Scalar is one JavaScript file, 1.4 MB compressed, with the MIT licence. The image build downloads a fixed version and checks its SHA-256, and our server delivers it. The page must never contact another server: Scalar can send requests through its own proxy, which would show it admin tokens. So the page sets no proxy and no web fonts, and its Content-Security-Policy allows connections only to Hemlock.
@@ -101,7 +141,8 @@ Each crate is laid out like a Rust crate: `crates/<name>/package.blood`, `src/`,
 | Crate | Owns | Named for |
 |---|---|---|
 | `hemlock` | The one binary: command line, help, and nothing else | The poison itself |
-| `heart` | Server behind `hemlock start`: configuration, listeners, shutdown | It pumps every request |
+| `heart` | Server behind `hemlock start`: settings, listeners, the list of routes from all crates, shutdown | It pumps every request |
+| `aorta` | What all endpoints share: routes, requests and replies, base URLs, proxy and origin rules, browser headers, cookies, features | Every request leaves the heart through it |
 | `pulse` | ECS logs, metrics, health state | The signs of life |
 | `clot` | RSA, elliptic curves, JOSE, password hashing, OTP | It seals |
 | `marrow` | Schema, migrations, repositories, leases | It makes the cells |

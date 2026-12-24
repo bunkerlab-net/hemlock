@@ -1,0 +1,165 @@
+namespace heart
+
+/// A client whose bytes arrive in `pieces`.
+priv layer Script(pieces: std.sync.Shared<std.sync.Mutex<std.VecDeque<Vec<u8>>>>): std.sys.Net needs { std.sys.Net } {
+    fn recv_upto(_fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        let piece = std.sync.Shared.with_mutex(pieces, { mut all => all.pop_front() }) ?? fail std.sys.io(.WouldBlock, "")
+        let n = std.num.min(piece.len(), max_bytes)
+        into.push_bytes(piece[..n])
+        if n < piece.len() { std.sync.Shared.with_mutex(pieces, { mut all => all.push_front(piece[n..].to_vec()) }) }
+        n
+    }
+
+    ..
+}
+
+priv struct Sent {
+    head: std.bytes.Bytes,
+    /// With its framing.
+    body: std.bytes.Bytes,
+}
+
+/// A valid request with a head of any size.
+priv fn invent(mut rng: std.rand.Rng, index: u64) -> Sent {
+    let head = std.bytes.Bytes.new()
+    let body = std.bytes.Bytes.new()
+    head.push_str(["GET", "POST", "OPTIONS"][rng.below(3)])
+    head.push_str(" /probe/$index")
+    if rng.below(4) == 0 {
+        head.push_str("?q=")
+        for _ in 0..rng.below(20_000) { head.push_byte('a') }
+    }
+    head.push_str(" HTTP/1.1\r\nHost: a.example\r\n")
+    for i in 0..[0u64, 1, 29, 60][rng.below(4)] { head.push_str("X-$i: $index\r\n") }
+    if rng.below(4) == 0 {
+        head.push_str("Cookie: ")
+        for _ in 0..rng.below(40_000) { head.push_byte('c') }
+        head.push_str("\r\n")
+    }
+    if rng.below(8) == 0 { head.push_str("x-hemlock-head: 1\r\n") }
+    match rng.below(3) {
+        0 => {
+            for _ in 0..rng.below(9_000) { body.push_byte('b') }
+            head.push_str("Content-Length: ${body.len()}\r\n")
+        }
+        1 => {
+            head.push_str("Transfer-Encoding: chunked\r\n")
+            for _ in 0..rng.below(4) { body.push_str("5;x=y\r\nab\r\nc\r\n") }
+            body.push_str("0\r\nX-Trailer: 1\r\n\r\n")
+        }
+        _ => {}
+    }
+    head.push_str("\r\n")
+    Sent { head: move head, body: move body }
+}
+
+/// Cuts `bytes` into pieces of random length.
+priv fn cut(mut rng: std.rand.Rng, bytes: [u8]) -> std.VecDeque<Vec<u8>> {
+    let out = std.VecDeque.new<Vec<u8>>()
+    let at: u64 = 0
+    while at < bytes.len() {
+        let longest: u64 = [3u64, 700, 5_000, 90_000][rng.below(4)]
+        let end = std.num.min(at + 1 + rng.below(longest), bytes.len())
+        out.push_back(bytes[at..end].to_vec())
+        at = end
+    }
+    out
+}
+
+/// Everything that the server receives when `bytes` arrive in random pieces on socket 5.
+priv fn received(mut rng: std.rand.Rng, bytes: [u8]) -> std.bytes.Bytes needs { std.sys.Host, Antechamber } {
+    let pieces = std.sync.Shared.new_mutex<std.VecDeque<Vec<u8>>>(cut(mut rng, bytes))
+    defer std.sync.Shared.release_mutex(move pieces)
+    let out = std.bytes.Bytes.new()
+    provide { Script(pieces), Shunt } {
+        let fd = std.os.from_raw(5)
+        defer { let _ = std.os.into_raw(move fd) }
+        loop {
+            let _ = std.sys.Net.recv_upto(fd, mut out, 4_096) catch { _ => 0 }
+            if std.sync.Shared.with_mutex(pieces, { mut all => all.is_empty() }) { break }
+        }
+    }
+    out
+}
+
+test "every request reaches the server with its head, however the bytes arrive" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let sent: Vec<Sent> = [invent(mut rng, i) for i in 0..40u64]
+    let bytes = std.bytes.Bytes.new()
+    for s in sent {
+        bytes.push_bytes(s.head.view_of())
+        bytes.push_bytes(s.body.view_of())
+    }
+    provide { std.sys.Host, Antechamber.Live } {
+        let conn: u64 = 1 << 32
+        Antechamber.arrived(conn, 5, nobody())
+        let got = received(mut rng, bytes.view_of())
+        let at: u64 = 0
+        for s in sent {
+            let rest: [u8] = got.view_range(at, got.len())
+            let scan: u64 = 0
+            // These are the limits of Blood's server.
+            let step = http.next_head(rest, mut scan)
+            assert step is .Whole { .. }
+            let .Whole { head, end } = step else { return }
+            let req = http.Request.from_wire(http.WireRequest { head, body: std.bytes.Span { off: 0, len: 0 } }, std.bytes.Bytes.from_vec(rest[..end].to_vec()))
+            let long = s.head.len() > 8_192 || s.head.view_of().count_byte('\r') > 34 || s.head.to_str()?.contains("x-hemlock-head")
+            if long {
+                let whole = long_request(conn, req, true) ?? return assert false
+                assert whole.rx.view_of() == s.head.view_of()
+                assert whole.path() == req.path() && whole.head.method == req.head.method
+            } else { assert rest[..end] == s.head.view_of() }
+            assert got.view_range(at + end, at + end + s.body.len()) == s.body.view_of()
+            at += end + s.body.len()
+        }
+        assert at == got.len()
+    }
+}
+
+test "a head beyond Keycloak's limits reaches the server as it is, so that it is refused" {
+    let line = "GET /probe/a?q=${"a".repeat(33_000)} HTTP/1.1\r\nHost: a.example\r\n\r\n"
+    let fields = "GET /probe/a HTTP/1.1\r\nHost: a.example\r\nCookie: ${"a".repeat(66_000)}\r\n\r\n"
+    let lines = "GET /probe/a HTTP/1.1\r\nHost: a.example\r\n${"X: 1\r\n".repeat(300)}\r\n"
+    let asterisk = "OPTIONS * HTTP/1.1\r\nHost: a.example\r\nCookie: ${"a".repeat(9_000)}\r\n\r\n"
+    provide { std.sys.Host, Antechamber.Live } {
+        let rng = std.rand.seeded(1)
+        for request in [line, fields, lines, asterisk] {
+            let got = received(mut rng, std.bytes.of_str(request))
+            let scan: u64 = 0
+            assert http.next_head(got.view_of(), mut scan) is .Refused { status, .. } && (status == 414 || status == 431)
+        }
+    }
+}
+
+test "a client that never stops sending cannot hold the listener" {
+    let endless = std.VecDeque.new<Vec<u8>>()
+    endless.push_back(b"GET /".to_vec())
+    // Each piece ends one head and begins the next.
+    for _ in 0..1_000 { endless.push_back(b"a HTTP/1.1\r\nHost: a.example\r\n\r\nGET /".to_vec()) }
+    let pieces = std.sync.Shared.new_mutex<std.VecDeque<Vec<u8>>>(endless)
+    defer std.sync.Shared.release_mutex(move pieces)
+    provide { std.sys.Host, Antechamber.Live } {
+        provide { Script(pieces), Shunt } {
+            let fd = std.os.from_raw(5)
+            defer { let _ = std.os.into_raw(move fd) }
+            let out = std.bytes.Bytes.new()
+            let _ = std.sys.Net.recv_upto(fd, mut out, 4_096) catch { _ => 0 }
+        }
+    }
+    assert std.sync.Shared.with_mutex(pieces, { mut all => all.len() }) > 980
+}
+
+test "unfinished heads use a limited amount of memory" {
+    let lanes = Lanes { all: [], held: 0 }
+    let piece = std.bytes.Bytes.zeroed(60_000)
+    let kept: u64 = 0
+    for fd in 0..1_000i32 {
+        let lane = take_lane(mut lanes, fd)
+        lane.held = piece.clone()
+        if put_lane(mut lanes, fd, move lane) { kept += 1 }
+    }
+    assert kept == MAX_HELD / 60_000
+    let _ = take_lane(mut lanes, 0)
+    let lane = take_lane(mut lanes, 1)
+    assert put_lane(mut lanes, 1, move lane) && lanes.held == (kept - 1) * 60_000
+}

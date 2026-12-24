@@ -1,0 +1,159 @@
+/// One request, as an endpoint sees it.
+namespace aorta
+
+/// The settings that every request needs.
+@derive(Eq, Show)
+pub struct Site {
+    pub hostname: Hostname,
+    pub proxy_headers: ProxyHeaders = .Ignore,
+    pub trust: Trust = Trust {},
+    /// `http-relative-path`, with a slash at both ends.
+    pub root: str = "/",
+    /// From [[allowed_headers]].
+    pub cors_headers: str,
+}
+
+pub struct Visit {
+    pub request: view http.Request,
+    /// The `id` of the matched [[Route]].
+    pub route: u32,
+    /// Unique across all replicas. Log it with everything about this request.
+    pub request_id: str,
+    pub caller: Caller,
+    priv site: view Site,
+}
+
+/// The longest value of one form field.
+priv const MAX_FORM_VALUE: u64 = 131_072
+/// The most fields in one form.
+priv const MAX_FORM_FIELDS: u64 = 1_000
+
+/// Fails with 400 if the request does not name a valid host.
+pub fn Visit.new(site: Site, request: http.Request, route: u32, move request_id: str, peer: Peer, connection: Scheme) -> Visit fails { Fault } {
+    let caller = Caller.resolve(Hints.of(request, site.proxy_headers), peer, site.trust, connection, site.root) catch {
+        std.Malformed { .. } => fail Fault { status: 400, error: "invalid_request", description: .Some("Invalid Host header") },
+    }
+    Visit { request, route, request_id: move request_id, caller, site }
+}
+
+pub fn Visit.header(v: Visit, name: str) -> Option<str> { v.request.header(name) }
+
+/// The media type and parameters of the body, or `""`.
+pub fn Visit.media(v: Visit) -> str { v.request.header("Content-Type") ?? "" }
+
+/// The decoded value of the path parameter at `index`, counted from 0.
+pub fn Visit.param(v: Visit, index: u64) -> Option<str> {
+    let raw = v.request.param(index) ?? return .None
+    let text = ""
+    std.url.decode_segment(raw, mut text) ?? return .None
+    .Some(text)
+}
+
+/// All query parameters in order, decoded.
+pub fn Visit.query(v: Visit) -> Vec<(str, str)> { pairs_of(v.request.query()) }
+
+priv fn pairs_of(bytes: [u8]) -> Vec<(str, str)> { http.Form.parse(std.bytes.to_str(bytes) ?? "") }
+
+/// The fields of a form. A body of another type has none, as in Keycloak.
+pub fn Visit.form(v: Visit) -> Vec<(str, str)> fails { Fault } {
+    if !is_media(v.media(), "application/x-www-form-urlencoded") { return [] }
+    let raw = std.bytes.to_str(v.request.body_bytes()) catch { std.Malformed { .. } => fail Fault.of_status(400) }
+    let probe = ""
+    std.url.decode_component(raw, mut probe) catch { std.Malformed { .. } => fail Fault.of_status(400) }
+    let fields = http.Form.parse(raw)
+    if fields.len() > MAX_FORM_FIELDS || fields.any({ f => f.1.len() > MAX_FORM_VALUE }) { fail Fault.of_status(413) }
+    fields
+}
+
+/// Reads a JSON body. `kind` is the simple name of Keycloak's Java class, for the error message.
+///
+/// Give `T` the attribute `@std.Json(deny_unknown_fields: true)`, because Keycloak refuses fields
+/// that it does not know.
+pub fn Visit.json<T: std.Json>(v: Visit, kind: str) -> T fails { Fault } {
+    let media = v.media()
+    if !media.is_empty() && !is_media(media, "application/json") {
+        fail Fault { status: 415, error: "The content-type header value did not match the value in @Consumes" }
+    }
+    let bytes = v.request.body_bytes()
+    let text = std.bytes.to_str(bytes) catch { std.Malformed { .. } => fail unreadable("invalid_request") }
+    try { std.json.decode<T>(text)? } catch { bad => fail json_fault(bad, text, kind) }
+}
+
+priv fn unreadable(error: str) -> Fault { Fault { status: 400, error: error.clone(), description: .Some("Cannot parse the JSON") } }
+
+/// Says what Jackson says: which field is unknown, or whether the text is no JSON at all.
+priv fn json_fault(bad: std.json.Bad, text: str, kind: str) -> Fault {
+    if bad.expected == "a known field" && bad.field is .Some(field) {
+        let after = std.json.Bad { at: after_value_start(text, bad.at), expected: "", found: .Other }
+        let place = after.location(text)
+        return Fault.bad_request(
+            "Invalid json representation for $kind. Unrecognized field \"$field\" at line ${place.line} column ${place.column}.",
+        )
+    }
+    unreadable(if (try std.json.decode_value_bytes(text, 64)) is .Ok(_) { "unknown_error" } else { "invalid_request" })
+}
+
+/// Jackson reports the place where it stopped reading: behind the first token of the value that
+/// belongs to the key at `at`.
+priv fn after_value_start(text: str, at: u64) -> u64 {
+    let bytes: [u8] = text
+    let end = bytes.len()
+    let i = at.saturating_add(1)
+    while i < end && bytes[i] != '"' { i += if bytes[i] == '\\' { 2 } else { 1 } }
+    i = i.saturating_add(1)
+    while i < end && (bytes[i] <= ' ' || bytes[i] == ':') { i += 1 }
+    if i >= end { return end }
+    if bytes[i] == '{' || bytes[i] == '[' || bytes[i] == '"' { return i + 1 }
+    while i < end && !(bytes[i] <= ' ' || bytes[i] == ',' || bytes[i] == '}' || bytes[i] == ']') { i += 1 }
+    i
+}
+
+/// The URL for browsers and for the issuer. `realm_url` is the realm attribute `frontendUrl`.
+pub fn Visit.frontend(v: Visit, realm_url: Option<str>) -> BaseUrl { v.site.hostname.frontend(v.caller.base, realm_url) }
+
+/// The URL for calls from applications.
+pub fn Visit.backchannel(v: Visit, realm_url: Option<str>) -> BaseUrl { v.site.hostname.backchannel(v.caller.base, realm_url) }
+
+/// The URL of the admin console and admin API.
+pub fn Visit.administration(v: Visit, realm_url: Option<str>) -> BaseUrl { v.site.hostname.administration(v.caller.base, realm_url) }
+
+/// Refuses a request from another site that `cors` does not allow. Call it before anything changes.
+pub fn Visit.check_origin(v: Visit, cors: Cors) fails { Fault } {
+    if !cors.admits(v.header("Origin"), v.caller.base.origin()) { fail Fault { status: 403, error: "Invalid origin" } }
+}
+
+/// Adds the CORS headers for an ordinary response.
+pub fn Visit.with_cors(v: Visit, move r: Reply, cors: Cors) -> Reply {
+    cors.apply(v.header("Origin"), mut r.headers)
+    r
+}
+
+/// Answers `OPTIONS`.
+pub fn Visit.preflight(v: Visit, cors: Cors) -> Reply {
+    let r = Reply.empty(200)
+    cors.apply_preflight(v.header("Origin"), v.site.cors_headers, mut r.headers)
+    r
+}
+
+/// The cookies of `realm`, by its name.
+pub fn Visit.crumbs(v: Visit, realm: str, realm_url: Option<str>) -> Crumbs {
+    let segment = ""
+    std.url.encode_component(mut segment, realm)
+    let realm_path = "${v.frontend(realm_url).path}realms/$segment/"
+    let path = std.bytes.to_str(v.request.path()) ?? "/"
+    let below: view str = if path.starts_with(v.site.root) { path[v.site.root.len()..] } else { "" }
+    let secure = is_secure_context(
+        v.caller.base.scheme, v.caller.base.host, v.header("User-Agent") ?? "", v.header("Referer") ?? "", v.header("Sec-Fetch-Dest") ?? "",
+    )
+    Crumbs.new(v.header("Cookie") ?? "", realm_path, "${v.caller.base.path}$below", secure)
+}
+
+/// Whether the client prefers a web page to JSON (`MediaTypeMatcher.isHtmlRequest`).
+pub fn Visit.wants_html(v: Visit) -> bool { accepts_html(v.header("Accept") ?? "") }
+
+pub fn accepts_html(accept: str) -> bool {
+    for part in accept.split(",") {
+        if is_media(part, "text/html") || is_media(part, "text/*") { return true }
+    }
+    false
+}

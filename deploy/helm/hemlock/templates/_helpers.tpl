@@ -29,6 +29,11 @@ annotations:
 {{- end }}
 {{- end -}}
 
+{{- define "hemlock.hostname" -}}
+{{- $scheme := ternary "https" "http" .Values.gateway.tls.enabled -}}
+{{- default (printf "%s://%s" $scheme .Values.gateway.host) .Values.hostname -}}
+{{- end -}}
+
 {{- define "hemlock.image" -}}
 {{- $image := .Values.image -}}
 {{- with default $image.registry .Values.global.imageRegistry }}{{ . }}/{{ end -}}

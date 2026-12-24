@@ -1,0 +1,196 @@
+/// What a public listener knows about its connections and open requests, beside what the server knows.
+///
+/// Blood's HTTP server names a connection by a number and does not tell its address. The antechamber
+/// learns the address when the server starts to watch the socket, and keeps it for the worker, even if
+/// the client leaves early: a failed login must always have an address in the event log.
+namespace heart
+
+pub shareable service Antechamber {
+    /// Connection `conn` has the socket `fd`. The server says so again when it resumes a connection.
+    fn arrived(conn: u64, fd: i32, peer: aorta.Peer)
+    /// The PROXY protocol on socket `fd` named the real client.
+    fn introduced(fd: i32, client: aorta.Peer)
+    /// The address behind connection `conn`, while it is open.
+    fn peer_of(conn: u64) -> aorta.Peer
+    /// Keeps `peer` for the worker that will answer `request`.
+    fn announce(request: u64, peer: aorta.Peer)
+    /// Takes the address of `request`.
+    fn take(request: u64) -> aorta.Peer
+    /// Opens the access log entry of `request`. It is lost with the connection, because the server
+    /// does not tell when a request breaks off.
+    fn note(conn: u64, request: u64, move entry: Entry)
+    /// Adds the length of the response body to that entry.
+    fn measured(conn: u64, request: u64, size: u64)
+    /// Takes the entry.
+    fn close_note(conn: u64, request: u64) -> Option<Entry>
+    /// Keeps a long request head from socket `fd`, and returns its number.
+    fn shelve(fd: i32, move original: Original) -> u64
+    /// The head `number`, if connection `conn` sent it. With `last` it is not kept any longer, and
+    /// neither are earlier ones, because the server answers in order.
+    fn recall(conn: u64, number: u64, last: bool) -> Option<Original>
+    /// Socket `fd` closes.
+    fn departed(fd: i32)
+}
+
+priv struct Seat {
+    conn: u64,
+    fd: i32,
+    peer: aorta.Peer,
+    /// The access log entry of `request`. The server answers the requests of a connection one by one.
+    note: Option<Entry> = .None,
+    request: u64 = 0,
+    size: u64 = 0,
+}
+
+priv struct Kept {
+    number: u64,
+    original: Original,
+}
+
+priv struct Guests {
+    /// By the slot of the connection, which the server reuses.
+    seats: Vec<Seat>,
+    /// Clients that the PROXY protocol named, by socket.
+    introduced: Map<i32, aorta.Peer>,
+    /// Long request heads, by socket.
+    shelves: Map<i32, Vec<Kept>>,
+    shelved: u64,
+    /// By request.
+    waiting: Map<u64, aorta.Peer>,
+}
+
+/// Nobody has this address, so it matches no trusted proxy.
+priv fn nobody() -> aorta.Peer { .V4(std.sys.Ipv4Addr.from_bits(0)) }
+
+priv fn slot_of(conn: u64) -> u64 { conn & 0xffff_ffff }
+
+priv fn dismiss(move guests: std.sync.Mutex<Guests>) { let _ = std.sync.Mutex.into_inner(move guests) }
+
+pub layer Antechamber.Live: Antechamber {
+    let guests: std.sync.Mutex<Guests> = std.sync.Mutex.new(Guests { seats: [], introduced: Map.new(), shelves: Map.new(), shelved: 0, waiting: Map.new() })
+    defer dismiss(move guests)
+
+    fn arrived(conn: u64, fd: i32, peer: aorta.Peer) {
+        guests.with { mut g =>
+            let slot = slot_of(conn)
+            while g.seats.len() <= slot { g.seats.push(Seat { conn: 0, fd: -1, peer: nobody() }) }
+            if g.seats[slot].conn == conn { return }
+            g.seats[slot] = Seat { conn, fd, peer }
+            let _ = g.introduced.remove(fd)
+            let _ = g.shelves.remove(fd)
+        }
+    }
+
+    fn introduced(fd: i32, client: aorta.Peer) { guests.with { mut g => g.introduced.insert(fd, client) } }
+
+    fn peer_of(conn: u64) -> aorta.Peer {
+        guests.with { mut g =>
+            match g.seats.get_view(slot_of(conn)) {
+                .Some(seat) if seat.conn == conn => g.introduced.lookup(seat.fd) ?? seat.peer,
+                _ => nobody(),
+            }
+        }
+    }
+
+    fn announce(request: u64, peer: aorta.Peer) { guests.with { mut g => g.waiting.insert(request, peer) } }
+
+    fn take(request: u64) -> aorta.Peer { guests.with { mut g => g.waiting.remove(request) ?? nobody() } }
+
+    fn note(conn: u64, request: u64, move entry: Entry) {
+        guests.with { mut g =>
+            let slot = slot_of(conn)
+            if slot >= g.seats.len() || g.seats[slot].conn != conn { return }
+            g.seats[slot].note = .Some(entry)
+            g.seats[slot].request = request
+            g.seats[slot].size = 0
+        }
+    }
+
+    fn measured(conn: u64, request: u64, size: u64) {
+        guests.with { mut g => if holds(g.seats, conn, request) { g.seats[slot_of(conn)].size = size } }
+    }
+
+    fn close_note(conn: u64, request: u64) -> Option<Entry> {
+        guests.with { mut g =>
+            if !holds(g.seats, conn, request) { return .None }
+            let slot = slot_of(conn)
+            let size = g.seats[slot].size
+            let .Some(entry) = std.mem.replace(mut g.seats[slot].note, .None) else { return .None }
+            entry.size = size
+            .Some(entry)
+        }
+    }
+
+    fn shelve(fd: i32, move original: Original) -> u64 {
+        guests.with { mut g =>
+            g.shelved += 1
+            let shelf = g.shelves.remove(fd) ?? []
+            shelf.push(Kept { number: g.shelved, original })
+            g.shelves.insert(fd, move shelf)
+            g.shelved
+        }
+    }
+
+    fn recall(conn: u64, number: u64, last: bool) -> Option<Original> {
+        guests.with { mut g =>
+            let fd = match g.seats.get_view(slot_of(conn)) { .Some(seat) if seat.conn == conn => seat.fd, _ => return .None }
+            let shelf = g.shelves.remove(fd) ?? return .None
+            let index = shelf.find_index({ kept => kept.number == number })
+            let found: Option<Original> = if index is .Some(i) { .Some(shelf[i].original.clone()) } else { .None }
+            if last { shelf.retain { kept => kept.number > number } }
+            if !shelf.is_empty() { g.shelves.insert(fd, move shelf) }
+            found
+        }
+    }
+
+    fn departed(fd: i32) {
+        guests.with { mut g =>
+            let _ = g.introduced.remove(fd)
+            let _ = g.shelves.remove(fd)
+        }
+    }
+}
+
+/// Whether the seat of connection `conn` is about `request`.
+priv fn holds(seats: Vec<Seat>, conn: u64, request: u64) -> bool {
+    seats.get_view(slot_of(conn)) is .Some(seat) && seat.conn == conn && seat.request == request
+}
+
+/// The IPv4 address at the other end of socket `fd`.
+priv fn address_of(fd: i32) -> aorta.Peer needs { std.os.Libc } {
+    let borrowed = std.os.from_raw(fd)
+    defer { let _ = std.os.into_raw(move borrowed) }
+    .V4(std.sys.Ipv4Addr.from_bits(std.os.peer_addr(borrowed) ?? 0))
+}
+
+/// Notices each connection when the server starts to watch it. The server tags the socket with the
+/// number of the connection; its own sockets have tags below 2^32 or with the highest bit set.
+pub layer Usher: std.sys.Poll needs { std.sys.Poll, std.os.Libc, Antechamber } {
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        std.sys.Poll.register(mut p, fd, token, interest)?
+        let generation = token.raw >> 32
+        if generation != 0 && generation < 0x8000_0000 { Antechamber.arrived(token.raw, fd, address_of(fd)) }
+    }
+
+    ..
+}
+
+/// Prepares each request that goes to a worker: announces the client address, and restores a long head.
+pub layer Herald: http.WorkerLane needs { http.WorkerLane, Antechamber } {
+    fn try_submit(reactor_id: u64, conn: http.ConnId, meta: http.RequestMeta, move req: http.Request, move body: http.CompletedBody) -> Result<(), (http.Overloaded, http.Request)> {
+        let length = req.rx.len()
+        restore_for_worker(conn.raw(), mut req)
+        Antechamber.announce(meta.request_id, Antechamber.peer_of(conn.raw()))
+        match move http.WorkerLane.try_submit(reactor_id, conn, meta, move req, move body) {
+            .Ok(()) => .Ok(()),
+            .Err((overloaded, refused)) => {
+                let _ = Antechamber.take(meta.request_id)
+                // The server goes on with these bytes, so they must be the ones that it gave us.
+                refused.rx.truncate(length)
+                .Err((overloaded, move refused))
+            }
+        }
+    }
+
+    ..
+}

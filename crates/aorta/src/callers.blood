@@ -1,0 +1,186 @@
+/// Who called, and at which URL: the connection itself, or what a trusted proxy says about it.
+namespace aorta
+
+/// Which headers of a trusted proxy count. A proxy must overwrite these headers, not add to them.
+@derive(Copy, Eq, Show)
+pub enum ProxyHeaders {
+    Ignore,
+    /// `Forwarded` (RFC 7239).
+    Forwarded,
+    /// `X-Forwarded-*`.
+    XForwarded,
+}
+
+/// The other end of the connection. The listeners are IPv4 only, but the PROXY protocol may name an
+/// IPv6 client.
+@derive(Copy, Eq, Show)
+pub enum Peer { V4(std.sys.Ipv4Addr), V6(std.sys.Ipv6Addr) }
+
+pub fn Peer.text(p: Peer) -> str {
+    match p { .V4(ip) => ip.text(), .V6(ip) => ip.text() }
+}
+
+@derive(Copy, Eq, Show)
+priv struct Range { net: u32, mask: u32 }
+
+/// The addresses of trusted proxies.
+@derive(Eq, Show)
+pub struct Trust {
+    /// `None` trusts every peer, as Keycloak does by default.
+    priv ranges: Option<Vec<Range>> = .None,
+}
+
+priv fn prefix_mask(bits: u64) -> u32 {
+    if bits == 0 { 0 } else { 0xffff_ffff & (0xffff_ffff << (32 - bits).to_u32()) }
+}
+
+/// Reads IPv4 addresses and CIDR blocks. IPv6 entries are checked but never match, because
+/// the listeners are IPv4 only.
+pub fn Trust.of(entries: [str]) -> Trust fails { Refusal } {
+    let ranges: Vec<Range> = []
+    for entry in entries {
+        let slash = entry.find("/") ?? entry.len()
+        let bare = std.text.trim_bytes(entry[..slash], { b => b == '[' || b == ']' })
+        let bits: Option<u64> = if slash < entry.len() { (try std.num.parse_u64(entry[slash + 1..])).ok() } else { .Some(128) }
+        let v4: Option<std.sys.Ipv4Addr> = if bare == "localhost" { .Some(std.sys.Ipv4Addr.from_bits(http.LOOPBACK)) } else { (try std.sys.Ipv4Addr.parse(bare)).ok() }
+        let whole = slash == entry.len()
+        if v4 is .Some(ip) && bits is .Some(n) && (whole || n <= 32) {
+            let mask = prefix_mask(if whole { 32 } else { n })
+            ranges.push(Range { net: ip.bits() & mask, mask })
+        } else if !((try std.sys.Ipv6Addr.parse(bare)) is .Ok(_) && bits is .Some(n) && n <= 128) {
+            fail Refusal { message: "HEMLOCK_PROXY_TRUSTED_ADDRESSES takes IP addresses and CIDR blocks, not '$entry'" }
+        }
+    }
+    Trust { ranges: .Some(move ranges) }
+}
+
+/// Trusts every peer, as Keycloak does by default.
+pub fn Trust.everyone() -> Trust { Trust { ranges: .None } }
+
+/// Whether every peer is trusted. A block such as `0.0.0.0/0` does that too.
+pub fn Trust.covers_all(t: Trust) -> bool {
+    match t.ranges { .None => true, .Some(ranges) => ranges.any({ r => r.mask == 0 }) }
+}
+
+pub fn Trust.covers(t: Trust, peer: Peer) -> bool {
+    let .Some(ranges) = t.ranges else { return true }
+    let .V4(ip) = peer else { return false }
+    for r in ranges { if ip.bits() & r.mask == r.net { return true } }
+    false
+}
+
+/// The request headers that describe the original request.
+@derive(Eq, Show)
+pub struct Hints {
+    pub host: Option<str> = .None,
+    pub forwarded: Option<str> = .None,
+    pub proto: Option<str> = .None,
+    pub ssl: Option<str> = .None,
+    pub forwarded_host: Option<str> = .None,
+    pub port: Option<str> = .None,
+    pub prefix: Option<str> = .None,
+    pub client: Option<str> = .None,
+}
+
+/// Takes only the headers that `headers` allows.
+pub fn Hints.of(req: http.Request, headers: ProxyHeaders) -> Hints {
+    let host = req.header("Host")
+    match headers {
+        .Ignore => Hints { host },
+        .Forwarded => Hints { host, forwarded: req.header("Forwarded") },
+        .XForwarded => Hints {
+            host,
+            proto: req.header("X-Forwarded-Proto"),
+            ssl: req.header("X-Forwarded-Ssl"),
+            forwarded_host: req.header("X-Forwarded-Host"),
+            port: req.header("X-Forwarded-Port"),
+            prefix: req.header("X-Forwarded-Prefix"),
+            client: req.header("X-Forwarded-For"),
+        },
+    }
+}
+
+/// The client and the URL that it used.
+@derive(Eq, Show)
+pub struct Caller {
+    /// The base URL that the request arrived at.
+    pub base: BaseUrl,
+    /// An IP address in its usual text form, without brackets.
+    pub address: str,
+    /// Whether the connection comes from a trusted proxy.
+    pub via_proxy: bool,
+}
+
+priv fn first_of(list: str) -> str { list[..list.find(",") ?? list.len()].trim() }
+
+/// The first value of parameter `name` in a `Forwarded` header. Unlike Keycloak, the name must match
+/// as a whole, so `xhost=evil` is not a host.
+pub fn forwarded_value(header: str, name: str) -> Option<str> {
+    let quoted = false
+    let start: u64 = 0
+    let bytes: [u8] = header
+    for i in 0..=bytes.len() {
+        let at_end = i == bytes.len()
+        if !at_end && bytes[i] == '"' { quoted = !quoted }
+        if !at_end && (quoted || !(bytes[i] == ';' || bytes[i] == ',')) { continue }
+        let pair: view str = header[start..i]
+        start = i + 1
+        let eq = pair.find("=") ?? continue
+        if !std.text.trim_start_view(pair[..eq]).eq_ignore_ascii_case(name) { continue }
+        let value = std.text.trim_bytes(pair[eq + 1..], { b => b == '"' || b == ' ' })
+        return if value.is_empty() { .None } else { .Some(value) }
+    }
+    .None
+}
+
+/// The address in `text`, which may have a port, or `None` if it holds no IP address.
+priv fn address_of(text: str) -> Option<str> {
+    let (host, _) = split_port(text)
+    let bare = std.text.trim_bytes(host, { b => b == '[' || b == ']' })
+    if (try std.sys.Ipv4Addr.parse(bare)) is .Ok(ip) { return .Some(ip.text()) }
+    if (try std.sys.Ipv6Addr.parse(bare)) is .Ok(ip) { return .Some(ip.text()) }
+    .None
+}
+
+priv fn scheme_of(text: str) -> Option<Scheme> {
+    if text.eq_ignore_ascii_case("https") { .Some(.Https) } else if text.eq_ignore_ascii_case("http") { .Some(.Http) } else { .None }
+}
+
+/// Host names from requests may also have `_`, which real networks use.
+priv fn is_request_host(host: str) -> bool { is_host(host) || is_host(host.replace("_", "a")) }
+
+/// Applies the rules of Quarkus' `ForwardedParser`. `connection` tells whether the socket uses TLS,
+/// and `root` is the setting `http-relative-path`.
+///
+/// A header value that is not a scheme, host, port, path or address counts as absent. Keycloak puts
+/// such a value into its URLs. Fails if `Host` itself is malformed.
+pub fn Caller.resolve(hints: Hints, peer: Peer, trust: Trust, connection: Scheme, root: str) -> Caller fails { std.Malformed } {
+    let scheme = connection
+    // HTTP/1.0 clients may leave the host out.
+    let (host, port) = split_port(hints.host ?? "localhost")
+    if !is_request_host(host) { fail std.Malformed { at: 0 } }
+    let prefix = ""
+    let address = peer.text()
+    let via_proxy = trust.covers(peer)
+    if via_proxy {
+        let forwarded: view str = (hints.forwarded ?? "")[..]
+        let said_proto: Option<str> = if hints.ssl is .Some(ssl) && ssl.eq_ignore_ascii_case("on") { .Some("https") } else if hints.proto is .Some(list) { .Some(first_of(list)) } else { forwarded_value(forwarded, "proto") }
+        if said_proto is .Some(text) && scheme_of(text) is .Some(said) {
+            scheme = said
+            port = .None
+        }
+        let said_host: Option<str> = if hints.forwarded_host is .Some(list) { .Some(first_of(list)) } else { forwarded_value(forwarded, "host") }
+        if said_host is .Some(text) {
+            let (name, its_port) = split_port(text)
+            if is_request_host(name) {
+                host = name
+                port = its_port
+            }
+        }
+        if hints.port is .Some(list) && port_of(first_of(list)) is .Some(said) { port = .Some(said) }
+        if hints.prefix is .Some(path) && is_path(path) { prefix = rooted(path) }
+        let said_client: Option<str> = if hints.client is .Some(list) { .Some(first_of(list)) } else { forwarded_value(forwarded, "for") }
+        if said_client is .Some(text) && address_of(text) is .Some(ip) { address = ip }
+    }
+    Caller { base: BaseUrl.new(scheme, host, port, "$prefix$root".replace("//", "/")), address, via_proxy }
+}

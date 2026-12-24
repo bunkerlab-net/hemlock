@@ -5,7 +5,6 @@ namespace heart
 priv const CHECK_INTERVAL_NS: u64 = 2_000_000_000
 /// How often the main task looks for a listener that stopped by itself.
 priv const WATCH_INTERVAL_NS: u64 = 250_000_000
-priv const MAX_IN_FLIGHT: u64 = 256
 /// Time to stop the workers and close the database after open requests finish.
 priv const SHUTDOWN_SLACK_MS: u64 = 15_000
 priv const EXIT_SHUTDOWN_OVERRUN: u8 = 70
@@ -26,7 +25,39 @@ priv fn Halt.request(h: Halt) {
     h.changed.notify_all()
 }
 
-priv fn watch_database(halt: Halt) needs { DatabaseProbe, pulse.Vitals, std.Log } {
+/// Applies the migrations, and tries again for as long as the database is away. Returns why that can
+/// never work, or `""`.
+priv fn prepare_database(halt: Halt) -> str needs { DatabaseProbe, pulse.Vitals, std.Log } {
+    let last = ""
+    while !halt.requested.load(.Acquire) {
+        try {
+            let applied = DatabaseProbe.migrate()?
+            if applied > 0 { std.Log.info("migrated the database", [.Uint("hemlock.migrations", applied)]) }
+            return ""
+        } catch {
+            sql.Error.MigrationMismatch { version } => return "the database has another migration $version than this version of Hemlock"
+            sql.Error.Usage => return "the database lacks a migration that is older than its newest one"
+            problem => {
+                pulse.Vitals.database_checked(false)
+                let reason = "$problem"
+                if reason != last { std.Log.warn("the database is not ready, trying again", [.Str("error.type", reason)]) }
+                last = reason
+            }
+        }
+        let _ = halt.changed.wait_timeout(CHECK_INTERVAL_NS)
+    }
+    ""
+}
+
+/// Prepares the database and then checks it until `halt`. The replica counts as started only after
+/// the first check, so it gets no traffic before its tables exist. Returns why the server must stop,
+/// or `""`, and requests `doomed` in the first case.
+priv fn watch_database(halt: Halt, doomed: Halt) -> str needs { DatabaseProbe, pulse.Vitals, std.Log } {
+    let fault = prepare_database(halt)
+    if !fault.is_empty() {
+        doomed.request()
+        return fault
+    }
     let was_up = true
     while !halt.requested.load(.Acquire) {
         let up = DatabaseProbe.is_reachable()
@@ -36,29 +67,43 @@ priv fn watch_database(halt: Halt) needs { DatabaseProbe, pulse.Vitals, std.Log 
         was_up = up
         let _ = halt.changed.wait_timeout(CHECK_INTERVAL_NS)
     }
+    ""
 }
 
 /// A bound port. Blood cannot move a linear value into a forked task, so the server waits in
-/// `berth` for the task that runs it.
+/// `berth`, and its certificate in `seal`, for the task that runs it.
 pub struct Listener {
     berth: std.sync.Channel<http.BoundServer>,
+    /// Empty for plain HTTP.
+    seal: std.sync.Channel<tls.TlsServer>,
     handle: http.ServerHandle,
+    scheme: aorta.Scheme,
 }
 
-pub fn Listener.bind(port: u16, drain_ms: u64) -> Listener needs { std.sys.Net } fails { Arrest } {
-    let (server, handle) = http.BoundServer.bind(http.ServerConfig { addr: http.ANY_ADDR, port, drain_ms }) catch {
+pub fn Listener.bind(addr: u32, port: u16, drain_ms: u64) -> Listener needs { std.sys.Net } fails { Arrest } {
+    let limits = http.Config { max_body: aorta.MAX_BODY }
+    let (server, handle) = http.BoundServer.bind(http.ServerConfig { addr, port, drain_ms, config: limits }) catch {
         std.sys.IoError { kind, .. } => fail Arrest { message: "could not listen on port $port: $kind" },
     }
     let berth = std.sync.Channel.new<http.BoundServer>(1)
     if move berth.try_send(move server) is .Err(refused) {
         match move refused { .Full { item } | .Closed { item } => item.close() }
     }
-    Listener { berth: move berth, handle: move handle }
+    Listener { berth: move berth, seal: std.sync.Channel.new<tls.TlsServer>(1), handle: move handle, scheme: .Http }
+}
+
+/// Serves HTTPS with `certificate` instead of plain HTTP.
+pub fn Listener.with_certificate(move l: Listener, move certificate: tls.TlsServer) -> Listener {
+    if move l.seal.try_send(move certificate) is .Err(refused) {
+        match move refused { .Full { item } | .Closed { item } => item.close() }
+    }
+    l.scheme = .Https
+    move l
 }
 
 /// Runs the server until its handle shuts it down. Returns why it stopped, or `""` for a clean stop.
 pub fn Listener.run(l: Listener) -> str
-    needs { http.Exchange, http.WorkerLane, http.SseHub, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    needs { http.Exchange, http.WorkerLane, http.SseHub, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
 {
     let server = match move l.berth.try_recv() {
         .Ok(server) => move server,
@@ -66,7 +111,10 @@ pub fn Listener.run(l: Listener) -> str
     }
     provide { http.Ticker.None, http.PipeLane.None } {
         try {
-            server.run()?
+            match move l.seal.try_recv() {
+                .Ok(certificate) => server.run_tls(move certificate)?,
+                .Err(_) => server.run()?,
+            }
             ""
         } catch {
             std.sys.IoError { kind, .. } => "input or output failed: $kind",
@@ -76,8 +124,9 @@ pub fn Listener.run(l: Listener) -> str
 }
 
 pub fn Listener.close(move l: Listener) needs { std.sys.Net } {
-    let Listener { berth, handle } = move l
+    let Listener { berth, seal, handle, .. } = move l
     std.sync.Channel.close_drain(move berth) { move server => server.close() }
+    std.sync.Channel.close_drain(move seal) { move certificate => certificate.close() }
     handle.release()
 }
 
@@ -92,9 +141,32 @@ pub layer StopOnSignals(signals: std.sys.SignalWatcher): StopRequest needs { std
     fn wait(timeout_ns: u64) -> bool { (std.sys.Signals.wait(signals, .Some(timeout_ns)) ?? .None) is .Some(_) }
 }
 
-/// Blocks until a stop is requested or a listener stops by itself.
-priv fn await_stop(public: http.ServerHandle, management: http.ServerHandle) needs { StopRequest, std.Log } {
-    while !public.is_done() && !management.is_done() {
+/// The bound ports of the server.
+pub struct Gates {
+    pub plain: Option<Listener>,
+    pub sealed: Option<Listener>,
+    pub management: Listener,
+}
+
+pub fn Gates.close(move g: Gates) needs { std.sys.Net } {
+    let Gates { plain, sealed, management } = move g
+    close_gate(move plain)
+    close_gate(move sealed)
+    management.close()
+}
+
+priv fn close_gate(move l: Option<Listener>) needs { std.sys.Net } { if move l is .Some(listener) { listener.close() } }
+
+priv fn is_done(l: Option<Listener>) -> bool { l is .Some(listener) && listener.handle.is_done() }
+
+priv fn shut(l: Option<Listener>) { if l is .Some(listener) { listener.handle.shutdown() } }
+
+/// The port of a listener, or 0 when it is off.
+priv fn port_of(l: Option<Listener>) -> u64 { if l is .Some(listener) { listener.handle.port().to_u64() } else { 0 } }
+
+/// Blocks until a stop is requested, a listener stops by itself, or the database makes it pointless.
+priv fn await_stop(gates: Gates, doomed: Halt) needs { StopRequest, std.Log } {
+    while !gates.management.handle.is_done() && !is_done(gates.plain) && !is_done(gates.sealed) && !doomed.requested.load(.Acquire) {
         if StopRequest.wait(WATCH_INTERVAL_NS) {
             std.Log.info("stop requested")
             return
@@ -117,65 +189,181 @@ priv fn guard_shutdown(stopped: Halt, limit_ms: u64) needs { std.sys.Clock, std.
     }
 }
 
-/// Serves on bound listeners, then shuts down in the order `docs/architecture.md` describes.
-///
-/// Ends the process if stopping takes longer than `shutdown_limit_ms`.
-priv fn circulate_on(public: Listener, management: Listener, shutdown_delay_ms: u64, shutdown_limit_ms: u64)
+/// What the server serves, beside its listeners.
+pub struct Plan {
+    pub site: aorta.Site,
+    pub taps: Vec<Tap>,
+    pub access_log: Option<Journal>,
+    pub proxy_protocol: bool,
+    /// Makes request ids unique across replicas.
+    pub replica: str,
+    pub workers: u64,
+    pub max_queued: u64,
+    pub management_root: str,
+    pub management_routes: Vec<aorta.Route>,
+    pub leaflet: Leaflet,
+    pub shutdown_delay_ms: u64,
+    /// The process ends if stopping takes longer.
+    pub shutdown_limit_ms: u64,
+}
+
+/// Serves one public listener with its own workers. Returns why it stopped, or `""`.
+priv fn serve_public(gate: Option<Listener>, pool: http.WorkerPool, plan: Plan) -> str
     needs {
-        http.Exchange, http.WorkerHandler, http.SseHub, DatabaseProbe, StopRequest, pulse.Vitals, std.Log,
-        std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process,
+        http.SseHub, Chamber, pulse.Vitals, std.Log, std.tasks.Tasks, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock,
+        std.sys.Random,
+    }
+{
+    let .Some(listener) = gate else { return "" }
+    let doorway = Doorway { site: plan.site.clone(), scheme: listener.scheme, stamp: "${plan.replica}-${listener.scheme.text()}" }
+    provide { Antechamber.Live, http.WorkerLane.FromPool(pool) } {
+        scope {
+            let working = fork { provide { Capillaries(doorway, plan.taps) } { pool.run() } }
+            let fault = provide { PublicValves(doorway, plan.taps, reflexes(), plan.access_log), Usher, Herald } {
+                match (plan.proxy_protocol, listener.scheme) {
+                    (false, .Http) => provide { Shunt } { listener.run() },
+                    (true, .Http) => provide { Greeter, Shunt } { listener.run() },
+                    (false, .Https) => listener.run(),
+                    (true, .Https) => provide { Greeter } { listener.run() },
+                }
+            }
+            pool.close()
+            working.join_ok()
+            fault
+        }
+    }
+}
+
+/// Serves on bound listeners, then shuts down in the order `docs/architecture.md` describes.
+priv fn circulate_on(gates: Gates, plan: Plan)
+    needs {
+        http.SseHub, Chamber, DatabaseProbe, StopRequest, pulse.Vitals, std.Log, std.tasks.Tasks, std.os.Libc, std.sys.Net,
+        std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process,
     }
     fails { http.WorkerLimitExceeded, Arrest }
 {
-    let pool = http.WorkerPool.new(http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: MAX_IN_FLIGHT, retry_after_secs: .Some(1) } })?
-    defer pool.release()
+    let plain_pool = open_workers(plan)?
+    defer plain_pool.release()
+    let sealed_pool = open_workers(plan)?
+    defer sealed_pool.release()
     let halt = Halt.new()
     defer Halt.close(move halt)
+    let doomed = Halt.new()
+    defer Halt.close(move doomed)
     let stopped = Halt.new()
     defer Halt.close(move stopped)
 
-    let fault: str = scope {
-        let managing = fork { provide { ManagementValves, http.WorkerLane.None } { management.run() } }
-        let working = fork { pool.run() }
-        let watching = fork { watch_database(halt) }
-        let serving = fork { provide { http.WorkerLane.FromPool(pool) } { public.run() } }
+    let faults: Vec<str> = scope {
+        let managing = fork {
+            provide { ManagementValves(plan.management_root, plan.management_routes, plan.leaflet), http.WorkerLane.None } { gates.management.run() }
+        }
+        let watching = fork { watch_database(halt, doomed) }
+        let plain = fork { serve_public(gates.plain, plain_pool, plan) }
+        let sealed = fork { serve_public(gates.sealed, sealed_pool, plan) }
         std.Log.info("hemlock is serving", [
-            .Uint("server.port", public.handle.port().to_u64()),
-            .Uint("hemlock.management.port", management.handle.port().to_u64()),
+            .Uint("server.port", port_of(gates.plain)),
+            .Uint("hemlock.https.port", port_of(gates.sealed)),
+            .Uint("hemlock.management.port", gates.management.handle.port().to_u64()),
         ])
 
-        await_stop(public.handle, management.handle)
+        await_stop(gates, doomed)
         pulse.Vitals.begin_shutdown()
-        let guarding = fork { guard_shutdown(stopped, shutdown_limit_ms) }
-        if !public.handle.is_done() { std.tasks.sleep(std.time.millis(shutdown_delay_ms.to_i64())) ?? () }
-        public.handle.shutdown()
-        let public_fault = serving.join_ok()
-        pool.close()
-        working.join_ok()
+        let guarding = fork { guard_shutdown(stopped, plan.shutdown_limit_ms) }
+        let serves = !is_done(gates.plain) && !is_done(gates.sealed) && !doomed.requested.load(.Acquire)
+        if serves { std.tasks.sleep(std.time.millis(plan.shutdown_delay_ms.to_i64())) ?? () }
+        shut(gates.plain)
+        shut(gates.sealed)
+        let plain_fault = plain.join_ok()
+        let sealed_fault = sealed.join_ok()
         halt.request()
-        watching.join_ok()
-        management.handle.shutdown()
+        let database_fault = watching.join_ok()
+        gates.management.handle.shutdown()
         let management_fault = managing.join_ok()
         stopped.request()
         guarding.join_ok()
         std.Log.info("hemlock stopped")
-        if public_fault.is_empty() { management_fault } else { public_fault }
+        [database_fault, plain_fault, sealed_fault, management_fault]
     }
-    if !fault.is_empty() { fail Arrest { message: fault } }
+    for fault in faults { if !fault.is_empty() { fail Arrest { message: fault.clone() } } }
 }
 
-/// Binds both ports and serves until a stop is requested.
+priv fn open_workers(plan: Plan) -> http.WorkerPool needs { std.tasks.Tasks } fails { http.WorkerLimitExceeded } {
+    // Without a number, Blood runs 4 workers, or fewer on a small host.
+    let running = if plan.workers == 0 { 4 } else { plan.workers }
+    let offload = http.OffloadOptions { max_in_flight: running + plan.max_queued, retry_after_secs: .Some(1) }
+    http.WorkerPool.new(http.WorkerConfig { offload, workers: plan.workers })?
+}
+
+/// Reads the certificate. The message never quotes the files.
+priv fn open_certificate(https: Https) -> tls.TlsServer needs { std.sys.Fs } fails { Arrest } {
+    let chain = std.sys.Fs.read(https.certificate_file) catch { _ => fail Arrest { message: "could not read HEMLOCK_HTTPS_CERTIFICATE_FILE" } }
+    let private = std.sys.Fs.read(https.private_file) catch { _ => fail Arrest { message: "could not read HEMLOCK_HTTPS_CERTIFICATE_KEY_FILE" } }
+    defer std.crypto.Wipe.wipe_in_place(mut private)
+    try {
+        let identity = tls.ServerIdentity.from_pem(chain, private, [])?
+        tls.TlsServer.from_config(tls.ServerConfig { identities: [move identity], fallback: .Some(0), alpn: ["http/1.1"], suites: https.suites.clone() })?
+    } catch {
+        problem => {
+            let reason = "$problem"
+            fail Arrest { message: "the HTTPS certificate or its private key cannot be used: $reason" }
+        }
+    }
+}
+
+/// Binds all ports and serves until a stop is requested.
 pub fn circulate(config: Config)
     needs {
-        http.Exchange, http.WorkerHandler, http.SseHub, DatabaseProbe, StopRequest, pulse.Vitals, std.Log,
-        std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process,
+        http.SseHub, Chamber, DatabaseProbe, StopRequest, pulse.Vitals, std.Log, std.tasks.Tasks, std.os.Libc, std.sys.Fs, std.sys.Net,
+        std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process,
     }
     fails { http.WorkerLimitExceeded, Arrest }
 {
-    let public = Listener.bind(config.http_port, config.shutdown_timeout_ms)?
-    defer Listener.close(move public)
-    let management = Listener.bind(config.management_port, 1_000)?
-    defer Listener.close(move management)
-    let limit_ms = config.shutdown_delay_ms + config.shutdown_timeout_ms + SHUTDOWN_SLACK_MS
-    circulate_on(public, management, config.shutdown_delay_ms, limit_ms)?
+    let gates = open_gates(config)?
+    defer Gates.close(move gates)
+    let taps = open_taps(config.genotype)
+    let management_routes = management_routes(config.health_enabled, config.openapi_enabled)
+    let leaflet = if config.openapi_enabled { Leaflet.new() } else { Leaflet { yaml: "", json: "" } }
+    circulate_on(gates, Plan {
+        site: config.site.clone(),
+        taps,
+        access_log: config.access_log.clone(),
+        proxy_protocol: config.proxy_protocol,
+        replica: new_stamp()?,
+        workers: config.workers,
+        max_queued: config.max_queued,
+        management_root: config.management_root.clone(),
+        management_routes,
+        leaflet: move leaflet,
+        shutdown_delay_ms: config.shutdown_delay_ms,
+        shutdown_limit_ms: config.shutdown_delay_ms + config.shutdown_timeout_ms + SHUTDOWN_SLACK_MS,
+    })?
+}
+
+priv fn open_gates(config: Config) -> Gates needs { std.sys.Fs, std.sys.Net } fails { Arrest } {
+    let plain: Option<Listener> = if config.http_port is .Some(port) { .Some(Listener.bind(config.http_host, port, config.shutdown_timeout_ms)?) } else { .None }
+    errdefer close_gate(move plain)
+    let sealed: Option<Listener> = if config.https is .Some(https) { .Some(bind_https(config, https)?) } else { .None }
+    errdefer close_gate(move sealed)
+    let management = Listener.bind(config.management_host, config.management_port, 1_000)?
+    Gates { plain: move plain, sealed: move sealed, management: move management }
+}
+
+priv fn bind_https(config: Config, https: Https) -> Listener needs { std.sys.Fs, std.sys.Net } fails { Arrest } {
+    let certificate = open_certificate(https)?
+    errdefer certificate.close()
+    let listener = Listener.bind(config.http_host, https.port, config.shutdown_timeout_ms)?
+    listener.with_certificate(move certificate)
+}
+
+/// The routes whose feature is on.
+priv fn open_taps(genotype: aorta.Genotype) -> Vec<Tap> {
+    [tap.clone() for tap in taps() if tap.route.gene is .None || (tap.route.gene is .Some(gene) && genotype.on.contains(gene))]
+}
+
+/// Tells the request ids of this process from those of others.
+priv fn new_stamp() -> str needs { std.sys.Random } fails { Arrest } {
+    let bytes = std.sys.Random.bytes(8) catch { _ => fail Arrest { message: "the system has no random numbers" } }
+    let out = ""
+    std.enc.push_hex(mut out, bytes, 8)
+    out
 }

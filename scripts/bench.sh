@@ -23,19 +23,22 @@ mkdir -p target
 blood build hemlock.main --release -o target/hemlock
 blood build treadmill.main --release -o target/treadmill
 
-export HEMLOCK_HTTP_PORT=18080 HEMLOCK_HTTP_MANAGEMENT_PORT=19000 HEMLOCK_SHUTDOWN_DELAY_MS=0
+# Port 0 asks the system for a free port, and the log names it. A fixed port could belong to another server.
+export HEMLOCK_HOSTNAME=http://127.0.0.1 HEMLOCK_HTTP_PORT=0 HEMLOCK_HTTP_MANAGEMENT_PORT=0 HEMLOCK_SHUTDOWN_DELAY_MS=0
 
 measure() {
     echo "$1, GET $path, $seconds s per run"
     "$root/target/hemlock" start 2>"$work/server.log" &
     server=$!
+    ports=
     for _ in $(seq 100); do
-        if curl -fs -m 1 -o /dev/null http://127.0.0.1:19000/health/ready; then break; fi
+        ports=$(jq -r 'select(."server.port") | "\(."server.port") \(."hemlock.management.port")"' "$work/server.log" 2>/dev/null || true)
+        if [ -n "$ports" ] && curl -fs -m 1 -o /dev/null "http://127.0.0.1:${ports#* }/health/ready"; then break; fi
         sleep 0.1
     done
     for clients in 1 32 128; do
         printf '  %3d clients: ' "$clients"
-        "$root/target/treadmill" --port 18080 --path "$path" --clients "$clients" --seconds "$seconds"
+        "$root/target/treadmill" --port "${ports% *}" --path "$path" --clients "$clients" --seconds "$seconds"
     done
     kill -TERM "$server"
     wait "$server"

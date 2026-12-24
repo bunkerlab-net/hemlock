@@ -1,76 +1,230 @@
-/// The valves decide what each listener lets through.
+/// The valves decide what each listener lets through. They run on the reactor, so they never wait.
 namespace heart
 
-priv struct Route {
-    id: u32,
-    method: http.Method,
-    label: str,
-    pattern: str,
+/// The routes of a table get two ids each, because a path may end with a slash.
+priv fn first_id(index: u64) -> u32 { (index * 2).to_u32() }
+
+/// The taps come first in the table of a public listener, and the reflexes follow.
+pub fn tap_of(taps: Vec<Tap>, route_id: u32) -> Option<view Tap> from { taps } { taps.get_view(route_id.to_u64() / 2) }
+
+priv fn reflex_of(taps: Vec<Tap>, reflexes: Vec<aorta.Route>, route_id: u32) -> Option<view aorta.Route> from { reflexes } {
+    let index = route_id.to_u64() / 2
+    if route_id == http.NO_ROUTE || index < taps.len() { return .None }
+    reflexes.get_view(index - taps.len())
 }
 
-priv const ROBOTS: u32 = 1
-priv const STARTED: u32 = 1
-priv const READY: u32 = 2
-priv const LIVE: u32 = 3
-priv const METRICS: u32 = 4
-
-priv const PUBLIC_ROUTES: [Route; 1] = [
-    Route { id: ROBOTS, method: .Get, label: "GET", pattern: "/robots.txt" },
-]
-
-/// The method and pattern of `route_id`, for metrics labels.
-priv fn route_label(route_id: u32) -> (str, str) {
-    for route in PUBLIC_ROUTES {
-        if route.id == route_id { return (route.label.clone(), route.pattern.clone()) }
+/// Registers `route`, with and without a slash at the end.
+priv fn open_route(mut b: http.RouterBuilder, index: u64, route: aorta.Route, plan: http.BodyPlan) fails { http.RouteConflict } {
+    // An encoded slash belongs to the parameter, for example in the name of a role.
+    let policy = http.RoutePolicy { encoding: .Encoded, body_plan: plan }
+    b.add(route.method, route.pattern, first_id(index), policy)?
+    if !route.pattern.ends_with("/") && !route.pattern.contains("/*") {
+        b.add(route.method, "${route.pattern}/", first_id(index) + 1, policy)?
     }
-    ("UNKNOWN", "UNMATCHED")
 }
 
-/// The public listener.
-pub layer PublicValves: http.Exchange needs { pulse.Vitals, std.sys.Clock } {
-    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        b.add_with_plan(.Get, "/robots.txt", ROBOTS, http.BodyPlan.Discard)?
-    }
-
-    fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        if meta.route_id == ROBOTS {
-            http.Outcome.Reply(http.Response.text(200, "User-agent: *\nDisallow: /\n"))
-        } else {
-            http.Outcome.Reply(http.Response.status(meta.match_status))
+/// Whether Vert.x would leave `path` as it is: no empty or dot segments, and no escape that stands
+/// for a character which needs none.
+pub fn is_normal(path: [u8]) -> bool {
+    let start: u64 = 1
+    let n = path.len()
+    for i in 1..=n {
+        if i < n && path[i] != '/' {
+            if path[i] == '%' && i + 2 < n && is_unreserved(std.num.digit_value(path[i + 1]), std.num.digit_value(path[i + 2])) { return false }
+            continue
         }
+        let len = i - start
+        if len == 0 && i < n { return false }
+        if len == 1 && path[start] == '.' { return false }
+        if len == 2 && path[start] == '.' && path[start + 1] == '.' { return false }
+        start = i + 1
+    }
+    true
+}
+
+priv fn is_unreserved(high: u8, low: u8) -> bool {
+    if high >= 16 || low >= 16 { return false }
+    let b = high * 16 + low
+    std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '-' || b == '.' || b == '_' || b == '~'
+}
+
+/// Whether a query value has an escaped control character other than tab, line feed and carriage
+/// return (`InvalidQueryParameterFilter`). Unescaped ones never pass the HTTP parser.
+pub fn has_control_value(query: [u8]) -> bool {
+    let in_value = false
+    let n = query.len()
+    for i in 0..n {
+        let b = query[i]
+        if b == '&' { in_value = false } else if b == '=' { in_value = true }
+        if !in_value || b != '%' || i + 2 >= n { continue }
+        let high = std.num.digit_value(query[i + 1])
+        let low = std.num.digit_value(query[i + 2])
+        if high < 2 && low < 16 {
+            let c = high * 16 + low
+            if c != 9 && c != 10 && c != 13 { return true }
+        }
+    }
+    false
+}
+
+priv fn refused_path(error: str, description: str) -> http.Response {
+    aorta.Reply.of_fault(aorta.Fault { status: 400, error: error.clone(), description: .Some(description.clone()) }).bare().seal("")
+        .with_content_type("application/json; charset=UTF-8")
+}
+
+/// The filters that Keycloak runs before it looks for a resource.
+pub fn refuse_head(path: [u8], query: [u8]) -> Option<http.Response> {
+    if !is_normal(path) { return .Some(refused_path("missingNormalization", "Request path not normalized")) }
+    if path.find_byte(0, path.len(), ';') < path.len() { return .Some(refused_path("invalidCharacter", "Request path contains invalid character ';'")) }
+    if path.ends_with(b".js.map") { return .Some(http.Response.empty(404)) }
+    if has_control_value(query) { return .Some(aorta.Reply.of_fault(aorta.Fault.bad_request("Blocking invalid query parameter value")).bare().seal("")) }
+    .None
+}
+
+/// The answer when no route matches. `root` is `http-relative-path`.
+pub fn unmatched(root: str, req: http.Request, status: u16) -> http.Response {
+    let method = req.head.method
+    let path = req.path()
+    let inside = root == "/" || path.starts_with(root)
+    let base = root[..root.len() - 1].clone()
+    if !inside && path == b"/" { return aorta.Reply.redirect(302, base).seal("") }
+    if !inside && !path.eq(base) {
+        return aorta.Reply.html(404, NOT_FOUND_PAGE.clone()).bare().seal("")
+    }
+    if method is .Options {
+        return if status == 405 { aorta.Reply.empty(200).seal("") }
+            else { aorta.Reply.empty(200).with_header("Allow", "HEAD, POST, GET, OPTIONS").bare().seal("") }
+    }
+    if status == 405 { return aorta.Reply.of_fault(aorta.Fault.of_status(405)).seal("") }
+    if aorta.accepts_html(req.header("Accept") ?? "") { return aorta.Reply.html(404, NOT_FOUND_PAGE.clone()).bare().seal("") }
+    aorta.Reply.of_fault(aorta.Fault { status: 404, error: "Unable to find matching target resource method" }).bare().seal("")
+}
+
+priv const NOT_FOUND_PAGE: str = "<html><body><h1>Resource not found</h1></body></html>"
+
+/// Decides about a request before its body arrives, and opens its access log entry.
+priv fn inspect(doorway: Doorway, journal: Option<Journal>, meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict needs { Antechamber } {
+    if journal is .Some(j) && !j.skips(std.text.from_utf8_lossy(req.path())) {
+        let peer = Antechamber.peer_of(meta.conn_id.raw())
+        let site: view aorta.Site = doorway.site
+        let client = try {
+            aorta.Caller.resolve(aorta.Hints.of(req, site.proxy_headers), peer, site.trust, doorway.scheme, site.root)?.address
+        } catch { std.Malformed { .. } => peer.text() }
+        Antechamber.note(meta.conn_id.raw(), meta.request_id, j.open(req, client))
+    }
+    if refuse_head(req.path(), req.query()) is .Some(answer) { return .Reply(move answer) }
+    // Nobody reads the body of a request without a route.
+    if meta.match_status != 200 && (req.head.chunked || req.head.content_length > 0) {
+        return .Reply(unmatched(doorway.site.root, req, meta.match_status))
+    }
+    .Proceed
+}
+
+/// A public listener. Workers answer the routes of `taps`, and everything else ends here.
+pub layer PublicValves(doorway: Doorway, taps: Vec<Tap>, reflexes: Vec<aorta.Route>, journal: Option<Journal>): http.Exchange
+    needs { pulse.Vitals, Antechamber, std.sys.Clock, std.Log }
+{
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        for i in 0..reflexes.len() { open_route(mut b, taps.len() + i, reflexes[i], http.BodyPlan.Discard)? }
+        if doorway.site.root != "/" { b.push_prefix(doorway.site.root)? }
+        for i in 0..taps.len() {
+            let route = taps[i].route.clone()
+            open_route(mut b, i, route, http.BodyPlan.Worker { max_bytes: .Some(std.num.min(route.max_body, aorta.MAX_BODY)) })?
+        }
+    }
+
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        match long_request(meta.conn_id.raw(), req, false) {
+            .Some(whole) => inspect(doorway, journal, meta, whole),
+            .None => inspect(doorway, journal, meta, req),
+        }
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let reflex: u32 = if reflex_of(taps, reflexes, meta.route_id) is .Some(route) { route.id } else { 0 }
+        let long = long_request(meta.conn_id.raw(), req, true)
+        let answer = if reflex == ROBOTS { http.Response.text(200, "User-agent: *\nDisallow: /\n") }
+            else if long is .Some(whole) { unmatched(doorway.site.root, whole, meta.match_status) }
+            else { unmatched(doorway.site.root, req, meta.match_status) }
+        if journal is .Some(_) { Antechamber.measured(meta.conn_id.raw(), meta.request_id, answer.body.len()) }
+        http.Outcome.Reply(move answer)
     }
 
     fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
-        let (method, pattern) = route_label(meta.route_id)
-        pulse.Vitals.request_finished(method, pattern, head.status, std.sys.Clock.now().saturating_sub(meta.start_ns))
+        let elapsed = std.sys.Clock.now().saturating_sub(meta.start_ns)
+        if tap_of(taps, meta.route_id) is .Some(tap) {
+            pulse.Vitals.request_finished(tap.route.method.name(), tap.route.pattern, head.status, elapsed)
+        } else if reflex_of(taps, reflexes, meta.route_id) is .Some(route) {
+            pulse.Vitals.request_finished(route.method.name(), route.pattern, head.status, elapsed)
+        } else {
+            pulse.Vitals.request_finished("UNKNOWN", "UNMATCHED", head.status, elapsed)
+        }
+        if journal is .Some(j) && Antechamber.close_note(meta.conn_id.raw(), meta.request_id) is .Some(entry) {
+            // The answer to `HEAD` has the length of a body, but no body.
+            if entry.method == "HEAD" { entry.size = 0 }
+            std.Log.info(j.write(entry, head.status, elapsed, std.sys.Clock.wall()), [
+                .Str("event.dataset", "hemlock.access"),
+                .Str("http.request.id", request_id(doorway.stamp, meta.request_id)),
+                .Str("http.request.method", entry.method),
+                .Str("url.path", entry.path),
+                .Str("client.ip", entry.client),
+                .Str("user_agent.original", entry.user_agent),
+                .Uint("http.response.status_code", head.status.to_u64()),
+                .Uint("http.response.body.bytes", entry.size),
+                .Uint("event.duration", elapsed),
+            ])
+        }
     }
 }
 
-priv fn probe(up: bool) -> http.Outcome {
-    http.Outcome.Reply(if up { http.Response.json(200, Status { status: "UP" }) } else { http.Response.json(503, Status { status: "DOWN" }) })
+priv fn word(up: bool) -> str { if up { "UP" } else { "DOWN" } }
+
+priv fn probe(checks: Vec<(str, bool)>) -> http.Response {
+    let up = !checks.any({ c => !c.1 })
+    http.Response.json(if up { 200 } else { 503 }, Health { status: word(up), checks: [Check { name: c.0.clone(), status: word(c.1) } for c in checks] })
+        .with_content_type("application/json; charset=UTF-8").with_header("Cache-Control", "no-store")
 }
 
-@derive(std.Json)
-priv struct Status { status: str }
+/// The checks have Keycloak's names, because monitoring reads them.
+priv fn readiness() -> Vec<(str, bool)> needs { pulse.Vitals } {
+    [
+        ("Graceful Shutdown", !pulse.Vitals.is_stopping()),
+        ("Keycloak database connections async health check", pulse.Vitals.is_database_fresh()),
+        ("Keycloak Initialized", pulse.Vitals.is_started()),
+    ]
+}
+
+priv fn index_page(routes: Vec<aorta.Route>) -> str {
+    let page = "<html>\n<h2>Hemlock Management Interface</h2>\n<ul>"
+    for route in routes { if route.id != INDEX { page.push("<li><a href=\"${route.pattern}\">${route.pattern}</a></li>") } }
+    page.push("</ul>\n</html>\n")
+    page
+}
+
+/// Quarkus answers in YAML unless the request asks for JSON.
+priv fn wants_json(req: http.Request) -> bool {
+    (req.header("Accept") ?? "").contains("application/json") || std.text.ascii_lower_str(std.text.from_utf8_lossy(req.query())).split("&").any({ pair => pair == "format=json" })
+}
 
 /// The private management listener. It reads recorded state only, so it can always answer.
-pub layer ManagementValves: http.Exchange needs { pulse.Vitals } {
+pub layer ManagementValves(root: str, routes: Vec<aorta.Route>, leaflet: Leaflet): http.Exchange needs { pulse.Vitals } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        b.add_with_plan(.Get, "/health/started", STARTED, http.BodyPlan.Discard)?
-        b.add_with_plan(.Get, "/health/ready", READY, http.BodyPlan.Discard)?
-        b.add_with_plan(.Get, "/health/live", LIVE, http.BodyPlan.Discard)?
-        b.add_with_plan(.Get, "/metrics", METRICS, http.BodyPlan.Discard)?
+        if root != "/" { b.push_prefix(root)? }
+        for i in 0..routes.len() { open_route(mut b, i, routes[i], http.BodyPlan.Discard)? }
     }
 
-    fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        match meta.route_id {
-            STARTED => probe(pulse.Vitals.is_started()),
-            READY => probe(pulse.Vitals.is_ready()),
-            LIVE => probe(true),
-            METRICS => http.Outcome.Reply(
-                http.Response.text(200, pulse.Vitals.scrape()).with_content_type("text/plain; version=0.0.4; charset=utf-8"),
-            ),
-            _ => http.Outcome.Reply(http.Response.status(meta.match_status)),
-        }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id == http.NO_ROUTE { return http.Outcome.Reply(unmatched(root, req, meta.match_status)) }
+        let .Some(route) = routes.get_view(meta.route_id.to_u64() / 2) else { return http.Outcome.Reply(http.Response.status(404)) }
+        http.Outcome.Reply(match route.id {
+            INDEX => aorta.Reply.html(200, index_page(routes)).seal(""),
+            HEALTH | READY => probe(readiness()),
+            STARTED => probe([("Keycloak Initialized", pulse.Vitals.is_started())]),
+            LIVE => probe([]),
+            METRICS => http.Response.text(200, pulse.Vitals.scrape()).with_content_type("text/plain; version=0.0.4; charset=utf-8"),
+            OPENAPI => if wants_json(req) { http.Response.text(200, leaflet.json.clone()).with_content_type("application/json;charset=UTF-8") }
+                else { http.Response.text(200, leaflet.yaml.clone()).with_content_type("application/yaml;charset=UTF-8") },
+            _ => http.Response.status(404),
+        })
     }
 }

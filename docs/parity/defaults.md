@@ -211,13 +211,13 @@ All cookies have the path `/realms/{realm}/`, except `WELCOME_STATE_CHECKER`. `S
 
 | ID | Header | Realm key | Default | On | Java source | Level | Crate | Status |
 |---|---|---|---|---|---|---|---|---|
-| DEF-HDR-01 | `Strict-Transport-Security` | `strictTransportSecurity` | `max-age=31536000; includeSubDomains` | all responses | `server-spi-private/src/main/java/org/keycloak/models/BrowserSecurityHeaders.java` | default | heart | missing |
-| DEF-HDR-02 | `X-Frame-Options` | `xFrameOptions` | `SAMEORIGIN` | HTML and REST | `server-spi-private/src/main/java/org/keycloak/models/BrowserSecurityHeaders.java` | default | heart | missing |
-| DEF-HDR-03 | `Content-Security-Policy` | `contentSecurityPolicy` | `frame-src 'self'; frame-ancestors 'self'; object-src 'none';` | HTML | `server-spi-private/src/main/java/org/keycloak/models/BrowserSecurityHeaders.java` | default | heart | missing |
-| DEF-HDR-04 | `Content-Security-Policy-Report-Only` | `contentSecurityPolicyReportOnly` | empty, so not sent | HTML | `server-spi-private/src/main/java/org/keycloak/models/BrowserSecurityHeaders.java` | default | heart | missing |
-| DEF-HDR-05 | `X-Content-Type-Options` | `xContentTypeOptions` | `nosniff` | all responses | `server-spi-private/src/main/java/org/keycloak/models/BrowserSecurityHeaders.java` | default | heart | missing |
-| DEF-HDR-06 | `X-Robots-Tag` | `xRobotsTag` | `none` | all responses | `server-spi-private/src/main/java/org/keycloak/models/BrowserSecurityHeaders.java` | default | heart | missing |
-| DEF-HDR-07 | `Referrer-Policy` | `referrerPolicy` | `no-referrer` | all responses | `server-spi-private/src/main/java/org/keycloak/models/BrowserSecurityHeaders.java` | default | heart | missing |
+| DEF-HDR-01 | `Strict-Transport-Security` | `strictTransportSecurity` | `max-age=31536000; includeSubDomains` | all responses | `server-spi-private/src/main/java/org/keycloak/models/BrowserSecurityHeaders.java` | default | heart | done |
+| DEF-HDR-02 | `X-Frame-Options` | `xFrameOptions` | `SAMEORIGIN` | HTML and REST | `server-spi-private/src/main/java/org/keycloak/models/BrowserSecurityHeaders.java` | default | heart | done |
+| DEF-HDR-03 | `Content-Security-Policy` | `contentSecurityPolicy` | `frame-src 'self'; frame-ancestors 'self'; object-src 'none';` | HTML | `server-spi-private/src/main/java/org/keycloak/models/BrowserSecurityHeaders.java` | default | heart | done |
+| DEF-HDR-04 | `Content-Security-Policy-Report-Only` | `contentSecurityPolicyReportOnly` | empty, so not sent | HTML | `server-spi-private/src/main/java/org/keycloak/models/BrowserSecurityHeaders.java` | default | heart | done |
+| DEF-HDR-05 | `X-Content-Type-Options` | `xContentTypeOptions` | `nosniff` | all responses | `server-spi-private/src/main/java/org/keycloak/models/BrowserSecurityHeaders.java` | default | heart | done |
+| DEF-HDR-06 | `X-Robots-Tag` | `xRobotsTag` | `none` | all responses | `server-spi-private/src/main/java/org/keycloak/models/BrowserSecurityHeaders.java` | default | heart | done |
+| DEF-HDR-07 | `Referrer-Policy` | `referrerPolicy` | `no-referrer` | all responses | `server-spi-private/src/main/java/org/keycloak/models/BrowserSecurityHeaders.java` | default | heart | done |
 
 ## Master realm bootstrap
 

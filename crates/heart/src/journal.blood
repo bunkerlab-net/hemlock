@@ -1,0 +1,173 @@
+/// The access log of the public listeners.
+///
+/// It never holds query strings, cookies, credentials or bodies, whatever the pattern asks for.
+namespace heart
+
+/// One part of a pattern, named by its meaning in Quarkus' access log.
+@derive(Eq, Show)
+priv enum Stroke {
+    Text(str),
+    Client,
+    Method,
+    Path,
+    Protocol,
+    RequestLine,
+    Status,
+    /// `-` for an empty body.
+    Size,
+    SizeOrZero,
+    Millis,
+    Seconds,
+    When,
+    Header(str),
+    AllHeaders,
+}
+
+/// How to write the access log.
+pub struct Journal {
+    priv strokes: Vec<Stroke>,
+    priv exclude: Option<regex.Matcher>,
+    /// Names in lowercase.
+    priv masked: Vec<str>,
+}
+
+/// These are masked in every configuration.
+priv const ALWAYS_MASKED: [str; 6] = ["authorization", "proxy-authorization", "cookie", "set-cookie", "dpop", "x-forwarded-client-cert"]
+/// These hold URLs, whose query strings are cut off.
+priv const URLS: [str; 6] = ["referer", "x-original-url", "x-original-uri", "x-forwarded-uri", "x-envoy-original-path", "x-rewrite-url"]
+
+/// What the log says about one request. Collected before the body arrives, because the request is
+/// gone when the response is sent.
+pub struct Entry {
+    pub method: str,
+    pub path: str,
+    pub minor: u8,
+    pub client: str,
+    pub user_agent: str,
+    /// Name and value, already masked.
+    pub headers: Vec<(str, str)>,
+    /// The length of the response body. The worker reports it.
+    pub size: u64 = 0,
+}
+
+/// `pattern` is `common`, `combined`, `long`, or a pattern with Quarkus' tokens.
+pub fn Journal.new(pattern: str, exclude: Option<str>, masked: Vec<str>) -> Journal fails { Arrest } {
+    let text = match pattern {
+        "common" => "%h %l %u %t \"%r\" %s %b",
+        "combined" => "%h %l %u %t \"%r\" %s %b \"%{i,Referer}\" \"%{i,User-Agent}\"",
+        "long" => "%r\n%{ALL_REQUEST_HEADERS}",
+        _ => pattern,
+    }
+    let matcher: Option<regex.Matcher> = if exclude is .Some(expression) {
+        .Some(regex.Matcher.compile(expression, regex.CompileOptions {}) catch {
+            regex.Refused { .. } => fail Arrest { message: "HEMLOCK_HTTP_ACCESS_LOG_EXCLUDE is not a valid regular expression" },
+        })
+    } else { .None }
+    let names = [std.text.ascii_lower_str(name) for name in masked]
+    for name in ALWAYS_MASKED { names.push(name.clone()) }
+    Journal { strokes: parse_strokes(text)?, exclude: matcher, masked: names }
+}
+
+priv fn parse_strokes(pattern: str) -> Vec<Stroke> fails { Arrest } {
+    let out: Vec<Stroke> = []
+    let plain = ""
+    let at: u64 = 0
+    while at < pattern.len() {
+        let mark = pattern.find_from("%", at) ?? pattern.len()
+        plain.push(pattern[at..mark])
+        if mark == pattern.len() { break }
+        // A token is `%x` or `%{name}`.
+        let end = if pattern[mark..].starts_with("%{") { (pattern.find_from("}", mark) ?? pattern.len()) + 1 } else { mark + 2 }
+        if end > pattern.len() || !pattern.is_char_boundary(end) { fail Arrest { message: "HEMLOCK_HTTP_ACCESS_LOG_PATTERN ends inside a token" } }
+        let token = pattern[mark..end].clone()
+        at = end
+        if token == "%%" || token == "%l" || token == "%u" {
+            plain.push(if token == "%%" { "%" } else { "-" })
+            continue
+        }
+        if !plain.is_empty() { out.push(.Text(std.mem.take(mut plain))) }
+        out.push(match token {
+            "%a" | "%h" => .Client,
+            "%m" => .Method,
+            "%U" => .Path,
+            "%H" => .Protocol,
+            "%r" => .RequestLine,
+            "%s" => .Status,
+            "%b" => .Size,
+            "%B" => .SizeOrZero,
+            "%D" => .Millis,
+            "%T" => .Seconds,
+            "%t" => .When,
+            "%{ALL_REQUEST_HEADERS}" => .AllHeaders,
+            _ if token.starts_with("%{i,") => .Header(std.text.ascii_lower_str(token[4..token.len() - 1].clone())),
+            _ => fail Arrest { message: "HEMLOCK_HTTP_ACCESS_LOG_PATTERN does not support $token" },
+        })
+    }
+    if !plain.is_empty() { out.push(.Text(plain)) }
+    out
+}
+
+pub fn Journal.skips(j: Journal, path: str) -> bool {
+    j.exclude is .Some(expression) && expression.matches(path)
+}
+
+priv fn Journal.wants_headers(j: Journal) -> bool { j.strokes.any { s => s is .Header(_) || s is .AllHeaders } }
+
+/// `value` as the log may show it.
+pub fn Journal.censor(j: Journal, name: str, value: str) -> str {
+    if j.masked.any({ m => m == name }) { return "***" }
+    if URLS.any({ u => u == name }) { return value[..value.find("?") ?? value.len()].clone() }
+    value.clone()
+}
+
+/// Describes a request whose head has arrived.
+pub fn Journal.open(j: Journal, req: http.Request, client: str) -> Entry {
+    let headers: Vec<(str, str)> = []
+    if j.wants_headers() {
+        let start = req.head.headers.off.to_u64()
+        let lines = std.text.from_utf8_lossy(req.rx.view_range(start, start + req.head.headers.len.to_u64()))
+        for line in lines.split("\r\n") {
+            let colon = line.find(":") ?? continue
+            let name = std.text.ascii_lower_str(line[..colon].clone())
+            headers.push((name.clone(), j.censor(name, line[colon + 1..].trim())))
+        }
+    }
+    Entry {
+        method: req.head.method.name(),
+        path: std.text.from_utf8_lossy(req.path()),
+        minor: req.head.minor,
+        client: client.clone(),
+        user_agent: if req.header("User-Agent") is .Some(agent) { j.censor("user-agent", agent) } else { "" },
+        headers,
+    }
+}
+
+/// The text of one log entry.
+pub fn Journal.write(j: Journal, e: Entry, status: u16, elapsed_ns: u64, now: std.time.Timestamp) -> str {
+    let out = ""
+    for stroke in j.strokes {
+        match stroke {
+            .Text(text) => out.push(text),
+            .Client => out.push(e.client),
+            .Method => out.push(e.method),
+            .Path => out.push(e.path),
+            .Protocol => out.push("HTTP/1.${e.minor}"),
+            .RequestLine => out.push("${e.method} ${e.path} HTTP/1.${e.minor}"),
+            .Status => out.push("$status"),
+            .Size => out.push(if e.size == 0 { "-" } else { "${e.size}" }),
+            .SizeOrZero => out.push("${e.size}"),
+            .Millis => out.push("${elapsed_ns / 1_000_000}"),
+            .Seconds => out.push("${elapsed_ns / 1_000_000_000}"),
+            .When => out.push("[${std.time.format_rfc3339(now)}]"),
+            .Header(name) => out.push(header_of(e, name)),
+            .AllHeaders => out.push(std.text.join(["${h.0}: ${h.1}" for h in e.headers], "\n")),
+        }
+    }
+    out
+}
+
+/// Quotes are escaped as in Apache's logs, because patterns put quotes around a header.
+priv fn header_of(e: Entry, name: str) -> str {
+    for h in e.headers { if h.0 == name { return h.1.replace("\\", "\\\\").replace("\"", "\\\"") } }
+    "-"
+}

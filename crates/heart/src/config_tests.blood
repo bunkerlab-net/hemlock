@@ -1,21 +1,36 @@
 namespace heart
 
-/// The error message for the given variables, or `""` when they are valid.
-priv fn refusal(vars: [(str, str)]) -> str needs { std.sys.Env, std.sys.Env.TestControl } {
+/// The configuration for `vars`, with a database and without a fixed host name.
+priv fn configured(vars: [(str, str)]) -> Config needs { std.sys.Env, std.sys.Env.TestControl } fails { Arrest } {
+    std.sys.Env.TestControl.set("HEMLOCK_DB_URL", "sqlite:h.db")
+    std.sys.Env.TestControl.set("HEMLOCK_HOSTNAME_STRICT", "false")
     for pair in vars { std.sys.Env.TestControl.set(pair.0, pair.1) }
-    try {
-        let _ = Config.from_env()?
-        ""
-    } catch { Arrest { message } => message }
+    Config.from_env()?
 }
 
-test "defaults apply when only the database is set" {
+/// The error message for `vars`, or `""` when they are valid.
+priv fn refusal(vars: [(str, str)]) -> str {
     provide { std.sys.Env.Test } {
-        std.sys.Env.TestControl.set("HEMLOCK_DB_URL", "sqlite:/tmp/h.db")
-        let config = Config.from_env()?
-        assert config.database is .Sqlite(path) && path == "/tmp/h.db"
-        assert config.http_port == 8080
+        try {
+            let _ = configured(vars)?
+            ""
+        } catch { Arrest { message } => message }
+    }
+}
+
+test "defaults apply when only the required settings are set" {
+    provide { std.sys.Env.Test } {
+        let config = configured([])?
+        assert config.database is .Sqlite(path) && path == "h.db"
+        assert config.http_port == .Some(8080)
+        assert config.https is .None
         assert config.management_port == 9000
+        assert config.management_root == "/" && config.health_enabled
+        assert config.http_host == http.ANY_ADDR && config.management_host == http.ANY_ADDR
+        assert config.max_queued == 256 && config.workers == 0
+        assert config.duration_buckets.is_empty()
+        assert config.access_log is .None
+        assert !config.proxy_protocol && config.site.proxy_headers == .Ignore
         assert config.log_format == .Ecs
         assert config.log_level == .Info
     }
@@ -31,36 +46,139 @@ test "a SQLite URL may have the two slashes of a URL" {
     for url in ["sqlite:", "sqlite://"] { assert (try parse_database(url)) is .Err(_) }
 }
 
-test "the log format can be switched to pretty" {
+test "settings change the configuration" {
     provide { std.sys.Env.Test } {
-        std.sys.Env.TestControl.set("HEMLOCK_DB_URL", "sqlite:h.db")
-        std.sys.Env.TestControl.set("HEMLOCK_LOG_FORMAT", "pretty")
-        assert Config.from_env()?.log_format == .Pretty
+        let config = configured([
+            ("HEMLOCK_LOG_FORMAT", "pretty"),
+            ("HEMLOCK_HTTP_RELATIVE_PATH", "/auth"),
+            ("HEMLOCK_HTTP_HOST", "127.0.0.1"),
+            ("HEMLOCK_HTTP_MANAGEMENT_HOST", "10.0.0.1"),
+            ("HEMLOCK_HTTP_METRICS_SLOS", "250, 100"),
+            ("HEMLOCK_HEALTH_ENABLED", "false"),
+            ("HEMLOCK_PROXY_HEADERS", "xforwarded"),
+            ("HEMLOCK_PROXY_TRUSTED_ADDRESSES", "127.0.0.6, 10.0.0.0/8"),
+            ("HEMLOCK_SPI_CORS__DEFAULT__ALLOWED_HEADERS", "X-Custom"),
+            ("HEMLOCK_HTTP_ACCESS_LOG_ENABLED", "true"),
+            ("HEMLOCK_LOG_LEVEL", " "),
+        ])?
+        assert config.log_format == .Pretty && config.log_level == .Info
+        assert config.site.root == "/auth/" && config.management_root == "/auth/"
+        assert config.http_host == http.LOOPBACK && config.management_host == 0x0a00_0001
+        assert config.duration_buckets == [0.1, 0.25]
+        assert !config.health_enabled
+        assert config.site.proxy_headers == .XForwarded && !config.site.trust.covers_all()
+        assert config.site.cors_headers.contains("X-Custom")
+        assert config.access_log is .Some(_)
     }
 }
 
-test "a missing database is refused" {
-    provide { std.sys.Env.Test } { assert refusal([]) == "HEMLOCK_DB_URL is required" }
+test "HTTPS needs both files and can replace HTTP" {
+    provide { std.sys.Env.Test } {
+        let config = configured([
+            ("HEMLOCK_HTTP_ENABLED", "false"),
+            ("HEMLOCK_HTTPS_CERTIFICATE_FILE", "/tls/chain"),
+            ("HEMLOCK_HTTPS_CERTIFICATE_KEY_FILE", "/tls/private"),
+            ("HEMLOCK_HTTPS_CIPHER_SUITES", "TLS_AES_256_GCM_SHA384"),
+        ])?
+        assert config.http_port is .None
+        assert config.https is .Some(https) && https.port == 8443 && https.suites == [tls.CipherSuite.Aes256GcmSha384]
+    }
+    assert refusal([("HEMLOCK_HTTPS_CERTIFICATE_FILE", "/tls/chain")]).contains("need each other")
+    assert refusal([("HEMLOCK_HTTP_ENABLED", "false")]).contains("are required when HEMLOCK_HTTP_ENABLED is false")
+    assert refusal([("HEMLOCK_HTTPS_CIPHER_SUITES", "TLS_RSA_WITH_AES_128_CBC_SHA")]).starts_with("HEMLOCK_HTTPS_CIPHER_SUITES takes")
+    for name in ["HEMLOCK_HTTPS_PORT", "HEMLOCK_HTTPS_CIPHER_SUITES"] {
+        let value = if name == "HEMLOCK_HTTPS_PORT" { "8443" } else { "TLS_AES_256_GCM_SHA384" }
+        assert refusal([(name.clone(), value.clone())]) == "$name has no effect without HEMLOCK_HTTPS_CERTIFICATE_FILE"
+    }
+}
+
+test "features are read from the lists and from single settings" {
+    assert refusal([("HEMLOCK_FEATURES", "docker")]).contains("docker")
+    assert refusal([("HEMLOCK_FEATURE_TOKEN_EXCHANGE", "enabled")]).contains("token-exchange")
+    assert refusal([("HEMLOCK_FEATURE_NO_SUCH", "enabled")]).contains("no-such")
+    assert refusal([("HEMLOCK_FEATURES_DISABLED", "ciba"), ("HEMLOCK_FEATURE_CIBA", "")]) == ""
+}
+
+test "the OpenAPI document needs its feature" {
+    assert refusal([("HEMLOCK_OPENAPI_ENABLED", "true")]) == "HEMLOCK_OPENAPI_ENABLED needs the feature openapi in HEMLOCK_FEATURES"
+    provide { std.sys.Env.Test } {
+        assert configured([("HEMLOCK_OPENAPI_ENABLED", "true"), ("HEMLOCK_FEATURES", "openapi")])?.openapi_enabled
+        assert !configured([("HEMLOCK_OPENAPI_ENABLED", "false")])?.openapi_enabled
+    }
+}
+
+test "a misspelled or unknown name is refused" {
+    assert refusal([("HEMLOCK_HTTP_PROT", "80")]) == "HEMLOCK_HTTP_PROT is not a setting, did you mean HEMLOCK_HTTP_PORT?"
+    assert refusal([("HEMLOCK_FIPS_MODE", "strict")]).starts_with("HEMLOCK_FIPS_MODE is not a setting")
+}
+
+test "variables that Kubernetes adds for a Service are ignored" {
+    assert refusal([
+        ("HEMLOCK_SERVICE_HOST", "10.96.0.7"),
+        ("HEMLOCK_SERVICE_PORT", "8080"),
+        ("HEMLOCK_SERVICE_PORT_HTTP", "8080"),
+        ("HEMLOCK_PORT", "tcp://10.96.0.7:8080"),
+        ("HEMLOCK_PORT_8080_TCP", "tcp://10.96.0.7:8080"),
+        ("HEMLOCK_PORT_8080_TCP_ADDR", "10.96.0.7"),
+    ]) == ""
+}
+
+test "a missing database or host name is refused" {
+    provide { std.sys.Env.Test } {
+        let message = try { let _ = Config.from_env()?; "" } catch { Arrest { message } => message }
+        assert message == "HEMLOCK_DB_URL is required"
+    }
+    assert refusal([("HEMLOCK_HOSTNAME_STRICT", "true")]).contains("HEMLOCK_HOSTNAME")
 }
 
 test "a refused database URL never appears in the message" {
-    provide { std.sys.Env.Test } {
-        let message = refusal([("HEMLOCK_DB_URL", "mysql://root:hunter2@db/x")])
-        assert message == "HEMLOCK_DB_URL must start with postgres:// or be sqlite:<path>"
-    }
+    assert refusal([("HEMLOCK_DB_URL", "mysql:hunter2")]) == "HEMLOCK_DB_URL must start with postgres:// or be sqlite:<path>"
 }
 
 test "bad values are refused by name" {
-    provide { std.sys.Env.Test } {
-        assert refusal([("HEMLOCK_DB_URL", "sqlite:h.db"), ("HEMLOCK_HTTP_PORT", "65536")]) == "HEMLOCK_HTTP_PORT must be a whole number up to 65535"
+    let cases: [(str, str, str); 15] = [
+        ("HEMLOCK_HTTP_PORT", "65536", "HEMLOCK_HTTP_PORT must be a whole number up to 65535"),
+        ("HEMLOCK_HTTP_PORT", "-1", "HEMLOCK_HTTP_PORT must be a whole number up to 65535"),
+        ("HEMLOCK_HTTP_PORT", "9000", "HEMLOCK_HTTP_PORT and HEMLOCK_HTTP_MANAGEMENT_PORT must differ"),
+        ("HEMLOCK_LOG_FORMAT", "xml", "HEMLOCK_LOG_FORMAT must be ecs or pretty"),
+        ("HEMLOCK_HTTP_ENABLED", "yes", "HEMLOCK_HTTP_ENABLED must be true or false"),
+        ("HEMLOCK_HTTP_HOST", "::1", "HEMLOCK_HTTP_HOST must be an IPv4 address"),
+        ("HEMLOCK_HTTP_RELATIVE_PATH", "auth", "HEMLOCK_HTTP_RELATIVE_PATH must be a path that starts with /"),
+        ("HEMLOCK_HTTP_RELATIVE_PATH", "/a/../b", "HEMLOCK_HTTP_RELATIVE_PATH must be a path that starts with /"),
+        ("HEMLOCK_PROXY_HEADERS", "both", "HEMLOCK_PROXY_HEADERS must be forwarded or xforwarded"),
+        ("HEMLOCK_PROXY_TRUSTED_ADDRESSES", "10.0.0.1", "HEMLOCK_PROXY_TRUSTED_ADDRESSES has no effect without HEMLOCK_PROXY_HEADERS"),
+        ("HEMLOCK_SPI_CORS__DEFAULT__ALLOWED_HEADERS", "X-One, X Two", "HEMLOCK_SPI_CORS__DEFAULT__ALLOWED_HEADERS takes header names, separated by commas"),
+        ("HEMLOCK_DB_READ_TIMEOUT_MS", "0", "HEMLOCK_DB_READ_TIMEOUT_MS must be at least 1"),
+        ("HEMLOCK_HTTP_METRICS_SLOS", "100,x", "HEMLOCK_HTTP_METRICS_SLOS takes milliseconds from 1 to 3600000, separated by commas"),
+        ("HEMLOCK_HTTP_ACCESS_LOG_PATTERN", "long", "the HEMLOCK_HTTP_ACCESS_LOG_* settings have no effect without HEMLOCK_HTTP_ACCESS_LOG_ENABLED=true"),
+        ("HEMLOCK_DB_READ_TIMEOUT_MS", "1s", "HEMLOCK_DB_READ_TIMEOUT_MS must be a whole number up to 600000"),
+    ]
+    for (name, value, want) in cases { assert refusal([(name.clone(), value.clone())]) == want }
+    assert refusal([("HEMLOCK_PROXY_PROTOCOL_ENABLED", "true"), ("HEMLOCK_PROXY_HEADERS", "forwarded")])
+        == "HEMLOCK_PROXY_PROTOCOL_ENABLED cannot be true when HEMLOCK_PROXY_HEADERS is set"
+    // An empty list must not mean that everyone is trusted.
+    assert refusal([("HEMLOCK_PROXY_HEADERS", "xforwarded"), ("HEMLOCK_PROXY_TRUSTED_ADDRESSES", ", ,")])
+        == "HEMLOCK_PROXY_TRUSTED_ADDRESSES names no address"
+}
+
+test "a value that is not UTF-8 is refused, not ignored" {
+    let entries: Vec<std.sys.EnvEntryBytes> = [std.sys.EnvEntryBytes {
+        key: std.bytes.Bytes.from_vec(b"HEMLOCK_PROXY_TRUSTED_ADDRESSES".to_vec()),
+        value: std.bytes.Bytes.from_vec([49, 0xff]),
+    }]
+    let vars = std.sys.EnvMap.from_entries_in(std.sys.EnvCase.host(), entries)?
+    let message = provide { std.sys.Env.Fixed(vars) } {
+        try { let _ = Config.from_env()?; "" } catch { Arrest { message } => message }
     }
+    assert message == "HEMLOCK_PROXY_TRUSTED_ADDRESSES is not valid UTF-8"
+}
+
+test "a setting that lets clients choose their address gives a warning" {
     provide { std.sys.Env.Test } {
-        assert refusal([("HEMLOCK_DB_URL", "sqlite:h.db"), ("HEMLOCK_HTTP_PORT", "-1")]) == "HEMLOCK_HTTP_PORT must be a whole number up to 65535"
+        assert warnings(configured([])?).is_empty()
+        assert warnings(configured([("HEMLOCK_PROXY_HEADERS", "xforwarded"), ("HEMLOCK_PROXY_TRUSTED_ADDRESSES", "10.0.0.0/8")])?).is_empty()
+        assert warnings(configured([("HEMLOCK_PROXY_HEADERS", "xforwarded"), ("HEMLOCK_PROXY_TRUSTED_ADDRESSES", "10.0.0.1,0.0.0.0/0")])?).len() == 1
     }
-    provide { std.sys.Env.Test } {
-        assert refusal([("HEMLOCK_DB_URL", "sqlite:h.db"), ("HEMLOCK_LOG_FORMAT", "xml")]) == "HEMLOCK_LOG_FORMAT must be ecs or pretty"
-    }
-    provide { std.sys.Env.Test } {
-        assert refusal([("HEMLOCK_DB_URL", "sqlite:h.db"), ("HEMLOCK_HTTP_PORT", "9000")]) == "HEMLOCK_HTTP_PORT and HEMLOCK_HTTP_MANAGEMENT_PORT must differ"
-    }
+    provide { std.sys.Env.Test } { assert warnings(configured([("HEMLOCK_PROXY_HEADERS", "forwarded")])?).len() == 1 }
+    provide { std.sys.Env.Test } { assert warnings(configured([("HEMLOCK_PROXY_PROTOCOL_ENABLED", "true")])?).len() == 1 }
 }

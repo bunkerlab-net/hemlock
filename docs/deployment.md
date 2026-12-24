@@ -31,6 +31,7 @@ SQLite needs no other server, but it supports one replica only. Hemlock creates 
 ```sh
 docker run --rm -it -p 8080:8080 -v hemlock:/home/hemlock \
   -e HEMLOCK_DB_URL=sqlite:hemlock.sqlite -e HEMLOCK_LOG_FORMAT=pretty \
+  -e HEMLOCK_HOSTNAME=http://localhost:8080 \
   ghcr.io/bunkerlab-net/hemlock:latest
 ```
 
@@ -53,14 +54,41 @@ helm --kube-context kind-hemlock install hemlock deploy/helm/hemlock \
   --namespace hemlock --values deploy/kind/values.yaml --wait
 ```
 
-For other clusters, set `image.digest` and `gateway.host`. Use the digest of a release, because the registry deletes older images of single commits. The chart defaults to `ecs` logs.
+For other clusters, set `image.digest` and `gateway.host`. If users reach the gateway under another URL, for example with another port, set `hostname` to it. Use the digest of a release, because the registry deletes older images of single commits. The chart defaults to `ecs` logs.
 
 Choose where the database runs. SQLite isn't supported by the chart:
 
 - **Your own PostgreSQL 19.** Create the Secret `hemlock-db` in the release namespace with the connection URL in key `url`, or set `database.existingSecret` and `database.existingSecretKey`. Never pass a URL to Helm.
 - **PostgreSQL from the subchart.** Set `postgresql.enabled=true`. The chart generates the passwords. This is one server without a replica, so it isn't highly available.
 
+Each replica brings the database schema up to date when it starts. One replica does the work, and the others wait and get no traffic. Kubernetes restarts a replica that waits for longer than two minutes, so raise `startupProbe.failureThreshold` before an update that changes a large database.
+
 See the [chart parameters](../deploy/helm/hemlock/README.md).
+
+## Change the settings
+
+Hemlock reads its settings from environment variables. `hemlock start --help` lists them all with their defaults. Most have the name of the Keycloak option: `--http-port` becomes `HEMLOCK_HTTP_PORT`. The [parity list](parity/configuration.md) shows every Keycloak option and its replacement.
+
+- Hemlock doesn't start if a `HEMLOCK_*` name is unknown, or if a setting has no effect without another one. This way a spelling mistake can't switch off a protection.
+- `HEMLOCK_HOSTNAME` is required, because links and the `iss` claim of tokens contain it. For tests, set `HEMLOCK_HOSTNAME_STRICT=false` instead, and Hemlock uses the host name of the request.
+- `HEMLOCK_FEATURES` and `HEMLOCK_FEATURES_DISABLED` take the feature names of Keycloak. `HEMLOCK_FEATURE_<NAME>` takes `enabled`, `disabled` or a version. The [feature list](parity/features.md) shows what works. Hemlock doesn't start if you turn on a feature that it doesn't have yet.
+- With `HEMLOCK_HTTP_ACCESS_LOG_ENABLED=true`, Hemlock logs each public request. The log never contains query strings, cookies, credentials or bodies.
+
+In the cluster, put such variables in a ConfigMap and set `extraEnvVarsCM` to its name.
+
+### Trust a reverse proxy
+
+`X-Forwarded-*` headers tell Hemlock the address of the client and the public URL. Anyone can send them, so set `HEMLOCK_PROXY_TRUSTED_ADDRESSES` to the addresses of your proxies whenever you set `HEMLOCK_PROXY_HEADERS`. Like Keycloak, Hemlock takes the **first** address in `X-Forwarded-For`. The proxy must therefore replace the header and not append to it.
+
+The chart does this for you. Hemlock trusts only `127.0.0.6`, the address from which the Istio sidecar connects. That is safe because the sidecar accepts only mutual TLS, the authorization policy lets only the gateway reach the public port, and the gateway replaces the headers that a client sent.
+
+The gateway must know the address of the client itself. Behind another load balancer, set `numTrustedProxies` in Istio's [gateway topology](https://istio.io/v1.32/docs/ops/configuration/traffic-management/network-topologies/). Otherwise all users seem to have the address of that load balancer, and one attacker can lock out everyone.
+
+### Serve HTTPS without a gateway
+
+Set `HEMLOCK_HTTPS_CERTIFICATE_FILE` and `HEMLOCK_HTTPS_CERTIFICATE_KEY_FILE` to open port 8443 with TLS 1.3. The first certificate must be the one of the server, and not of a certificate authority. Restart Hemlock when the certificate changes. The TLS code hasn't been audited, so prefer a gateway.
+
+This port refuses requests with more than 8 KiB or 32 lines of headers, which some browsers with Kerberos tickets send. Port 8080 has the limits of Keycloak.
 
 ## Scrape metrics
 

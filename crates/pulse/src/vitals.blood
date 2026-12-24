@@ -7,6 +7,17 @@ pub const FRESH_NS: u64 = 15_000_000_000
 /// Request duration buckets in seconds. Password hashing sits in the upper half.
 priv const DURATION_BUCKETS: [f64; 12] = [0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0]
 
+/// The buckets for request durations: ours if `histogram` is set, and one for each service level in
+/// `slos_ms`. Without buckets, the metric has only a count and a sum.
+pub fn duration_buckets(histogram: bool, slos_ms: Vec<u64>) -> Vec<f64> {
+    let out: Vec<f64> = if histogram { [b for b in DURATION_BUCKETS] } else { [] }
+    for ms in slos_ms { out.push(ms.to_f64() / 1_000.0) }
+    out.sort()
+    let distinct: Vec<f64> = []
+    for b in out { if distinct.is_empty() || distinct[distinct.len() - 1] != b { distinct.push(b) } }
+    distinct
+}
+
 pub shareable service Vitals {
     /// Records one finished request. `route` must be a route pattern, never a raw path.
     fn request_finished(method: str, route: str, status: u16, elapsed_ns: u64)
@@ -16,6 +27,10 @@ pub shareable service Vitals {
     fn begin_shutdown()
     /// Whether the database has answered at least once.
     fn is_started() -> bool
+    /// Whether the last successful database check is recent.
+    fn is_database_fresh() -> bool
+    /// Whether a shutdown has begun.
+    fn is_stopping() -> bool
     /// Whether the replica should receive traffic.
     fn is_ready() -> bool
     /// All metrics in the Prometheus text format.
@@ -37,14 +52,14 @@ priv struct Instruments {
     database_up: metrics.Gauge,
 }
 
-priv fn Instruments.open() -> Instruments fails { metrics.Error } {
+priv fn Instruments.open(buckets: Vec<f64>) -> Instruments fails { metrics.Error } {
     let registry = metrics.Registry.new()
     errdefer metrics.Registry.close(move registry)
     let durations = registry.histogram_vec(
         "http_server_requests_seconds",
         "Duration of HTTP requests",
         ["method", "uri", "status", "outcome"],
-        DURATION_BUCKETS,
+        buckets,
     )?
     errdefer metrics.HistogramVec.close(move durations)
     let database_up = registry.gauge("hemlock_database_up", "Whether the last database check succeeded")?
@@ -58,8 +73,12 @@ priv fn Instruments.close(move i: Instruments) {
     metrics.Registry.close(move registry)
 }
 
-pub layer Vitals.Live: Vitals needs { std.sys.Clock } fails { metrics.Error } {
-    let instruments: Instruments = Instruments.open()?
+/// Another thread may record a check after the clock reading, so the subtraction saturates.
+priv fn is_fresh(last_ok_ns: u64, now_ns: u64) -> bool { last_ok_ns != 0 && now_ns.saturating_sub(last_ok_ns) <= FRESH_NS }
+
+/// `buckets` comes from [[duration_buckets]].
+pub layer Vitals.Live(buckets: Vec<f64>): Vitals needs { std.sys.Clock } fails { metrics.Error } {
+    let instruments: Instruments = Instruments.open(buckets)?
     defer Instruments.close(move instruments)
     // The monotonic time of the last successful check, or 0 before the first one.
     let last_ok_ns: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
@@ -79,12 +98,11 @@ pub layer Vitals.Live: Vitals needs { std.sys.Clock } fails { metrics.Error } {
 
     fn is_started() -> bool { last_ok_ns.load(.Acquire) > 0 }
 
-    fn is_ready() -> bool {
-        let last = last_ok_ns.load(.Acquire)
-        if last == 0 || stopping.load(.Acquire) { return false }
-        // Another thread may record a check after this clock reading, so the subtraction saturates.
-        std.sys.Clock.now().saturating_sub(last) <= FRESH_NS
-    }
+    fn is_database_fresh() -> bool { is_fresh(last_ok_ns.load(.Acquire), std.sys.Clock.now()) }
+
+    fn is_stopping() -> bool { stopping.load(.Acquire) }
+
+    fn is_ready() -> bool { !stopping.load(.Acquire) && is_fresh(last_ok_ns.load(.Acquire), std.sys.Clock.now()) }
 
     fn scrape() -> str { instruments.registry.export_prometheus() }
 }

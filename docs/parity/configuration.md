@@ -113,35 +113,35 @@ Keycloak reads an option from the command line (`--db-url`), the environment (`K
 
 | ID | Option | Does | Default | Set at | Becomes in Hemlock | Java source | Level | Crate | Status |
 |---|---|---|---|---|---|---|---|---|---|
-| CFG-FEAT-01 | `features` | Features to turn on, or `preview` |  | build | `HEMLOCK_FEATURES` | `quarkus/config-api/src/main/java/org/keycloak/config/FeatureOptions.java` | default | heart | missing |
-| CFG-FEAT-02 | `features-disabled` | Features to turn off |  | build | `HEMLOCK_FEATURES_DISABLED` | `quarkus/config-api/src/main/java/org/keycloak/config/FeatureOptions.java` | default | heart | missing |
-| CFG-FEAT-03 | `feature-<name>` | Turn one feature on or off, or choose its version |  | build | `HEMLOCK_FEATURE_<NAME>` | `quarkus/config-api/src/main/java/org/keycloak/config/FeatureOptions.java` | default | heart | missing |
+| CFG-FEAT-01 | `features` | Features to turn on, or `preview` |  | build | `HEMLOCK_FEATURES` | `quarkus/config-api/src/main/java/org/keycloak/config/FeatureOptions.java` | default | heart | done |
+| CFG-FEAT-02 | `features-disabled` | Features to turn off |  | build | `HEMLOCK_FEATURES_DISABLED` | `quarkus/config-api/src/main/java/org/keycloak/config/FeatureOptions.java` | default | heart | done |
+| CFG-FEAT-03 | `feature-<name>` | Turn one feature on or off, or choose its version |  | build | `HEMLOCK_FEATURE_<NAME>` | `quarkus/config-api/src/main/java/org/keycloak/config/FeatureOptions.java` | default | heart | done |
 
 ## Health
 
 | ID | Option | Does | Default | Set at | Becomes in Hemlock | Java source | Level | Crate | Status |
 |---|---|---|---|---|---|---|---|---|---|
-| CFG-HEALTH-01 | `health-enabled` | Serve the health endpoints | `false` | build | `HEMLOCK_HEALTH_ENABLED` (on by default, because the probes need them) | `quarkus/config-api/src/main/java/org/keycloak/config/HealthOptions.java` | default | heart | missing |
+| CFG-HEALTH-01 | `health-enabled` | Serve the health endpoints | `false` | build | `HEMLOCK_HEALTH_ENABLED` (on by default, because the probes need them) | `quarkus/config-api/src/main/java/org/keycloak/config/HealthOptions.java` | default | heart | done |
 
 ## Hostname
 
 | ID | Option | Does | Default | Set at | Becomes in Hemlock | Java source | Level | Crate | Status |
 |---|---|---|---|---|---|---|---|---|---|
-| CFG-HOST-01 | `hostname` | Public host name or base URL |  | start | `HEMLOCK_HOSTNAME` | `quarkus/config-api/src/main/java/org/keycloak/config/HostnameV2Options.java` | default | heart | missing |
-| CFG-HOST-02 | `hostname-admin` | Base URL of the admin console |  | start | `HEMLOCK_HOSTNAME_ADMIN` | `quarkus/config-api/src/main/java/org/keycloak/config/HostnameV2Options.java` | default | heart | missing |
-| CFG-HOST-03 | `hostname-backchannel-dynamic` | Take backchannel URLs from the request | `false` | start | `HEMLOCK_HOSTNAME_BACKCHANNEL_DYNAMIC` | `quarkus/config-api/src/main/java/org/keycloak/config/HostnameV2Options.java` | default | heart | missing |
-| CFG-HOST-04 | `hostname-strict` | Refuse to take the host name from the request | `true` | start | `HEMLOCK_HOSTNAME_STRICT` | `quarkus/config-api/src/main/java/org/keycloak/config/HostnameV2Options.java` | default | heart | missing |
-| CFG-HOST-05 | `hostname-debug` | Serve the hostname debug page | `false` | start | `HEMLOCK_HOSTNAME_DEBUG` | `quarkus/config-api/src/main/java/org/keycloak/config/HostnameV2Options.java` | default | heart | missing |
+| CFG-HOST-01 | `hostname` | Public host name or base URL |  | start | `HEMLOCK_HOSTNAME` | `quarkus/config-api/src/main/java/org/keycloak/config/HostnameV2Options.java` | default | heart | done |
+| CFG-HOST-02 | `hostname-admin` | Base URL of the admin console |  | start | `HEMLOCK_HOSTNAME_ADMIN` | `quarkus/config-api/src/main/java/org/keycloak/config/HostnameV2Options.java` | default | heart | done |
+| CFG-HOST-03 | `hostname-backchannel-dynamic` | Take backchannel URLs from the request | `false` | start | `HEMLOCK_HOSTNAME_BACKCHANNEL_DYNAMIC` | `quarkus/config-api/src/main/java/org/keycloak/config/HostnameV2Options.java` | default | heart | done |
+| CFG-HOST-04 | `hostname-strict` | Refuse to take the host name from the request | `true` | start | `HEMLOCK_HOSTNAME_STRICT` | `quarkus/config-api/src/main/java/org/keycloak/config/HostnameV2Options.java` | default | heart | done |
+| CFG-HOST-05 | `hostname-debug` | Serve the hostname debug page | `false` | start | `HEMLOCK_HOSTNAME_DEBUG`, not a setting until realms exist (U11), because the page belongs to a realm | `quarkus/config-api/src/main/java/org/keycloak/config/HostnameV2Options.java` | default | heart | missing |
 
 ## Access log
 
 | ID | Option | Does | Default | Set at | Becomes in Hemlock | Java source | Level | Crate | Status |
 |---|---|---|---|---|---|---|---|---|---|
-| CFG-ACC-01 | `http-access-log-enabled` | Write an access log | `false` | start | `HEMLOCK_HTTP_ACCESS_LOG_ENABLED` | `quarkus/config-api/src/main/java/org/keycloak/config/HttpAccessLogOptions.java` | default | pulse | missing |
-| CFG-ACC-02 | `http-access-log-pattern` | `common`, `combined`, `long` or a custom pattern | `common` | start | `HEMLOCK_HTTP_ACCESS_LOG_PATTERN` (plain format only) | `quarkus/config-api/src/main/java/org/keycloak/config/HttpAccessLogOptions.java` | default | pulse | missing |
-| CFG-ACC-03 | `http-access-log-exclude` | Paths to leave out, as a regular expression |  | start | `HEMLOCK_HTTP_ACCESS_LOG_EXCLUDE` | `quarkus/config-api/src/main/java/org/keycloak/config/HttpAccessLogOptions.java` | default | pulse | missing |
-| CFG-ACC-04 | `http-access-log-masked-headers` | Headers to mask |  | start | `HEMLOCK_HTTP_ACCESS_LOG_MASKED_HEADERS` | `quarkus/config-api/src/main/java/org/keycloak/config/HttpAccessLogOptions.java` | default | pulse | missing |
-| CFG-ACC-05 | `http-access-log-masked-cookies` | Cookies to mask |  | start | `HEMLOCK_HTTP_ACCESS_LOG_MASKED_COOKIES` | `quarkus/config-api/src/main/java/org/keycloak/config/HttpAccessLogOptions.java` | default | pulse | missing |
+| CFG-ACC-01 | `http-access-log-enabled` | Write an access log | `false` | start | `HEMLOCK_HTTP_ACCESS_LOG_ENABLED` | `quarkus/config-api/src/main/java/org/keycloak/config/HttpAccessLogOptions.java` | default | pulse | done |
+| CFG-ACC-02 | `http-access-log-pattern` | `common`, `combined`, `long` or a custom pattern | `common` | start | `HEMLOCK_HTTP_ACCESS_LOG_PATTERN` (with the tokens for client, request, status, size, time and request headers; cookies and query strings have none) | `quarkus/config-api/src/main/java/org/keycloak/config/HttpAccessLogOptions.java` | default | pulse | done |
+| CFG-ACC-03 | `http-access-log-exclude` | Paths to leave out, as a regular expression |  | start | `HEMLOCK_HTTP_ACCESS_LOG_EXCLUDE` | `quarkus/config-api/src/main/java/org/keycloak/config/HttpAccessLogOptions.java` | default | pulse | done |
+| CFG-ACC-04 | `http-access-log-masked-headers` | Headers to mask |  | start | `HEMLOCK_HTTP_ACCESS_LOG_MASKED_HEADERS` | `quarkus/config-api/src/main/java/org/keycloak/config/HttpAccessLogOptions.java` | default | pulse | done |
+| CFG-ACC-05 | `http-access-log-masked-cookies` | Cookies to mask |  | start | n/a: the log masks the whole `Cookie` header, always | `quarkus/config-api/src/main/java/org/keycloak/config/HttpAccessLogOptions.java` | default | pulse | n/a |
 | CFG-ACC-06 | `http-access-log-file-enabled` | Write the access log to a file | `false` | start | n/a: logs go to stderr only, and the platform stores them | `quarkus/config-api/src/main/java/org/keycloak/config/HttpAccessLogOptions.java` | default | pulse | n/a |
 | CFG-ACC-07 | `http-access-log-file-suffix` | Suffix of that file | `.log` | start | n/a: logs go to stderr only, and the platform stores them | `quarkus/config-api/src/main/java/org/keycloak/config/HttpAccessLogOptions.java` | default | pulse | n/a |
 | CFG-ACC-08 | `http-access-log-file-name` | Name of that file | `keycloak-http-access` | start | n/a: logs go to stderr only, and the platform stores them | `quarkus/config-api/src/main/java/org/keycloak/config/HttpAccessLogOptions.java` | default | pulse | n/a |
@@ -151,18 +151,18 @@ Keycloak reads an option from the command line (`--db-url`), the environment (`K
 
 | ID | Option | Does | Default | Set at | Becomes in Hemlock | Java source | Level | Crate | Status |
 |---|---|---|---|---|---|---|---|---|---|
-| CFG-HTTP-01 | `http-enabled` | Serve plain HTTP | `false` | start | `HEMLOCK_HTTP_ENABLED` (on by default, because Istio ends TLS) | `quarkus/config-api/src/main/java/org/keycloak/config/HttpOptions.java` | default | heart | missing |
-| CFG-HTTP-02 | `http-host` | Bind address |  | start | `HEMLOCK_HTTP_HOST` | `quarkus/config-api/src/main/java/org/keycloak/config/HttpOptions.java` | default | heart | missing |
-| CFG-HTTP-03 | `http-relative-path` | Path prefix of every URL | `/` | build | `HEMLOCK_HTTP_RELATIVE_PATH` (read at start) | `quarkus/config-api/src/main/java/org/keycloak/config/HttpOptions.java` | default | heart | missing |
-| CFG-HTTP-04 | `http-port` | HTTP port | `8080` | start | `HEMLOCK_HTTP_PORT` | `quarkus/config-api/src/main/java/org/keycloak/config/HttpOptions.java` | default | heart | missing |
-| CFG-HTTP-05 | `https-port` | HTTPS port | `8443` | start | `HEMLOCK_HTTPS_PORT` | `quarkus/config-api/src/main/java/org/keycloak/config/HttpOptions.java` | default | heart | missing |
+| CFG-HTTP-01 | `http-enabled` | Serve plain HTTP | `false` | start | `HEMLOCK_HTTP_ENABLED` (on by default, because Istio ends TLS) | `quarkus/config-api/src/main/java/org/keycloak/config/HttpOptions.java` | default | heart | done |
+| CFG-HTTP-02 | `http-host` | Bind address |  | start | `HEMLOCK_HTTP_HOST` | `quarkus/config-api/src/main/java/org/keycloak/config/HttpOptions.java` | default | heart | done |
+| CFG-HTTP-03 | `http-relative-path` | Path prefix of every URL | `/` | build | `HEMLOCK_HTTP_RELATIVE_PATH` (read at start) | `quarkus/config-api/src/main/java/org/keycloak/config/HttpOptions.java` | default | heart | done |
+| CFG-HTTP-04 | `http-port` | HTTP port | `8080` | start | `HEMLOCK_HTTP_PORT` | `quarkus/config-api/src/main/java/org/keycloak/config/HttpOptions.java` | default | heart | done |
+| CFG-HTTP-05 | `https-port` | HTTPS port | `8443` | start | `HEMLOCK_HTTPS_PORT` | `quarkus/config-api/src/main/java/org/keycloak/config/HttpOptions.java` | default | heart | done |
 | CFG-HTTP-06 | `https-client-auth` | `none`, `request` or `required` client certificates | `none` | build | n/a: Blood's TLS server cannot ask for a certificate, see [conflicts.md](conflicts.md) | `quarkus/config-api/src/main/java/org/keycloak/config/HttpOptions.java` | default | heart | n/a |
 | CFG-HTTP-07 | `https-sni-enabled` | Choose the certificate by server name |  | start | n/a: hidden option, and one certificate is served | `quarkus/config-api/src/main/java/org/keycloak/config/HttpOptions.java` | default | heart | n/a |
-| CFG-HTTP-08 | `https-cipher-suites` | Cipher suites |  | start | `HEMLOCK_HTTPS_CIPHER_SUITES` (the three TLS 1.3 suites) | `quarkus/config-api/src/main/java/org/keycloak/config/HttpOptions.java` | default | heart | missing |
+| CFG-HTTP-08 | `https-cipher-suites` | Cipher suites |  | start | `HEMLOCK_HTTPS_CIPHER_SUITES` (the three TLS 1.3 suites) | `quarkus/config-api/src/main/java/org/keycloak/config/HttpOptions.java` | default | heart | done |
 | CFG-HTTP-09 | `https-protocols` | TLS versions | `TLSv1.3, TLSv1.2` | start | n/a: Blood offers TLS 1.3 only, see [conflicts.md](conflicts.md) | `quarkus/config-api/src/main/java/org/keycloak/config/HttpOptions.java` | default | heart | n/a |
-| CFG-HTTP-10 | `https-certificates-reload-period` | How often to read the certificate files again | `1h` | start | `HEMLOCK_HTTPS_CERTIFICATES_RELOAD_PERIOD` | `quarkus/config-api/src/main/java/org/keycloak/config/HttpOptions.java` | default | heart | missing |
-| CFG-HTTP-11 | `https-certificate-file` | Certificate chain in PEM |  | start | `HEMLOCK_HTTPS_CERTIFICATE_FILE` | `quarkus/config-api/src/main/java/org/keycloak/config/HttpOptions.java` | default | heart | missing |
-| CFG-HTTP-12 | `https-certificate-key-file` | Private key in PEM |  | start | `HEMLOCK_HTTPS_CERTIFICATE_KEY_FILE` | `quarkus/config-api/src/main/java/org/keycloak/config/HttpOptions.java` | default | heart | missing |
+| CFG-HTTP-10 | `https-certificates-reload-period` | How often to read the certificate files again | `1h` | start | n/a: Blood's TLS server reads the certificate once; restart the replica | `quarkus/config-api/src/main/java/org/keycloak/config/HttpOptions.java` | default | heart | n/a |
+| CFG-HTTP-11 | `https-certificate-file` | Certificate chain in PEM |  | start | `HEMLOCK_HTTPS_CERTIFICATE_FILE` | `quarkus/config-api/src/main/java/org/keycloak/config/HttpOptions.java` | default | heart | done |
+| CFG-HTTP-12 | `https-certificate-key-file` | Private key in PEM |  | start | `HEMLOCK_HTTPS_CERTIFICATE_KEY_FILE` | `quarkus/config-api/src/main/java/org/keycloak/config/HttpOptions.java` | default | heart | done |
 | CFG-HTTP-13 | `https-certificate-key-file-password` | Password of an encrypted key |  | start | n/a: Blood's TLS server refuses encrypted keys | `quarkus/config-api/src/main/java/org/keycloak/config/HttpOptions.java` | default | heart | n/a |
 | CFG-HTTP-14 | `https-key-store-file` | Java key store instead of PEM |  | start | n/a: no Java key stores; give PEM files | `quarkus/config-api/src/main/java/org/keycloak/config/HttpOptions.java` | default | heart | n/a |
 | CFG-HTTP-15 | `https-key-store-password` | Password of that key store | `password` | start | n/a: no Java key stores; give PEM files | `quarkus/config-api/src/main/java/org/keycloak/config/HttpOptions.java` | default | heart | n/a |
@@ -170,13 +170,13 @@ Keycloak reads an option from the command line (`--db-url`), the environment (`K
 | CFG-HTTP-17 | `https-trust-store-file` | Trust store for client certificates |  | start | n/a: see `https-client-auth` | `quarkus/config-api/src/main/java/org/keycloak/config/HttpOptions.java` | default | heart | n/a |
 | CFG-HTTP-18 | `https-trust-store-password` | Password of that trust store |  | start | n/a: see `https-client-auth` | `quarkus/config-api/src/main/java/org/keycloak/config/HttpOptions.java` | default | heart | n/a |
 | CFG-HTTP-19 | `https-trust-store-type` | Type of that trust store |  | start | n/a: see `https-client-auth` | `quarkus/config-api/src/main/java/org/keycloak/config/HttpOptions.java` | default | heart | n/a |
-| CFG-HTTP-20 | `http-max-queued-requests` | Requests above this queue length get 503 |  | start | `HEMLOCK_HTTP_MAX_QUEUED_REQUESTS` | `quarkus/config-api/src/main/java/org/keycloak/config/HttpOptions.java` | default | heart | missing |
-| CFG-HTTP-21 | `http-pool-max-threads` | Greatest number of worker threads |  | start | `HEMLOCK_HTTP_POOL_MAX_THREADS` | `quarkus/config-api/src/main/java/org/keycloak/config/HttpOptions.java` | default | heart | missing |
-| CFG-HTTP-22 | `http-metrics-histograms-enabled` | Histogram of request durations | `false` | start | `HEMLOCK_HTTP_METRICS_HISTOGRAMS_ENABLED` | `quarkus/config-api/src/main/java/org/keycloak/config/HttpOptions.java` | default | heart | missing |
-| CFG-HTTP-23 | `http-metrics-slos` | Extra histogram buckets in milliseconds |  | start | `HEMLOCK_HTTP_METRICS_SLOS` | `quarkus/config-api/src/main/java/org/keycloak/config/HttpOptions.java` | default | heart | missing |
-| CFG-HTTP-24 | `http-accept-non-normalized-paths` | Accept paths that are not normalized | `false` | start | `HEMLOCK_HTTP_ACCEPT_NON_NORMALIZED_PATHS` | `quarkus/config-api/src/main/java/org/keycloak/config/HttpOptions.java` | deprecated | heart | missing |
-| CFG-HTTP-25 | `shutdown-timeout` | How long open requests may finish | `10s` | start | `HEMLOCK_SHUTDOWN_TIMEOUT_MS` | `quarkus/config-api/src/main/java/org/keycloak/config/HttpOptions.java` | default | heart | missing |
-| CFG-HTTP-26 | `shutdown-delay` | Time between failing readiness and closing the listener | `1s` | start | `HEMLOCK_SHUTDOWN_DELAY_MS` | `quarkus/config-api/src/main/java/org/keycloak/config/HttpOptions.java` | default | heart | missing |
+| CFG-HTTP-20 | `http-max-queued-requests` | Requests above this queue length get 503 |  | start | `HEMLOCK_HTTP_MAX_QUEUED_REQUESTS` (256 by default, because Blood's queue needs a limit) | `quarkus/config-api/src/main/java/org/keycloak/config/HttpOptions.java` | default | heart | done |
+| CFG-HTTP-21 | `http-pool-max-threads` | Greatest number of worker threads |  | start | `HEMLOCK_HTTP_POOL_MAX_THREADS` | `quarkus/config-api/src/main/java/org/keycloak/config/HttpOptions.java` | default | heart | done |
+| CFG-HTTP-22 | `http-metrics-histograms-enabled` | Histogram of request durations | `false` | start | `HEMLOCK_HTTP_METRICS_HISTOGRAMS_ENABLED` | `quarkus/config-api/src/main/java/org/keycloak/config/HttpOptions.java` | default | heart | done |
+| CFG-HTTP-23 | `http-metrics-slos` | Extra histogram buckets in milliseconds |  | start | `HEMLOCK_HTTP_METRICS_SLOS` | `quarkus/config-api/src/main/java/org/keycloak/config/HttpOptions.java` | default | heart | done |
+| CFG-HTTP-24 | `http-accept-non-normalized-paths` | Accept paths that are not normalized | `false` | start | n/a: deprecated, and Blood's router does not normalise, so such a path would never match | `quarkus/config-api/src/main/java/org/keycloak/config/HttpOptions.java` | deprecated | heart | n/a |
+| CFG-HTTP-25 | `shutdown-timeout` | How long open requests may finish | `10s` | start | `HEMLOCK_SHUTDOWN_TIMEOUT_MS` (20 s by default) | `quarkus/config-api/src/main/java/org/keycloak/config/HttpOptions.java` | default | heart | done |
+| CFG-HTTP-26 | `shutdown-delay` | Time between failing readiness and closing the listener | `1s` | start | `HEMLOCK_SHUTDOWN_DELAY_MS` (5 s by default, for endpoint updates) | `quarkus/config-api/src/main/java/org/keycloak/config/HttpOptions.java` | default | heart | done |
 
 ## Import
 
@@ -246,9 +246,9 @@ Keycloak reads an option from the command line (`--db-url`), the environment (`K
 | CFG-MGMT-01 | `http-management-enabled` (hidden) | Hidden placeholder; the value is ignored |  | build | n/a: no effect in Keycloak | `quarkus/config-api/src/main/java/org/keycloak/config/ManagementOptions.java` | default | heart | n/a |
 | CFG-MGMT-02 | `http-management-health-enabled` | Serve health on the management port | `true` | build | n/a: the management port always serves health | `quarkus/config-api/src/main/java/org/keycloak/config/ManagementOptions.java` | default | heart | n/a |
 | CFG-MGMT-03 | `legacy-observability-interface` | Serve health and metrics on the public port | `false` | build | n/a: the public port answers 404 for them by design | `quarkus/config-api/src/main/java/org/keycloak/config/ManagementOptions.java` | deprecated | heart | n/a |
-| CFG-MGMT-04 | `http-management-relative-path` | Path prefix on the management port | `/` | build | `HEMLOCK_HTTP_MANAGEMENT_RELATIVE_PATH` | `quarkus/config-api/src/main/java/org/keycloak/config/ManagementOptions.java` | default | heart | missing |
-| CFG-MGMT-05 | `http-management-port` | Management port | `9000` | start | `HEMLOCK_HTTP_MANAGEMENT_PORT` | `quarkus/config-api/src/main/java/org/keycloak/config/ManagementOptions.java` | default | heart | missing |
-| CFG-MGMT-06 | `http-management-host` | Management bind address |  | start | `HEMLOCK_HTTP_MANAGEMENT_HOST` | `quarkus/config-api/src/main/java/org/keycloak/config/ManagementOptions.java` | default | heart | missing |
+| CFG-MGMT-04 | `http-management-relative-path` | Path prefix on the management port | `/` | build | `HEMLOCK_HTTP_MANAGEMENT_RELATIVE_PATH` | `quarkus/config-api/src/main/java/org/keycloak/config/ManagementOptions.java` | default | heart | done |
+| CFG-MGMT-05 | `http-management-port` | Management port | `9000` | start | `HEMLOCK_HTTP_MANAGEMENT_PORT` | `quarkus/config-api/src/main/java/org/keycloak/config/ManagementOptions.java` | default | heart | done |
+| CFG-MGMT-06 | `http-management-host` | Management bind address |  | start | `HEMLOCK_HTTP_MANAGEMENT_HOST` | `quarkus/config-api/src/main/java/org/keycloak/config/ManagementOptions.java` | default | heart | done |
 | CFG-MGMT-07 | `http-management-scheme` | `inherited` or `http` | `inherited` | start | n/a: the management port is plain HTTP inside the cluster | `quarkus/config-api/src/main/java/org/keycloak/config/ManagementOptions.java` | default | heart | n/a |
 | CFG-MGMT-08 | `https-management-client-auth` | Client certificates on the management port | `none` | build | n/a: the management port is plain HTTP inside the cluster | `quarkus/config-api/src/main/java/org/keycloak/config/ManagementOptions.java` | default | heart | n/a |
 | CFG-MGMT-09 | `https-management-cipher-suites` | Cipher suites there |  | start | n/a: the management port is plain HTTP inside the cluster | `quarkus/config-api/src/main/java/org/keycloak/config/ManagementOptions.java` | default | heart | n/a |
@@ -274,16 +274,16 @@ Keycloak reads an option from the command line (`--db-url`), the environment (`K
 
 | ID | Option | Does | Default | Set at | Becomes in Hemlock | Java source | Level | Crate | Status |
 |---|---|---|---|---|---|---|---|---|---|
-| CFG-OAPI-01 | `openapi-enabled` | Serve the OpenAPI document | `false` | build | `HEMLOCK_OPENAPI_ENABLED` | `quarkus/config-api/src/main/java/org/keycloak/config/OpenApiOptions.java` | experimental | heart | missing |
+| CFG-OAPI-01 | `openapi-enabled` | Serve the OpenAPI document | `false` | build | `HEMLOCK_OPENAPI_ENABLED` (needs the feature `openapi`, as in Keycloak) | `quarkus/config-api/src/main/java/org/keycloak/config/OpenApiOptions.java` | experimental | heart | done |
 | CFG-OAPI-02 | `openapi-ui-enabled` | Serve the page that renders it, Scalar in place of Swagger UI | `false` | build | `HEMLOCK_OPENAPI_UI_ENABLED` | `quarkus/config-api/src/main/java/org/keycloak/config/OpenApiOptions.java` | experimental | heart | missing |
 
 ## Reverse proxy
 
 | ID | Option | Does | Default | Set at | Becomes in Hemlock | Java source | Level | Crate | Status |
 |---|---|---|---|---|---|---|---|---|---|
-| CFG-PROXY-01 | `proxy-headers` | `forwarded` or `xforwarded` headers to trust |  | start | `HEMLOCK_PROXY_HEADERS` | `quarkus/config-api/src/main/java/org/keycloak/config/ProxyOptions.java` | default | heart | missing |
-| CFG-PROXY-02 | `proxy-protocol-enabled` | Read the HAProxy PROXY protocol | `false` | start | `HEMLOCK_PROXY_PROTOCOL_ENABLED` | `quarkus/config-api/src/main/java/org/keycloak/config/ProxyOptions.java` | default | heart | missing |
-| CFG-PROXY-03 | `proxy-trusted-addresses` | Proxies whose headers are trusted |  | start | `HEMLOCK_PROXY_TRUSTED_ADDRESSES` | `quarkus/config-api/src/main/java/org/keycloak/config/ProxyOptions.java` | default | heart | missing |
+| CFG-PROXY-01 | `proxy-headers` | `forwarded` or `xforwarded` headers to trust |  | start | `HEMLOCK_PROXY_HEADERS` | `quarkus/config-api/src/main/java/org/keycloak/config/ProxyOptions.java` | default | heart | done |
+| CFG-PROXY-02 | `proxy-protocol-enabled` | Read the HAProxy PROXY protocol | `false` | start | `HEMLOCK_PROXY_PROTOCOL_ENABLED` | `quarkus/config-api/src/main/java/org/keycloak/config/ProxyOptions.java` | default | heart | done |
+| CFG-PROXY-03 | `proxy-trusted-addresses` | Proxies whose headers are trusted |  | start | `HEMLOCK_PROXY_TRUSTED_ADDRESSES` | `quarkus/config-api/src/main/java/org/keycloak/config/ProxyOptions.java` | default | heart | done |
 
 ## Security
 
@@ -446,7 +446,7 @@ Keycloak also reads `spi-<spi>--<provider>--<option>`, or `KC_SPI_<SPI>__<PROVID
 | CFG-SPI-07 | `login-protocol`, `saml`: destination check | `known-protocols`=`http=80,https=443`: default ports used when a SAML `Destination` is compared | keep | `services/src/main/java/org/keycloak/protocol/saml/SamlProtocolFactory.java` | default | artery | missing |
 | CFG-SPI-08 | `well-known`, `openid-configuration` | `openid-configuration-override` (a file), `include-client-scopes`=`true` | keep | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProviderFactory.java` | default | vein | missing |
 | CFG-SPI-09 | `well-known`, `sse-configuration` | `enabled`=`false` | keep | `ssf/transmitter/src/main/java/org/keycloak/ssf/transmitter/metadata/SseTransmitterMetadataWellKnownProviderFactory.java` | experimental | capillary | missing |
-| CFG-SPI-10 | `cors`, `default` | `allowed-headers`: extra headers for CORS requests | keep | `services/src/main/java/org/keycloak/services/cors/DefaultCorsFactory.java` | default | heart | missing |
+| CFG-SPI-10 | `cors`, `default` | `allowed-headers`: extra headers for CORS requests | `HEMLOCK_SPI_CORS__DEFAULT__ALLOWED_HEADERS` | `services/src/main/java/org/keycloak/services/cors/DefaultCorsFactory.java` | default | heart | done |
 | CFG-SPI-11 | `connections-http-client`, `default`: limits | `socket-timeout-millis`=`5000`, `establish-connection-timeout-millis`=`-1`, `connection-request-timeout-millis`, `max-pooled-per-route`=`64`, `connection-pool-size`, `connection-ttl-millis`=`-1`, `max-connection-idle-time-millis`=`900000`, `reuse-connections`=`true`, `disable-cookies`=`true`, `max-consumed-response-size` | keep | `services/src/main/java/org/keycloak/connections/httpclient/DefaultHttpClientFactory.java` | default | heart | missing |
 | CFG-SPI-12 | `connections-http-client`, `default`: retries and routes | `max-retries`=`0`, `initial-backoff-millis`=`1000`, `backoff-multiplier`=`2.0`, `use-jitter`=`true`, `jitter-factor`=`0.5`, `allow-redirects`=`false`, `proxy-mappings` | keep | `services/src/main/java/org/keycloak/connections/httpclient/DefaultHttpClientFactory.java` | default | heart | missing |
 | CFG-SPI-13 | `connections-http-client`, `default`: TLS | `client-keystore`, `client-keystore-password`, `client-key-password`, `disable-trust-manager`=`false` | n/a: Blood's TLS client cannot send a certificate; `disable-trust-manager` is kept | `services/src/main/java/org/keycloak/connections/httpclient/DefaultHttpClientFactory.java` | default | heart | n/a |

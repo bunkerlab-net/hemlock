@@ -839,13 +839,13 @@ Quarkus adds these routes, so they have no JAX-RS annotation. They answer on por
 
 | ID | Method | Path | Does | Java source | Level | Crate | Status |
 |---|---|---|---|---|---|---|---|
-| HTTP-MGMT-01 | GET | `/` | HTML list of the enabled management endpoints | `quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/KeycloakRecorder.java` | default | heart | missing |
-| HTTP-MGMT-02 | GET | `/health` | All health checks as JSON with `status` and `checks`; needs `health-enabled` | `quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/configuration/mappers/HealthPropertyMappers.java` | disabled | heart | missing |
-| HTTP-MGMT-03 | GET | `/health/live` | Liveness checks | `quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/configuration/mappers/HealthPropertyMappers.java` | disabled | heart | missing |
-| HTTP-MGMT-04 | GET | `/health/ready` | Readiness: bootstrap done, database connections healthy, cluster healthy | `quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/services/health/KeycloakReadyHealthCheck.java` | disabled | heart | missing |
-| HTTP-MGMT-05 | GET | `/health/started` | Startup checks | `quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/configuration/mappers/HealthPropertyMappers.java` | disabled | heart | missing |
+| HTTP-MGMT-01 | GET | `/` | HTML list of the enabled management endpoints | `quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/KeycloakRecorder.java` | default | heart | done |
+| HTTP-MGMT-02 | GET | `/health` | All health checks as JSON with `status` and `checks`; needs `health-enabled` | `quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/configuration/mappers/HealthPropertyMappers.java` | disabled | heart | done |
+| HTTP-MGMT-03 | GET | `/health/live` | Liveness checks | `quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/configuration/mappers/HealthPropertyMappers.java` | disabled | heart | done |
+| HTTP-MGMT-04 | GET | `/health/ready` | Readiness: bootstrap done, database connections healthy, cluster healthy | `quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/services/health/KeycloakReadyHealthCheck.java` | disabled | heart | done |
+| HTTP-MGMT-05 | GET | `/health/started` | Startup checks | `quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/configuration/mappers/HealthPropertyMappers.java` | disabled | heart | done |
 | HTTP-MGMT-06 | GET | `/metrics` | Metrics in Prometheus or OpenMetrics text; needs `metrics-enabled` | `quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/configuration/mappers/MetricsPropertyMappers.java` | disabled | pulse | missing |
-| HTTP-MGMT-07 | GET | `/openapi` | OpenAPI document of the v2 admin API, in Hemlock of the whole API; needs `openapi-enabled` | `quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/KeycloakRecorder.java` | experimental | heart | missing |
+| HTTP-MGMT-07 | GET | `/openapi` | OpenAPI document of the v2 admin API, in Hemlock of the whole API; needs `openapi-enabled` | `quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/KeycloakRecorder.java` | experimental | heart | done |
 | HTTP-MGMT-08 | GET | `/openapi/ui` | Swagger UI, in Hemlock Scalar; needs `openapi-ui-enabled` | `quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/KeycloakRecorder.java` | experimental | heart | missing |
 
 ## Rules for every request
@@ -854,20 +854,20 @@ These filters and handlers have no path of their own, but a client can notice th
 
 | ID | Rule | Java source | Level | Crate | Status |
 |---|---|---|---|---|---|
-| HTTP-RULE-01 | A path that is not normalized answers 400 with `{"error":"missingNormalization"}` | `quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/services/RejectNonNormalizedPathFilter.java` | default | heart | missing |
-| HTTP-RULE-02 | A path with `;` answers 400 with `{"error":"invalidCharacter"}` | `quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/services/RejectNonNormalizedPathFilter.java` | default | heart | missing |
-| HTTP-RULE-03 | A query value with a control character other than tab, line feed or carriage return answers 400 | `services/src/main/java/org/keycloak/services/filters/InvalidQueryParameterFilter.java` | default | heart | missing |
-| HTTP-RULE-04 | On HTTPS, a `Host` that differs from the TLS server name answers 421, unless it is an allowed host | `quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/services/MisdirectedFilter.java` | default | heart | missing |
-| HTTP-RULE-05 | A path that ends in `.js.map` answers 404 outside development mode | `quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/services/RejectSourceMapFilter.java` | default | heart | missing |
-| HTTP-RULE-06 | `/` redirects to `http-relative-path` when that is set | `quarkus/deployment/src/main/java/org/keycloak/quarkus/deployment/KeycloakProcessor.java` | default | heart | missing |
-| HTTP-RULE-07 | Security headers go on every response, with per-realm values on HTML pages; values are in [defaults.md](defaults.md) | `services/src/main/java/org/keycloak/services/filters/KeycloakSecurityHeadersFilter.java` | default | heart | missing |
-| HTTP-RULE-08 | Uncaught errors give JSON `{"error", "error_description"}`, or the `error.ftl` page if the client accepts HTML; duplicates give 409 `conflict`, bad JSON gives 400 `invalid_request` | `services/src/main/java/org/keycloak/services/error/KeycloakErrorHandler.java` | default | heart | missing |
-| HTTP-RULE-09 | An unknown JSON field answers 400 and names the field | `services/src/main/java/org/keycloak/services/error/KcUnrecognizedPropertyExceptionHandler.java` | default | heart | missing |
-| HTTP-RULE-10 | A JSON value of the wrong type answers 400 `Cannot parse the JSON` | `services/src/main/java/org/keycloak/services/error/KeycloakMismatchedInputExceptionHandler.java` | default | heart | missing |
-| HTTP-RULE-11 | Limits: request line 32779 bytes, headers 65535 bytes, one form attribute 131072 bytes | `quarkus/runtime/src/main/resources/application.properties` | default | heart | missing |
+| HTTP-RULE-01 | A path that is not normalized answers 400 with `{"error":"missingNormalization"}` | `quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/services/RejectNonNormalizedPathFilter.java` | default | heart | done |
+| HTTP-RULE-02 | A path with `;` answers 400 with `{"error":"invalidCharacter"}` | `quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/services/RejectNonNormalizedPathFilter.java` | default | heart | done |
+| HTTP-RULE-03 | A query value with a control character other than tab, line feed or carriage return answers 400 | `services/src/main/java/org/keycloak/services/filters/InvalidQueryParameterFilter.java` | default | heart | done |
+| HTTP-RULE-04 | On HTTPS, a `Host` that differs from the TLS server name answers 421, unless it is an allowed host. Not possible today: Blood's HTTP server does not tell the TLS server name | `quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/services/MisdirectedFilter.java` | default | heart | missing |
+| HTTP-RULE-05 | A path that ends in `.js.map` answers 404 outside development mode | `quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/services/RejectSourceMapFilter.java` | default | heart | done |
+| HTTP-RULE-06 | `/` redirects to `http-relative-path` when that is set | `quarkus/deployment/src/main/java/org/keycloak/quarkus/deployment/KeycloakProcessor.java` | default | heart | done |
+| HTTP-RULE-07 | Security headers go on every response, with per-realm values on HTML pages; values are in [defaults.md](defaults.md) | `services/src/main/java/org/keycloak/services/filters/KeycloakSecurityHeadersFilter.java` | default | heart | done |
+| HTTP-RULE-08 | Uncaught errors give JSON `{"error", "error_description"}`, or the `error.ftl` page if the client accepts HTML; duplicates give 409 `conflict`, bad JSON gives 400 `invalid_request`. The JSON answers work; the page needs U16 | `services/src/main/java/org/keycloak/services/error/KeycloakErrorHandler.java` | default | heart | missing |
+| HTTP-RULE-09 | An unknown JSON field answers 400 and names the field | `services/src/main/java/org/keycloak/services/error/KcUnrecognizedPropertyExceptionHandler.java` | default | heart | done |
+| HTTP-RULE-10 | A JSON value of the wrong type answers 400 `Cannot parse the JSON` | `services/src/main/java/org/keycloak/services/error/KeycloakMismatchedInputExceptionHandler.java` | default | heart | done |
+| HTTP-RULE-11 | Limits: request line 32779 bytes, headers 65535 bytes, one form attribute 131072 bytes, body 10 MB. Hemlock also refuses more than 256 header lines and a path of more than about 8000 bytes. The HTTPS listener keeps Blood's fixed limit of 8192 bytes and 32 lines for the whole head, so use a gateway for long heads | `quarkus/runtime/src/main/resources/application.properties` | default | heart | done |
 | HTTP-RULE-12 | The v2 admin API reports validation errors as JSON with a list of field violations | `rest/admin-v2/services/src/main/java/org/keycloak/services/error/ValidationExceptionHandler.java` | preview | serum | missing |
-| HTTP-RULE-13 | CORS: allowed origins come from the token's `allowed-origins` or the client's web origins, `+` means the redirect URI origins, preflight answers are cached for 3600 seconds | `services/src/main/java/org/keycloak/services/cors/DefaultCorsFactory.java` | default | heart | missing |
-| HTTP-RULE-14 | Other paths below `/realms/{realm}/{extension}` and `/admin/realms/{realm}/{extension}` belong to Java extensions; see [conflicts.md](conflicts.md) | `services/src/main/java/org/keycloak/services/resources/RealmsResource.java` | default | heart | missing |
+| HTTP-RULE-13 | CORS: allowed origins come from the token's `allowed-origins` or the client's web origins, `+` means the redirect URI origins, preflight answers are cached for 3600 seconds | `services/src/main/java/org/keycloak/services/cors/DefaultCorsFactory.java` | default | heart | done |
+| HTTP-RULE-14 | Other paths below `/realms/{realm}/{extension}` and `/admin/realms/{realm}/{extension}` belong to Java extensions, which Hemlock cannot load, so they answer 404; see [conflicts.md](conflicts.md) | `services/src/main/java/org/keycloak/services/resources/RealmsResource.java` | default | heart | n/a |
 
 ## Count
 

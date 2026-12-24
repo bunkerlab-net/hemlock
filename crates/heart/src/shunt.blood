@@ -1,0 +1,275 @@
+/// Long request heads.
+///
+/// Blood's HTTP server refuses a head of more than 8192 bytes or 32 lines, and has no setting for that.
+/// A browser with a Kerberos ticket, a client certificate or many cookies sends more behind a gateway,
+/// and Keycloak accepts it.
+///
+/// The shunt sits between the socket and the server. It reads each head with Blood's own parser and
+/// Keycloak's limits. A head that the server accepts passes through unchanged. For a longer one, the
+/// server gets a short head with the same method, path and framing, and the antechamber keeps the
+/// original. Each request gets its own head back before any other code of ours sees it. Both sides use
+/// the same parser, so they agree on where a request ends.
+namespace heart
+
+/// The limits of Keycloak (`application.properties`).
+priv const MAX_REQUEST_LINE: u64 = 32_779
+priv const MAX_FIELDS: u64 = 65_535
+/// Keycloak has no limit for the number of lines. Envoy refuses more than 100 by default.
+priv const LIMITS: http.ConnLimits = http.ConnLimits { max_head: 98_318, max_headers: 256 }
+/// How much of unfinished heads one listener keeps, so that slow clients cannot use up the memory.
+priv const MAX_HELD: u64 = 33_554_432
+priv const READ: u64 = 16_384
+/// How often one call may read more of an unfinished head. The longest head needs 7 reads. If a client
+/// sends without end, the other connections get their turn first, and the poller reports the rest again.
+priv const MAX_READS: u64 = 8
+
+/// Names the kept head in a short one. A client that sends it gets a short head too, which holds only
+/// what we wrote, so nobody can ask for the head of someone else.
+priv const MARK: str = "X-Hemlock-Head"
+
+/// A head as the client sent it. Its spans point into `bytes`.
+pub struct Original {
+    pub head: http.RequestHead,
+    pub bytes: Vec<u8>,
+}
+
+/// Where a connection is.
+priv enum Stretch {
+    Head,
+    /// This many bytes of a body are still to come.
+    Length(u64),
+    Chunks(http.ChunkedDecoder),
+    /// The server refuses this head and closes the connection, so the rest does not matter.
+    Refused,
+}
+
+priv enum Stop {
+    End,
+    /// A head has begun, but its end has not arrived.
+    Partial,
+    /// A head that the server does not accept as it is.
+    Long { head: http.RequestHead, end: u64 },
+}
+
+priv struct Lane {
+    stretch: Stretch = .Head,
+    /// Where the search for the end of an unfinished head goes on.
+    scan: u64 = 0,
+    /// The unfinished head.
+    held: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+priv fn Lane.begin_body(mut l: Lane, head: http.RequestHead) {
+    l.stretch = if head.chunked { .Chunks(http.ChunkedDecoder.new()) } else if head.content_length > 0 { .Length(head.content_length) } else { .Head }
+}
+
+/// Follows the requests in `bytes` from `at`, and leaves `at` where it stopped.
+priv fn Lane.follow(mut l: Lane, bytes: [u8], mut at: u64) -> Stop {
+    while at < bytes.len() {
+        let rest: [u8] = bytes[at..]
+        match l.stretch {
+            .Refused => at = bytes.len(),
+            .Length(left) => {
+                let n = std.num.min(left, rest.len())
+                at += n
+                l.stretch = if n == left { .Head } else { .Length(left - n) }
+            }
+            .Chunks(decoder) => {
+                let next = decoder
+                let body = std.bytes.Bytes.new()
+                let n = next.feed(rest, mut body) catch { http.BadReply { .. } => 0 }
+                at += n
+                l.stretch = if next.is_done() { .Head } else if n == 0 { .Refused } else { .Chunks(next) }
+            }
+            .Head => {
+                let scan = l.scan
+                let step = http.next_head(rest, mut scan, LIMITS)
+                l.scan = scan
+                match step {
+                    .More => return .Partial,
+                    .Refused { .. } => l.stretch = .Refused,
+                    .Whole { head, end } => {
+                        l.scan = 0
+                        let fits = end <= http.MAX_HEAD && head.header_count.to_u64() <= http.MAX_HEADERS
+                        if fits && !has_mark(rest, head) {
+                            at += end
+                            l.begin_body(head)
+                        } else if exceeds(rest, head) {
+                            l.stretch = .Refused
+                        } else {
+                            return .Long { head, end }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .End
+}
+
+priv fn has_mark(rx: [u8], head: http.RequestHead) -> bool { (try http.header(rx, head, MARK)) is .Ok(_) }
+
+/// Whether Keycloak refuses a long head too, or the server answers it without telling us.
+priv fn exceeds(rx: [u8], head: http.RequestHead) -> bool {
+    head.headers.off.to_u64() - 2 > MAX_REQUEST_LINE || head.headers.len.to_u64() > MAX_FIELDS || head.method is .Connect
+        || !http.path_bytes(rx, head).starts_with(b"/")
+}
+
+/// What the server gets in place of a long head. The query is missing, but the parser has checked it.
+priv fn push_short_head(mut out: std.bytes.Bytes, rx: [u8], head: http.RequestHead, number: u64) {
+    out.push_str(head.method.name())
+    out.push_byte(' ')
+    out.push_bytes(http.path_bytes(rx, head))
+    out.push_str(if head.minor == 0 { " HTTP/1.0\r\nHost: x\r\n" } else { " HTTP/1.1\r\nHost: x\r\n" })
+    if head.chunked { out.push_str("Transfer-Encoding: chunked\r\n") }
+    if head.content_length > 0 { out.push_str("Content-Length: ${head.content_length}\r\n") }
+    if head.expect_continue { out.push_str("Expect: 100-continue\r\n") }
+    out.push_str(if head.keep_alive { "Connection: keep-alive\r\n" } else { "Connection: close\r\n" })
+    out.push_str("$MARK: $number\r\n\r\n")
+}
+
+/// The number of the kept head that `req` stands for.
+priv fn mark_of(req: http.Request) -> Option<u64> {
+    let span = http.header(req.rx, req.head, MARK) catch { std.NotFound {} => return .None }
+    let from = span.off.to_u64()
+    let text = std.bytes.to_str(req.rx.view_range(from, from + span.len.to_u64())) ?? return .None
+    (try std.num.parse_u64(text)).ok()
+}
+
+priv fn moved(span: std.bytes.Span, by: u32) -> std.bytes.Span { std.bytes.Span { off: span.off + by, len: span.len } }
+
+/// Gives `req` its own head back. The bytes go behind the body, where the parameters and the body keep
+/// their places.
+priv fn restore(mut req: http.Request, original: Original) {
+    let by = req.rx.len().to_u32()
+    let head = original.head
+    head.target = moved(head.target, by)
+    head.headers = moved(head.headers, by)
+    if head.authority.len > 0 { head.authority = moved(head.authority, by) }
+    head.keep_alive = req.head.keep_alive
+    req.rx.push_bytes(original.bytes)
+    req.head = head
+}
+
+/// The request with its long head but without a body, or `None` when its head was short. `last` says that
+/// nobody asks for this head again.
+pub fn long_request(conn: u64, req: http.Request, last: bool) -> Option<http.Request> needs { Antechamber } {
+    let number = mark_of(req) ?? return .None
+    let original = Antechamber.recall(conn, number, last) ?? return .None
+    let empty = std.bytes.Span { off: 0, len: 0 }
+    let Original { head, bytes } = original
+    let whole = http.Request.from_wire(http.WireRequest { head, body: empty }, std.bytes.Bytes.from_vec(move bytes))
+    whole.match_status = req.match_status
+    whole.route_id = req.route_id
+    .Some(whole)
+}
+
+/// Gives the request of a worker its long head back.
+pub fn restore_for_worker(conn: u64, mut req: http.Request) needs { Antechamber } {
+    let number = mark_of(req) ?? return
+    if Antechamber.recall(conn, number, true) is .Some(original) { restore(mut req, original) }
+}
+
+priv struct Lanes {
+    /// By socket.
+    all: Vec<Lane>,
+    /// The bytes of all unfinished heads.
+    held: u64,
+}
+
+/// Takes the lane of a socket out, and leaves a new one.
+priv fn take_lane(mut l: Lanes, fd: i32) -> Lane {
+    let index = fd.to_u64()
+    while l.all.len() <= index { l.all.push(Lane {}) }
+    let lane = std.mem.replace(mut l.all[index], Lane {})
+    l.held -= lane.held.len()
+    lane
+}
+
+/// Puts a lane back. Returns false when that takes too much memory.
+priv fn put_lane(mut l: Lanes, fd: i32, move lane: Lane) -> bool {
+    let size = lane.held.len()
+    if size > 0 && l.held + size > MAX_HELD { return false }
+    l.held += size
+    l.all[fd.to_u64()] = lane
+    true
+}
+
+priv fn abandon(move lanes: std.sync.Mutex<Lanes>) { let _ = std.sync.Mutex.into_inner(move lanes) }
+
+/// Moves the requests in `held` to `into`, with short heads for long ones, and leaves an unfinished head
+/// in `held`. Returns whether it left one.
+priv fn divert(mut lane: Lane, fd: i32, mut held: std.bytes.Bytes, mut into: std.bytes.Bytes) -> bool needs { Antechamber } {
+    loop {
+        let at: u64 = 0
+        let stop = lane.follow(held.view_of(), mut at)
+        into.push_bytes(held.view_range(0, at))
+        match stop {
+            .End => { held = std.bytes.Bytes.new(); return false }
+            .Partial => { held.consume(at); return true }
+            .Long { head, end } => {
+                let bytes: [u8] = held.view_range(at, at + end)
+                let number = Antechamber.shelve(fd, Original { head, bytes: bytes.to_vec() })
+                push_short_head(mut into, bytes, head, number)
+                lane.begin_body(head)
+                held.consume(at + end)
+            }
+        }
+    }
+}
+
+/// Leads long heads around the server. It reads plain HTTP, so it cannot help on a TLS listener.
+pub layer Shunt: std.sys.Net needs { std.sys.Net, Antechamber } {
+    let lanes: std.sync.Mutex<Lanes> = std.sync.Mutex.new(Lanes { all: [], held: 0 })
+    defer abandon(move lanes)
+
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        let raw = fd.borrow().raw_fd()
+        let start = into.len()
+        let got = std.sys.Net.recv_upto(fd, mut into, max_bytes)?
+        // Nearly always, whole requests arrive that the server accepts as they are.
+        let at = start
+        let done = lanes.with { mut l =>
+            let index = raw.to_u64()
+            while l.all.len() <= index { l.all.push(Lane {}) }
+            l.all[index].held.is_empty() && l.all[index].follow(into.view_of(), mut at) is .End
+        }
+        if done || got == 0 { return got }
+
+        let lane = lanes.with { mut l => take_lane(mut l, raw) }
+        let held = std.mem.replace(mut lane.held, std.bytes.Bytes.new())
+        held.push_bytes(into.view_range(at, into.len()))
+        into.truncate(at)
+        let trouble: Option<std.sys.IoError> = .None
+        let ended = false
+        let partial = divert(mut lane, raw, mut held, mut into)
+        // The rest of a head usually waits in the socket already.
+        for _ in 0..MAX_READS {
+            if !partial { break }
+            let more = std.sys.Net.recv_upto(fd, mut held, READ) catch {
+                std.sys.IoError { kind, path } => {
+                    trouble = .Some(std.sys.IoError { kind, path })
+                    break
+                }
+            }
+            if more == 0 { ended = true; break }
+            partial = divert(mut lane, raw, mut held, mut into)
+        }
+        lane.held = move held
+        let fits = lanes.with { mut l => put_lane(mut l, raw, move lane) }
+        if !fits { fail std.sys.io(.Invalid, "too many unfinished request heads") }
+        let passed = into.len() - start
+        if passed > 0 || ended { return passed }
+        if trouble is .Some(e) { fail e.clone() }
+        fail std.sys.io(.WouldBlock, "the request head is not complete")
+    }
+
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let raw = fd.borrow().raw_fd()
+        let _ = lanes.with { mut l => take_lane(mut l, raw) }
+        Antechamber.departed(raw)
+        std.sys.Net.close(move fd)?
+    }
+
+    ..
+}

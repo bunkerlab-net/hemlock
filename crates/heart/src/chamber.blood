@@ -4,15 +4,16 @@
 namespace heart
 
 pub shareable service DatabaseProbe {
+    /// Applies the pending migrations and returns how many there were. While another replica migrates
+    /// it waits, however long that takes.
+    fn migrate() -> u64 fails { sql.Error }
     /// Whether the database answers a query now. It may block for as long as the driver's timeout.
     fn is_reachable() -> bool
 }
 
-priv fn answers() -> bool needs { sql.Db } { (sql"SELECT 1".scalar<i64>() ?? 0) == 1 }
-
-/// Answers one worker request. No protocol crate is attached yet, so there is nothing to route to.
-priv fn pump(meta: http.RequestMeta) -> http.Outcome needs { sql.Db } {
-    http.Outcome.Reply(http.Response.status(if meta.match_status == 0 { 404 } else { meta.match_status }))
+/// Answers visits on a worker thread, with a database.
+pub shareable service Chamber {
+    fn answer(vessel: str, visit: aorta.Visit) -> aorta.Reply fails { aorta.Fault }
 }
 
 priv fn create_folder(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -54,18 +55,25 @@ pub fn open_or_create(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } fai
     created
 }
 
+priv fn answers() -> bool needs { sql.Db } { (sql"SELECT 1".scalar<i64>() ?? 0) == 1 }
+
 /// SQLite: each use opens the file. It is our own file, so it skips the full integrity walk.
-pub layer SqliteChamber(path: str): http.WorkerHandler, DatabaseProbe needs { std.sys.Fs, std.sys.Clock, std.Log } {
-    fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+pub layer SqliteChamber(path: str): Chamber, DatabaseProbe needs { std.sys.Fs, std.sys.Clock, std.Log, aorta.Genome } {
+    fn answer(vessel: str, visit: aorta.Visit) -> aorta.Reply fails { aorta.Fault } {
         try {
-            provide { sql.sqlite.Open(path, trusted: true) } { pump(meta) }
+            provide { sql.sqlite.Open(path, trusted: true) } { flow(vessel, visit)? }
         } catch {
+            aorta.Fault { status, error, description } => fail aorta.Fault { status, error, description },
             e => {
                 let reason = "$e"
                 std.Log.error("could not open the database", [.Str("error.type", reason)])
-                http.Outcome.Reply(http.Response.status(503))
+                fail aorta.Fault.of_status(503)
             }
         }
+    }
+
+    fn migrate() -> u64 fails { sql.Error } {
+        provide { sql.sqlite.Open(path, trusted: true) } { marrow.migrate()? }
     }
 
     fn is_reachable() -> bool {
@@ -74,15 +82,52 @@ pub layer SqliteChamber(path: str): http.WorkerHandler, DatabaseProbe needs { st
 }
 
 /// PostgreSQL: every use borrows a connection from the shared pool. No reply takes longer than
-/// `read_timeout_ms`, so a frozen database cannot hold a worker.
-pub layer PostgresChamber(pool: sql.pg.Pool, read_timeout_ms: u64): http.WorkerHandler, DatabaseProbe
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, marrow.SocketOptions }
-{
-    fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        provide { marrow.Tourniquet.Net(read_timeout_ms), marrow.Tourniquet.Poll(read_timeout_ms), sql.pg.Pooled(pool) } { pump(meta) }
+/// `read_timeout_ms`, so a frozen database cannot hold a worker. Only the migrations have a connection
+/// of their own without that limit, and the pool opens its first connection after them.
+pub layer PostgresChamber(url: str, pool: sql.pg.Pool, read_timeout_ms: u64): Chamber, DatabaseProbe
+    needs {
+        std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, marrow.SocketOptions, aorta.Genome,
     }
+{
+    fn answer(vessel: str, visit: aorta.Visit) -> aorta.Reply fails { aorta.Fault } {
+        provide { marrow.Tourniquet.Net(read_timeout_ms), marrow.Tourniquet.Poll(read_timeout_ms), sql.pg.Pooled(pool) } { flow(vessel, visit)? }
+    }
+
+    fn migrate() -> u64 fails { sql.Error } { marrow.migrate_postgres(url)? }
 
     fn is_reachable() -> bool {
         provide { marrow.Tourniquet.Net(read_timeout_ms), marrow.Tourniquet.Poll(read_timeout_ms), sql.pg.Pooled(pool) } { answers() }
+    }
+}
+
+/// What the workers of one public listener need besides the database.
+pub struct Doorway {
+    pub site: aorta.Site,
+    pub scheme: aorta.Scheme,
+    /// Makes request ids unique across listeners and replicas.
+    pub stamp: str,
+}
+
+pub fn request_id(stamp: str, request: u64) -> str { "$stamp-$request" }
+
+priv fn attend(doorway: Doorway, taps: Vec<Tap>, meta: http.RequestMeta, req: http.Request, peer: aorta.Peer) -> aorta.Reply
+    needs { Chamber, pulse.Vitals } fails { aorta.Fault }
+{
+    let .Some(tap) = tap_of(taps, meta.route_id) else { fail aorta.Fault.not_found() }
+    // The tables may not exist yet.
+    if !pulse.Vitals.is_started() { fail aorta.Fault.of_status(503) }
+    let visit = aorta.Visit.new(doorway.site, req, tap.route.id, request_id(doorway.stamp, meta.request_id), peer, doorway.scheme)?
+    Chamber.answer(tap.vessel, visit)?
+}
+
+/// Turns a request into a visit, and the reply into a response.
+pub layer Capillaries(doorway: Doorway, taps: Vec<Tap>): http.WorkerHandler needs { Chamber, Antechamber, pulse.Vitals } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let peer = Antechamber.take(meta.request_id)
+        let media = req.header("Content-Type") ?? ""
+        let reply = attend(doorway, taps, meta, req, peer) catch { fault => aorta.Reply.of_fault(fault) }
+        let response = reply.seal(media)
+        Antechamber.measured(meta.conn_id.raw(), meta.request_id, response.body.len())
+        http.Outcome.Reply(move response)
     }
 }

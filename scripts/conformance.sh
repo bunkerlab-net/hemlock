@@ -58,7 +58,9 @@ await_keycloak() {
 }
 
 start_hemlock() {
-    HEMLOCK_DB_URL="sqlite:$work/hemlock.db" HEMLOCK_HTTP_PORT=0 HEMLOCK_HTTP_MANAGEMENT_PORT=0 target/hemlock start 2>"$work/hemlock.log" &
+    # The port is not known yet, so the server takes its URL from the request, as Keycloak does here.
+    HEMLOCK_DB_URL="sqlite:$work/hemlock.db" HEMLOCK_HOSTNAME_STRICT=false HEMLOCK_HTTP_PORT=0 HEMLOCK_HTTP_MANAGEMENT_PORT=0 \
+        target/hemlock start 2>"$work/hemlock.log" &
     server=$!
     for _ in $(seq 100); do
         port=$(sed -n 's/.*"server.port":\([0-9]*\).*/\1/p' "$work/hemlock.log")

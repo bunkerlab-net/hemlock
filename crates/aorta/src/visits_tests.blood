@@ -1,0 +1,133 @@
+namespace aorta
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct RoleRepresentation {
+    name: str = "",
+    composite: bool = false,
+}
+
+priv fn show(f: Fault, media: str) -> str {
+    let r = Reply.of_fault(f).seal(media)
+    "${r.status} ${std.text.from_utf8_lossy(r.body.as_bytes())}"
+}
+
+/// The answer to a role in JSON.
+priv fn read_role(body: str, media: str) -> str fails { http.Rejected, Refusal, Fault } {
+    let place = site("xforwarded")?
+    let req = request("POST", "/admin/realms/master/roles", if media.is_empty() { "" } else { "Content-Type: $media" }, body)?
+    let visit = Visit.new(place, req, 1, "id", docker_bridge(), .Http)?
+    try { "read ${visit.json<RoleRepresentation>("RoleRepresentation")?.name}" } catch { f => show(f, media) }
+}
+
+/// The fields of a form, as `name=value` lines.
+priv fn read_form(body: str) -> str fails { http.Rejected, Refusal, Fault } {
+    let media = "application/x-www-form-urlencoded"
+    let place = site("xforwarded")?
+    let req = request("POST", "/token", "Content-Type: $media", body)?
+    let visit = Visit.new(place, req, 1, "id", docker_bridge(), .Http)?
+    try { std.text.join(["${f.0}=${f.1}" for f in visit.form()?], "&") } catch { f => show(f, media) }
+}
+
+/// The recorded status and body for a request in `bodies.txt`.
+priv fn recorded(file: str, sent: str) -> str fails { NotFound } {
+    let start = file.find("\n> $sent\nHTTP/1.1 ")? + sent.len() + 13
+    let blank = file.find_from("\n\n", start)? + 2
+    "${file[start..start + 3]} ${file[blank..file.find_from("\n", blank)?]}"
+}
+
+test "broken JSON gets the recorded answers of Keycloak" {
+    provide { std.sys.Host } {
+        let file = std.sys.Fs.read_text("crates/aorta/testdata/keycloak-26.8.4/bodies.txt")?
+        let bodies = [
+            "{\"name\":\"a\",\"bogus\":1}",
+            "{\"name\":\"a\",\n  \"bogus\" : {\"x\":1}}",
+            "{\"name\":{\"a\":1}}",
+            "{\"name\":\"a\",\"composite\":\"maybe\"}",
+            "{\"name\":\"a\"",
+            "{\"name\":",
+            "[]",
+        ]
+        for body in bodies { std.r#test.assert_eq(body, read_role(body, "application/json")?, recorded(file, body)?) }
+        assert read_role("{\"name\":\"x\"}", "text/plain")? == recorded(file, "{\"name\":\"x\"} text/plain")?
+        assert read_form("grant_type=%zz")? == recorded(file, "form grant_type=%zz")?
+        let long = std.text.repeat("a", 131_073)
+        assert read_form("grant_type=password&client_id=$long")? == recorded(file, "form attribute of 131073")?
+    }
+}
+
+test "a body that Keycloak fails on with status 500 gets 400" {
+    let want = "400 {\"error\":\"invalid_request\",\"error_description\":\"Cannot parse the JSON\"}"
+    assert read_role("", "application/json")? == want
+    assert read_role("null", "application/json")?.starts_with("400 ")
+    assert read_role("{\"name\":\"x\"}", "application/json; charset=UTF-8")? == "read x"
+}
+
+test "forms keep order, repeats and empty values" {
+    assert read_form("a=1&a=2&b&c=x+y%26")? == "a=1&a=2&b=&c=x y&"
+    assert read_form(std.text.repeat("a&", 1_001))?.starts_with("413 ")
+}
+
+test "hostile JSON positions never read past the end" {
+    for text in ["\"", "\"a", "\"a\\", "\"a\"", "\"a\" :", "\"a\":  ", "\"a\":1"] {
+        for at in 0..text.len() + 3 { assert after_value_start(text, at) <= text.len() }
+    }
+}
+
+test "path parameters and queries are decoded, and broken escapes are not a parameter" {
+    let place = site("xforwarded")?
+    let req = request("GET", "/realms/a%2Fb%20c+d?x=1+2&y=%C3%A9&x=3", "", "")?
+    req.params[0] = std.bytes.Span { off: 12, len: 11 }
+    req.param_count = 1
+    let visit = Visit.new(place, req, 1, "id", docker_bridge(), .Http)?
+    assert visit.param(0) == .Some("a/b c+d")
+    assert visit.param(1) is .None
+    assert visit.query() == [("x", "1 2"), ("y", "\u{e9}"), ("x", "3")]
+}
+
+test "a malformed host is refused, and a missing one is allowed for HTTP/1.0" {
+    let bad = Hints { host: .Some("a/b") }
+    assert (try Caller.resolve(bad, docker_bridge(), Trust {}, .Http, "/")).is_err()
+    assert Caller.resolve(Hints {}, docker_bridge(), Trust {}, .Http, "/")?.base.text() == "http://localhost/"
+}
+
+priv fn peer(text: str) -> Peer { .V4(std.sys.Ipv4Addr.parse(text) ?? std.sys.Ipv4Addr.from_bits(0)) }
+
+test "trusted addresses take addresses and blocks" {
+    let t = Trust.of(["10.0.0.0/8", "192.168.1.7", "localhost", "[::1]", "fd00::/8", "0.0.0.0/32"])?
+    assert t.covers(peer("10.255.0.1")) && t.covers(peer("192.168.1.7")) && t.covers(peer("127.0.0.1"))
+    assert !t.covers(peer("11.0.0.1")) && !t.covers(peer("192.168.1.8"))
+    assert Trust.of(["0.0.0.0/0"])?.covers(peer("8.8.8.8"))
+    assert !Trust.of([])?.covers(peer("8.8.8.8"))
+    assert Trust {}.covers(peer("8.8.8.8"))
+    for bad in ["10.0.0.0/33", "10.0.0/8", "proxy.example", "10.0.0.1:80", "", "::1/129", "10.0.0.0/x"] {
+        assert (try Trust.of([bad.clone()])).is_err()
+    }
+}
+
+priv fn hostname_refusal(name: Option<str>, admin: Option<str>, strict: bool, dynamic: bool) -> str {
+    match try Hostname.new(name, admin, strict, dynamic) { .Ok(_) => "", .Err(Refusal { message }) => message }
+}
+
+test "host name settings follow Keycloak's checks" {
+    assert hostname_refusal(.None, .None, true, false) == "HEMLOCK_HOSTNAME is required, unless HEMLOCK_HOSTNAME_STRICT is false"
+    assert hostname_refusal(.None, .None, false, false) == ""
+    assert hostname_refusal(.Some("kc.example"), .None, true, false) == ""
+    assert hostname_refusal(.Some("https://kc.example/auth"), .Some("https://admin.example:9443"), true, true) == ""
+    assert hostname_refusal(.Some("kc.example"), .Some("https://admin.example"), true, false) == "HEMLOCK_HOSTNAME must be a URL when HEMLOCK_HOSTNAME_ADMIN is set"
+    assert hostname_refusal(.Some("kc.example"), .None, true, true) == "HEMLOCK_HOSTNAME must be a URL when HEMLOCK_HOSTNAME_BACKCHANNEL_DYNAMIC is true"
+    assert hostname_refusal(.None, .None, false, true) == "HEMLOCK_HOSTNAME must be a URL when HEMLOCK_HOSTNAME_BACKCHANNEL_DYNAMIC is true"
+    for bad in ["kc.example:8443", "kc.example/auth", "https://", "https://a b", "https://u@a", "https://a?x", "https://a#x", "ftp://a", "a_b", "-a", "https://a:99999", ""] {
+        assert hostname_refusal(.Some(bad.clone()), .None, true, false) == "HEMLOCK_HOSTNAME is neither a host name nor a valid URL"
+    }
+    assert hostname_refusal(.Some("https://a"), .Some("admin.example"), true, false) == "HEMLOCK_HOSTNAME_ADMIN is not a valid URL"
+}
+
+test "a realm URL wins, unless it is broken" {
+    let h = Hostname.new(.Some("https://kc.example"), .Some("https://admin.example"), true, false)?
+    let here = BaseUrl { scheme: .Http, host: "10.0.0.1", port: .Some(8080) }
+    assert h.frontend(here, .Some("https://login.example/x")).text() == "https://login.example/x/"
+    assert h.frontend(here, .Some("nonsense")).text() == "https://kc.example/"
+    assert h.administration(here, .Some("https://login.example")).text() == "https://admin.example/"
+    assert h.frontend(here, .None).join("/realms/a") == "https://kc.example/realms/a"
+}

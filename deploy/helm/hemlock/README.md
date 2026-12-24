@@ -56,7 +56,7 @@ Empty passwords are generated once and stored in the Secret. Helm keeps this Sec
 
 ### Hemlock parameters
 
-The Secret must contain the complete PostgreSQL connection URL. The chart rejects `HEMLOCK_` variables in `extraEnvVars`. Explicit server settings take precedence over environment imports.
+The Secret must contain the complete PostgreSQL connection URL. The chart rejects `HEMLOCK_` variables in `extraEnvVars`. Put [other settings](../../../docs/deployment.md#change-the-settings) in a ConfigMap and name it in `extraEnvVarsCM`. Explicit server settings take precedence over environment imports.
 
 | Name | Description | Default |
 | --- | --- | --- |
@@ -66,6 +66,7 @@ The Secret must contain the complete PostgreSQL connection URL. The chart reject
 | `image.digest` | SHA-256 digest instead of a tag. | `""` |
 | `image.pullPolicy` | Image pull policy. | `IfNotPresent` |
 | `image.pullSecrets` | Registry Secret names. | `[]` |
+| `hostname` | Public host name or base URL. If empty, use the scheme and host of the gateway. | `""` |
 | `database.existingSecret` | Database Secret in the release namespace. Ignored when `postgresql.enabled` is true. | `hemlock-db` |
 | `database.existingSecretKey` | Key containing the database URL. | `url` |
 | `database.readTimeoutMs` | PostgreSQL reply timeout in milliseconds. | `10000` |
