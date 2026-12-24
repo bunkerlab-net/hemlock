@@ -1,0 +1,386 @@
+/// What a scenario works with: it sends requests to one server, and every answer is recorded.
+///
+/// ```blood
+/// pub fn userinfo_without_token(mut s: Sample) needs { http.Client, std.sys.Clock } {
+///     s.see("no token", get("/realms/assay/protocol/openid-connect/userinfo"))
+/// }
+/// ```
+///
+/// A step label is unique within its scenario and names the reading in the report. Nothing here
+/// fails: a server without the endpoint gives an empty text for what is missing, and the scenario
+/// goes on.
+namespace assay
+
+pub const REALM: str = "assay"
+/// The master realm's admin tokens live for 60 seconds.
+priv const ADMIN_TOKEN_NS: u64 = 40_000_000_000
+priv const REDIRECT_LIMIT: u64 = 10
+/// Keycloak has endpoints that answer browsers and other clients differently.
+priv const BROWSER_ACCEPT: str = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+
+/// One of the two servers.
+pub struct Donor {
+    /// Without a slash at the end.
+    pub base: str,
+    pub admin_user: str,
+    pub admin_password: str,
+}
+
+/// A request in the making.
+pub struct Ask {
+    priv method: http.Method,
+    /// A path on the server, or a whole URL.
+    priv target: str,
+    priv query: str,
+    priv headers: Vec<(str, str)>,
+    priv kind: str,
+    priv body: str,
+    priv admin: bool,
+    priv generated: Vec<str>,
+}
+
+pub fn ask(method: http.Method, target: str) -> Ask {
+    Ask { method, target: target.clone(), query: "", headers: [], kind: "", body: "", admin: false, generated: [] }
+}
+pub fn get(target: str) -> Ask { ask(.Get, target) }
+pub fn post(target: str) -> Ask { ask(.Post, target) }
+pub fn put(target: str) -> Ask { ask(.Put, target) }
+pub fn delete(target: str) -> Ask { ask(.Delete, target) }
+
+priv fn add_pair(mut text: str, key: str, value: str) {
+    if text != "" { text.push("&") }
+    std.url.push_query(mut text, key, value)
+}
+
+pub fn Ask.with_query(move a: Ask, key: str, value: str) -> Ask {
+    add_pair(mut a.query, key, value)
+    a
+}
+
+/// Adds a form field.
+pub fn Ask.with_form(move a: Ask, key: str, value: str) -> Ask {
+    add_pair(mut a.body, key, value)
+    a.kind = "application/x-www-form-urlencoded"
+    a
+}
+
+/// Sends `body` as it is.
+pub fn Ask.with_body(move a: Ask, kind: str, body: str) -> Ask {
+    a.kind = kind.clone()
+    a.body = body.clone()
+    a
+}
+
+pub fn Ask.with_json(move a: Ask, body: str) -> Ask { a.with_body("application/json", body) }
+
+pub fn Ask.with_header(move a: Ask, name: str, value: str) -> Ask {
+    a.headers.push((name.clone(), value.clone()))
+    a
+}
+
+pub fn Ask.with_bearer(move a: Ask, token: str) -> Ask { a.with_header("Authorization", "Bearer $token") }
+
+pub fn Ask.with_basic(move a: Ask, id: str, secret: str) -> Ask {
+    let pair = std.enc.base64_str("$id:$secret", .Standard)
+    a.with_header("Authorization", "Basic $pair")
+}
+
+/// Sends the request as the server's administrator.
+pub fn Ask.as_admin(move a: Ask) -> Ask {
+    a.admin = true
+    a
+}
+
+/// Says that the member `name` of this answer is random. Use it only for a member whose name does
+/// not say so by itself, and otherwise add a rule.
+pub fn Ask.generates(move a: Ask, name: str) -> Ask {
+    a.generated.push(name.clone())
+    a
+}
+
+/// An answer. Everything that is not there reads as an empty text.
+pub struct Reply {
+    /// 0 when no answer came.
+    pub status: u64,
+    /// The absolute URL that answered.
+    pub url: str,
+    pub body: Vec<u8>,
+    pub json: std.json.Value,
+    priv headers: Vec<(str, str)>,
+}
+
+/// The first header with this lowercase name.
+pub fn Reply.header(r: Reply, name: str) -> str {
+    for (key, value) in r.headers {
+        if key == name { return value.clone() }
+    }
+    ""
+}
+
+/// The text of a JSON member.
+pub fn Reply.member(r: Reply, name: str) -> str { member(r.json, name) }
+
+/// The member `want` of the first item in a JSON list whose member `name` is `value`.
+pub fn Reply.item(r: Reply, name: str, value: str, want: str) -> str {
+    for i in 0..r.json.len() {
+        if r.json.at_view(i) is .Some(item) && member(item, name) == value { return member(item, want) }
+    }
+    ""
+}
+
+/// The last path segment of `Location`, which is the id of an object that was just made.
+pub fn Reply.new_id(r: Reply) -> str {
+    let parts = r.header("location").split("/")
+    parts[parts.len() - 1].clone()
+}
+
+/// An OAuth response parameter, from the query or fragment of the redirect or from a form that
+/// posts itself.
+pub fn Reply.param(r: Reply, name: str) -> str {
+    let (rest, fragment) = cut(r.header("location"), "#")
+    let (_, query) = cut(rest, "?")
+    for text in [query, fragment] {
+        for (key, value) in params(text) {
+            if key == name { return value.clone() }
+        }
+    }
+    for form in forms(r.body) {
+        for input in form.inputs {
+            if input.name == name { return input.value.clone() }
+        }
+    }
+    ""
+}
+
+/// One run of a scenario on one server: a browser with its cookies, and everything it saw.
+pub struct Sample {
+    pub stain: Stain,
+    priv donor: Donor,
+    priv cookies: http.CookieJar,
+    priv admin_token: str,
+    priv admin_token_at: u64,
+}
+
+/// Makes a fresh test realm on the server and starts a run in it.
+pub fn Sample.open(donor: Donor) -> Sample needs { http.Client, std.sys.Clock } {
+    let s = Sample {
+        stain: Stain.new(donor.base, KeyRing.from_jwks(.Null, [])),
+        donor: donor.clone(),
+        cookies: http.CookieJar.with_key(std.crypto.SipKey.from_bytes([7u8; 16])),
+        admin_token: "",
+        admin_token_at: 0,
+    }
+    let _ = s.exchange(delete("/admin/realms/$REALM").as_admin())
+    s.stain.begin("create the test realm")
+    match s.exchange(post("/admin/realms").as_admin().with_json(REALM_JSON)) {
+        .Ok(reply) => if reply.status == 201 { s.stain.exact("status", "201") } else {
+            // Two servers without the realm would agree about everything that follows.
+            s.stain.put("status", .Fault("${reply.status}, so there is no test realm"))
+        },
+        .Err(why) => s.stain.put("status", .Fault(why)),
+    }
+    s.read_keys()
+    s
+}
+
+/// Fetches the keys that the server publishes now. Call it after a scenario changes them.
+pub fn Sample.read_keys(mut s: Sample) needs { http.Client, std.sys.Clock } {
+    let jwks: std.json.Value = match s.exchange(get("/realms/$REALM/protocol/openid-connect/certs")) {
+        .Ok(reply) => reply.json.clone(),
+        .Err(_) => .Null,
+    }
+    s.stain.keys = KeyRing.from_jwks(jwks, std.bytes.of_str(HMAC_SECRET))
+}
+
+/// Removes the test realm and gives the readings.
+pub fn Sample.close(move s: Sample) -> Vec<Reading> needs { http.Client, std.sys.Clock } {
+    let _ = s.exchange(delete("/admin/realms/$REALM").as_admin())
+    let Sample { stain, .. } = move s
+    let Stain { readings, .. } = move stain
+    readings
+}
+
+/// Sends a request and records the whole answer. Redirects are recorded and not followed.
+pub fn Sample.send(mut s: Sample, step: str, move a: Ask) -> Reply needs { http.Client, std.sys.Clock } {
+    s.stain.begin(step)
+    s.stain.generated = a.generated.clone()
+    match s.exchange(move a) {
+        .Ok(reply) => {
+            s.record(reply)
+            reply
+        }
+        .Err(why) => {
+            s.stain.put("answer", .Fault(why))
+            Reply { status: 0, url: "", body: [], json: .Null, headers: [] }
+        }
+    }
+}
+
+/// Like `send`, for a step whose answer the scenario does not need.
+pub fn Sample.see(mut s: Sample, step: str, move a: Ask) needs { http.Client, std.sys.Clock } { let _ = s.send(step, move a) }
+
+/// Records something the scenario worked out itself.
+pub fn Sample.note(mut s: Sample, step: str, text: str) {
+    s.stain.begin(step)
+    s.stain.text("note", text)
+}
+
+/// Waits, for example between two polls of the device flow.
+pub fn Sample.pause(_s: Sample, seconds: i64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.Duration { ns: seconds * 1_000_000_000 })
+}
+
+/// Follows redirects while they stay on this server, like a browser. Gives the first answer that is
+/// a page or leaves the server.
+pub fn Sample.browse(mut s: Sample, step: str, move first: Ask) -> Reply needs { http.Client, std.sys.Clock } {
+    let reply = s.send(step, (move first).with_header("Accept", BROWSER_ACCEPT))
+    for hop in 1..REDIRECT_LIMIT {
+        let next = reply.header("location")
+        if reply.status < 300 || reply.status > 399 || !s.is_own(next) { break }
+        reply = s.send("$step, redirect $hop", get(next).with_header("Accept", BROWSER_ACCEPT))
+    }
+    reply
+}
+
+/// Fills in the login page and sends it. This is the only place that knows the login page: it finds
+/// the form as existing scripts do.
+pub fn Sample.sign_in(mut s: Sample, step: str, page: Reply, username: str, password: str) -> Reply needs { http.Client, std.sys.Clock } {
+    s.submit(step, page, "kc-form-login", [("username", username.clone()), ("password", password.clone())])
+}
+
+/// Sends a form of the page. `values` fill in inputs, and hidden inputs keep the value they have.
+/// With an empty `id` the first form is sent. A page without the form is a fault: Keycloak has it, or
+/// the scenario is wrong.
+pub fn Sample.submit(mut s: Sample, step: str, page: Reply, id: str, values: [(str, str)]) -> Reply needs { http.Client, std.sys.Clock } {
+    for form in forms(page.body) {
+        if id != "" && form.id != id { continue }
+        let target = try { std.url.resolve(page.url, form.action)?.href() } catch { std.Malformed { .. } => form.action.clone() }
+        // Never send a password to another server than the one under test.
+        if !s.is_own(target) { continue }
+        let request = post(target)
+        for (key, value) in values { request = request.with_form(key, value) }
+        for input in form.inputs {
+            let given = false
+            for (key, _) in values { if key == input.name { given = true } }
+            if input.kind == "hidden" && !given { request = request.with_form(input.name, input.value) }
+        }
+        return s.browse(step, move request)
+    }
+    s.stain.begin(step)
+    s.stain.put("answer", .Fault("not sent: the page has no form '$id'"))
+    Reply { status: 0, url: "", body: [], json: .Null, headers: [] }
+}
+
+priv fn Sample.is_own(s: Sample, url: str) -> bool { url == s.donor.base || url.starts_with("${s.donor.base}/") }
+
+/// The absolute form of a path on this server.
+pub fn Sample.absolute(s: Sample, path: str) -> str { "${s.donor.base}$path" }
+
+priv fn Sample.epoch(_s: Sample) -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+/// A token of the server's administrator, or why there is none.
+priv fn Sample.admin_bearer(mut s: Sample) -> Result<str, str> needs { http.Client, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if s.admin_token != "" && now.saturating_sub(s.admin_token_at) < ADMIN_TOKEN_NS { return .Ok(s.admin_token.clone()) }
+    let login = post("/realms/master/protocol/openid-connect/token")
+        .with_form("grant_type", "password").with_form("client_id", "admin-cli")
+        .with_form("username", s.donor.admin_user).with_form("password", s.donor.admin_password)
+    match s.transmit(move login, "") {
+        .Ok(reply) => {
+            s.admin_token = reply.member("access_token")
+            s.admin_token_at = now
+            .Ok(s.admin_token.clone())
+        }
+        .Err(why) => .Err(move why),
+    }
+}
+
+/// Sends a request without recording it. An administrator who gets no token sends the request
+/// without one, so the refusal shows in the readings.
+priv fn Sample.exchange(mut s: Sample, move a: Ask) -> Result<Reply, str> needs { http.Client, std.sys.Clock } {
+    let bearer: str = ""
+    if a.admin {
+        match s.admin_bearer() {
+            .Ok(token) => bearer = token,
+            .Err(why) => return .Err(why),
+        }
+    }
+    s.transmit(move a, bearer)
+}
+
+priv fn Sample.transmit(mut s: Sample, move a: Ask, bearer: str) -> Result<Reply, str> needs { http.Client, std.sys.Clock } {
+    let url = if a.target.starts_with("/") { s.absolute(a.target) } else { a.target.clone() }
+    if a.query != "" {
+        url.push(if url.contains("?") { "&" } else { "?" })
+        url.push(a.query)
+    }
+    let parsed = std.url.parse(url) catch { _ => return .Err("cannot request '$url'") }
+    // Browsers treat a loopback address as secure, and Keycloak sends `Secure` cookies to it.
+    let secure = parsed.scheme == "https" || parsed.host == "127.0.0.1" || parsed.host == "localhost"
+    // The administrator is not the user in the browser.
+    let browser = !a.admin && !a.target.starts_with("/realms/master/")
+    let request = http.ClientRequest.new(a.method, url).with_timeout(http.ClientTimeout { total_ms: 60_000 })
+    let request = try {
+        if a.kind != "" { request = (move request).with_bytes_body(std.bytes.of_str(a.body)).with_header("Content-Type", a.kind)? }
+        for (name, value) in a.headers { request = (move request).with_added_header(name, value)? }
+        if bearer != "" { request = (move request).with_bearer(bearer)? }
+        if browser && s.cookies.cookie_header(parsed.host, parsed.path, secure, s.epoch()) is .Some(cookie) {
+            request = (move request).with_header("Cookie", cookie)?
+        }
+        request
+    } catch { _ => return .Err("a header of the request is not valid") }
+    let answer = http.Client.execute(request) catch { e => return .Err("no usable answer: ${reason(e)}") }
+
+    let headers: Vec<(str, str)> = []
+    for entry in answer.headers.entries() {
+        headers.push((entry.name.ascii_lower_str(), std.text.from_utf8_lossy(entry.value)))
+    }
+    if browser {
+        let now = s.epoch()
+        for (name, value) in headers {
+            if name == "set-cookie" { let _ = s.cookies.store_set_cookie(parsed.host, parsed.path, secure, value, now) }
+        }
+    }
+    let json = try { std.json.Value.parse_bytes(answer.body)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+    .Ok(Reply { status: answer.status.to_u64(), url: move url, body: move answer.body, json: move json, headers: move headers })
+}
+
+/// Says what went wrong without the URL, which can hold secrets.
+priv fn reason(e: http.ClientError) -> str {
+    match e {
+        .Request { kind, .. } => match kind {
+            .Transport { detail } => detail.clone(),
+            .Timeout { .. } => "timeout",
+            _ => "the request failed",
+        },
+        .Response { .. } => "the answer is not valid HTTP",
+    }
+}
+
+priv fn Sample.record(mut s: Sample, r: Reply) needs { std.sys.Clock } {
+    s.stain.now = s.epoch()
+    s.stain.exact("status", "${r.status}")
+    // An answer to the authorization request can carry the code in its redirect, so that goes first.
+    for (name, value) in r.headers {
+        if name == "location" { s.stain.url("header location", value) }
+    }
+    for (name, value) in r.headers {
+        if name == "location" { continue }
+        if name == "set-cookie" { s.stain.cookie(value) } else { s.stain.header(name, value) }
+    }
+    let kind = r.header("content-type").ascii_lower_str()
+    if r.body.is_empty() {
+        s.stain.exact("body", "empty")
+    } else if kind.starts_with("text/html") {
+        s.stain.page(r.body)
+    } else if kind.contains("json") && r.json is .Null && std.text.from_utf8_lossy(r.body).trim() != "null" {
+        s.stain.put("body", .Fault("not valid JSON: ${std.text.from_utf8_lossy(r.body)}"))
+    } else if kind.contains("json") {
+        // A list at the top has no name of its own, so it takes the last part of the path.
+        let (address, _) = cut(r.url, "?")
+        let parts = address.split("/")
+        s.stain.json("body", "/${parts[parts.len() - 1]}", r.json)
+    } else {
+        s.stain.field("body", "", std.text.from_utf8_lossy(r.body))
+    }
+}

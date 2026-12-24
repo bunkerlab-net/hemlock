@@ -1,0 +1,449 @@
+/// Turns answers into readings that two servers can share.
+///
+/// A stain makes the same cell visible in every sample: each random value gets a name that says
+/// where the server first sent it. A value that comes back keeps its name, so a server that sends
+/// another value the second time does not match.
+namespace assay
+
+/// Values that a scenario or the test realm chose start with this and are always compared exactly.
+priv const OWN_VALUE: str = "assay"
+/// Shorter values can appear inside other text by chance.
+priv const SHORTEST_KNOWN: u64 = 8
+/// Whole numbers in this range are times: 2017 to 2096 in seconds, or the same in milliseconds.
+priv const FIRST_TIME_S: i64 = 1_500_000_000
+priv const LAST_TIME_S: i64 = 4_000_000_000
+
+pub struct Stain {
+    pub readings: Vec<Reading>,
+    pub keys: KeyRing,
+    /// Seconds since 1970 when the current answer arrived.
+    pub now: i64,
+    /// Members that hold a random value in the current answer only.
+    pub generated: Vec<str>,
+    priv step: str,
+    priv base: str,
+    priv host: str,
+    priv places: Set<str>,
+    priv names: Set<str>,
+    priv ids: Map<str, str>,
+    /// Random values that are not UUIDs, with their names.
+    priv known: Vec<(str, str)>,
+}
+
+pub fn Stain.new(base: str, move keys: KeyRing) -> Stain {
+    let host = base.strip_prefix("https://") ?? (base.strip_prefix("http://") ?? base)
+    Stain {
+        readings: [], keys: move keys, now: 0, generated: [], step: "", base: base.clone(), host,
+        places: Set.new(), names: Set.new(), ids: Map.new(), known: [],
+    }
+}
+
+/// Starts a step. A label that was used before gets a number.
+pub fn Stain.begin(mut s: Stain, step: str) {
+    let label = step.clone()
+    let count: u64 = 1
+    while s.places.contains(label) {
+        count += 1
+        label = "$step ($count)"
+    }
+    let _ = s.places.insert(label.clone())
+    s.step = move label
+}
+
+pub fn Stain.put(mut s: Stain, at: str, move finding: Finding) {
+    let place = at.clone()
+    let count: u64 = 1
+    while s.places.contains("${s.step}\n$place") {
+        count += 1
+        place = "$at#$count"
+    }
+    let _ = s.places.insert("${s.step}\n$place")
+    s.readings.push(Reading { step: s.step.clone(), at: move place, finding: move finding })
+}
+
+pub fn Stain.exact(mut s: Stain, at: str, move text: str) { s.put(at, .Exact(move text)) }
+
+priv fn Stain.new_name(mut s: Stain, at: str) -> str {
+    let name = "<${s.step}: $at>"
+    let count: u64 = 1
+    while s.names.contains(name) {
+        count += 1
+        name = "<${s.step}: $at#$count>"
+    }
+    let _ = s.names.insert(name.clone())
+    name
+}
+
+/// The name of a random value. A new value is named after `at`.
+priv fn Stain.name_of(mut s: Stain, at: str, value: str) -> str {
+    for (known, name) in s.known {
+        if known == value { return name.clone() }
+    }
+    if uuid_at(value, 0) && value.len() == 36 { return s.id_name(at, value) }
+    let name = s.new_name(at)
+    s.known.push((value.clone(), name.clone()))
+    name
+}
+
+priv fn Stain.id_name(mut s: Stain, at: str, id: str) -> str {
+    if s.ids.lookup(id) is .Some(name) { return name }
+    let name = s.new_name(at)
+    s.ids.insert(id.clone(), name.clone())
+    name
+}
+
+/// True when a UUID with lowercase digits starts at `at`.
+priv fn uuid_at(text: [u8], at: u64) -> bool {
+    if at > text.len() || text.len() - at < 36 { return false }
+    for i in 0..36 {
+        let b = text[at + i]
+        let dash = i == 8 || i == 13 || i == 18 || i == 23
+        if dash && b != '-' { return false }
+        if !dash && !std.enc.is_lower_hex_byte(b) { return false }
+    }
+    true
+}
+
+/// Replaces every value inside `text` that differs between servers. With `learn` a UUID that was
+/// not seen before gets a name; without it, all new UUIDs look alike.
+priv fn Stain.clean(mut s: Stain, at: str, text: str, learn: bool) -> str {
+    let out = text.clone()
+    for (known, name) in s.known {
+        if known.len() >= SHORTEST_KNOWN && out.contains(known) { out = out.replace(known, name) }
+    }
+    out = out.replace(s.base, "<server>")
+    out = out.replace(s.host, "<host>")
+    let bytes = std.bytes.of_str(out)
+    let from: u64 = 0
+    let i: u64 = 0
+    let done: str = ""
+    while i + 36 <= bytes.len() {
+        if !uuid_at(bytes, i) { i += 1; continue }
+        // The digits around a UUID are ASCII, so these offsets never cut a character.
+        done.push(out[from..i])
+        let id = out[i..i + 36].clone()
+        if learn {
+            done.push(s.id_name(at, id))
+        } else {
+            done.push(s.ids.lookup(id) ?? "<id>")
+        }
+        i += 36
+        from = i
+    }
+    if from == 0 { return out }
+    done.push(out[from..out.len()])
+    done
+}
+
+/// Records a text that may contain random values.
+pub fn Stain.text(mut s: Stain, at: str, text: str) {
+    let clean = s.clean(at, text, true)
+    s.exact(at, std.json.encode(clean))
+}
+
+priv fn Stain.rule(s: Stain, name: str) -> Option<Treat> {
+    if s.generated.contains(name) { return .Some(.Name) }
+    treatment(.Field, name)
+}
+
+/// Records the text value of the member or parameter `name`.
+pub fn Stain.field(mut s: Stain, at: str, name: str, value: str) {
+    if looks_like_token(value) {
+        s.token(at, value)
+        return
+    }
+    match s.rule(name) {
+        .Some(.Name | .Modulus | .Certificate) => {
+            if value == "" || value.starts_with(OWN_VALUE) {
+                s.text(at, value)
+                return
+            }
+            let label = s.name_of(at, value)
+            s.exact(at, move label)
+            if s.rule(name) is .Some(.Modulus) {
+                let bytes = std.enc.base64_decode_vec(value, .UrlNoPad) ?? []
+                s.exact("$at size", "${bytes.len() * 8} bits")
+            }
+            if s.rule(name) is .Some(.Certificate) { s.learn_thumbprints(at, value) }
+            if name == "code" { s.known.push((half_hash(value), "<hash of $at>")) }
+        }
+        .Some(.Words) => {
+            for word in value.split(" ") {
+                let clean = s.clean(at, word, true)
+                s.exact("$at{$clean}", "present")
+            }
+        }
+        .Some(.Time) => match as_time(value) {
+            .Some((unit, seconds)) => s.put(at, .Near { unit, amount: seconds.saturating_sub(s.now), within: TIME_TOLERANCE_S }),
+            .None => s.text(at, value),
+        }
+        _ => s.text(at, value),
+    }
+}
+
+/// Names the thumbprints that `x5t` and `x5t#S256` must have for this certificate.
+priv fn Stain.learn_thumbprints(mut s: Stain, at: str, certificate: str) {
+    let der = std.enc.base64_decode_vec(certificate, .Standard) catch { std.Malformed { .. } => return }
+    s.known.push((to_base64url(std.crypto.sha1(der)), "<SHA-1 of $at>"))
+    s.known.push((to_base64url(std.crypto.sha256(der)), "<SHA-256 of $at>"))
+}
+
+/// Records what a token says, and whether its signature is good. A token that was seen before is
+/// only named, if it has an id: two tokens without one can be equal by chance, when both are made
+/// in the same second.
+pub fn Stain.token(mut s: Stain, at: str, text: str) {
+    let .Some(token) = Token.parse(text) else {
+        let name = s.name_of(at, text)
+        s.exact(at, "${text.count(".") + 1} parts, $name")
+        return
+    }
+    if token.claims.get_view("jti").is_some() {
+        for (known, name) in s.known {
+            if known == text {
+                let seen = name.clone()
+                s.exact(at, move seen)
+                return
+            }
+        }
+        s.known.push((half_hash(text), "<hash of $at>"))
+        let name = s.name_of(at, text)
+        s.exact(at, move name)
+    } else {
+        s.exact(at, "a token without an id")
+    }
+    match s.keys.fault(text) {
+        .None => s.exact("$at signature", "good"),
+        .Some(why) => s.put("$at signature", .Fault(move why)),
+    }
+    s.json("$at header", "", token.header)
+    s.json("$at claims", "", token.claims)
+    if number(token.claims, "exp") is .Some(exp) && number(token.claims, "iat") is .Some(iat) {
+        // Keycloak reads the clock twice for an ID token, so a second can pass in between.
+        s.put("$at lifetime", .Near { unit: "about", amount: exp.saturating_sub(iat), within: 1 })
+    }
+}
+
+priv fn number(v: std.json.Value, name: str) -> Option<i64> {
+    let .Some(found) = v.get_view(name) else { return .None }
+    found.as_i64()
+}
+
+/// Splits a URL into its address, query parameters and fragment parameters, and records each.
+pub fn Stain.url(mut s: Stain, at: str, url: str) {
+    let (rest, fragment) = cut(url, "#")
+    let (address, query) = cut(rest, "?")
+    s.text(at, address)
+    // The answer to an authorization request puts the code after the tokens that hash it.
+    let parts: [(str, str); 2] = [("query", query), ("fragment", fragment)]
+    for (kind, text) in parts {
+        let pairs = params(text)
+        for (key, value) in pairs {
+            if key == "code" && value != "" { s.field("$at $kind $key", key, value) }
+        }
+        for (key, value) in pairs {
+            if looks_like_token(value) && key != "id_token" { s.field("$at $kind $key", key, value) }
+        }
+        for (key, value) in pairs {
+            let earlier = (key == "code" && value != "") || (looks_like_token(value) && key != "id_token")
+            if !earlier { s.field("$at $kind $key", key, value) }
+        }
+    }
+}
+
+/// The text before and after the first `mark`.
+pub fn cut(text: str, mark: str) -> (str, str) {
+    let i = text.find(mark) catch { std.NotFound { .. } => return (text.clone(), "") }
+    (text[..i].clone(), text[i + mark.len()..text.len()].clone())
+}
+
+/// Decoded query parameters in their order. A value that is not valid percent-encoding stays as it is.
+pub fn params(query: str) -> Vec<(str, str)> {
+    let found: Vec<(str, str)> = []
+    for pair in query.split("&") {
+        if pair == "" { continue }
+        let (key, value) = cut(pair, "=")
+        found.push((decoded(key), decoded(value)))
+    }
+    found
+}
+
+priv fn decoded(text: str) -> str {
+    let out: str = ""
+    try { std.url.decode_component(text, mut out)?; out } catch { std.Malformed { .. } => text.clone() }
+}
+
+/// Records a JSON value, one reading for each leaf. `name` is the member that holds it.
+pub fn Stain.json(mut s: Stain, at: str, name: str, v: std.json.Value) {
+    match v {
+        .Null => s.exact(at, "null"),
+        .Bool { value } => s.exact(at, "$value"),
+        .Number { value } => s.number(at, name, value.text),
+        .Str { value } => s.field(at, name, value),
+        .List { items } => {
+            if items.len() == 0 {
+                s.exact(at, "[]")
+            } else {
+                s.list(at, name, v)
+            }
+        }
+        .Object { keys, .. } => {
+            if keys.len() == 0 { s.exact(at, "{}") }
+            // The access token comes before the ID token, which hashes it.
+            for key in sorted_keys(v) {
+                let .Some(inner) = v.get_view(key) else { continue }
+                // Roles by client: the client is the member, so the rule of the object covers its lists.
+                let rule_name = if inner is .List { .. } && s.rule(name) is .Some(.Unordered) { name } else { key }
+                s.json("$at.$key", rule_name, inner)
+            }
+        }
+    }
+}
+
+priv fn sorted_keys(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .Object { keys, .. } {
+        for i in 0..keys.len() { out.push(keys.get(i).clone()) }
+    }
+    out.sort()
+    out
+}
+
+priv fn as_time(text: str) -> Option<(str, i64)> {
+    let n = std.num.parse_i64(text) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    if n >= FIRST_TIME_S && n <= LAST_TIME_S { return .Some(("now, in seconds,", n)) }
+    if n >= FIRST_TIME_S * 1000 && n <= LAST_TIME_S * 1000 { return .Some(("now, in milliseconds,", n / 1000)) }
+    .None
+}
+
+priv fn Stain.number(mut s: Stain, at: str, name: str, text: str) {
+    let rule = s.rule(name)
+    if rule is .Some(.Seconds) {
+        let seconds = std.num.parse_i64(text) ?? 0
+        if seconds > 0 {
+            s.put(at, .Near { unit: "about", amount: seconds, within: TIME_TOLERANCE_S })
+            return
+        }
+    }
+    if as_time(text) is .Some((unit, seconds)) {
+        s.put(at, .Near { unit, amount: seconds.saturating_sub(s.now), within: TIME_TOLERANCE_S })
+        if rule is .Some(.Stamp) {
+            let label = s.name_of(at, text)
+            s.exact("$at value", move label)
+        }
+        return
+    }
+    s.exact(at, text.clone())
+}
+
+/// Records an array. Objects are found by their natural key, so one more or one less object does not
+/// shift the others. Their order is one reading of its own, unless it has no meaning.
+priv fn Stain.list(mut s: Stain, at: str, name: str, list: std.json.Value) {
+    let unordered = s.rule(name) is .Some(.Unordered)
+    let keys: Vec<str> = []
+    for i in 0..list.len() {
+        if list.at_view(i) is .Some(item) && natural_key(item) is .Some(key) { keys.push(move key) }
+    }
+    let keyed = keys.len() == list.len()
+    if !unordered && !keyed {
+        for i in 0..list.len() { if list.at_view(i) is .Some(item) { s.json("$at[$i]", name, item) } }
+        return
+    }
+    if !unordered && keys.len() > 1 { s.exact("$at order", std.text.join(keys, ", ")) }
+    // Sorted, so that ids get their names at the same places on both servers.
+    let order: Vec<(str, u64)> = []
+    for i in 0..list.len() {
+        if list.at_view(i) is .Some(item) { order.push((s.outline("", item), i)) }
+    }
+    order.sort_by({ (a: (str, u64), b: (str, u64)) -> std.Ordering => a.0.cmp(b.0) })
+    for (text, i) in order {
+        let .Some(item) = list.at_view(i) else { continue }
+        if natural_key(item) is .Some(key) {
+            s.json("$at[$key]", "", item)
+        } else if item is .Object { .. } | .List { .. } {
+            s.json("$at[]", "", item)
+        } else {
+            s.exact("$at{$text}", "present")
+        }
+    }
+}
+
+priv fn natural_key(item: std.json.Value) -> Option<str> {
+    for name in ["clientId", "username", "alias", "name", "alg", "clientScope", "client"] {
+        let text = member(item, name)
+        if text != "" { return .Some("$name=$text") }
+    }
+    .None
+}
+
+/// Compact JSON in which values that differ between servers all look alike. It only serves to sort.
+priv fn Stain.outline(mut s: Stain, name: str, v: std.json.Value) -> str {
+    match v {
+        .Null | .Bool { .. } => v.encode(),
+        .Number { value } => if as_time(value.text).is_some() { "<time>" } else { value.text.clone() },
+        .Str { value } => {
+            let random = s.rule(name) is .Some(.Name | .Modulus | .Certificate) && !value.starts_with(OWN_VALUE)
+            if random || looks_like_token(value) { "<random>" } else { std.json.encode(s.clean("", value, false)) }
+        }
+        .List { items } => {
+            let parts: Vec<str> = []
+            for i in 0..items.len() { parts.push(s.outline(name, items.get(i))) }
+            if s.rule(name) is .Some(.Unordered) { parts.sort() }
+            "[${std.text.join(parts, ",")}]"
+        }
+        .Object { .. } => {
+            let parts: Vec<str> = []
+            for key in sorted_keys(v) {
+                if v.get_view(key) is .Some(inner) { parts.push("$key:${s.outline(key, inner)}") }
+            }
+            "{${std.text.join(parts, ",")}}"
+        }
+    }
+}
+
+/// Records the forms and messages of a page.
+pub fn Stain.page(mut s: Stain, html: [u8]) {
+    for form in forms(html) {
+        let at = "form ${if form.id == "" { "without id" } else { form.id }}"
+        s.exact("$at method", form.method.clone())
+        s.url("$at action", form.action)
+        for input in form.inputs {
+            s.exact("$at input ${input.name}", "type '${input.kind}'")
+            if input.kind == "hidden" { s.field("$at input ${input.name} value", input.name, input.value) }
+        }
+    }
+    for message in messages(html) { s.text("message ${message.id}", message.text) }
+}
+
+/// Records a header other than `Location` and `Set-Cookie`.
+pub fn Stain.header(mut s: Stain, name: str, value: str) {
+    match treatment(.Header, name) {
+        .Some(.Skip) => {}
+        .Some(.Unordered) => for item in value.split(",") { s.exact("header $name{${item.trim()}}", "present") }
+        _ => s.text("header $name", value),
+    }
+}
+
+/// Records a `Set-Cookie` header: the name, the attributes in any order, and whether the cookie has
+/// a value or is being removed.
+pub fn Stain.cookie(mut s: Stain, header: str) {
+    let parts = header.split(";")
+    let (name, value) = cut(parts[0], "=")
+    let at = "cookie ${name.trim()}"
+    if value.trim() == "" || value.trim() == "\"\"" {
+        s.exact("$at value", "empty")
+    } else {
+        // Keycloak writes the hash of one session in base64, with quotes if it has a slash, and in base64url.
+        let label = s.name_of("$at value", value.replace("\"", "").replace("-", "+").replace("_", "/"))
+        s.exact("$at value", move label)
+    }
+    for i in 1..parts.len() {
+        let (key, setting) = cut(parts[i].trim(), "=")
+        let name = key.ascii_lower_str()
+        let seconds = std.num.parse_i64(setting) ?? 0
+        if name == "max-age" && seconds > 0 {
+            s.put("$at max-age", .Near { unit: "about", amount: seconds, within: TIME_TOLERANCE_S })
+        } else {
+            s.text("$at $name", setting)
+        }
+    }
+}

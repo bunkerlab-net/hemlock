@@ -1,0 +1,141 @@
+/// Reads signed tokens and checks their signatures against the keys the server publishes.
+namespace assay
+
+priv struct PublishedKey {
+    kid: str,
+    alg: str,
+    n: Vec<u8>,
+    e: Vec<u8>,
+}
+
+/// The keys one server signs with: its published RSA keys, and the HMAC secret that the test realm
+/// sets, because no server publishes that one.
+pub struct KeyRing {
+    priv published: Vec<PublishedKey>,
+    priv hmac_secret: Vec<u8>,
+}
+
+pub struct Token {
+    pub header: std.json.Value,
+    pub claims: std.json.Value,
+}
+
+/// Decodes base64url. Text that is not base64url gives no bytes.
+priv fn from_base64url(text: str) -> Option<Vec<u8>> {
+    try { .Some(std.enc.base64_decode_vec(text, .UrlNoPad)?) } catch { std.Malformed { .. } => .None }
+}
+
+pub fn to_base64url(bytes: [u8]) -> str { std.enc.base64_str(bytes, .UrlNoPad) }
+
+/// Reads the members of a key set answer. Keys without an RSA modulus are left out.
+pub fn KeyRing.from_jwks(jwks: std.json.Value, move hmac_secret: Vec<u8>) -> KeyRing {
+    let published: Vec<PublishedKey> = []
+    if jwks.get_view("keys") is .Some(keys) {
+        for i in 0..keys.len() {
+            let .Some(key) = keys.at_view(i) else { continue }
+            let .Some(n) = from_base64url(member(key, "n")) else { continue }
+            let .Some(e) = from_base64url(member(key, "e")) else { continue }
+            if n.is_empty() || e.is_empty() || member(key, "use") != "sig" { continue }
+            published.push(PublishedKey { kid: member(key, "kid"), alg: member(key, "alg"), n: move n, e: move e })
+        }
+    }
+    KeyRing { published: move published, hmac_secret: move hmac_secret }
+}
+
+/// The text of a string member, or nothing.
+pub fn member(v: std.json.Value, name: str) -> str {
+    let .Some(found) = v.get_view(name) else { return "" }
+    found.as_str() ?? ""
+}
+
+/// True for the form of a signed or encrypted token: base64url parts of which the first starts an
+/// object.
+pub fn looks_like_token(text: str) -> bool {
+    if !text.starts_with("eyJ") { return false }
+    let dots = text.count(".")
+    if dots != 2 && dots != 4 { return false }
+    let plain = text.replace(".", "")
+    for b in std.bytes.of_str(plain) {
+        let word = (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '-' || b == '_'
+        if !word { return false }
+    }
+    true
+}
+
+priv fn decode_part(part: str) -> Option<std.json.Value> {
+    let .Some(bytes) = from_base64url(part) else { return .None }
+    try { .Some(std.json.Value.parse_bytes(bytes)?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// Reads a signed token without judging it.
+pub fn Token.parse(text: str) -> Option<Token> {
+    let parts = text.split(".")
+    if parts.len() != 3 { return .None }
+    let .Some(header) = decode_part(parts[0]) else { return .None }
+    let .Some(claims) = decode_part(parts[1]) else { return .None }
+    .Some(Token { header: move header, claims: move claims })
+}
+
+/// Why the signature of `text` is not good, or `.None` when it is.
+pub fn KeyRing.fault(ring: KeyRing, text: str) -> Option<str> {
+    let parts = text.split(".")
+    let .Some(token) = Token.parse(text) else { return .Some("not a signed token") }
+    let .Some(signature) = from_base64url(parts[2]) else { return .Some("signature is not base64url") }
+    let signed = "${parts[0]}.${parts[1]}"
+    let alg = member(token.header, "alg")
+    let kid = member(token.header, "kid")
+    if alg.starts_with("HS") {
+        let good = match alg {
+            "HS256" => std.crypto.hmac_sha256_verify(ring.hmac_secret, signed, signature),
+            "HS384" => std.crypto.hmac_sha384_verify(ring.hmac_secret, signed, signature),
+            "HS512" => std.crypto.hmac_sha512_verify(ring.hmac_secret, signed, signature),
+            _ => false,
+        }
+        return if good { .None } else { .Some("wrong $alg signature") }
+    }
+    // The DER `DigestInfo` of RFC 8017 section 9.2, in hex.
+    let digest_info = match alg {
+        "RS256" => "3031300d060960864801650304020105000420${std.enc.hex_str(std.crypto.sha256(signed))}",
+        "RS384" => "3041300d060960864801650304020205000430${std.enc.hex_str(std.crypto.sha384(signed))}",
+        "RS512" => "3051300d060960864801650304020305000440${std.enc.hex_str(std.crypto.sha512(signed))}",
+        _ => return .Some("signature algorithm '$alg' cannot be checked"),
+    }
+    for key in ring.published {
+        if key.kid != kid { continue }
+        if key.alg != alg { return .Some("signed with $alg by a key for ${key.alg}") }
+        return if rsa_good(key, digest_info, signature) { .None } else { .Some("wrong $alg signature") }
+    }
+    .Some("signed by a key that is not published")
+}
+
+/// RSASSA-PKCS1-v1_5 verification, RFC 8017 section 8.2.2: compares the whole expected block.
+priv fn rsa_good(key: PublishedKey, digest_info: str, signature: [u8]) -> bool {
+    if signature.len() != key.n.len() { return false }
+    let tail = "00$digest_info"
+    // The block starts with 00 01, and a number has no leading zeros.
+    let used = tail.len() / 2 + 2
+    if key.n.len() < used + 8 { return false }
+    let want = "1${"ff".repeat(key.n.len() - used)}$tail"
+    let got = try { power_mod(signature, key.e, key.n)? } catch { std.Malformed { .. } | std.DivByZero { .. } => return false }
+    got == want
+}
+
+/// `base` to the power `exponent`, modulo `modulus`, as lowercase hex without leading zeros.
+priv fn power_mod(base: [u8], exponent: [u8], modulus: [u8]) -> str fails { std.Malformed, std.DivByZero } {
+    let n = std.bigint.BigInt.parse_radix(std.enc.hex_str(modulus), 16)?
+    let b = std.bigint.BigInt.parse_radix(std.enc.hex_str(base), 16)?
+    let out = std.bigint.BigInt.one()
+    for byte in exponent {
+        for bit in 0..8 {
+            out = out.mul(out).rem(n)?
+            if (byte >> (7 - bit).to_u8()) & 1 == 1 { out = out.mul(b).rem(n)? }
+        }
+    }
+    out.to_str_radix(16)
+}
+
+/// The value of an `at_hash`, `c_hash` or `s_hash` claim for `text`: the left half of its hash.
+pub fn half_hash(text: str) -> str {
+    let hash = std.crypto.sha256(text)
+    to_base64url(hash[..16])
+}

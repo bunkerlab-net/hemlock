@@ -1,0 +1,156 @@
+/// Proves that the tool sees differences: every test runs a scenario against two servers without a
+/// network, of which the second one has a mistake.
+namespace assay
+
+priv const GOOD_ERROR: str = "Code not valid"
+priv const ID: str = "0f7f4035-57dc-4c6c-9869-3b040f479605"
+
+/// A token that is signed with the secret of the test realm.
+priv fn signed(claims: str) -> str {
+    let text = "${to_base64url("{\"alg\":\"HS512\",\"kid\":\"assay-hmac\"}")}.${to_base64url(claims)}"
+    "$text.${to_base64url(std.crypto.hmac_sha512(HMAC_SECRET, text))}"
+}
+
+priv fn answer(token: str, description: str, more: str) -> str {
+    "{\"access_token\": \"$token\", \"error_description\": \"$description\", \"id\": \"$ID\"$more}"
+}
+
+priv fn route(method: http.Method, url: str, status: u16, body: str) -> http.StubRoute {
+    let headers = http.ClientHeaders.new()
+    headers.set("Content-Type", "application/json") ?? ()
+    http.StubRoute.any(.Url { url: url.clone() }, .Ok { status, headers: move headers, body: std.bytes.of_str(body) })
+}
+
+/// A server with a test realm that answers `/answer`.
+priv fn add_server(mut routes: Vec<http.StubRoute>, base: str, status: u16, body: str) {
+    routes.push(route(.Post, "$base/realms/master/protocol/openid-connect/token", 200, "{\"access_token\": \"admin\"}"))
+    routes.push(route(.Post, "$base/admin/realms", 201, "{}"))
+    routes.push(route(.Get, "$base/answer", status, body))
+}
+
+priv fn both_servers() -> Panel {
+    let reference = Donor { base: "http://reference.test", admin_user: "admin", admin_password: "admin" }
+    let candidate = Donor { base: "http://candidate.test", ..reference.clone() }
+    Panel { reference: .Some(reference), candidate: .Some(candidate), only: "", outcomes: [], recorded: [] }
+}
+
+/// Runs one scenario on both servers and lists the differences.
+priv fn differences(reference: (u16, str), candidate: (u16, str)) -> Vec<str> {
+    let routes: Vec<http.StubRoute> = []
+    add_server(mut routes, "http://reference.test", reference.0, reference.1)
+    add_server(mut routes, "http://candidate.test", candidate.0, candidate.1)
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, http.Client.Stub(http.ClientStubConfig { routes: move routes }) } {
+        let panel = both_servers()
+        panel.scenario("probe", ["HTTP-WK-01"]) { mut s => s.see("ask", get("/answer")) }
+        let report = Report.new("http://reference.test", "http://candidate.test", move panel.outcomes)
+        let text = report.text()
+        let found: Vec<str> = []
+        for m in report.scenarios[0].differences {
+            // What the JSON report has must also be in the text for people.
+            assert text.contains(m.at)
+            found.push("${m.kind} ${m.at}: ${m.reference ?? "-"} / ${m.candidate ?? "-"}")
+        }
+        found
+    }
+}
+
+priv fn good_answer() -> (u16, str) {
+    (400, answer(signed("{\"jti\":\"assay-1\",\"email\":\"ada@assay.test\"}"), GOOD_ERROR, ""))
+}
+
+test "equal answers show no difference" {
+    assert differences(good_answer(), good_answer()) == []
+}
+
+test "a changed status is reported" {
+    let (_, body) = good_answer()
+    assert differences(good_answer(), (401, body)) == ["changed status: 400 / 401"]
+}
+
+test "a missing claim is reported" {
+    let body = answer(signed("{\"jti\":\"assay-1\"}"), GOOD_ERROR, "")
+    assert differences(good_answer(), (400, body)) == ["missing body.access_token claims.email: \"ada@assay.test\" / -"]
+}
+
+test "an extra JSON member is reported" {
+    let body = answer(signed("{\"jti\":\"assay-1\",\"email\":\"ada@assay.test\"}"), GOOD_ERROR, ", \"assay\": 1")
+    assert differences(good_answer(), (400, body)) == ["extra body.assay: - / 1"]
+}
+
+test "a wrong signature is reported" {
+    let token = signed("{\"jti\":\"assay-1\",\"email\":\"ada@assay.test\"}")
+    let forged = "${token[..token.len() - 10]}AAAAAAAAAA"
+    assert differences(good_answer(), (400, answer(forged, GOOD_ERROR, ""))) == ["changed body.access_token signature: good / FAULT: wrong HS512 signature"]
+    // Two servers that both sign badly must not pass as equal.
+    let bad = (400u16, answer(forged, GOOD_ERROR, ""))
+    assert differences(bad, bad) == ["fault body.access_token signature: FAULT: wrong HS512 signature / FAULT: wrong HS512 signature"]
+}
+
+test "a changed error text is reported" {
+    let body = answer(signed("{\"jti\":\"assay-1\",\"email\":\"ada@assay.test\"}"), "Code is not valid", "")
+    assert differences(good_answer(), (400, body)) == ["changed body.error_description: \"Code not valid\" / \"Code is not valid\""]
+}
+
+test "a server that gives no realm and no answer is reported and does not stop the run" {
+    let routes: Vec<http.StubRoute> = []
+    add_server(mut routes, "http://reference.test", 200, "{\"assay\": 1}")
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, http.Client.Stub(http.ClientStubConfig { routes: move routes }) } {
+        let panel = both_servers()
+        panel.scenario("probe", []) { mut s =>
+            let reply = s.send("ask", get("/answer"))
+            s.see("ask for what is not there", get("/answer/${reply.member("id")}${reply.new_id()}"))
+            s.note("what the scenario worked out", reply.member("assay"))
+            let _ = s.sign_in("sign in without a page", reply, "ada", "assay-password")
+        }
+        let found = [m.at.clone() for m in panel.outcomes[0].differences if m.step == "ask"]
+        assert found.contains("answer")
+        assert found.contains("body.assay")
+        assert !panel.outcomes[0].differences.find_index({ m => m.step == "what the scenario worked out" }).is_some()
+    }
+}
+
+priv fn readings_of(base: str, now: i64, body: str) -> Vec<Reading> {
+    let stain = Stain.new(base, KeyRing.from_jwks(.Null, []))
+    stain.now = now
+    stain.begin("ask")
+    stain.json("body", "", std.json.Value.parse(body) ?? .Null)
+    let Stain { readings, .. } = move stain
+    readings
+}
+
+priv fn places(found: Vec<Mismatch>) -> Vec<str> { [m.at.clone() for m in found] }
+
+test "random ids, times and addresses do not differ, but their relations do" {
+    let one = readings_of("http://one.test:81", 1_800_000_000,
+        "{\"id\": \"$ID\", \"owner\": \"$ID\", \"url\": \"http://one.test:81/x/$ID\", \"exp\": 1800000300, \"kid\": \"abc\", \"used\": \"abc\"}")
+    let other = "11111111-57dc-4c6c-9869-3b040f479605"
+    let same = readings_of("http://two.test", 1_900_000_000,
+        "{\"id\": \"$other\", \"owner\": \"$other\", \"url\": \"http://two.test/x/$other\", \"exp\": 1900000302, \"kid\": \"xyz\", \"used\": \"abc\"}")
+    // `used` holds a value too short to be recognized inside other text, so it is compared as it is.
+    assert places(crossmatch(one, same)) == []
+    let loose = readings_of("http://two.test", 1_900_000_000,
+        "{\"id\": \"$other\", \"owner\": \"$ID\", \"url\": \"http://one.test:81/x/$other\", \"exp\": 1900003600, \"kid\": \"xyz\", \"used\": \"abc\"}")
+    assert places(crossmatch(one, loose)) == ["body.exp", "body.owner", "body.url"]
+}
+
+test "an array is compared by the names in it, and by its order where that has a meaning" {
+    let one = readings_of("http://one.test", 0, r#"{"roles": ["a", "b"], "steps": [{"name": "x", "on": true}, {"name": "y", "on": true}]}"#)
+    let turned = readings_of("http://one.test", 0, r#"{"roles": ["b", "a"], "steps": [{"name": "y", "on": true}, {"name": "x", "on": true}]}"#)
+    assert places(crossmatch(one, turned)) == ["body.steps order"]
+    let less = readings_of("http://one.test", 0, r#"{"roles": ["b"], "steps": [{"name": "y", "on": true}]}"#)
+    assert places(crossmatch(one, less)) == ["body.roles{\"a\"}", "body.steps order", "body.steps[name=x].name", "body.steps[name=x].on"]
+}
+
+priv fn readings_with_hash(access: str, hash: str) -> Vec<Reading> {
+    let id_token = signed("{\"jti\":\"assay-2\",\"at_hash\":\"$hash\"}")
+    readings_of("http://one.test", 0, "{\"access_token\": \"$access\", \"id_token\": \"$id_token\"}")
+}
+
+test "at_hash must belong to the access token beside it" {
+    let access = signed("{\"jti\":\"assay-1\"}")
+    let good = readings_with_hash(access, half_hash(access))
+    let bad = readings_with_hash(access, half_hash("another token"))
+    assert places(crossmatch(good, bad)).contains("body.id_token claims.at_hash")
+    assert !places(crossmatch(good, good)).contains("body.id_token claims.at_hash")
+    assert good.find_index({ r => r.at == "body.id_token claims.at_hash" && r.finding.text() == "\"<hash of body.access_token>\"" }).is_some()
+}

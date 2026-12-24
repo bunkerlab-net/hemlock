@@ -112,6 +112,7 @@ Each crate is laid out like a Rust crate: `crates/<name>/package.blood`, `src/`,
 | `suture` | Configuration as code behind `hemlock apply`, compatible with keycloak-config-cli 6.6.0 | It closes the gap between a file and a realm |
 | `surgeon` | Kubernetes operator | It holds the scalpel |
 | `treadmill` | HTTP load tester behind `scripts/bench.sh` | It puts the heart under stress |
+| `assay` | Comparison with a real Keycloak, behind `scripts/conformance.sh` | It tests a sample against a known one |
 
 ## Cryptography
 
