@@ -70,7 +70,7 @@ There is one binary and one image, `hemlock`. It is the server and the admin too
 
 ## API description
 
-The server generates its OpenAPI document from the same route list that it serves, so the two cannot differ. A test lists every route without a description.
+The server generates its OpenAPI document from the same route lists that it serves, so the two cannot differ. There is one list for the public port and one for the management port, whose paths carry their own server URL. A test compares both lists with what the listeners register, and names every route without a description.
 
 - `hemlock openapi --format yaml|json` prints it, as `openapi.yml` or `openapi.json`.
 - `/openapi` on the management port serves it, as in Keycloak, when `HEMLOCK_OPENAPI_ENABLED` is on.
