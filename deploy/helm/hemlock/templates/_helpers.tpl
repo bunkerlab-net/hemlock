@@ -40,6 +40,21 @@ annotations:
 {{- default $fallback .Values.serviceAccount.name -}}
 {{- end -}}
 
+{{- define "hemlock.postgresql.url" -}}
+{{- $ctx := .context -}}
+{{- $sub := $ctx.Subcharts.postgresql -}}
+{{- $auth := $ctx.Values.postgresql.auth -}}
+{{- $host := printf "%s.%s.svc.%s" (include "postgres.fullname" $sub) $ctx.Release.Namespace $ctx.Values.clusterDomain -}}
+{{- $password := .password | urlquery | replace "+" "%20" -}}
+{{- printf "postgres://%s:%s@%s:%v/%s" $auth.username $password $host $sub.Values.service.port $auth.database -}}
+{{- end -}}
+
+{{- define "hemlock.databaseSecret" -}}
+{{- $own := dict "name" .Values.postgresql.userDatabase.existingSecret "key" "url" -}}
+{{- $external := dict "name" .Values.database.existingSecret "key" .Values.database.existingSecretKey -}}
+{{- ternary $own $external .Values.postgresql.enabled | toYaml -}}
+{{- end -}}
+
 {{- define "hemlock.probe" -}}
 {{- $probe := index .context.Values .name -}}
 {{- $custom := index .context.Values (printf "custom%s" (title .name)) -}}

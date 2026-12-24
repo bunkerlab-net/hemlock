@@ -1,6 +1,6 @@
 # Hemlock Helm chart
 
-Use the [deployment guide](../../../docs/deployment.md) to install the chart. You need Kubernetes 1.33 or later, Istio with native sidecars, and an existing database Secret. This chart has no chart dependencies and creates no database or volumes.
+Use the [deployment guide](../../../docs/deployment.md) to install the chart. You need Kubernetes 1.33 or later, Istio with native sidecars, and a PostgreSQL 19 database: either an existing one, or the optional subchart. Hemlock itself uses no volumes.
 
 ## Parameters
 
@@ -22,6 +22,32 @@ Use the [deployment guide](../../../docs/deployment.md) to install the chart. Yo
 | `clusterDomain` | Kubernetes service DNS suffix. | `cluster.local` |
 | `extraDeploy` | Additional Kubernetes objects. Helm evaluates templates in these objects. | `[]` |
 
+### PostgreSQL subchart parameters
+
+With `postgresql.enabled`, the release installs PostgreSQL 19 from the [groundhog2k chart](https://github.com/groundhog2k/helm-charts/tree/master/charts/postgres), and accepts all of its values. It is one server without a replica, so a node failure stops Hemlock until the database pod runs again. For high availability, use an external database.
+
+Hemlock's pods are the only ones that may connect. Traffic to the database isn't encrypted.
+
+Empty passwords are generated once and stored in the Secret. Helm keeps this Secret after an uninstall, like the volume that has the same password. To remove all data, delete both. Tools that render the chart without access to the cluster, such as Argo CD, generate a new password each time, so set the passwords there, or create the Secret yourself and set `postgresql.auth.createSecret=false`.
+
+| Name | Description | Default |
+| --- | --- | --- |
+| `postgresql.enabled` | Install PostgreSQL with this release. | `false` |
+| `postgresql.auth.createSecret` | Create the credentials Secret. When false, it must exist with the five keys below and `url`. | `true` |
+| `postgresql.auth.postgresPassword` | Superuser password. | `""` |
+| `postgresql.auth.username` | Database user for Hemlock. | `hemlock` |
+| `postgresql.auth.password` | Password for that user. | `""` |
+| `postgresql.auth.database` | Database name. | `hemlock` |
+| `postgresql.settings.existingSecret` | Credentials Secret. | `hemlock-postgresql` |
+| `postgresql.settings.superuser.secretKey` | Key of the superuser name. | `POSTGRES_USER` |
+| `postgresql.settings.superuserPassword.secretKey` | Key of the superuser password. | `POSTGRES_PASSWORD` |
+| `postgresql.userDatabase.existingSecret` | The same Secret. | `hemlock-postgresql` |
+| `postgresql.userDatabase.name.secretKey` | Key of the database name. | `POSTGRES_DB` |
+| `postgresql.userDatabase.user.secretKey` | Key of the user name. | `USERDB_USER` |
+| `postgresql.userDatabase.password.secretKey` | Key of the user's password. | `USERDB_PASSWORD` |
+| `postgresql.podLabels` | Labels for the database pod. | `{sidecar.istio.io/inject: "false"}` |
+| `postgresql.storage.requestedSize` | Volume size. | `8Gi` |
+
 ### Hemlock parameters
 
 The Secret must contain the complete PostgreSQL connection URL. The chart rejects `HEMLOCK_` variables in `extraEnvVars`. Explicit server settings take precedence over environment imports.
@@ -34,7 +60,7 @@ The Secret must contain the complete PostgreSQL connection URL. The chart reject
 | `image.digest` | SHA-256 digest instead of a tag. | `""` |
 | `image.pullPolicy` | Image pull policy. | `IfNotPresent` |
 | `image.pullSecrets` | Registry Secret names. | `[]` |
-| `database.existingSecret` | Database Secret in the release namespace. | `hemlock-db` |
+| `database.existingSecret` | Database Secret in the release namespace. Ignored when `postgresql.enabled` is true. | `hemlock-db` |
 | `database.existingSecretKey` | Key containing the database URL. | `url` |
 | `database.readTimeoutMs` | PostgreSQL reply timeout in milliseconds. | `10000` |
 | `shutdown.delayMs` | Delay before closing the public listener in milliseconds. | `5000` |

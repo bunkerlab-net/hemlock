@@ -11,7 +11,7 @@ scripts/cluster-up.sh
 KUBECONFIG="$PWD/.tmp/kind-hemlock.yaml" tilt up --context kind-hemlock
 ```
 
-The first command creates a single-node Kind cluster, installs Istio 1.32.2, network policy enforcement, and the metrics server, and generates a database Secret. It doesn't change your current context. Tilt starts PostgreSQL 19 and three replicas, rebuilds the image when Blood sources change, and selects `pretty` logs. The development database loses its data when its pod is deleted.
+The first command creates a single-node Kind cluster and installs Istio 1.32.2, network policy enforcement, and the metrics server. It doesn't change your current context. Tilt starts PostgreSQL 19 from the subchart and three replicas, rebuilds the image when Blood sources change, and selects `pretty` logs. `deploy/kind/values.yaml` has the settings. The database keeps its data until you delete the cluster.
 
 All three replicas share the control-plane node, so you can test pod failures but not node failures. On larger clusters, the scheduler prefers to spread replicas across nodes.
 
@@ -48,15 +48,19 @@ On the local cluster, use the following commands **instead of Tilt**:
 export KUBECONFIG="$PWD/.tmp/kind-hemlock.yaml"
 docker build -t ghcr.io/bunkerlab-net/hemlock:local .
 kind load docker-image --name hemlock ghcr.io/bunkerlab-net/hemlock:local
-kubectl --context kind-hemlock apply -f deploy/kind/postgres.yaml
-kubectl --context kind-hemlock -n hemlock rollout status deployment/postgres
+helm dependency build deploy/helm/hemlock
 helm --kube-context kind-hemlock install hemlock deploy/helm/hemlock \
-  --namespace hemlock --set logFormat=pretty --wait
+  --namespace hemlock --values deploy/kind/values.yaml --wait
 ```
 
-For other clusters, set `image.digest` and `gateway.host`. Use the digest of a release, because the registry deletes older images of single commits. The chart defaults to `ecs` logs. Create `hemlock-db` in the release namespace with the PostgreSQL 19 connection URL in key `url`, or set `database.existingSecret` and `database.existingSecretKey`. Never pass a URL to Helm.
+For other clusters, set `image.digest` and `gateway.host`. Use the digest of a release, because the registry deletes older images of single commits. The chart defaults to `ecs` logs.
 
-The chart supports only PostgreSQL. See the [chart parameters](../deploy/helm/hemlock/README.md).
+Choose where the database runs. SQLite isn't supported by the chart:
+
+- **Your own PostgreSQL 19.** Create the Secret `hemlock-db` in the release namespace with the connection URL in key `url`, or set `database.existingSecret` and `database.existingSecretKey`. Never pass a URL to Helm.
+- **PostgreSQL from the subchart.** Set `postgresql.enabled=true`. The chart generates the passwords. This is one server without a replica, so it isn't highly available.
+
+See the [chart parameters](../deploy/helm/hemlock/README.md).
 
 ## Scrape metrics
 

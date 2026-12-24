@@ -31,8 +31,5 @@ k -n kube-system rollout status daemonset/kube-network-policies --timeout=120s
 k -n kube-system rollout status deployment/metrics-server --timeout=120s
 k create namespace hemlock
 k label namespace hemlock istio-injection=enabled
-password=$(openssl rand -hex 24)
-printf 'password=%s\nurl=postgres://hemlock:%s@postgres.hemlock.svc.cluster.local:5432/hemlock?sslmode=disable\n' \
-  "$password" "$password" | k -n hemlock create secret generic hemlock-db --from-env-file=/dev/stdin
 printf 'KUBECONFIG=%q tilt up --context kind-hemlock\n' "$KUBECONFIG"
 trap - EXIT

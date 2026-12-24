@@ -5,7 +5,9 @@ export KUBECONFIG="$PWD/.tmp/kind-hemlock.yaml"
 k() { kubectl --context kind-hemlock "$@"; }
 app() { k -n hemlock "$@"; }
 upgrade() { helm --kube-context kind-hemlock upgrade hemlock deploy/helm/hemlock -n hemlock --reuse-values "$@"; }
-pods() { app get pods -l app.kubernetes.io/instance=hemlock -o json; }
+# The database pod has the same instance label.
+hemlock=app.kubernetes.io/instance=hemlock,app.kubernetes.io/name=hemlock
+pods() { app get pods -l "$hemlock" -o json; }
 ready() {
   app wait --for=jsonpath='{.spec.replicas}'=3 deployment/hemlock --timeout=90s
   app rollout status deployment/hemlock --timeout=180s
@@ -19,7 +21,7 @@ cleanup() {
   if [[ $status != 0 ]]; then
     k get pods -A
     app get events --field-selector type=Warning
-    app logs -l app.kubernetes.io/instance=hemlock -c hemlock --tail=12 --prefix
+    app logs -l "$hemlock" -c hemlock --tail=12 --prefix
   fi
   rm -f "$scratch/outsider" "$scratch/private" "$scratch/public"
   rmdir "$scratch"
@@ -35,13 +37,12 @@ scripts/cluster-up.sh
 scratch=$(mktemp -d .tmp/e2e.XXXXXX)
 trap cleanup EXIT
 k apply -f deploy/kind/probes.yaml
-app apply -f deploy/kind/postgres.yaml
 kind load docker-image --name hemlock "$image" localhost/treadmill:e2e
-app rollout status deployment/postgres --timeout=180s
 # Treadmill sends its IPv4 destination as Host. Keep the population fixed for fault tests.
 gateway=$(k -n istio-system get service istio-ingressgateway -o jsonpath='{.spec.clusterIP}')
-helm --kube-context kind-hemlock install hemlock deploy/helm/hemlock -n hemlock \
-  --set image.tag="${image#*:}",logFormat=pretty,autoscaling.maxReplicas=3 --set-string gateway.host="$gateway"
+helm dependency build deploy/helm/hemlock
+helm --kube-context kind-hemlock install hemlock deploy/helm/hemlock -n hemlock --values deploy/kind/values.yaml \
+  --set image.tag="${image#*:}",autoscaling.maxReplicas=3 --set-string gateway.host="$gateway"
 ready
 printf '3 replicas ready in %ss from cluster-up\n' "$((SECONDS - start))"
 # Native sidecars start first and stop after all ordinary containers exit.
@@ -141,11 +142,11 @@ identity() {
     [.metadata.uid, .status.containerStatuses[].restartCount, .status.initContainerStatuses[].restartCount] | @tsv' | sort
 }
 before=$(identity)
-pg=$(app get pod -l app=postgres -o json)
+pg=$(app get pod -l app.kubernetes.io/name=postgresql -o json)
 node=$(jq -r '.items[0].spec.nodeName' <<<"$pg")
 container=$(jq -r '.items[0].status.containerStatuses[0].containerID | split("://")[1]' <<<"$pg")
 docker exec "$node" ctr -n k8s.io tasks pause "$container"
-app wait --for=condition=Ready=false pod -l app.kubernetes.io/instance=hemlock --timeout=40s
+app wait --for=condition=Ready=false pod -l "$hemlock" --timeout=40s
 sleep 16
 pods | jq -e '[.items[] | select(.metadata.deletionTimestamp == null) | .status.containerStatuses[] |
   select(.name == "hemlock" and .ready == false and .state.running)] | length == 3' >/dev/null
@@ -160,8 +161,8 @@ expect robots.txt 200
 echo 'PostgreSQL resumed: 3 ready, no restarts'
 
 docker exec "$node" crictl stop "$container"
-app wait --for=jsonpath='{.status.containerStatuses[0].restartCount}'=1 pod -l app=postgres --timeout=90s
-app wait --for=condition=Ready pod -l app=postgres --timeout=90s
+app wait --for=jsonpath='{.status.containerStatuses[0].restartCount}'=1 pod -l app.kubernetes.io/name=postgresql --timeout=90s
+app wait --for=condition=Ready pod -l app.kubernetes.io/name=postgresql --timeout=90s
 # A success from before the restart counts as fresh for 15 seconds.
 sleep 16
 ready
@@ -200,4 +201,24 @@ until [[ $(https robots.txt) == 200 ]]; do
 done
 [[ $(https metrics) == 404 ]]
 echo 'HTTP 301 to HTTPS; verified TLS 1.2: /robots.txt 200, /metrics 404'
+
+# Only Hemlock may reach the database. PostgreSQL would answer HTTP by closing the connection, not with a timeout.
+if k exec outsider -- curl -s --connect-timeout 2 --max-time 4 http://hemlock-postgresql.hemlock.svc.cluster.local:5432; then
+  echo 'Outsider reached the database' >&2
+  exit 1
+else
+  rc=$?
+  [[ $rc == 28 || $rc == 7 ]]
+fi
+echo 'PostgreSQL denied outsider'
+
+# The generated password must still fit the volume after a new installation.
+sql() { app exec statefulset/hemlock-postgresql -- psql -qtA -U postgres -d hemlock -c "$1"; }
+sql 'CREATE TABLE keepsake AS SELECT 1 AS one'
+helm --kube-context kind-hemlock uninstall hemlock -n hemlock --wait
+helm --kube-context kind-hemlock install hemlock deploy/helm/hemlock -n hemlock --values deploy/kind/values.yaml \
+  --set image.tag="${image#*:}",autoscaling.maxReplicas=3 --set-string gateway.host="$gateway"
+ready
+[[ $(sql 'SELECT one FROM keepsake') == 1 ]]
+echo 'Reinstalled: 3 ready with the old password and data'
 [[ $load_failed == 0 ]]
