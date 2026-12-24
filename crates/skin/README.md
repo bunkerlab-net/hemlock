@@ -1,0 +1,106 @@
+# skin
+
+The sign-in pages of Hemlock. This crate turns small view types into finished HTML. It has no routes, sessions or storage,
+and it needs no capabilities.
+
+## How to use it
+
+```blood
+// Once for each realm and language. `tongue` and `sheet` can be kept, and both are safe to lose.
+let tag = skin.choose_tongue(realm_languages, realm_default, skin.TongueWishes { cookie, accept_language })
+let tongue = skin.Tongue.new(tag, realm_default, move realm_texts)
+let sheet = skin.Asset.stylesheet(skin.Look { accent: skin.parse_colour("#1460aa") })
+
+// For each request.
+let frame = skin.Frame {
+    tongue,              // borrowed, so one `Tongue` serves many requests
+    brand: skin.Brand { name: "St. Alban Hospital" },
+    stylesheet,          // a `Url` that ends in `sheet.name`
+    icon,                // a `Url` that ends in `skin.Asset.icon().name`
+    look,                // the `Look` of the stylesheet
+    action,              // where the form goes
+}
+let body = skin.login_page(frame, skin.LoginView { username: "ada", error: tongue.say("invalidUserMessage", []) })
+```
+
+- Send `CONTENT_SECURITY_POLICY` with the page. The pages need no more than it allows. A realm can set a policy of its own,
+  and then that one counts. Do not add `form-action`: Chromium applies it to the redirect that ends a login.
+- Serve the assets with `Asset.by_name(name)`. The name holds the colour and a hash of the content, so any replica can
+  answer for a page that another one drew.
+- Make a `Url` with `Url.web`, or with `Url.app` for a link back to an application, which may have its own scheme. Both
+  refuse scripts. A view takes `Option<Url>` where a link can be missing.
+- Texts in a view are finished. Make them with `Tongue.say(key, words)`, which shows a text that is no message key as it
+  is, or with `Tongue.say_advanced` for text that an administrator wrote.
+- A frame describes one request. Set `attempt`, `offers_other_methods` and `notice` only when Keycloak's
+  `AuthenticationContextBean` and `FreeMarkerLoginFormsProvider` do.
+
+| Page | Keycloak template |
+| --- | --- |
+| `login_page`, `login_username_page`, `login_password_page` | `login`, `login-username`, `login-password` |
+| `select_method_page` | `select-authenticator` |
+| `login_otp_page`, `otp_setup_page` | `login-otp`, `login-config-totp` |
+| `update_password_page` | `login-update-password` |
+| `info_page`, `error_page`, `code_page`, `CLI_SPLASH` | `info`, `error`, `code`, `cli_splash` |
+| `expired_page`, `logout_page`, `consent_page` | `login-page-expired`, `logout-confirm`, `login-oauth-grant` |
+
+Not drawn yet, with the unit of [order.md](../../docs/parity/order.md) that needs them:
+
+| Keycloak template | Unit |
+| --- | --- |
+| `login-recovery-authn-code-input`, `login-recovery-authn-code-config` | U19 |
+| `login-reset-password`, `login-reset-otp`, `login-verify-email`, `update-email` | U20 |
+| `register`, `login-update-profile`, `terms`, `delete-credential`, `delete-account-confirm` | U21 |
+| `webauthn-authenticate`, `webauthn-register`, `webauthn-error`, `passkeys`, `login-passkeys-conditional-authenticate` | U22 |
+| `login-x509-info` | U26 |
+| `frontchannel-logout` | U27 |
+| `login-oauth2-device-verify-user-code` | U30 |
+| `saml-post-form` | U42 |
+| `idp-review-user-profile`, `login-idp-link-confirm`, `login-idp-link-confirm-override`, `login-idp-link-email`, `link-idp-action` | U43 |
+| `select-organization` | U52 |
+| `oid4vc-credential-offer` | U59 |
+| `login-oid4vp` | U60 |
+
+## Design
+
+One line, the vessel, runs from the top of the window to the main button. It is full beside everything that is done, pale
+beside an empty field, and cut on the error page. Whatever acts has one square corner, where the vessel enters.
+
+`Pigment.of(theme, accent)` makes all colours from one accent. `Pigment.spec` is a `ui.tokens.ThemeSpec`, so a console
+built with `ui` takes the same values. Spaces and radii are the constants of `ui.tokens`.
+
+## Escaping
+
+A `str` is text, and `Html` escapes it. `Attr` refuses names that take an address or a script, `Url` holds only harmless
+addresses, and `Markup` comes only from `sanitize`. `Html.raw_trusted` is the only way around that.
+
+`sanitize` keeps the elements and attributes that Keycloak's `kcSanitize` keeps, except `style` and `onclick="history.go(-1)"`,
+which the policy above blocks.
+
+## Lost without scripts
+
+| Keycloak does with a script | Here |
+| --- | --- |
+| Show the password | Not possible: CSS cannot unmask a password field. Some browsers have their own button. |
+| Notice a login in another tab | Not possible without reloading the page and losing what was typed. The server must check for a session when a form arrives. |
+| Close the language menu with Escape or a click elsewhere, and move in it with arrow keys | The menu opens and closes with a click, Enter or Space, and Tab moves through it. |
+| Block a second click on a submit button or a provider | The server must accept the first request and ignore the second. |
+| Check a new password while typing | The server checks it. |
+| Copy the code of `code.ftl` with a button | The code is in a read-only field. |
+
+## Languages
+
+`src/tongues` holds the messages of Keycloak 26.8.4 in 41 languages. After an update of Keycloak, write them again, with
+the list of ids and fields that a test compares:
+
+```sh
+blood run mirror.transcribe.main -- .tmp/ref/keycloak crates/skin/src
+```
+
+A message that a language lacks comes from its parent language, then from the realm's default language, then from English.
+So does a message whose pattern Java's `MessageFormat` would refuse. The Georgian `error-invalid-multivalued-size` is one.
+
+## Look at the pages
+
+```sh
+blood run mirror.main -- 8090
+```

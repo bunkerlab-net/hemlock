@@ -60,5 +60,5 @@ echo "The binary starts, serves and stops"
 mkdir -p target/dist
 name=hemlock-$version-$triple.zip
 rm -f "target/dist/$name"
-zip -q -j "target/dist/$name" "$work/hemlock" LICENSE
+zip -q -j "target/dist/$name" "$work/hemlock" LICENSE crates/skin/NOTICE
 echo "target/dist/$name"

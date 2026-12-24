@@ -1,0 +1,234 @@
+/// Reads Keycloak's FreeMarker templates and lists what scripts and password managers rely on: ids,
+/// field names, hidden fields, `autocomplete` values and form targets.
+///
+/// This is not a FreeMarker engine. It takes both sides of every condition and follows macros only
+/// far enough to find names. A part of a value that only the server knows becomes `*`.
+namespace mirror.transcribe
+
+/// The pages that `skin` draws, by the name of their template.
+priv const TEMPLATES: [str; 14] = [
+    "code", "error", "info", "login", "login-config-totp", "login-oauth-grant", "login-otp", "login-page-expired",
+    "login-password", "login-update-password", "login-username", "logout-confirm", "select-authenticator", "template",
+]
+
+/// Whether `skin` does not draw a template: two need a script to do anything, and one only links files.
+priv fn is_left_out(file: str) -> bool { file == "passkeys.ftl" || file == "password-validation.ftl" || file == "theme-resources.ftl" }
+
+priv struct Attribute { name: str, value: str }
+priv struct Element { name: str, attributes: Vec<Attribute>, end: u64 }
+
+priv fn Element.get(e: Element, name: str) -> str {
+    for a in e.attributes { if a.name == name { return a.value.clone() } }
+    ""
+}
+
+priv fn is_space(b: u8) -> bool { b == ' ' || (b >= 9 && b <= 13) }
+
+/// Removes everything from `open` to `close`, for each place where `open` stands.
+priv fn without(text: str, open: str, close: str) -> str {
+    let out = ""
+    let done: u64 = 0
+    loop {
+        let start = text.find_from(open, done) ?? break
+        out.push(text[done..start])
+        let end = text.find_from(close, start) ?? break
+        done = end + close.len()
+    }
+    out.push(text[done..])
+    out
+}
+
+/// The end of the quoted text that starts after the quote at `at`. Quotes inside `${...}` do not count.
+priv fn quote_end(d: [u8], at: u64) -> u64 {
+    let quote = d[at]
+    let depth: u64 = 0
+    let i = at + 1
+    while i < d.len() {
+        if d[i] == '$' && i + 1 < d.len() && d[i + 1] == '{' { depth = depth + 1; i = i + 1 }
+        else if d[i] == '}' && depth > 0 { depth = depth - 1 }
+        else if d[i] == quote && depth == 0 { return i }
+        i = i + 1
+    }
+    d.len()
+}
+
+/// The text after the last `then('`, or the last quoted word, of an expression such as
+/// `(passkeys)?then('username webauthn', 'username')`. That is its value without passkeys.
+priv fn otherwise_of(expression: str) -> str {
+    if expression.starts_with("url.") { return expression.clone() }
+    let end = expression.rfind("'") ?? return "*"
+    let start = expression[..end].rfind("'") ?? return "*"
+    if expression.contains("?then(") { expression[start + 1..end].clone() } else { "*" }
+}
+
+/// Fills in `${name}` from the arguments of the macro.
+priv fn substitute(value: str, arguments: Map<str, str>) -> str {
+    let out = ""
+    let done: u64 = 0
+    loop {
+        let start = value.find_from("$${", done) ?? break
+        let end = value.find_from("}", start) ?? break
+        let expression = value[start + 2..end].clone()
+        out.push(value[done..start])
+        out.push(arguments.get(expression) ?? otherwise_of(expression))
+        done = end + 1
+    }
+    out.push(value[done..])
+    out
+}
+
+/// Reads the element at `at`, just after its `<`. A bare value is the name of a macro argument.
+priv fn read_element(text: str, at: u64, arguments: Map<str, str>) -> Element {
+    let d: [u8] = text
+    let i = at
+    while i < d.len() && !is_space(d[i]) && d[i] != '>' && d[i] != '/' { i = i + 1 }
+    let element = Element { name: text[at..i].clone(), attributes: [], end: i }
+    while i < d.len() && d[i] != '>' {
+        if is_space(d[i]) || d[i] == '/' || d[i] == '"' { i = i + 1; continue }
+        let start = i
+        while i < d.len() && !is_space(d[i]) && d[i] != '=' && d[i] != '>' { i = i + 1 }
+        let name = text[start..i].clone()
+        if i >= d.len() || d[i] != '=' { continue }
+        i = i + 1
+        let value = "*"
+        if i < d.len() && (d[i] == '"' || d[i] == '\'') {
+            let end = quote_end(d, i)
+            value = substitute(text[i + 1..end], arguments)
+            i = std.num.min(end + 1, d.len())
+        } else {
+            let from = i
+            let depth: u64 = 0
+            while i < d.len() && (depth > 0 || (!is_space(d[i]) && d[i] != '>')) {
+                if d[i] == '(' { depth = depth + 1 }
+                if d[i] == ')' && depth > 0 { depth = depth - 1 }
+                i = i + 1
+            }
+            value = arguments.get(text[from..i]) ?? "*"
+        }
+        element.attributes.push(Attribute { name, value })
+    }
+    element.end = i
+    element
+}
+
+/// The attributes of a tag that `skin` must keep.
+priv fn push_markers(mut found: Vec<str>, e: Element) {
+    let id = e.get("id")
+    let name = e.get("name")
+    let kind = e.get("type")
+    if !id.is_empty() && id != "*" { found.push("#$id") }
+    if e.name == "form" {
+        let action = e.get("action")
+        found.push("form $id ${std.text.ascii_lower_str(e.get("method"))} $action")
+    }
+    if e.name != "input" && e.name != "button" && e.name != "select" { return }
+    if name.is_empty() || name == "*" { return }
+    found.push("field $name")
+    if kind == "hidden" { found.push("hidden $name") }
+    if kind == "submit" { found.push("button $name") }
+    let autocomplete = e.get("autocomplete")
+    if !autocomplete.is_empty() { found.push("autocomplete $name $autocomplete") }
+    let value = e.get("value")
+    if kind == "hidden" && !value.is_empty() && !value.contains("*") { found.push("value $name $value") }
+}
+
+priv struct Templates { newer: str, base: str }
+
+/// The template `file` of `keycloak.v2`, or of `base` if that theme does not replace it.
+priv fn Templates.read(t: Templates, file: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let folder = if std.sys.Fs.exists("${t.newer}/$file")? { t.newer.clone() } else { t.base.clone() }
+    std.sys.Fs.read_text("$folder/$file")?
+}
+
+/// Adds the files that `text` imports to `imports`, by the name that it gives them.
+priv fn add_imports(mut imports: Map<str, str>, text: str) {
+    for piece in text.split("<#import \"") {
+        let quote = piece.find("\" as ") ?? continue
+        let end = piece.find_from(">", quote) ?? continue
+        imports.insert(piece[quote + 5..end].trim(), piece[..quote].clone())
+    }
+}
+
+/// Scans `text`, a part of the file `source`, and follows each macro that it calls. `arguments`
+/// holds the values of the macro around it.
+priv fn scan(t: Templates, source: str, text: str, imports: Map<str, str>, arguments: Map<str, str>, mut found: Vec<str>)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed }
+{
+    let plain = without(without(without(without(text, "<#--", "-->"), "<script", "</script>"), "<#", ">"), "</#", ">")
+    let d: [u8] = plain
+    let i: u64 = 0
+    while i < d.len() {
+        i = std.bytes.find_byte(d, i, d.len(), '<') + 1
+        if i >= d.len() { break }
+        if d[i] != '@' && !std.text.is_ascii_alpha(d[i]) { continue }
+        let e = read_element(plain, i, arguments)
+        i = e.end
+        if !e.name.starts_with("@") { push_markers(mut found, e); continue }
+        // `@field.input` is in an imported file, and `@group` is in this one.
+        let dot = e.name.find(".") ?? 0
+        let macro_name = if dot == 0 { e.name[1..].clone() } else { e.name[dot + 1..].clone() }
+        if dot == 0 { call(t, source, macro_name, e, imports, mut found)?; continue }
+        let file = imports.get(e.name[1..dot]) ?? continue
+        if file == "template.ftl" || is_left_out(file) { continue }
+        let library = t.read(file)?
+        call(t, library, macro_name, e, imports, mut found)?
+    }
+}
+
+/// Scans the body of the macro in `source` that `e` calls.
+priv fn call(t: Templates, source: str, macro_name: str, e: Element, imports: Map<str, str>, mut found: Vec<str>)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed }
+{
+    let start = source.find("<#macro $macro_name ") ?? source.find("<#macro $macro_name>") ?? return
+    let head_end = source.find_from(">", start) ?? return
+    let end = source.find_from("</#macro>", head_end) ?? return
+    let values: Map<str, str> = Map.new()
+    // Defaults first, then what the caller passes.
+    for a in read_element(source[start + 8..head_end + 1], 0, values).attributes { values.insert(a.name.clone(), if a.value == "*" { "" } else { a.value.clone() }) }
+    for a in e.attributes { values.insert(a.name.clone(), a.value.clone()) }
+    let body = source[head_end + 1..end].clone()
+    let all_imports = imports.clone()
+    add_imports(mut all_imports, source)
+    scan(t, source, body, all_imports, values, mut found)?
+}
+
+/// The markers of one page in one theme.
+priv fn markers_of(t: Templates, page: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let source = t.read("$page.ftl")?
+    let imports: Map<str, str> = Map.new()
+    add_imports(mut imports, source)
+    let found: Vec<str> = []
+    scan(t, source, source, imports, Map.new(), mut found)?
+    found
+}
+
+/// Writes the markers of every page as a test fixture for `skin`.
+priv fn transcribe_markers(keycloak: str, target: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let themes = "$keycloak/$THEMES/resources/theme"
+    let t = Templates { newer: "$themes/keycloak.v2/login", base: "$themes/base/login" }
+    let base = Templates { newer: "", base: t.base.clone() }
+    let rows: Vec<str> = []
+    for page in TEMPLATES {
+        let merged: Map<str, str> = Map.new()
+        for (theme, found) in [("keycloak.v2", markers_of(t, page)?), ("base", markers_of(base, page)?)] {
+            for marker in found {
+                let seen = merged.get(marker) ?? theme
+                merged.insert(marker.clone(), if seen == theme { theme.clone() } else { "both" })
+            }
+        }
+        let sorted = merged.keys()
+        sorted.sort()
+        for marker in sorted {
+            let literal = ""
+            push_literal(mut literal, marker)
+            rows.push("    (\"$page\", \"${merged.get(marker) ?? ""}\", $literal),\n")
+        }
+    }
+    let out = ""
+    push_head(mut out, "What Keycloak's login templates declare: the page, the theme and the marker.", "$THEMES/resources/theme/*/login/*.ftl")
+    out.push("priv const KEYCLOAK_MARKERS: [(str, str, str); ${rows.len()}] = [\n")
+    for row in rows { out.push(row) }
+    out.push("]\n")
+    std.sys.write_text("$target/keycloak_markers_tests.blood", out)?
+    std.sys.Stdio.eprintln("${rows.len()} markers in ${TEMPLATES.len()} templates")
+}

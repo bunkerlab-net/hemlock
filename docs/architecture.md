@@ -78,6 +78,12 @@ The server generates its OpenAPI document from the same route lists that it serv
 
 Scalar is one JavaScript file, 1.4 MB compressed, with the MIT licence. The image build downloads a fixed version and checks its SHA-256, and our server delivers it. The page must never contact another server: Scalar can send requests through its own proxy, which would show it admin tokens. So the page sets no proxy and no web fonts, and its Content-Security-Policy allows connections only to Hemlock.
 
+## Frontend
+
+Every page is written anew in Blood with one blood-themed design of our own: the sign-in pages, the account console and the admin console. Copy no templates, components, stylesheets, scripts, images or layouts from Keycloak. Read its frontend only to learn what a page must be able to do.
+
+Keep the names that other software depends on: URLs, form fields, element ids and message keys.
+
 ## Consoles
 
 The admin and account consoles are Blood compiled to WebAssembly, built on `ui` and loaded by the unchanged JavaScript of `ui.web`. They use the same REST APIs as every other client, and the server gives them no special rights.
@@ -113,6 +119,7 @@ Each crate is laid out like a Rust crate: `crates/<name>/package.blood`, `src/`,
 | `surgeon` | Kubernetes operator | It holds the scalpel |
 | `treadmill` | HTTP load tester behind `scripts/bench.sh` | It puts the heart under stress |
 | `assay` | Comparison with a real Keycloak, behind `scripts/conformance.sh` | It tests a sample against a known one |
+| `mirror` | Developer tools for `skin`: a preview of every page, and the generator of the message tables | It shows the skin |
 
 ## Cryptography
 
