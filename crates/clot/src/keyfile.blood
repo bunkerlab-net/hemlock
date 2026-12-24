@@ -1,0 +1,310 @@
+/// Key files: PKCS#8 (RFC 5958), PKCS#1 (RFC 8017), SEC1 (RFC 5915) and SubjectPublicKeyInfo.
+namespace clot
+
+priv fn malformed() -> Error { Error.BadKey { why: "the DER is malformed" } }
+
+priv fn curve_oid(c: Curve) -> Vec<u8> {
+    match c { .P256 => std.slice.to_vec(OID_P256), .P384 => std.slice.to_vec(OID_P384), .P521 => std.slice.to_vec(OID_P521) }
+}
+
+priv fn curve_from_oid(oid: [u8]) -> Curve fails { Error } {
+    if std.bytes.eq(oid, OID_P256) { .P256 }
+    else if std.bytes.eq(oid, OID_P384) { .P384 }
+    else if std.bytes.eq(oid, OID_P521) { .P521 }
+    else { fail Error.Unsupported { what: "an elliptic curve other than P-256, P-384 and P-521" } }
+}
+
+/// The AlgorithmIdentifier of a key.
+priv fn algorithm_der(kind: KeyKind) -> Vec<u8> {
+    let body: Vec<u8> = []
+    match kind {
+        .Rsa { .. } => { der_push(mut body, DER_OID, OID_RSA); der_push(mut body, DER_NULL, "") }
+        .Ec { curve } => { der_push(mut body, DER_OID, OID_EC); der_push(mut body, DER_OID, curve_oid(curve)) }
+        .Ed25519 => der_push(mut body, DER_OID, OID_ED25519)
+        .X25519 => der_push(mut body, DER_OID, OID_X25519)
+    }
+    let out: Vec<u8> = []
+    der_push(mut out, DER_SEQUENCE, body)
+    out
+}
+
+@derive(Copy)
+priv enum KeyAlgorithm { Rsa, Ec(Curve), Ed25519, X25519 }
+
+/// Reads an AlgorithmIdentifier that names a kind of key.
+priv fn read_algorithm(mut r: tls.DerReader, src: [u8]) -> KeyAlgorithm fails { tls.BadDer, Error } {
+    let inner = der_enter(mut r, src)?
+    let oid = span_of(src, der_body(mut inner, src, DER_OID)?)
+    let found: KeyAlgorithm = if std.bytes.eq(oid, OID_RSA) {
+        // Some writers leave out the NULL parameters.
+        if !inner.done() { let _ = der_body(mut inner, src, DER_NULL)? }
+        .Rsa
+    } else if std.bytes.eq(oid, OID_EC) {
+        .Ec(curve_from_oid(span_of(src, der_body(mut inner, src, DER_OID)?))?)
+    } else if std.bytes.eq(oid, OID_ED25519) {
+        .Ed25519
+    } else if std.bytes.eq(oid, OID_X25519) {
+        .X25519
+    } else {
+        fail Error.Unsupported { what: "a key that is not RSA, EC, Ed25519 or X25519" }
+    }
+    inner.finish()?
+    found
+}
+
+/// `RSAPublicKey`: the modulus and the exponent (RFC 8017, appendix A.1.1).
+priv fn rsa_public_der(key: RsaPublic) -> Vec<u8> {
+    let body: Vec<u8> = []
+    der_push_uint(mut body, key.n)
+    der_push_uint(mut body, key.e)
+    let out: Vec<u8> = []
+    der_push(mut out, DER_SEQUENCE, body)
+    out
+}
+
+/// The key as SubjectPublicKeyInfo, which Java returns from `PublicKey.getEncoded`.
+pub fn Platelet.to_spki(p: Platelet) -> Vec<u8> {
+    let body = algorithm_der(p.kind())
+    match p.body {
+        .Rsa(key) => der_push_bits(mut body, rsa_public_der(key))
+        .Ec { point, .. } => der_push_bits(mut body, point)
+        .Ed25519(key) => der_push_bits(mut body, key)
+        .X25519(key) => der_push_bits(mut body, key)
+    }
+    let out: Vec<u8> = []
+    der_push(mut out, DER_SEQUENCE, body)
+    out
+}
+
+/// Reads SubjectPublicKeyInfo.
+pub fn Platelet.from_spki(der: [u8]) -> Platelet fails { Error } {
+    try {
+        let top = der_open(der)?
+        let algorithm = read_algorithm(mut top, der)?
+        let bits = span_of(der, der_whole_bits(mut top, der)?)
+        top.finish()?
+        match algorithm {
+            .Rsa => {
+                let inner = der_open(bits)?
+                let n = der_number(mut inner, bits)?
+                let e = der_number(mut inner, bits)?
+                inner.finish()?
+                Platelet.rsa(span_of(bits, n), span_of(bits, e))?
+            }
+            .Ec(curve) => Platelet.ec(curve, bits)?
+            .Ed25519 => Platelet.ed25519(bits)?
+            .X25519 => Platelet.x25519(bits)?
+        }
+    } catch {
+        tls.BadDer { .. } => fail malformed()
+        e => fail e
+    }
+}
+
+/// Reads a public key from PEM or from the bare base64 that Keycloak stores.
+pub fn Platelet.from_pem(text: str) -> Platelet fails { Error } {
+    let blocks = pem_blocks(text)?
+    if !blocks[0].label.is_empty() && blocks[0].label != "PUBLIC KEY" { fail Error.BadKey { why: "the PEM block is not a public key" } }
+    Platelet.from_spki(blocks[0].der)?
+}
+
+pub fn Platelet.to_pem(p: Platelet) -> str { pem_text("PUBLIC KEY", p.to_spki()) }
+
+/// PEM is ASCII, so this never replaces anything.
+fn pem_text(label: str, der: [u8]) -> str { std.bytes.Bytes.from_vec(pem_bytes(label, der)).into_str_lossy() }
+
+/// Keycloak's key ID: the unpadded base64url SHA-256 of the SubjectPublicKeyInfo
+/// (`KeyUtils.createKeyId`).
+pub fn Platelet.key_id(p: Platelet) -> str { std.enc.base64_str(std.crypto.sha256(p.to_spki()), .UrlNoPad) }
+
+/// An empty buffer that never moves while a key of this size is written, so no copy stays behind.
+priv fn secret_buffer(t: Thrombin) -> Vec<u8> {
+    let size: u64 = match t.body { .Rsa(key) => 6 * key.public.n.len() + 128, _ => 512 }
+    Vec.with_capacity<u8>(size)
+}
+
+priv fn push_limbs(mut out: Vec<u8>, limbs: [u64]) {
+    let number = limbs_to_vec(limbs)
+    der_push_uint(mut out, number)
+    wipe_bytes(mut number)
+}
+
+/// `RSAPrivateKey` for an RSA key and `ECPrivateKey` for an EC key.
+priv fn push_inner(t: Thrombin, mut out: Vec<u8>, with_curve: bool) {
+    let body = secret_buffer(t)
+    match t.body {
+        .Rsa(key) => {
+            der_push_uint(mut body, [0])
+            der_push_uint(mut body, key.public.n)
+            der_push_uint(mut body, key.public.e)
+            der_push_uint(mut body, key.d)
+            push_limbs(mut body, key.p.n)
+            push_limbs(mut body, key.q.n)
+            push_limbs(mut body, key.dp)
+            push_limbs(mut body, key.dq)
+            push_limbs(mut body, key.q_inv)
+            der_push(mut out, DER_SEQUENCE, body)
+        }
+        .Ec { curve, d } => {
+            der_push_uint(mut body, [1])
+            der_push(mut body, DER_OCTET_STRING, d)
+            if with_curve {
+                let oid: Vec<u8> = []
+                der_push(mut oid, DER_OID, curve_oid(curve))
+                der_push(mut body, 0xa0, oid)
+            }
+            let bits: Vec<u8> = []
+            der_push_bits(mut bits, t.public().point() ?? [])
+            der_push(mut body, 0xa1, bits)
+            der_push(mut out, DER_SEQUENCE, body)
+        }
+        .Ed25519(seed) => der_push(mut out, DER_OCTET_STRING, seed)
+        .X25519(seed) => der_push(mut out, DER_OCTET_STRING, seed)
+    }
+    wipe_bytes(mut body)
+}
+
+/// The key as PKCS#8, which Java returns from `PrivateKey.getEncoded`.
+pub fn Thrombin.to_pkcs8(t: Thrombin) -> std.crypto.Secret<Vec<u8>> {
+    let inner = secret_buffer(t)
+    push_inner(t, mut inner, false)
+    let body = secret_buffer(t)
+    der_push_uint(mut body, [0])
+    body.push_bytes(algorithm_der(t.public().kind()))
+    der_push(mut body, DER_OCTET_STRING, inner)
+    let out = secret_buffer(t)
+    der_push(mut out, DER_SEQUENCE, body)
+    wipe_bytes(mut inner)
+    wipe_bytes(mut body)
+    std.crypto.Secret.from_mut(mut out)
+}
+
+/// The key in its older format: PKCS#1 for RSA and SEC1 for EC. The other kinds have none.
+pub fn Thrombin.to_traditional(t: Thrombin) -> std.crypto.Secret<Vec<u8>> fails { Error } {
+    if !(t.body is .Rsa(_) || t.body is .Ec { .. }) { fail Error.Unsupported { what: "this kind of key outside PKCS#8" } }
+    let out = secret_buffer(t)
+    push_inner(t, mut out, true)
+    std.crypto.Secret.from_mut(mut out)
+}
+
+/// PKCS#8 in PEM.
+pub fn Thrombin.to_pem(t: Thrombin) -> std.crypto.Secret<Vec<u8>> {
+    let der = t.to_pkcs8()
+    let text = pem_bytes("PRIVATE KEY", der.expose_bytes())
+    std.crypto.Secret.wipe(move der)
+    std.crypto.Secret.from_mut(mut text)
+}
+
+/// PKCS#1 or SEC1 in PEM.
+pub fn Thrombin.to_traditional_pem(t: Thrombin) -> std.crypto.Secret<Vec<u8>> fails { Error } {
+    let der = t.to_traditional()?
+    let label = if t.body is .Rsa(_) { "RSA PRIVATE KEY" } else { "EC PRIVATE KEY" }
+    let text = pem_bytes(label, der.expose_bytes())
+    std.crypto.Secret.wipe(move der)
+    std.crypto.Secret.from_mut(mut text)
+}
+
+priv fn read_pkcs1(der: [u8]) -> Thrombin fails { tls.BadDer, Error } {
+    let r = der_open(der)?
+    let version = der_number(mut r, der)?
+    if span_of(der, version)[0] != 0 { fail Error.Unsupported { what: "an RSA key with more than two primes" } }
+    let n = der_number(mut r, der)?
+    let e = der_number(mut r, der)?
+    let d = der_number(mut r, der)?
+    let p = der_number(mut r, der)?
+    let q = der_number(mut r, der)?
+    let dp = der_number(mut r, der)?
+    let dq = der_number(mut r, der)?
+    let q_inv = der_number(mut r, der)?
+    r.finish()?
+    Thrombin.from_rsa(RsaPrivate.new(
+        span_of(der, n), span_of(der, e), span_of(der, d), span_of(der, p), span_of(der, q),
+        span_of(der, dp), span_of(der, dq), span_of(der, q_inv),
+    )?)
+}
+
+/// Reads `ECPrivateKey`. The curve comes from around it in PKCS#8 and from inside it otherwise.
+priv fn read_sec1(der: [u8], outer: Option<Curve>) -> Thrombin fails { tls.BadDer, Error } {
+    let r = der_open(der)?
+    let version = tls.der_u64(der, r.expect(der, DER_INTEGER)?)?
+    if version != 1 { fail Error.BadKey { why: "the EC key has an unknown version" } }
+    let d = der_body(mut r, der, DER_OCTET_STRING)?
+    let curve = outer
+    if r.peek(der) is .Some(0xa0) {
+        let inside = r.enter(r.next(der)?)?
+        let named = curve_from_oid(span_of(der, der_body(mut inside, der, DER_OID)?))?
+        inside.finish()?
+        if outer is .Some(c) && c != named { fail Error.BadKey { why: "the EC key names two curves" } }
+        curve = .Some(named)
+    }
+    let point: Option<std.bytes.Span> = .None
+    if r.peek(der) is .Some(0xa1) {
+        let inside = r.enter(r.next(der)?)?
+        point = .Some(der_whole_bits(mut inside, der)?)
+        inside.finish()?
+    }
+    r.finish()?
+    let .Some(c) = curve else { fail Error.BadKey { why: "the EC key does not name its curve" } }
+    let key = Thrombin.from_scalar(c, span_of(der, d))?
+    if point is .Some(p) && !std.bytes.eq(span_of(der, p), key.public().point() ?? []) {
+        key.wipe()
+        fail Error.BadKey { why: "the EC public key does not belong to the private key" }
+    }
+    move key
+}
+
+priv fn read_pkcs8(der: [u8]) -> Thrombin fails { tls.BadDer, Error } {
+    let r = der_open(der)?
+    let version = tls.der_u64(der, r.expect(der, DER_INTEGER)?)?
+    if version > 1 { fail Error.BadKey { why: "the PKCS#8 key has an unknown version" } }
+    let algorithm = read_algorithm(mut r, der)?
+    let inner = span_of(der, der_body(mut r, der, DER_OCTET_STRING)?)
+    // Optional attributes and a copy of the public key may follow. Neither is needed.
+    if r.peek(der) is .Some(0xa0) { let _ = r.next(der)? }
+    if r.peek(der) is .Some(0x81) { let _ = r.next(der)? }
+    r.finish()?
+    match algorithm {
+        .Rsa => read_pkcs1(inner)?
+        .Ec(curve) => read_sec1(inner, .Some(curve))?
+        .Ed25519 => Thrombin.from_ed25519(read_seed(inner)?)?
+        .X25519 => Thrombin.from_x25519(read_seed(inner)?)?
+    }
+}
+
+/// The seed of RFC 8410, which is an OCTET STRING inside the OCTET STRING.
+priv fn read_seed(der: [u8]) -> [u8] from { der } fails { tls.BadDer } {
+    let r = tls.DerReader.new(der)
+    let seed = der_body(mut r, der, DER_OCTET_STRING)?
+    r.finish()?
+    span_of(der, seed)
+}
+
+/// Reads a private key in PKCS#8, PKCS#1 or SEC1, whichever it is.
+pub fn Thrombin.from_der(der: [u8]) -> Thrombin fails { Error } {
+    try {
+        // The formats differ in what follows the version number.
+        let r = der_open(der)?
+        let _ = r.expect(der, DER_INTEGER)?
+        match r.peek(der) {
+            .Some(0x30) => read_pkcs8(der)?
+            .Some(0x02) => read_pkcs1(der)?
+            .Some(0x04) => read_sec1(der, .None)?
+            _ => fail malformed()
+        }
+    } catch {
+        tls.BadDer { .. } => fail malformed()
+        e => fail e
+    }
+}
+
+/// Reads a private key from PEM or from the bare base64 that Keycloak stores.
+pub fn Thrombin.from_pem(text: str) -> Thrombin fails { Error } {
+    if text.contains("ENCRYPTED") { fail Error.Unsupported { what: "a private key with a passphrase" } }
+    let blocks = pem_blocks(text)?
+    defer for i in 0..blocks.len() { wipe_bytes(mut blocks[i].der) }
+    // OpenSSL writes the curve in a block of its own before a SEC1 key.
+    for block in blocks {
+        if block.label.is_empty() || block.label.ends_with("PRIVATE KEY") { return Thrombin.from_der(block.der)? }
+    }
+    fail Error.BadKey { why: "the PEM text has no private key" }
+}

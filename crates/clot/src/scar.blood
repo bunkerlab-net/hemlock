@@ -1,0 +1,194 @@
+/// Password hashes, stored as Keycloak stores them. A scar shows that a wound was there, and not how
+/// to make it again.
+namespace clot
+
+/// Keycloak's password hashing providers.
+@derive(Copy, Eq, Show)
+pub enum ScarAlgorithm { Argon2, Pbkdf2Sha256, Pbkdf2Sha512, Pbkdf2 }
+
+/// The provider ID, as the `hashAlgorithm` password policy and stored credentials name it.
+pub fn ScarAlgorithm.name(a: ScarAlgorithm) -> str {
+    match a { .Argon2 => "argon2", .Pbkdf2Sha256 => "pbkdf2-sha256", .Pbkdf2Sha512 => "pbkdf2-sha512", .Pbkdf2 => "pbkdf2" }
+}
+
+pub fn ScarAlgorithm.from_name(name: str) -> Option<ScarAlgorithm> {
+    let all: [ScarAlgorithm; 4] = [.Argon2, .Pbkdf2Sha256, .Pbkdf2Sha512, .Pbkdf2]
+    for a in all { if a.name() == name { return .Some(a) } }
+    .None
+}
+
+/// How to hash a new password.
+@derive(Copy, Eq, Show)
+pub struct ScarPolicy {
+    pub algorithm: ScarAlgorithm,
+    pub iterations: u32,
+    pub hash_len: u64,
+    /// For Argon2 only, in KiB.
+    pub memory_kib: u32 = 7168,
+    /// For Argon2 only.
+    pub parallelism: u32 = 1,
+    /// For Argon2 only. Keycloak calls these types `id`, `i` and `d`.
+    pub variant: std.crypto.Argon2Variant = .Argon2id,
+}
+
+/// Keycloak 26.8's defaults for an algorithm.
+pub fn ScarPolicy.default(algorithm: ScarAlgorithm) -> ScarPolicy {
+    match algorithm {
+        .Argon2 => ScarPolicy { algorithm, iterations: 5, hash_len: 32 }
+        .Pbkdf2Sha256 => ScarPolicy { algorithm, iterations: 600_000, hash_len: 32 }
+        .Pbkdf2Sha512 => ScarPolicy { algorithm, iterations: 210_000, hash_len: 64 }
+        .Pbkdf2 => ScarPolicy { algorithm, iterations: 1_300_000, hash_len: 64 }
+    }
+}
+
+// Stored credentials can come from an imported file. These limits keep one of them from using up
+// the server's memory or a worker, and are far above any sensible setting.
+priv const MAX_MEMORY_KIB: u32 = 1_048_576
+priv const MAX_ARGON2_ITERATIONS: u32 = 1_000
+priv const MAX_PBKDF2_ITERATIONS: u32 = 10_000_000
+priv const MAX_PARALLELISM: u32 = 64
+priv const MAX_HASH_LEN: u64 = 512
+// Parameters that are each in range can still take minutes together. These allow a few seconds.
+/// KiB of memory times passes, 8 GiB in all.
+priv const MAX_ARGON2_WORK: u64 = 8_388_608
+/// Iterations times bytes of output: the most iterations for 64 bytes.
+priv const MAX_PBKDF2_WORK: u64 = 640_000_000
+/// Keycloak makes salts of 16 bytes.
+priv const SALT_LEN: u64 = 16
+
+/// One stored password.
+pub struct Scar {
+    priv policy: ScarPolicy,
+    priv salt: Vec<u8>,
+    priv value: Vec<u8>,
+}
+
+impl std.Show for Scar {
+    fn show(_x: Self, mut s: str) { s.push("<password hash>") }
+}
+
+priv fn derive(password: [u8], salt: [u8], p: ScarPolicy) -> Vec<u8> fails { Error } {
+    let argon2 = p.algorithm is .Argon2
+    let most = if argon2 { MAX_ARGON2_ITERATIONS } else { MAX_PBKDF2_ITERATIONS }
+    if p.iterations == 0 || p.iterations > most || p.hash_len == 0 || p.hash_len > MAX_HASH_LEN
+        || p.memory_kib > MAX_MEMORY_KIB || p.parallelism > MAX_PARALLELISM {
+        fail Error.Unsupported { what: "password hashing with these parameters" }
+    }
+    let work = p.iterations.to_u64() * if argon2 { p.memory_kib.to_u64() } else { p.hash_len }
+    if work > if argon2 { MAX_ARGON2_WORK } else { MAX_PBKDF2_WORK } {
+        fail Error.Unsupported { what: "password hashing with these parameters" }
+    }
+    try {
+        match p.algorithm {
+            .Argon2 => {
+                let params = std.crypto.Argon2Params { mem_kib: p.memory_kib, iterations: p.iterations, parallelism: p.parallelism, variant: p.variant }
+                std.crypto.argon2(password, salt, "", "", params, p.hash_len)?
+            }
+            .Pbkdf2Sha256 => std.crypto.pbkdf2_hmac_sha256(password, salt, p.iterations, p.hash_len)?
+            .Pbkdf2Sha512 => std.crypto.pbkdf2_hmac_sha512(password, salt, p.iterations, p.hash_len)?
+            .Pbkdf2 => std.crypto.pbkdf2_hmac_sha1(password, salt, p.iterations, p.hash_len)?
+        }
+    } catch { _ => fail Error.Unsupported { what: "password hashing with these parameters" } }
+}
+
+/// Hashes a new password with a random salt. It is slow on purpose, so run it on a worker.
+pub fn Scar.hash(password: [u8], policy: ScarPolicy) -> Scar needs { std.sys.Random } fails { Error } {
+    let salt = entropy(SALT_LEN)?
+    let value = derive(password, salt, policy)?
+    Scar { policy, salt, value }
+}
+
+/// Whether this is the password. It is as slow as hashing it.
+pub fn Scar.verify(s: Scar, password: [u8]) -> bool fails { Error } {
+    let value = derive(password, s.salt, s.policy)?
+    let same = std.crypto.ct_eq(value, s.value)
+    wipe_bytes(mut value)
+    same
+}
+
+/// Whether the password was hashed as `policy` asks. If not, hash it again at the next login, when
+/// the password is known.
+pub fn Scar.matches(s: Scar, policy: ScarPolicy) -> bool {
+    let same = s.policy.algorithm == policy.algorithm && s.policy.iterations == policy.iterations && s.policy.hash_len == policy.hash_len
+    if !(policy.algorithm is .Argon2) { return same }
+    same && s.policy.memory_kib == policy.memory_kib && s.policy.parallelism == policy.parallelism && s.policy.variant == policy.variant
+}
+
+priv fn variant_name(v: std.crypto.Argon2Variant) -> str {
+    match v { .Argon2id => "id", .Argon2i => "i", .Argon2d => "d" }
+}
+
+/// Keycloak's `credentialData` JSON.
+pub fn Scar.credential_data(s: Scar) -> str {
+    let p = s.policy
+    let head = "{\"hashIterations\":${p.iterations},\"algorithm\":\"${p.algorithm.name()}\",\"additionalParameters\":{"
+    if p.algorithm is .Argon2 {
+        head.push("\"hashLength\":[\"${p.hash_len}\"],\"memory\":[\"${p.memory_kib}\"],\"type\":[\"${variant_name(p.variant)}\"],\"version\":[\"1.3\"],\"parallelism\":[\"${p.parallelism}\"]")
+    }
+    head.push("}}")
+    head
+}
+
+/// Keycloak's `secretData` JSON. It lets anyone guess the password offline, so treat it as a secret.
+pub fn Scar.secret_data(s: Scar) -> str {
+    let value = std.enc.base64_str(s.value, .Standard)
+    let salt = std.enc.base64_str(s.salt, .Standard)
+    "{\"value\":\"$value\",\"salt\":\"$salt\",\"additionalParameters\":{}}"
+}
+
+priv fn bad(why: str) -> Error { Error.BadCredential { why: why.clone() } }
+
+priv fn stored_bytes(n: std.json.DocNode, name: str) -> Vec<u8> fails { Error } {
+    let .Some(value) = n.get(name) else { fail bad("the stored password lacks its value or salt") }
+    let .Some(text) = value.as_str() else { fail bad("the stored password lacks its value or salt") }
+    try { base64_loose(text)? } catch { _ => fail bad("the stored password is not valid base64") }
+}
+
+/// The first value of an additional parameter, which Keycloak stores as a list of strings.
+priv fn parameter(n: std.json.DocNode, name: str) -> str fails { Error } {
+    // Keycloak writes `additionalParameters` and also reads `algorithmData`.
+    let holder = if n.get("additionalParameters") is .Some(found) { found } else {
+        let .Some(old) = n.get("algorithmData") else { fail bad("the stored password lacks its parameters") }
+        old
+    }
+    let .Some(list) = holder.get(name) else { fail bad("the stored password lacks a parameter") }
+    let .Some(first) = list.at(0) else { fail bad("the stored password lacks a parameter") }
+    first.as_str() ?? fail bad("a parameter of the stored password is not text")
+}
+
+priv fn parameter_u32(n: std.json.DocNode, name: str) -> u32 fails { Error } {
+    let text = parameter(n, name)?
+    let value = std.num.parse_u64(text) ?? std.u64.MAX
+    if value > 0xffff_ffff { fail bad("a parameter of the stored password is not a number") }
+    value.to_u32()
+}
+
+priv fn stored_json(text: str) -> std.json.Doc from { text } fails { Error } {
+    try { std.json.Doc.parse(text)? } catch { std.json.Bad { .. } => fail bad("the stored password is not valid JSON") }
+}
+
+/// Reads a password that Keycloak or Hemlock stored.
+pub fn Scar.from_json(credential_data: str, secret_data: str) -> Scar fails { Error } {
+    let data = stored_json(credential_data)?
+    let secret = stored_json(secret_data)?
+    let n = data.root()
+    let .Some(name) = n.get("algorithm") else { fail bad("the stored password does not name its algorithm") }
+    let .Some(algorithm) = ScarAlgorithm.from_name(name.as_str() ?? "") else { fail Error.Unsupported { what: "this password hashing algorithm" } }
+    let .Some(count) = n.get("hashIterations") else { fail bad("the stored password lacks its iterations") }
+    let iterations = count.as_u64() ?? 0
+    if iterations == 0 || iterations > 0xffff_ffff { fail bad("the stored password has impossible iterations") }
+    let value = stored_bytes(secret.root(), "value")?
+    let salt = stored_bytes(secret.root(), "salt")?
+    let policy = ScarPolicy { algorithm, iterations: iterations.to_u32(), hash_len: value.len() }
+    if algorithm is .Argon2 {
+        // Keycloak can also write version 1.0, which `std` does not have.
+        if parameter(n, "version")? != "1.3" { fail Error.Unsupported { what: "this version of Argon2" } }
+        let variant = parameter(n, "type")?
+        policy.variant = if variant == "id" { .Argon2id } else if variant == "i" { .Argon2i } else if variant == "d" { .Argon2d }
+            else { fail Error.Unsupported { what: "this type of Argon2" } }
+        policy.memory_kib = parameter_u32(n, "memory")?
+        policy.parallelism = parameter_u32(n, "parallelism")?
+        if parameter_u32(n, "hashLength")?.to_u64() != value.len() { fail bad("the stored password has the wrong length") }
+    }
+    Scar { policy, salt, value }
+}

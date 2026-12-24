@@ -1,0 +1,387 @@
+/// Arithmetic modulo a secret odd number, in Montgomery form (Montgomery 1985).
+///
+/// RSA and P-521 both work here. `tls` has the same kind of code, but keeps it private.
+///
+/// A number is a slice of 64-bit limbs, least significant first, and `k` is the limb count of the
+/// modulus. Which code runs, and which memory it touches, depends on `k` and never on a limb.
+/// Callers own the scratch space and wipe it.
+namespace clot
+
+/// `dst[0..k] += m * src[0..k]`, returning the limb carried out.
+@inline(always)
+@overflow(wrap)
+priv fn add_mul_row(mut dst: [u64], src: [u64], m: u64, k: u64) -> u64 requires dst.len >= k && src.len >= k {
+    let carry: u64 = 0
+    let i: u64 = 0
+    while i + 4 <= k {
+        let p0 = m.mul_wide(src[i])
+        let p1 = m.mul_wide(src[i + 1])
+        let p2 = m.mul_wide(src[i + 2])
+        let p3 = m.mul_wide(src[i + 3])
+        let (a0, c) = std.u64.carrying_add(dst[i], p0.lo, false)
+        let (a1, c) = std.u64.carrying_add(dst[i + 1], p1.lo, c)
+        let (a2, c) = std.u64.carrying_add(dst[i + 2], p2.lo, c)
+        let (a3, c) = std.u64.carrying_add(dst[i + 3], p3.lo, c)
+        let (top, _) = std.u64.carrying_add(p3.hi, 0, c)
+        let (b0, c) = std.u64.carrying_add(a0, carry, false)
+        let (b1, c) = std.u64.carrying_add(a1, p0.hi, c)
+        let (b2, c) = std.u64.carrying_add(a2, p1.hi, c)
+        let (b3, c) = std.u64.carrying_add(a3, p2.hi, c)
+        let (next, _) = std.u64.carrying_add(top, 0, c)
+        dst[i] = b0
+        dst[i + 1] = b1
+        dst[i + 2] = b2
+        dst[i + 3] = b3
+        carry = next
+        i += 4
+    }
+    while i < k {
+        let p = m.mul_wide(src[i])
+        let (a, c) = std.u64.carrying_add(dst[i], p.lo, false)
+        let (b, d) = std.u64.carrying_add(a, carry, false)
+        let (hi, _) = std.u64.carrying_add(p.hi, 0, c)
+        let (next, _) = std.u64.carrying_add(hi, 0, d)
+        dst[i] = b
+        carry = next
+        i += 1
+    }
+    carry
+}
+
+/// `a[0..k] += b[0..k]`, returning the carry out.
+@inline
+priv fn limbs_add(mut a: [u64], b: [u64], k: u64) -> u64 requires a.len >= k && b.len >= k {
+    let carry = false
+    for i in 0..k {
+        let (sum, c) = std.u64.carrying_add(a[i], b[i], carry)
+        a[i] = sum
+        carry = c
+    }
+    let (out, _) = std.u64.carrying_add(0, 0, carry)
+    out
+}
+
+/// `a[0..k] -= b[0..k]`, returning the borrow out, which is 1 when `a < b`.
+@inline
+priv fn limbs_sub(mut a: [u64], b: [u64], k: u64) -> u64 requires a.len >= k && b.len >= k {
+    let borrow = false
+    for i in 0..k {
+        let (diff, c) = std.u64.borrowing_sub(a[i], b[i], borrow)
+        a[i] = diff
+        borrow = c
+    }
+    let (out, _) = std.u64.carrying_add(0, 0, borrow)
+    out
+}
+
+/// Whether `a[0..k] < b[0..k]`, as 1 or 0.
+priv fn limbs_less(a: [u64], b: [u64], k: u64) -> u64 requires a.len >= k && b.len >= k {
+    let borrow = false
+    for i in 0..k {
+        let (_, c) = std.u64.borrowing_sub(a[i], b[i], borrow)
+        borrow = c
+    }
+    let (out, _) = std.u64.carrying_add(0, 0, borrow)
+    out
+}
+
+/// `a[0..k] += b[0..k]` when `bit` is 1, and an addition of zero when it is 0.
+@inline
+priv fn limbs_add_if(bit: u64, mut a: [u64], b: [u64], k: u64) requires a.len >= k && b.len >= k {
+    let mask = std.crypto.ct_mask_u64(bit)
+    let carry = false
+    for i in 0..k {
+        let (sum, c) = std.u64.carrying_add(a[i], b[i] & mask, carry)
+        a[i] = sum
+        carry = c
+    }
+}
+
+/// Whether `a[0..k]` is zero, as 1 or 0.
+priv fn limbs_is_zero(a: [u64], k: u64) -> u64 requires a.len >= k {
+    let any: u64 = 0
+    for i in 0..k { any = any | a[i] }
+    std.crypto.ct_is_zero_u64(any)
+}
+
+/// Whether `a[0..k]` equals `b[0..k]`, as 1 or 0.
+priv fn limbs_eq(a: [u64], b: [u64], k: u64) -> u64 requires a.len >= k && b.len >= k {
+    let diff: u64 = 0
+    for i in 0..k { diff = diff | (a[i] ^ b[i]) }
+    std.crypto.ct_is_zero_u64(diff)
+}
+
+/// Copies `src[0..k]` over `dst[0..k]` when `bit` is 1.
+@inline
+priv fn limbs_copy_if(bit: u64, mut dst: [u64], src: [u64], k: u64) requires dst.len >= k && src.len >= k {
+    let mask = std.crypto.ct_mask_u64(bit)
+    for i in 0..k { dst[i] = std.crypto.ct_pick_u64(mask, src[i], dst[i]) }
+}
+
+/// Reads a big-endian number into `x`, clearing the limbs above it.
+priv fn limbs_from_be(mut x: [u64], be: [u8]) requires be.len <= 8 * x.len {
+    for i in 0..x.len { x[i] = 0 }
+    for i in 0..be.len {
+        let at = be.len - 1 - i
+        x[i >> 3] = x[i >> 3] | (be[at].to_u64() << (8 * (i & 7)))
+    }
+}
+
+/// Writes the low `out.len` bytes of `x`, most significant first.
+priv fn limbs_to_be(x: [u64], mut out: [u8]) requires out.len <= 8 * x.len {
+    for i in 0..out.len {
+        out[out.len - 1 - i] = ((x[i >> 3] >> (8 * (i & 7))) & 0xff).to_u8()
+    }
+}
+
+/// `w[0..2k] = a[0..k] * b[0..k]`.
+priv fn limbs_mul(mut w: [u64], a: [u64], b: [u64], k: u64) requires a.len >= k && b.len >= k && w.len >= 2 * k {
+    for i in 0..k { w[i] = 0 }
+    for i in 0..k {
+        let carry = add_mul_row(mut w[i..i + k], a, b[i], k)
+        w[i + k] = carry
+    }
+}
+
+/// `w[0..2k] = a[0..k]^2`: each cross product once, doubled, and then the diagonal.
+@overflow(wrap)
+priv fn limbs_sqr(mut w: [u64], a: [u64], k: u64) requires a.len >= k && w.len >= 2 * k {
+    for i in 0..2 * k { w[i] = 0 }
+    for i in 0..k {
+        let rest = k - i - 1
+        let carry = add_mul_row(mut w[2 * i + 1..2 * i + 1 + rest], a[i + 1..k], a[i], rest)
+        w[i + k] = carry
+    }
+    let shifted: u64 = 0
+    let carry = false
+    for i in 0..k {
+        let square = a[i].mul_wide(a[i])
+        let lo = w[2 * i]
+        let hi = w[2 * i + 1]
+        let (l, c) = std.u64.carrying_add((lo << 1) | shifted, square.lo, carry)
+        let (h, d) = std.u64.carrying_add((hi << 1) | (lo >> 63), square.hi, c)
+        shifted = hi >> 63
+        w[2 * i] = l
+        w[2 * i + 1] = h
+        carry = d
+    }
+}
+
+/// An odd modulus `n` of `k` limbs with its Montgomery constants, for `R = 2^(64k)`.
+struct Ring {
+    priv k: u64,
+    priv n: Vec<u64>,
+    /// `R^2 mod n`: multiplying by it enters Montgomery form.
+    priv rr: Vec<u64>,
+    /// `-1/n mod 2^64`.
+    priv n0: u64,
+}
+
+/// `-1/n0 mod 2^64` for an odd `n0`. Each Newton step doubles the correct bits, from 3 to 96.
+@overflow(wrap)
+priv fn neg_inverse(n0: u64) -> u64 {
+    let x: u64 = n0
+    for _: u64 in 0..5 { x = x * (2 - n0 * x) }
+    0 - x
+}
+
+/// The ring of an odd modulus above 1. The modulus may be secret, but not its limb count.
+fn Ring.new(n: [u64]) -> Ring requires n.len >= 1 && (n[0] & 1) == 1 {
+    let k = n.len
+    let r = Ring { k, n: std.slice.to_vec(n), rr: [], n0: neg_inverse(n[0]) }
+    // First R mod n, which is -n when the top bit of n is set. The size of a modulus is public.
+    let x = zeros(k)
+    if n[k - 1] >> 63 == 1 {
+        let _ = limbs_sub(mut x, n, k)
+    } else {
+        x[0] = 1
+        for _: u64 in 0..64 * k { r.double(mut x) }
+    }
+    // That is 1 in Montgomery form. Doubling k times and squaring 6 times makes it 2^(64k) = R in
+    // Montgomery form, which is R^2.
+    for _: u64 in 0..k { r.double(mut x) }
+    let w = r.scratch()
+    for _: u64 in 0..6 { r.square(mut x, mut w) }
+    wipe_limbs(mut w)
+    r.rr = move x
+    r
+}
+
+fn Ring.wipe(mut r: Ring) {
+    std.mem.volatile_zero_slice(mut r.n)
+    std.mem.volatile_zero_slice(mut r.rr)
+    r.n0 = 0u64.black_box()
+}
+
+/// Scratch space for products in this ring.
+fn Ring.scratch(r: Ring) -> Vec<u64> { zeros(2 * r.k + 1) }
+
+/// `x = 2x mod n` for `x < n`.
+fn Ring.double(r: Ring, mut x: [u64]) requires x.len >= r.k {
+    let carry: u64 = 0
+    for i in 0..r.k {
+        let next = x[i] >> 63
+        x[i] = (x[i] << 1) | carry
+        carry = next
+    }
+    r.trim(mut x, carry)
+}
+
+/// Brings `carry * R + x`, which must be below `2n`, under `n`.
+@inline
+fn Ring.trim(r: Ring, mut x: [u64], carry: u64) requires x.len >= r.k {
+    let borrow = limbs_sub(mut x, r.n, r.k)
+    // The subtraction was right when it did not borrow, or when the carry pays for the borrow.
+    limbs_add_if(borrow & (carry ^ 1), mut x, r.n, r.k)
+}
+
+/// `x = x + y mod n`.
+fn Ring.add(r: Ring, mut x: [u64], y: [u64]) requires x.len >= r.k && y.len >= r.k {
+    let carry = limbs_add(mut x, y, r.k)
+    r.trim(mut x, carry)
+}
+
+/// `x = x - y mod n`.
+fn Ring.sub(r: Ring, mut x: [u64], y: [u64]) requires x.len >= r.k && y.len >= r.k {
+    let borrow = limbs_sub(mut x, y, r.k)
+    limbs_add_if(borrow, mut x, r.n, r.k)
+}
+
+/// `out = w / R mod n` for `w < n * R`, using up `w`.
+@overflow(wrap)
+fn Ring.reduce(r: Ring, mut out: [u64], mut w: [u64]) requires out.len >= r.k && w.len >= 2 * r.k {
+    let k = r.k
+    let n: [u64] = r.n
+    let over: u64 = 0
+    for i in 0..k {
+        let q = w[i] * r.n0
+        let carry = add_mul_row(mut w[i..i + k], n, q, k)
+        let (a, c) = std.u64.carrying_add(w[i + k], carry, false)
+        let (b, d) = std.u64.carrying_add(a, over, false)
+        let (e, _) = std.u64.carrying_add(0, 0, c)
+        let (f, _) = std.u64.carrying_add(e, 0, d)
+        w[i + k] = b
+        over = f
+    }
+    for i in 0..k { out[i] = w[k + i] }
+    r.trim(mut out, over)
+}
+
+/// `out = a * b / R mod n`. One of `a` and `b` must be below `n`; the other may be any `k` limbs.
+fn Ring.mul(r: Ring, mut out: [u64], a: [u64], b: [u64], mut w: [u64])
+    requires out.len >= r.k && a.len >= r.k && b.len >= r.k && w.len >= 2 * r.k {
+    limbs_mul(mut w, a, b, r.k)
+    r.reduce(mut out, mut w)
+}
+
+/// `x = x * y / R mod n`.
+fn Ring.mul_by(r: Ring, mut x: [u64], y: [u64], mut w: [u64])
+    requires x.len >= r.k && y.len >= r.k && w.len >= 2 * r.k {
+    limbs_mul(mut w, x, y, r.k)
+    r.reduce(mut x, mut w)
+}
+
+/// `x = x^2 / R mod n`.
+fn Ring.square(r: Ring, mut x: [u64], mut w: [u64]) requires x.len >= r.k && w.len >= 2 * r.k {
+    limbs_sqr(mut w, x, r.k)
+    r.reduce(mut x, mut w)
+}
+
+/// Takes `x` out of Montgomery form.
+fn Ring.leave(r: Ring, mut x: [u64], mut w: [u64]) requires x.len >= r.k && w.len >= 2 * r.k {
+    for i in 0..r.k { w[i] = x[i]; w[r.k + i] = 0 }
+    r.reduce(mut x, mut w)
+}
+
+/// Puts `x` into Montgomery form.
+fn Ring.enter(r: Ring, mut x: [u64], mut w: [u64]) requires x.len >= r.k && w.len >= 2 * r.k {
+    r.mul_by(mut x, r.rr, mut w)
+}
+
+/// 1 in Montgomery form.
+fn Ring.one(r: Ring, mut w: [u64]) -> Vec<u64> {
+    let x = r.rr.clone()
+    r.leave(mut x, mut w)
+    x
+}
+
+/// The powers 0 to 15 of `base`, one after another.
+fn Ring.powers(r: Ring, base: [u64], mut w: [u64]) -> Vec<u64> requires base.len >= r.k {
+    let k = r.k
+    let table = zeros(16 * k)
+    let one = r.one(mut w)
+    for i in 0..k { table[i] = one[i]; table[k + i] = base[i] }
+    let x = std.slice.to_vec(base[0..k])
+    defer wipe_limbs(mut x)
+    for j in 2..16 {
+        r.mul_by(mut x, base, mut w)
+        for i in 0..k { table[j * k + i] = x[i] }
+    }
+    table
+}
+
+/// Reads entry `index` of a table from `Ring.powers`, touching every entry.
+priv fn table_pick(table: [u64], index: u64, mut out: [u64], k: u64) requires table.len >= 16 * k && out.len >= k {
+    let wanted = index.black_box()
+    for i in 0..k { out[i] = 0 }
+    for j: u64 in 0..16 {
+        let mask = std.crypto.ct_mask_u64(std.crypto.ct_is_zero_u64(wanted ^ j))
+        let entry: [u64] = table[j * k..(j + 1) * k]
+        for i in 0..k { out[i] = out[i] | (entry[i] & mask) }
+    }
+}
+
+/// Four bits of `exponent`, from bit `4 * digit`.
+@inline
+priv fn nibble(exponent: [u64], digit: u64) -> u64 { (exponent[digit >> 4] >> (4 * (digit & 15))) & 15 }
+
+/// `a^x mod n` in Montgomery form. It takes the same steps for every `x` of the same limb count.
+fn Ring.pow(r: Ring, a: [u64], x: [u64]) -> Vec<u64> requires a.len >= r.k {
+    let k = r.k
+    let w = r.scratch()
+    let table = r.powers(a, mut w)
+    let pick = zeros(k)
+    let acc = r.one(mut w)
+    for step in 0..16 * x.len {
+        if step > 0 { for _: u64 in 0..4 { r.square(mut acc, mut w) } }
+        table_pick(table, nibble(x, 16 * x.len - 1 - step), mut pick, k)
+        r.mul_by(mut acc, pick, mut w)
+    }
+    wipe_limbs(mut w)
+    wipe_limbs(mut table)
+    wipe_limbs(mut pick)
+    acc
+}
+
+/// `a^x * b^y mod n` in Montgomery form, for exponents of one length. The squarings are shared, so
+/// it costs far less than two calls to `Ring.pow`.
+fn Ring.pow_pair(r: Ring, a: [u64], x: [u64], b: [u64], y: [u64]) -> Vec<u64>
+    requires a.len >= r.k && b.len >= r.k && x.len == y.len {
+    let k = r.k
+    let w = r.scratch()
+    let table_a = r.powers(a, mut w)
+    let table_b = r.powers(b, mut w)
+    let pick = zeros(k)
+    let acc = r.one(mut w)
+    for step in 0..16 * x.len {
+        let digit = 16 * x.len - 1 - step
+        if step > 0 { for _: u64 in 0..4 { r.square(mut acc, mut w) } }
+        table_pick(table_a, nibble(x, digit), mut pick, k)
+        r.mul_by(mut acc, pick, mut w)
+        table_pick(table_b, nibble(y, digit), mut pick, k)
+        r.mul_by(mut acc, pick, mut w)
+    }
+    wipe_limbs(mut w)
+    wipe_limbs(mut table_a)
+    wipe_limbs(mut table_b)
+    wipe_limbs(mut pick)
+    acc
+}
+
+priv fn zeros(n: u64) -> Vec<u64> {
+    let v: Vec<u64> = Vec.with_capacity<u64>(n)
+    for _ in 0..n { v.push(0) }
+    v
+}
+
+priv fn wipe_limbs(mut v: Vec<u64>) { std.mem.volatile_zero_slice(mut v) }

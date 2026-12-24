@@ -1,0 +1,149 @@
+namespace clot
+
+priv fn der(text: str) -> Vec<u8> { std.enc.base64_decode_vec(text, .Standard) ?? [] }
+
+/// Whether a private key in this DER is refused.
+priv fn refused(bytes: [u8]) -> bool {
+    let read = try Thrombin.from_der(bytes)
+    let .Ok(key) = move read else { return true }
+    key.wipe()
+    false
+}
+
+test "every format of an OpenSSL key gives the same key, and we write the same bytes" {
+    for f in KEY_FIXTURES {
+        let public = Platelet.from_spki(der(f.spki))?
+        assert std.enc.base64_str(public.to_spki(), .Standard) == f.spki
+        assert public.key_id() == f.key_id
+        for file in [f.pkcs8.clone(), f.traditional.clone()] {
+            let key = Thrombin.from_der(der(file))?
+            defer key.wipe()
+            assert key.public().equals(public)
+            let pkcs8 = key.to_pkcs8()
+            defer std.crypto.Secret.wipe(move pkcs8)
+            assert std.enc.base64_str(pkcs8.expose_bytes(), .Standard) == f.pkcs8
+            let old = key.to_traditional()?
+            defer std.crypto.Secret.wipe(move old)
+            assert std.enc.base64_str(old.expose_bytes(), .Standard) == f.traditional
+        }
+    }
+}
+
+test "PEM round trips, and Keycloak's bare base64 reads as well" {
+    for f in KEY_FIXTURES {
+        let key = Thrombin.from_pem(f.pkcs8)?
+        defer key.wipe()
+        for old in [false, true] {
+            let pem = if old { key.to_traditional_pem()? } else { key.to_pem() }
+            defer std.crypto.Secret.wipe(move pem)
+            let text = std.bytes.to_str(pem.expose_bytes())?
+            for line in text.lines() { assert line.len() <= 64 }
+            // Files from Windows have other line endings.
+            for variant in [text.clone(), text.replace("\n", "\r\n"), "comment\n$text"] {
+                let again = Thrombin.from_pem(variant)?
+                assert again.public().equals(key.public())
+                again.wipe()
+            }
+        }
+        let public = Platelet.from_pem(key.public().to_pem())?
+        assert public.equals(key.public())
+        assert Platelet.from_pem(f.spki)?.equals(public)
+    }
+}
+
+test "Ed25519 and X25519 keys match RFC 8410, section 10" {
+    let key = Thrombin.from_pem("MC4CAQAwBQYDK2VwBCIEINTuctv5E1hK1bbY8fdp+K06/nwoy/HU++CXqI9EdVhC")?
+    defer key.wipe()
+    assert key.public().kind() == .Ed25519
+    assert std.enc.base64_str(key.public().to_spki(), .Standard) == "MCowBQYDK2VwAyEAGb9ECWmEzf6FQbrBZ9w7lshQhqowtrbLDFw4rXAxZuE="
+    let none = try key.to_traditional()
+    if move none is .Ok(old) {
+        std.crypto.Secret.wipe(move old)
+        assert false
+    }
+    provide { std.sys.Random.Live } {
+        let made = Thrombin.generate_x25519()?
+        defer made.wipe()
+        let file = made.to_pkcs8()
+        defer std.crypto.Secret.wipe(move file)
+        let again = Thrombin.from_der(file.expose_bytes())?
+        assert again.public().kind() == .X25519 && again.public().equals(made.public())
+        again.wipe()
+    }
+}
+
+test "damaged key files are refused, wherever the damage is" {
+    // Every truncation, and one flipped bit in every byte. Neither may crash the server.
+    for f in [KEY_FIXTURES[1], KEY_FIXTURES[3]] {
+        for file in [f.pkcs8.clone(), f.traditional.clone()] {
+            let good = der(file)
+            for n in 0..good.len() { assert refused(good[0..n]) }
+            let longer = good.clone()
+            longer.push(0)
+            assert refused(longer)
+            for i in 0..good.len() {
+                let bad = good.clone()
+                bad[i] = bad[i] ^ 0x80
+                let _ = refused(bad)
+            }
+        }
+        let spki = der(f.spki)
+        for n in 0..spki.len() {
+            let short = try Platelet.from_spki(spki[0..n])
+            assert short.is_err()
+        }
+        // The point is no longer on the curve.
+        spki[spki.len() - 1] = spki[spki.len() - 1] ^ 1
+        let off = try Platelet.from_spki(spki)
+        assert off.is_err()
+    }
+}
+
+test "an EC key file whose public key belongs to another key is refused" {
+    let bad = der(KEY_FIXTURES[1].traditional)
+    bad[bad.len() - 1] = bad[bad.len() - 1] ^ 1
+    assert refused(bad)
+}
+
+test "weak and foreign keys are refused" {
+    assert refused(der(RSA_1024))
+    assert refused(der(RSA_THREE_PRIMES))
+    assert refused(der(SECP256K1))
+    // A deeply nested or huge structure must not exhaust the stack.
+    let nested: Vec<u8> = []
+    for _ in 0u64..40 {
+        let outer: Vec<u8> = []
+        der_push(mut outer, DER_SEQUENCE, nested)
+        nested = outer
+    }
+    assert refused(nested)
+}
+
+test "text that is not a key file is refused" {
+    for text in ["", "-----", "-----BEGIN PUBLIC KEY-----", "-----BEGIN PUBLIC KEY-----\nAAAA\n-----END CERTIFICATE-----", "not base64 at all!"] {
+        let read = try Platelet.from_pem(text)
+        assert read.is_err()
+    }
+    let certificate = try Platelet.from_pem(Certificate.from_pem(V1_CERTIFICATE)?.to_pem())
+    assert certificate.is_err()
+}
+
+test "a key does not show itself" {
+    let key = Thrombin.from_pem(KEY_FIXTURES[1].pkcs8)?
+    assert "$key" == "<private key>"
+    key.wipe()
+    let secret = Factor.new("hunter2")?
+    assert "$secret" == "<secret>"
+    secret.wipe()
+}
+
+test "X25519 agreement matches RFC 8037, appendix A.6, and refuses a zero result" {
+    let key = Thrombin.from_x25519(hex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a"))?
+    defer key.wipe()
+    assert key.public().point() == .Some(hex("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"))
+    let peer = Platelet.x25519(hex("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f"))?
+    assert key.agree(peer)? == hex("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742")
+    let zero: Vec<u8> = Vec.zeroed_u8(32)
+    let small = try key.agree(Platelet.x25519(zero)?)
+    assert small.is_err()
+}

@@ -1,0 +1,454 @@
+/// RSA (RFC 8017): PKCS#1 v1.5 and PSS signing, OAEP, and the private operation under them.
+///
+/// `tls` verifies signatures. It also signs PSS, but its private operation is not public, so all
+/// private operations here share one path: blinded, constant time and checked before release.
+namespace clot
+
+/// Big-endian numbers without leading zeros.
+struct RsaPublic {
+    n: Vec<u8>,
+    e: Vec<u8>,
+}
+
+struct RsaPrivate {
+    public: RsaPublic,
+    d: Vec<u8>,
+    /// The rings of `p` and `q` have the same limb count.
+    p: Ring,
+    q: Ring,
+    dp: Vec<u64>,
+    dq: Vec<u64>,
+    /// `1/q mod p`.
+    q_inv: Vec<u64>,
+    n: Ring,
+}
+
+/// A number without its leading zero bytes.
+fn trim_be(x: [u8]) -> [u8] from { x } {
+    let at: u64 = 0
+    while at < x.len && x[at] == 0 { at += 1 }
+    x[at..x.len]
+}
+
+fn be_bits(x: [u8]) -> u64 {
+    let t = trim_be(x)
+    if t.len == 0 { 0 } else { 8 * t.len - t[0].leading_zeros().to_u64() }
+}
+
+/// The public exponent as a number. `tls.rsa_key_ok` has bounded it to 33 bits.
+priv fn exponent_u64(e: [u8]) -> u64 {
+    let x: u64 = 0
+    for byte in e { x = (x << 8) | byte.to_u64() }
+    x
+}
+
+/// Accepts moduli of 2048 to 8192 bits and exponents from 65537 to 2^33, which is what `tls`
+/// verifies with. Larger values would let a hostile key burn CPU time.
+fn RsaPublic.new(n: [u8], e: [u8]) -> RsaPublic fails { Error } {
+    let n = trim_be(n)
+    let e = trim_be(e)
+    if !tls.rsa_key_ok(n, e) { fail Error.BadKey { why: "RSA needs a 2048 to 8192-bit modulus and an exponent of at least 65537" } }
+    RsaPublic { n: std.slice.to_vec(n), e: std.slice.to_vec(e) }
+}
+
+fn RsaPublic.verify_pkcs1(key: RsaPublic, hash: tls.HashAlg, digest: [u8], signature: [u8]) -> bool {
+    try { tls.rsa_pkcs1_verify(key.n, key.e, hash, digest, signature)?; true } catch { tls.BadSignature { .. } => false }
+}
+
+fn RsaPublic.verify_pss(key: RsaPublic, hash: tls.HashAlg, digest: [u8], signature: [u8]) -> bool {
+    try { tls.rsa_pss_verify(key.n, key.e, hash, digest, signature)?; true } catch { tls.BadSignature { .. } => false }
+}
+
+/// `x^e mod n` for a plain `x`, whose bits do not affect the timing.
+priv fn public_power(ring: Ring, x: [u64], e: u64) -> Vec<u64> {
+    let w = ring.scratch()
+    let base = std.slice.to_vec(x[0..ring.k])
+    ring.enter(mut base, mut w)
+    let acc = base.clone()
+    let bit = 63 - e.leading_zeros()
+    while bit > 0 {
+        bit -= 1
+        ring.square(mut acc, mut w)
+        if (e >> bit) & 1 == 1 { ring.mul_by(mut acc, base, mut w) }
+    }
+    ring.leave(mut acc, mut w)
+    wipe_limbs(mut base)
+    wipe_limbs(mut w)
+    acc
+}
+
+/// Builds a private key from its parts and refuses parts that do not fit together. It does not
+/// test that `p` and `q` are prime, which `RsaPrivate.is_sound` does.
+fn RsaPrivate.new(n: [u8], e: [u8], d: [u8], p: [u8], q: [u8], dp: [u8], dq: [u8], q_inv: [u8]) -> RsaPrivate fails { Error } {
+    let public = RsaPublic.new(n, e)?
+    let p = trim_be(p)
+    let q = trim_be(q)
+    let d = trim_be(d)
+    let dp = trim_be(dp)
+    let dq = trim_be(dq)
+    let q_inv = trim_be(q_inv)
+    let size = public.n.len()
+    if p.len == 0 || q.len == 0 || p.len >= size || q.len >= size { fail Error.BadKey { why: "RSA primes have the wrong size" } }
+    if p[p.len - 1] & 1 == 0 || q[q.len - 1] & 1 == 0 { fail Error.BadKey { why: "RSA primes must be odd" } }
+    if d.len == 0 || d.len > size || dp.len > p.len || dq.len > q.len || q_inv.len > p.len {
+        fail Error.BadKey { why: "RSA private exponents have the wrong size" }
+    }
+    let k = (std.num.max(p.len, q.len) + 7) / 8
+    let kn = (size + 7) / 8
+    let pl = zeros(k)
+    let ql = zeros(k)
+    limbs_from_be(mut pl, p)
+    limbs_from_be(mut ql, q)
+    // The product may have more limbs than `n`, and then the top ones must be zero.
+    let wide = std.num.max(2 * k, kn)
+    let product = zeros(wide)
+    let modulus = zeros(wide)
+    limbs_mul(mut product, pl, ql, k)
+    limbs_from_be(mut modulus, public.n)
+    let fits = limbs_eq(product, modulus, wide) == 1
+    wipe_limbs(mut product)
+    if !fits {
+        wipe_limbs(mut pl)
+        wipe_limbs(mut ql)
+        fail Error.BadKey { why: "the RSA modulus is not the product of its primes" }
+    }
+    let key = RsaPrivate {
+        public: move public,
+        d: std.slice.to_vec(d),
+        p: Ring.new(pl),
+        q: Ring.new(ql),
+        dp: zeros(k),
+        dq: zeros(k),
+        q_inv: zeros(k),
+        n: Ring.new(modulus[0..kn]),
+    }
+    limbs_from_be(mut key.dp, dp)
+    limbs_from_be(mut key.dq, dq)
+    limbs_from_be(mut key.q_inv, q_inv)
+    wipe_limbs(mut pl)
+    wipe_limbs(mut ql)
+    let small = limbs_less(key.dp, key.p.n, k) & limbs_less(key.dq, key.q.n, k) & limbs_less(key.q_inv, key.p.n, k)
+    if small == 0 {
+        key.wipe()
+        fail Error.BadKey { why: "RSA private exponents are too large" }
+    }
+    key
+}
+
+fn RsaPrivate.wipe(mut key: RsaPrivate) {
+    wipe_bytes(mut key.d)
+    key.p.wipe()
+    key.q.wipe()
+    wipe_limbs(mut key.dp)
+    wipe_limbs(mut key.dq)
+    wipe_limbs(mut key.q_inv)
+}
+
+/// A secret number as big-endian bytes. Its length is public in every key format.
+fn limbs_to_vec(x: [u64]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.zeroed_u8(8 * x.len)
+    limbs_to_be(x, mut out)
+    let skip = out.len() - trim_be(out).len
+    let trimmed = std.slice.to_vec(out[skip..out.len()])
+    wipe_bytes(mut out)
+    trimmed
+}
+
+/// Whether every part agrees with the others and both factors are prime. It is slow, so use it when
+/// an administrator uploads a key and not on every load.
+fn RsaPrivate.is_sound(key: RsaPrivate) -> bool {
+    let p = limbs_to_vec(key.p.n)
+    let q = limbs_to_vec(key.q.n)
+    let dp = limbs_to_vec(key.dp)
+    let dq = limbs_to_vec(key.dq)
+    let q_inv = limbs_to_vec(key.q_inv)
+    let sound = tls.rsa_private_valid(key.public.n, key.public.e, key.d, p, q, dp, dq, q_inv)
+    wipe_bytes(mut p)
+    wipe_bytes(mut q)
+    wipe_bytes(mut dp)
+    wipe_bytes(mut dq)
+    wipe_bytes(mut q_inv)
+    sound
+}
+
+/// `x mod n` in Montgomery form, for an `x` of `2k` limbs.
+priv fn absorb(r: Ring, x: [u64], mut w: [u64]) -> Vec<u64> requires x.len == 2 * r.k {
+    let k = r.k
+    // x = high * R + low, and entering twice multiplies by R twice.
+    let high = std.slice.to_vec(x[k..2 * k])
+    let low = std.slice.to_vec(x[0..k])
+    r.enter(mut high, mut w)
+    r.enter(mut high, mut w)
+    r.enter(mut low, mut w)
+    r.add(mut high, low)
+    wipe_limbs(mut low)
+    high
+}
+
+/// `m^d mod prime`, for an `m` of `2k` limbs and a `d` below `prime - 1`.
+///
+/// It computes `(m * r)^(d + b(prime-1)) * r^(c(prime-1) - d)` for random `r`, `b` and `c`. The
+/// powers of `r` cancel, so neither the base nor the exponent is ever used as it is, and no inverse
+/// is needed.
+priv fn blinded_power(ring: Ring, m: [u64], d: [u64], mut drip: Drip) -> Vec<u64> {
+    let k = ring.k
+    let w = ring.scratch()
+    let base = absorb(ring, m, mut w)
+    let noise = zeros(2 * k)
+    drip.fill_limbs(mut noise)
+    let mask = absorb(ring, noise, mut w)
+    ring.mul_by(mut base, mask, mut w)
+
+    let order = ring.n.clone()
+    // The modulus is odd, so subtracting 1 only clears its lowest bit.
+    order[0] = order[0] ^ 1
+    let factors = zeros(2)
+    drip.fill_limbs(mut factors)
+    let x = zeros(k + 1)
+    for i in 0..k { x[i] = d[i] }
+    let top = add_mul_row(mut x, order, factors[0], k)
+    x[k] = top
+    let y = zeros(k + 1)
+    // The high bit in the factor keeps `y` positive.
+    let top = add_mul_row(mut y, order, factors[1] | (1u64 << 63), k)
+    y[k] = top
+    let minus = zeros(k + 1)
+    for i in 0..k { minus[i] = d[i] }
+    let _ = limbs_sub(mut y, minus, k + 1)
+
+    let out = ring.pow_pair(base, x, mask, y)
+    ring.leave(mut out, mut w)
+    wipe_limbs(mut w)
+    wipe_limbs(mut base)
+    wipe_limbs(mut noise)
+    wipe_limbs(mut mask)
+    wipe_limbs(mut order)
+    wipe_limbs(mut factors)
+    wipe_limbs(mut x)
+    wipe_limbs(mut y)
+    wipe_limbs(mut minus)
+    out
+}
+
+/// `input^d mod n`, checked by raising the result to `e` again. Without that check, one
+/// miscalculated half would reveal the primes (Boneh, DeMillo and Lipton 1997).
+///
+/// `seed` is fresh randomness. The key and input are mixed in, so a broken random source weakens
+/// the blinding but does not remove it.
+fn RsaPrivate.power(key: RsaPrivate, input: [u8], seed: [u8]) -> Vec<u8> fails { Error } {
+    let k = key.p.k
+    let size = key.public.n.len()
+    if input.len != size { fail Error.Fault }
+    let wide = std.num.max(2 * k, key.n.k)
+    let m = zeros(wide)
+    limbs_from_be(mut m, input)
+    if limbs_less(m, key.n.n, key.n.k) == 0 { fail Error.Fault }
+
+    // At full length, because the count of leading zeros would show in the time.
+    let hidden: Vec<u8> = Vec.zeroed_u8(8 * k)
+    limbs_to_be(key.dp, mut hidden)
+    let mix = std.crypto.Sha512.new()
+    mix.update(seed)
+    mix.update(hidden)
+    mix.update(input)
+    let state: [u8; 64] = [0; 64]
+    mix.finish_into_wipe(mut state)
+    wipe_bytes(mut hidden)
+    let drip = Drip.new(.Sha512, state)
+    std.mem.volatile_zero(mut state)
+
+    let mp = blinded_power(key.p, m[0..2 * k], key.dp, mut drip)
+    let mq = blinded_power(key.q, m[0..2 * k], key.dq, mut drip)
+    drip.wipe()
+
+    // Garner: s = mq + q * ((mp - mq) / q mod p).
+    let w = key.p.scratch()
+    let mq_wide = zeros(2 * k)
+    for i in 0..k { mq_wide[i] = mq[i] }
+    let mq_in_p = absorb(key.p, mq_wide, mut w)
+    key.p.leave(mut mq_in_p, mut w)
+    let h = mp.clone()
+    key.p.sub(mut h, mq_in_p)
+    key.p.enter(mut h, mut w)
+    key.p.mul_by(mut h, key.q_inv, mut w)
+    let s = zeros(wide)
+    limbs_mul(mut s, h, key.q.n, k)
+    let _ = limbs_add(mut s, mq_wide, 2 * k)
+
+    let again = public_power(key.n, s, exponent_u64(key.public.e))
+    let good = limbs_eq(again, m, key.n.k)
+    let out: Vec<u8> = Vec.zeroed_u8(size)
+    if good == 1 { limbs_to_be(s, mut out) }
+    wipe_limbs(mut m)
+    wipe_limbs(mut mp)
+    wipe_limbs(mut mq)
+    wipe_limbs(mut w)
+    wipe_limbs(mut h)
+    wipe_limbs(mut mq_wide)
+    wipe_limbs(mut mq_in_p)
+    wipe_limbs(mut s)
+    wipe_limbs(mut again)
+    if good != 1 { fail Error.Fault }
+    out
+}
+
+/// The DER of `DigestInfo` up to the digest itself (RFC 8017, section 9.2, note 1).
+priv fn digest_info(hash: tls.HashAlg) -> [u8; 19] {
+    match hash {
+        .Sha256 => [0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20]
+        .Sha384 => [0x30, 0x41, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02, 0x05, 0x00, 0x04, 0x30]
+        .Sha512 => [0x30, 0x51, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03, 0x05, 0x00, 0x04, 0x40]
+    }
+}
+
+/// RSASSA-PKCS1-v1_5.
+fn RsaPrivate.sign_pkcs1(key: RsaPrivate, hash: tls.HashAlg, digest: [u8], seed: [u8]) -> Vec<u8> fails { Error }
+    requires digest.len == hash.len() {
+    let size = key.public.n.len()
+    let info = digest_info(hash)
+    let em: Vec<u8> = Vec.zeroed_u8(size)
+    let at = size - digest.len - info.len
+    em[1] = 1
+    for i in 2..at - 1 { em[i] = 0xff }
+    for i in 0..info.len { em[at + i] = info[i] }
+    for i in 0..digest.len { em[at + info.len + i] = digest[i] }
+    key.power(em, seed)?
+}
+
+/// The hash functions that OAEP and PSS masks use.
+@derive(Copy, Eq, Show)
+enum MaskHash { Sha1, Sha256, Sha384, Sha512 }
+
+fn MaskHash.len(h: MaskHash) -> u64 {
+    match h { .Sha1 => 20, .Sha256 => 32, .Sha384 => 48, .Sha512 => 64 }
+}
+
+fn MaskHash.digest(h: MaskHash, data: [u8], mut out: [u8]) requires out.len == h.len() {
+    match h {
+        .Sha1 => std.crypto.sha1_into(data, mut out)
+        .Sha256 => std.crypto.sha256_into(data, mut out)
+        .Sha384 => std.crypto.sha384_into(data, mut out)
+        .Sha512 => std.crypto.sha512_into(data, mut out)
+    }
+}
+
+/// XORs MGF1(seed) into `out` (RFC 8017, appendix B.2.1).
+priv fn mgf1_xor(hash: MaskHash, seed: [u8], mut out: [u8]) {
+    let n = hash.len()
+    let input: Vec<u8> = Vec.zeroed_u8(seed.len + 4)
+    for i in 0..seed.len { input[i] = seed[i] }
+    let block: [u8; 64] = [0; 64]
+    let at: u64 = 0
+    let counter: u32 = 0
+    while at < out.len {
+        input.put_u32_be(seed.len, counter)
+        hash.digest(input, mut block[0..n])
+        let take = std.num.min(n, out.len - at)
+        for i in 0..take { out[at + i] = out[at + i] ^ block[i] }
+        at += take
+        counter += 1
+    }
+    std.mem.volatile_zero(mut block)
+    wipe_bytes(mut input)
+}
+
+/// RSASSA-PSS with MGF1 and a salt as long as the digest, as RFC 7518 requires.
+fn RsaPrivate.sign_pss(key: RsaPrivate, hash: tls.HashAlg, digest: [u8], salt: [u8], seed: [u8]) -> Vec<u8> fails { Error }
+    requires digest.len == hash.len() && salt.len == hash.len() {
+    let mask: MaskHash = match hash { .Sha256 => .Sha256, .Sha384 => .Sha384, .Sha512 => .Sha512 }
+    let size = key.public.n.len()
+    let em_bits = be_bits(key.public.n) - 1
+    let em_len = (em_bits + 7) / 8
+    let n = hash.len()
+    let prime: Vec<u8> = Vec.zeroed_u8(8)
+    prime.push_bytes(digest)
+    prime.push_bytes(salt)
+    let h: [u8; 64] = [0; 64]
+    mask.digest(prime, mut h[0..n])
+    // EM = maskedDB || H || 0xbc, aligned to the right, where DB = zeros || 1 || salt.
+    let em: Vec<u8> = Vec.zeroed_u8(size)
+    let start = size - em_len
+    let end = size - n - 1
+    em[end - n - 1] = 1
+    for i in 0..n { em[end - n + i] = salt[i] }
+    mgf1_xor(mask, h[0..n], mut em[start..end])
+    em[start] = em[start] & (0xffu8 >> (8 * em_len - em_bits).to_u8())
+    for i in 0..n { em[end + i] = h[i] }
+    em[size - 1] = 0xbc
+    key.power(em, seed)?
+}
+
+/// RSAES-OAEP encryption with an empty label. `seed` is as many fresh random bytes as the digest.
+fn RsaPublic.encrypt_oaep(key: RsaPublic, oaep: Oaep, message: [u8], seed: [u8]) -> Vec<u8> fails { Error }
+    requires seed.len == oaep.digest.len() {
+    let size = key.n.len()
+    let n = oaep.digest.len()
+    if message.len + 2 * n + 2 > size { fail Error.Unsupported { what: "a message that long under RSA-OAEP" } }
+    // EM = 0 || maskedSeed || maskedDB, where DB = hash of the label || zeros || 1 || message.
+    let em: Vec<u8> = Vec.zeroed_u8(size)
+    oaep.digest.digest("", mut em[n + 1..2 * n + 1])
+    em[size - message.len - 1] = 1
+    for i in 0..message.len { em[size - message.len + i] = message[i] }
+    mgf1_xor(oaep.mask, seed, mut em[n + 1..size])
+    let masked = std.slice.to_vec(em[n + 1..size])
+    for i in 0..n { em[1 + i] = seed[i] }
+    mgf1_xor(oaep.mask, masked, mut em[1..n + 1])
+
+    let k = (size + 7) / 8
+    let modulus = zeros(k)
+    limbs_from_be(mut modulus, key.n)
+    let m = zeros(k)
+    limbs_from_be(mut m, em)
+    let c = public_power(Ring.new(modulus), m, exponent_u64(key.e))
+    let out: Vec<u8> = Vec.zeroed_u8(size)
+    limbs_to_be(c, mut out)
+    wipe_bytes(mut em)
+    wipe_limbs(mut m)
+    out
+}
+
+/// RSAES-OAEP decryption. Every malformed ciphertext gives the same error after the same work,
+/// because a distinguishable one lets an attacker decrypt anything (Manger 2001).
+fn RsaPrivate.decrypt_oaep(key: RsaPrivate, oaep: Oaep, ciphertext: [u8], seed: [u8]) -> Vec<u8> fails { Error } {
+    let size = key.public.n.len()
+    let n = oaep.digest.len()
+    // The length and range of the ciphertext are public, so these failures may be early.
+    if ciphertext.len != size || !is_below(ciphertext, key.public.n) { fail Error.Undecryptable }
+    let em = key.power(ciphertext, seed)?
+    let masked = std.slice.to_vec(em[n + 1..size])
+    mgf1_xor(oaep.mask, masked, mut em[1..n + 1])
+    let mask_seed = std.slice.to_vec(em[1..n + 1])
+    mgf1_xor(oaep.mask, mask_seed, mut em[n + 1..size])
+    let label: [u8; 64] = [0; 64]
+    oaep.digest.digest("", mut label[0..n])
+    let bad: u64 = em[0].to_u64()
+    for i in 0..n { bad = bad | (em[n + 1 + i] ^ label[i]).to_u64() }
+    // `at` becomes the index of the first nonzero byte after the label, which must be 1.
+    let searching: u64 = 1
+    let at: u64 = 0
+    for i in 2 * n + 1..size {
+        let byte = em[i].to_u64()
+        let found = searching & (std.crypto.ct_is_zero_u64(byte) ^ 1)
+        at = std.crypto.ct_select_u64(found, i, at)
+        bad = bad | (std.crypto.ct_mask_u64(found) & (byte ^ 1))
+        searching = searching & (found ^ 1)
+    }
+    bad = (bad | searching).black_box()
+    wipe_bytes(mut masked)
+    wipe_bytes(mut mask_seed)
+    if bad != 0 {
+        wipe_bytes(mut em)
+        fail Error.Undecryptable
+    }
+    let message = std.slice.to_vec(em[at + 1..size])
+    wipe_bytes(mut em)
+    message
+}
+
+/// Whether `a < b` for public big-endian numbers of one length.
+priv fn is_below(a: [u8], b: [u8]) -> bool requires a.len == b.len {
+    for i in 0..a.len {
+        if a[i] != b[i] { return a[i] < b[i] }
+    }
+    false
+}

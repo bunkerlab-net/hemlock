@@ -1,0 +1,319 @@
+/// AES (FIPS 197) with 128, 192 and 256-bit keys, in both directions.
+///
+/// `std` has AES-GCM for 128 and 256-bit keys and keeps the block cipher private. JOSE also needs
+/// AES-192, CBC and key wrap (RFC 3394), so those build on the block cipher here.
+///
+/// Tables indexed by secret bytes leak them through the cache. This code has no tables: it computes
+/// the S-box as an inverse in GF(2^8), sixteen bytes at a time.
+namespace clot
+
+
+@inline(always)
+priv fn lanes(x: u8) -> simd<u8, 16> { std.simd.u8x16.splat(x) }
+
+/// 0xff in each lane whose bit `n` is set.
+@inline(always)
+priv fn lane_mask(v: simd<u8, 16>, n: u8) -> simd<u8, 16> {
+    std.simd.u8x16.wrapping_sub(lanes(0), (v >> lanes(n)) & lanes(1))
+}
+
+/// Each lane times `x` in GF(2^8).
+@inline(always)
+priv fn double_lanes(v: simd<u8, 16>) -> simd<u8, 16> { (v << lanes(1)) ^ (lane_mask(v, 7) & lanes(0x1b)) }
+
+@inline(always)
+priv fn mul_lanes(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
+    let r = a & lane_mask(b, 7)
+    r = double_lanes(r) ^ (a & lane_mask(b, 6))
+    r = double_lanes(r) ^ (a & lane_mask(b, 5))
+    r = double_lanes(r) ^ (a & lane_mask(b, 4))
+    r = double_lanes(r) ^ (a & lane_mask(b, 3))
+    r = double_lanes(r) ^ (a & lane_mask(b, 2))
+    r = double_lanes(r) ^ (a & lane_mask(b, 1))
+    double_lanes(r) ^ (a & lane_mask(b, 0))
+}
+
+/// Each lane's inverse, with 0 for 0: the power 254.
+@inline
+priv fn invert_lanes(x: simd<u8, 16>) -> simd<u8, 16> {
+    let x2 = mul_lanes(x, x)
+    let x3 = mul_lanes(x2, x)
+    let x6 = mul_lanes(x3, x3)
+    let x12 = mul_lanes(x6, x6)
+    let x15 = mul_lanes(x12, x3)
+    let x30 = mul_lanes(x15, x15)
+    let x60 = mul_lanes(x30, x30)
+    let x120 = mul_lanes(x60, x60)
+    let x240 = mul_lanes(x120, x120)
+    mul_lanes(mul_lanes(x240, x12), x2)
+}
+
+@inline(always)
+priv fn rotate_lanes(v: simd<u8, 16>, n: u8) -> simd<u8, 16> { (v << lanes(n)) | (v >> lanes(8 - n)) }
+
+@inline
+priv fn sub_lanes(v: simd<u8, 16>) -> simd<u8, 16> {
+    let i = invert_lanes(v)
+    i ^ rotate_lanes(i, 1) ^ rotate_lanes(i, 2) ^ rotate_lanes(i, 3) ^ rotate_lanes(i, 4) ^ lanes(0x63)
+}
+
+@inline
+priv fn unsub_lanes(v: simd<u8, 16>) -> simd<u8, 16> {
+    invert_lanes(rotate_lanes(v, 1) ^ rotate_lanes(v, 3) ^ rotate_lanes(v, 6) ^ lanes(0x05))
+}
+
+priv const SHIFT_ROWS: [u8; 16] = [0, 5, 10, 15, 4, 9, 14, 3, 8, 13, 2, 7, 12, 1, 6, 11]
+priv const UNSHIFT_ROWS: [u8; 16] = [0, 13, 10, 7, 4, 1, 14, 11, 8, 5, 2, 15, 12, 9, 6, 3]
+/// Moves every column up by one row and by two rows.
+priv const UP_ONE: [u8; 16] = [1, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12]
+priv const UP_TWO: [u8; 16] = [2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13]
+
+@inline(always)
+priv fn shuffle(v: simd<u8, 16>, order: [u8; 16]) -> simd<u8, 16> {
+    std.simd.u8x16.swizzle(v, std.simd.u8x16.from_array(order))
+}
+
+@inline
+priv fn mix_columns(v: simd<u8, 16>) -> simd<u8, 16> {
+    let t = v ^ shuffle(v, UP_ONE)
+    double_lanes(t) ^ shuffle(v, UP_ONE) ^ shuffle(t, UP_TWO)
+}
+
+/// The inverse is `mix_columns` after multiplying by the polynomial `4x^2 + 5`.
+@inline
+priv fn unmix_columns(v: simd<u8, 16>) -> simd<u8, 16> {
+    let t = double_lanes(double_lanes(v ^ shuffle(v, UP_TWO)))
+    mix_columns(v ^ t)
+}
+
+struct Aes {
+    priv rounds: u64,
+    /// One 16-byte round key after another.
+    priv keys: [u8; 240],
+}
+
+fn Aes.new(key: [u8]) -> Aes requires key.len == 16 || key.len == 24 || key.len == 32 {
+    let words = key.len / 4
+    let rounds = words + 6
+    let keys: [u8; 240] = [0; 240]
+    for i in 0..key.len { keys[i] = key[i] }
+    let constant: u8 = 1
+    let last: [u8; 16] = [0; 16]
+    for i in words..4 * (rounds + 1) {
+        for j: u64 in 0..4 { last[j] = keys[4 * i - 4 + j] }
+        if i % words == 0 {
+            let first = last[0]
+            last[0] = last[1]; last[1] = last[2]; last[2] = last[3]; last[3] = first
+        }
+        if i % words == 0 || (words == 8 && i % words == 4) {
+            last = std.simd.u8x16.to_array(sub_lanes(std.simd.u8x16.from_array(last)))
+        }
+        if i % words == 0 {
+            last[0] = last[0] ^ constant
+            constant = (constant << 1) ^ if constant >= 0x80 { 0x1b } else { 0 }
+        }
+        for j: u64 in 0..4 { keys[4 * i + j] = keys[4 * (i - words) + j] ^ last[j] }
+    }
+    std.mem.volatile_zero(mut last)
+    Aes { rounds, keys }
+}
+
+fn Aes.wipe(mut c: Aes) { std.mem.volatile_zero(mut c.keys) }
+
+@inline(always)
+priv fn round_key(c: Aes, round: u64) -> simd<u8, 16> { std.simd.u8x16.load_slice(c.keys, 16 * round) }
+
+/// Encrypts the block at `at`.
+fn Aes.encrypt(c: Aes, mut data: [u8], at: u64) requires at + 16 <= data.len {
+    let v = std.simd.u8x16.load_slice(data, at) ^ round_key(c, 0)
+    for r in 1..c.rounds { v = mix_columns(shuffle(sub_lanes(v), SHIFT_ROWS)) ^ round_key(c, r) }
+    v = shuffle(sub_lanes(v), SHIFT_ROWS) ^ round_key(c, c.rounds)
+    std.simd.u8x16.store_slice(v, mut data, at)
+}
+
+/// Decrypts the block at `at`.
+fn Aes.decrypt(c: Aes, mut data: [u8], at: u64) requires at + 16 <= data.len {
+    let v = std.simd.u8x16.load_slice(data, at) ^ round_key(c, c.rounds)
+    for i in 1..c.rounds {
+        v = unmix_columns(unsub_lanes(shuffle(v, UNSHIFT_ROWS)) ^ round_key(c, c.rounds - i))
+    }
+    v = unsub_lanes(shuffle(v, UNSHIFT_ROWS)) ^ round_key(c, 0)
+    std.simd.u8x16.store_slice(v, mut data, at)
+}
+
+/// CBC encryption with PKCS#7 padding.
+fn Aes.encrypt_cbc(c: Aes, iv: [u8], plain: [u8]) -> Vec<u8> requires iv.len == 16 {
+    let pad = 16 - plain.len % 16
+    let out: Vec<u8> = Vec.with_capacity<u8>(plain.len + pad)
+    out.push_bytes(plain)
+    for _ in 0..pad { out.push(pad.to_u8()) }
+    let last = std.simd.u8x16.load_slice(iv, 0)
+    for i in 0..out.len() / 16 {
+        let mixed = std.simd.u8x16.load_slice(out, 16 * i) ^ last
+        std.simd.u8x16.store_slice(mixed, mut out, 16 * i)
+        c.encrypt(mut out, 16 * i)
+        last = std.simd.u8x16.load_slice(out, 16 * i)
+    }
+    out
+}
+
+/// CBC decryption, or `None` for a bad length or padding. Authenticate the ciphertext first: an
+/// attacker who learns which ciphertexts have bad padding can decrypt them (Vaudenay 2002).
+fn Aes.decrypt_cbc(c: Aes, iv: [u8], sealed: [u8]) -> Option<Vec<u8>> requires iv.len == 16 {
+    if sealed.len == 0 || sealed.len % 16 != 0 { return .None }
+    let out = std.slice.to_vec(sealed)
+    let last = std.simd.u8x16.load_slice(iv, 0)
+    for i in 0..sealed.len / 16 {
+        c.decrypt(mut out, 16 * i)
+        std.simd.u8x16.store_slice(std.simd.u8x16.load_slice(out, 16 * i) ^ last, mut out, 16 * i)
+        last = std.simd.u8x16.load_slice(sealed, 16 * i)
+    }
+    let pad = out[out.len() - 1].to_u64()
+    let good = pad >= 1 && pad <= 16
+    if good { for i in 0..pad { if out[out.len() - 1 - i].to_u64() != pad { good = false } } }
+    if !good {
+        wipe_bytes(mut out)
+        return .None
+    }
+    out.truncate_zeroize(out.len() - pad)
+    .Some(move out)
+}
+
+/// `y = y * h` in GCM's field, whose bits run from the top of `hi` to the bottom of `lo`.
+priv fn ghash_mul(mut y: [u64; 2], h: [u64; 2]) {
+    let hi = h[0]
+    let lo = h[1]
+    let zh: u64 = 0
+    let zl: u64 = 0
+    for i: u64 in 0..128 {
+        let bit = (y[i >> 6] >> (63 - (i & 63))) & 1
+        let mask = std.crypto.ct_mask_u64(bit)
+        zh = zh ^ (hi & mask)
+        zl = zl ^ (lo & mask)
+        let fold = std.crypto.ct_mask_u64(lo & 1) & 0xe100_0000_0000_0000
+        lo = (lo >> 1) | (hi << 63)
+        hi = (hi >> 1) ^ fold
+    }
+    y[0] = zh
+    y[1] = zl
+}
+
+/// Absorbs `data`, padded with zeros to whole blocks.
+priv fn ghash_update(mut y: [u64; 2], h: [u64; 2], data: [u8]) {
+    let at: u64 = 0
+    while at < data.len {
+        let block: [u8; 16] = [0; 16]
+        let take = std.num.min(16, data.len - at)
+        for i in 0..take { block[i] = data[at + i] }
+        y[0] = y[0] ^ std.bytes.load_u64_be(block, 0)
+        y[1] = y[1] ^ std.bytes.load_u64_be(block, 8)
+        ghash_mul(mut y, h)
+        at += take
+    }
+}
+
+/// The GCM tag of `sealed` (NIST SP 800-38D, section 7.1) for a 12-byte nonce.
+priv fn gcm_tag(c: Aes, nonce: [u8], aad: [u8], sealed: [u8]) -> [u8; 16] {
+    let block: [u8; 16] = [0; 16]
+    c.encrypt(mut block, 0)
+    let h: [u64; 2] = [std.bytes.load_u64_be(block, 0), std.bytes.load_u64_be(block, 8)]
+    let y: [u64; 2] = [0; 2]
+    ghash_update(mut y, h, aad)
+    ghash_update(mut y, h, sealed)
+    y[0] = y[0] ^ (8 * aad.len)
+    y[1] = y[1] ^ (8 * sealed.len)
+    ghash_mul(mut y, h)
+    for i: u64 in 0..12 { block[i] = nonce[i] }
+    std.bytes.store_u32_be_slice(mut block, 12, 1)
+    c.encrypt(mut block, 0)
+    let tag: [u8; 16] = [0; 16]
+    std.bytes.store_u64_be_slice(mut tag, 0, y[0] ^ std.bytes.load_u64_be(block, 0))
+    std.bytes.store_u64_be_slice(mut tag, 8, y[1] ^ std.bytes.load_u64_be(block, 8))
+    std.mem.volatile_zero(mut block)
+    std.mem.volatile_zero_slice(mut h)
+    tag
+}
+
+/// XORs the GCM key stream into `data`.
+priv fn gcm_stream(c: Aes, nonce: [u8], mut data: [u8]) {
+    let block: [u8; 16] = [0; 16]
+    let counter: u32 = 2
+    let at: u64 = 0
+    while at < data.len {
+        for i: u64 in 0..12 { block[i] = nonce[i] }
+        std.bytes.store_u32_be_slice(mut block, 12, counter)
+        c.encrypt(mut block, 0)
+        let take = std.num.min(16, data.len - at)
+        for i in 0..take { data[at + i] = data[at + i] ^ block[i] }
+        at += take
+        counter = counter.wrapping_add(1)
+    }
+    std.mem.volatile_zero(mut block)
+}
+
+/// AES-GCM for the key size that `std` lacks. The tag is the last 16 bytes.
+fn Aes.seal_gcm(c: Aes, nonce: [u8], aad: [u8], plain: [u8]) -> Vec<u8> requires nonce.len == 12 {
+    let out: Vec<u8> = Vec.with_capacity<u8>(plain.len + 16)
+    out.push_bytes(plain)
+    gcm_stream(c, nonce, mut out)
+    let tag = gcm_tag(c, nonce, aad, out)
+    out.push_bytes(tag)
+    out
+}
+
+fn Aes.open_gcm(c: Aes, nonce: [u8], aad: [u8], sealed: [u8]) -> Option<Vec<u8>> requires nonce.len == 12 {
+    if sealed.len < 16 { return .None }
+    let body: [u8] = sealed[0..sealed.len - 16]
+    let tag = gcm_tag(c, nonce, aad, body)
+    if !std.crypto.ct_eq(tag, sealed[sealed.len - 16..sealed.len]) { return .None }
+    let out = std.slice.to_vec(body)
+    gcm_stream(c, nonce, mut out)
+    .Some(move out)
+}
+
+priv const WRAP_IV: u64 = 0xa6a6_a6a6_a6a6_a6a6
+
+/// AES key wrap (RFC 3394) of at least two 8-byte words.
+fn Aes.wrap(c: Aes, key: [u8]) -> Vec<u8> requires key.len >= 16 && key.len % 8 == 0 {
+    let n = key.len / 8
+    let out: Vec<u8> = Vec.zeroed_u8(key.len + 8)
+    for i in 0..key.len { out[8 + i] = key[i] }
+    let block: [u8; 16] = [0; 16]
+    let a = WRAP_IV
+    for j: u64 in 0..6 {
+        for i in 1..=n {
+            std.bytes.store_u64_be_slice(mut block, 0, a)
+            for b: u64 in 0..8 { block[8 + b] = out[8 * i + b] }
+            c.encrypt(mut block, 0)
+            a = std.bytes.load_u64_be(block, 0) ^ (n * j + i)
+            for b: u64 in 0..8 { out[8 * i + b] = block[8 + b] }
+        }
+    }
+    std.bytes.store_u64_be_slice(mut out, 0, a)
+    std.mem.volatile_zero(mut block)
+    out
+}
+
+fn Aes.unwrap(c: Aes, wrapped: [u8]) -> Option<Vec<u8>> {
+    if wrapped.len < 24 || wrapped.len % 8 != 0 { return .None }
+    let n = wrapped.len / 8 - 1
+    let out = std.slice.to_vec(wrapped[8..wrapped.len])
+    let block: [u8; 16] = [0; 16]
+    let a = std.bytes.load_u64_be(wrapped, 0)
+    for j: u64 in 0..6 {
+        for back in 0..n {
+            let i = n - back
+            std.bytes.store_u64_be_slice(mut block, 0, a ^ (n * (5 - j) + i))
+            for b: u64 in 0..8 { block[8 + b] = out[8 * (i - 1) + b] }
+            c.decrypt(mut block, 0)
+            a = std.bytes.load_u64_be(block, 0)
+            for b: u64 in 0..8 { out[8 * (i - 1) + b] = block[8 + b] }
+        }
+    }
+    std.mem.volatile_zero(mut block)
+    if std.crypto.ct_is_zero_u64(a ^ WRAP_IV) != 1 {
+        wipe_bytes(mut out)
+        return .None
+    }
+    .Some(move out)
+}

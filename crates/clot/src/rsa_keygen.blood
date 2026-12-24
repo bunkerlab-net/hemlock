@@ -1,0 +1,223 @@
+/// RSA key generation: random probable primes, as in FIPS 186-5, appendix A.1.3.
+namespace clot
+
+priv const EXPONENT: u64 = 65537
+
+/// Miller-Rabin rounds with random bases. FIPS 186-5 asks for 4 or 5 at these sizes. Forty cost
+/// little more and hold even for candidates that are not random.
+priv const ROUNDS: u64 = 40
+
+priv const SIEVE_LIMIT: u64 = 2048
+priv const SIEVE_COUNT: u64 = 308
+
+/// The odd primes below `SIEVE_LIMIT`.
+priv fn odd_primes() -> [u64; 308] {
+    let out: [u64; 308] = [0; 308]
+    let found: u64 = 0
+    let candidate: u64 = 3
+    while candidate < SIEVE_LIMIT {
+        let prime = true
+        let divisor: u64 = 3
+        while divisor * divisor <= candidate {
+            if candidate % divisor == 0 { prime = false }
+            divisor += 2
+        }
+        if prime {
+            out[found] = candidate
+            found += 1
+        }
+        candidate += 2
+    }
+    out
+}
+
+priv const ODD_PRIMES: [u64; 308] = odd_primes()
+
+/// `x mod m` for a secret `x` and a public `m` below 2^17. It divides by multiplying, because the
+/// time of a hardware division depends on its operands.
+@overflow(wrap)
+fn residue(x: [u64], m: u64) -> u64 requires m > 1 && m < 131072 {
+    let inverse = std.u64.MAX / m + 1
+    let rest: u64 = 0
+    for i in 0..x.len {
+        let limb = x[x.len - 1 - i]
+        for j: u64 in 0..4 {
+            let v = (rest << 16) | ((limb >> (48 - 16 * j)) & 0xffff)
+            rest = v - v.mul_wide(inverse).hi * m
+        }
+    }
+    rest
+}
+
+/// Whether `x`, whose top bit must be set, is probably prime. The time depends on `x` only through
+/// how often 2 divides `x - 1`.
+fn is_probable_prime(x: [u64], mut drip: Drip) -> bool requires x.len >= 1 && (x[0] & 1) == 1 {
+    let k = x.len
+    let ring = Ring.new(x)
+    let w = ring.scratch()
+    let one = ring.one(mut w)
+    let minus_one = zeros(k)
+    ring.sub(mut minus_one, one)
+    let odd = std.slice.to_vec(x)
+    odd[0] = odd[0] ^ 1
+    let twos: u64 = 0
+    while odd[0] & 1 == 0 && twos < 64 * k {
+        for i in 0..k {
+            let above: u64 = if i + 1 < k { odd[i + 1] } else { 0 }
+            odd[i] = (odd[i] >> 1) | (above << 63)
+        }
+        twos += 1
+    }
+    let prime = true
+    let base = zeros(k)
+    let round: u64 = 0
+    while prime && round < ROUNDS {
+        // The top bit of `x` is set, so one subtraction brings the base below it.
+        drip.fill_limbs(mut base)
+        ring.trim(mut base, 0)
+        let y = ring.pow(base, odd)
+        let passed = limbs_eq(y, one, k) | limbs_eq(y, minus_one, k)
+        for _ in 1..twos {
+            ring.square(mut y, mut w)
+            passed = passed | limbs_eq(y, minus_one, k)
+        }
+        prime = passed == 1
+        wipe_limbs(mut y)
+        round += 1
+    }
+    ring.wipe()
+    wipe_limbs(mut w)
+    wipe_limbs(mut one)
+    wipe_limbs(mut minus_one)
+    wipe_limbs(mut odd)
+    wipe_limbs(mut base)
+    prime
+}
+
+/// A random prime of `64 * k` bits for which 65537 is a usable exponent. Its two top bits are set,
+/// so two such primes multiply to a full-length modulus.
+priv fn random_prime(k: u64, mut drip: Drip) -> Vec<u64> {
+    let x = zeros(k)
+    loop {
+        drip.fill_limbs(mut x)
+        x[0] = x[0] | 1
+        x[k - 1] = x[k - 1] | (3u64 << 62)
+        let survives = residue(x, EXPONENT) != 1
+        let i: u64 = 0
+        while survives && i < SIEVE_COUNT {
+            survives = residue(x, ODD_PRIMES[i]) != 0
+            i += 1
+        }
+        if survives && is_probable_prime(x, mut drip) { break }
+    }
+    x
+}
+
+/// `1/65537 mod m`, for an `m` that 65537 does not divide.
+///
+/// With `t = -1/m mod 65537`, the number `1 + m * t` is a multiple of 65537, and the quotient is
+/// the inverse. The division is exact, so it can run from the lowest limb with multiplications.
+@overflow(wrap)
+priv fn invert_exponent(m: [u64]) -> Vec<u64> {
+    let rest = residue(m, EXPONENT)
+    // 65537 is prime, so the inverse of `rest` is its power 65535, which is 16 one bits.
+    let inverse: u64 = 1
+    for _: u64 in 0..16 { inverse = residue([residue([inverse * inverse], EXPONENT) * rest], EXPONENT) }
+    let k = m.len
+    let x = zeros(k + 1)
+    x[0] = 1
+    let top = add_mul_row(mut x, m, EXPONENT - inverse, k)
+    x[k] = top
+    let step = 0 - neg_inverse(EXPONENT)
+    let out = zeros(k)
+    let owed: u64 = 0
+    for i in 0..k {
+        let (limb, borrow) = std.u64.borrowing_sub(x[i], owed, false)
+        out[i] = limb * step
+        let (next, _) = std.u64.carrying_add(out[i].mul_wide(EXPONENT).hi, 0, borrow)
+        owed = next
+    }
+    wipe_limbs(mut x)
+    out
+}
+
+/// Whether `p - q` is at least `2^(bits - 64)`. FIPS 186-5 asks for more than `2^(bits - 100)`,
+/// because close primes are easy to find from their product.
+priv fn is_far_above(p: [u64], q: [u64]) -> bool {
+    let k = p.len
+    let gap = std.slice.to_vec(p)
+    let borrow = limbs_sub(mut gap, q, k)
+    let far = borrow == 0 && gap[k - 1] != 0
+    wipe_limbs(mut gap)
+    far
+}
+
+/// Generates a key from a secret seed of at least 48 bytes. The same seed gives the same key.
+fn RsaPrivate.generate(bits: u64, seed: [u8]) -> RsaPrivate fails { Error } {
+    if bits != 2048 && bits != 3072 && bits != 4096 { fail Error.Unsupported { what: "an RSA key size other than 2048, 3072 or 4096 bits" } }
+    let k = bits / 128
+    let drip = Drip.new(.Sha512, seed)
+    let p = random_prime(k, mut drip)
+    let q = random_prime(k, mut drip)
+    if limbs_less(p, q, k) == 1 { std.mem.swap(mut p, mut q) }
+    while !is_far_above(p, q) {
+        q = random_prime(k, mut drip)
+        if limbs_less(p, q, k) == 1 { std.mem.swap(mut p, mut q) }
+    }
+
+    let n = zeros(2 * k)
+    limbs_mul(mut n, p, q, k)
+    // Both primes are odd, so clearing the lowest bit subtracts 1.
+    p[0] = p[0] ^ 1
+    q[0] = q[0] ^ 1
+    let phi = zeros(2 * k)
+    limbs_mul(mut phi, p, q, k)
+    let d = invert_exponent(phi)
+    let dp = invert_exponent(p)
+    let dq = invert_exponent(q)
+    p[0] = p[0] ^ 1
+    q[0] = q[0] ^ 1
+
+    // Fermat: q^(p - 2) is 1/q mod p.
+    let ring = Ring.new(p)
+    let w = ring.scratch()
+    let base = q.clone()
+    ring.enter(mut base, mut w)
+    let two = zeros(k)
+    two[0] = 2
+    let exponent = p.clone()
+    let _ = limbs_sub(mut exponent, two, k)
+    let q_inv = ring.pow(base, exponent)
+    ring.leave(mut q_inv, mut w)
+
+    let key = RsaPrivate {
+        public: RsaPublic { n: limbs_to_vec(n), e: [1, 0, 1] },
+        d: limbs_to_vec(d),
+        p: move ring,
+        q: Ring.new(q),
+        dp: move dp,
+        dq: move dq,
+        q_inv: move q_inv,
+        n: Ring.new(n),
+    }
+    // One checked private operation proves that the parts belong together.
+    let probe: Vec<u8> = Vec.zeroed_u8(bits / 8)
+    probe[bits / 8 - 1] = 2
+    let state: [u8; 64] = [0; 64]
+    drip.fill(mut state)
+    let proof = try key.power(probe, state)
+    std.mem.volatile_zero(mut state)
+    drip.wipe()
+    wipe_limbs(mut p)
+    wipe_limbs(mut q)
+    wipe_limbs(mut phi)
+    wipe_limbs(mut d)
+    wipe_limbs(mut w)
+    wipe_limbs(mut base)
+    wipe_limbs(mut exponent)
+    if proof.is_err() {
+        key.wipe()
+        fail Error.Fault
+    }
+    key
+}
