@@ -162,6 +162,7 @@ Each package is laid out like a Rust crate: `packages/<name>/package.blood`, `sr
 | `treadmill` | HTTP load tester behind `scripts/bench.sh` | It puts the heart under stress |
 | `assay` | Comparison with a real Keycloak, behind `scripts/conformance.sh` | It tests a sample against a known one |
 | `mirror` | Developer tools for `skin`: a preview of every page, and the generator of the message tables | It shows the skin |
+| `vial` | Prepared databases for tests, used in `test_deps` only | It holds a sample ready to use |
 
 ## Cryptography
 
