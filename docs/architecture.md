@@ -53,6 +53,20 @@ Logs go to stderr. `HEMLOCK_LOG_FORMAT` chooses the format: `ecs` writes one Ela
 
 Metrics use the Prometheus text format. Route labels are route patterns, never raw paths, so callers cannot create new series.
 
+## Command line
+
+There is one binary and one image, `hemlock`. It is the server and the admin tools. `hemlock --help` lists the commands, and each command has its own `--help`. A command is listed only when it works.
+
+| Command | Does | Works on |
+|---|---|---|
+| `start` | Runs the server. This is the default command of the image | Database |
+| `import`, `export` | Reads and writes realm files, with the options of `kc.sh` | Database |
+| `apply` | Configuration as code: brings a server to the state of the given files, with the options of keycloak-config-cli | Admin API |
+| `bootstrap-admin` | Creates a temporary administrator | Database |
+| `admin` | The commands of `kcadm.sh` | Admin API |
+
+`start` works today. The others arrive with the crates that do the work. The server reads its settings from the environment only, and `hemlock start --help` lists them.
+
 ## Consoles
 
 The admin and account consoles are Blood compiled to WebAssembly, built on `ui` and loaded by the unchanged JavaScript of `ui.web`. They use the same REST APIs as every other client, and the server gives them no special rights.
@@ -69,7 +83,8 @@ Each crate is laid out like a Rust crate: `crates/<name>/package.blood`, `src/`,
 
 | Crate | Owns | Named for |
 |---|---|---|
-| `heart` | Server binary, configuration, listeners, shutdown | It pumps every request |
+| `hemlock` | The one binary: command line, help, and nothing else | The poison itself |
+| `heart` | Server behind `hemlock start`: configuration, listeners, shutdown | It pumps every request |
 | `pulse` | ECS logs, metrics, health state | The signs of life |
 | `clot` | RSA, elliptic curves, JOSE, password hashing, OTP | It seals |
 | `marrow` | Schema, migrations, repositories, leases | It makes the cells |
@@ -82,8 +97,8 @@ Each crate is laid out like a Rust crate: `crates/<name>/package.blood`, `src/`,
 | `graft` | Identity brokering, LDAP and Kerberos federation | It joins foreign tissue |
 | `serum` | Admin REST API, realm import and export | It is what you test and inject |
 | `skin` | Login, account and admin pages, email | It is what people see |
-| `scalpel` | Command-line administration tools, and the tool that copies a Keycloak database | It operates |
-| `suture` | Declarative realm configuration, compatible with keycloak-config-cli 6.6.0 | It closes the gap between a file and a realm |
+| `scalpel` | Admin commands: import, export, first administrator, `kcadm` and `kcreg` equivalents, and the copy of a Keycloak database | It operates |
+| `suture` | Configuration as code behind `hemlock apply`, compatible with keycloak-config-cli 6.6.0 | It closes the gap between a file and a realm |
 | `surgeon` | Kubernetes operator | It holds the scalpel |
 | `treadmill` | HTTP load tester behind `scripts/bench.sh` | It puts the heart under stress |
 

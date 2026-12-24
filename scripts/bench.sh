@@ -20,14 +20,14 @@ cleanup() {
 trap cleanup EXIT
 
 mkdir -p target
-blood build heart.main --release -o target/hemlock
+blood build hemlock.main --release -o target/hemlock
 blood build treadmill.main --release -o target/treadmill
 
 export HEMLOCK_HTTP_PORT=18080 HEMLOCK_HTTP_MANAGEMENT_PORT=19000 HEMLOCK_SHUTDOWN_DELAY_MS=0
 
 measure() {
     echo "$1, GET $path, $seconds s per run"
-    "$root/target/hemlock" 2>"$work/server.log" &
+    "$root/target/hemlock" start 2>"$work/server.log" &
     server=$!
     for _ in $(seq 100); do
         if curl -fs -m 1 -o /dev/null http://127.0.0.1:19000/health/ready; then break; fi

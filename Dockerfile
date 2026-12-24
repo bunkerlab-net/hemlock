@@ -24,7 +24,7 @@ RUN set -eu; if [ "$BUILDARCH" != "$TARGETARCH" ]; then \
 WORKDIR /src
 COPY workspace.blood package.lock ./
 COPY crates/ crates/
-ARG ENTRY=heart.main
+ARG ENTRY=hemlock.main
 RUN --mount=type=cache,target=/root/.cache/blood,sharing=locked \
     --mount=type=cache,target=/src/.blood,id=hemlock-${TARGETARCH},sharing=locked \
     set -eu; case "$TARGETARCH" in \
@@ -47,3 +47,4 @@ COPY --from=build /hemlock /hemlock
 USER 65532:65532
 EXPOSE 8080 9000
 ENTRYPOINT ["/hemlock"]
+CMD ["start"]
