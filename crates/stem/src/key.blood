@@ -1,0 +1,408 @@
+/// The components that hold a realm's keys: their settings, and how to make what is missing.
+///
+/// A key is a component of type `marrow.component.KEY_PROVIDER`, as in Keycloak, so exports and
+/// the admin API show the same settings. The private part is stored as a secret of the component and
+/// not among its settings. A caller that lists components therefore never sees it, and one that
+/// writes an export adds it with [[with_secrets]].
+namespace stem.key
+
+/// What Keycloak shows instead of a secret, and takes to mean "leave it as it is".
+pub const MASK: str = "**********"
+
+/// The settings that are private.
+priv fn secret_names() -> Vec<str> { ["privateKey", "secret", "ecdsaPrivateKey", "ecdhPrivateKey", "eddsaPrivateKey", "keystorePassword", "keyPassword"] }
+
+/// The priority of a key that a realm made because one was missing. Any other key goes first.
+priv const FALLBACK_PRIORITY: str = "-100"
+
+/// The provider ids of the kinds of key.
+@derive(Copy, Eq)
+enum Provider { RsaGenerated, RsaEncGenerated, HmacGenerated, AesGenerated, EcdsaGenerated, EcdhGenerated, EddsaGenerated, Rsa, RsaEnc, JavaKeystore }
+
+fn Provider.from_id(id: str) -> Option<Provider> {
+    match id {
+        "rsa-generated" => .Some(.RsaGenerated),
+        "rsa-enc-generated" => .Some(.RsaEncGenerated),
+        "hmac-generated" => .Some(.HmacGenerated),
+        "aes-generated" => .Some(.AesGenerated),
+        "ecdsa-generated" => .Some(.EcdsaGenerated),
+        "ecdh-generated" => .Some(.EcdhGenerated),
+        "eddsa-generated" => .Some(.EddsaGenerated),
+        "rsa" => .Some(.Rsa),
+        "rsa-enc" => .Some(.RsaEnc),
+        "java-keystore" => .Some(.JavaKeystore),
+        _ => .None,
+    }
+}
+
+/// The first value of a setting.
+fn first(config: std.BTreeMap<str, Vec<str>>, name: str) -> Option<view str> {
+    let .Some(values) = config.get_view(name) else { return .None }
+    values.get_view(0)
+}
+
+/// Java's `Boolean.valueOf`: anything but `true` is false.
+fn flag(config: std.BTreeMap<str, Vec<str>>, name: str, default: bool) -> bool {
+    if first(config, name) is .Some(text) { std.text.lower(text) == "true" } else { default }
+}
+
+/// Java's `Long.parseLong`, which also takes a leading `+`.
+fn number(text: str) -> Option<i64> { (try std.num.parse_i64(if text.starts_with("+") && !text.starts_with("+-") { text[1..text.len()] } else { text })).ok() }
+
+priv fn refuse<T>(message: str) -> T from {} fails { stem.Refused } { fail stem.Refused { message: message.clone() } }
+
+/// The checks of Keycloak's `ConfigurationValidationHelper`, with its messages.
+priv fn check_single(config: std.BTreeMap<str, Vec<str>>, name: str, label: str) fails { stem.Refused } {
+    if config.get_view(name) is .Some(values) { if values.len() > 1 { refuse("'$label' should be a single entry")? } }
+}
+
+priv fn check_number(config: std.BTreeMap<str, Vec<str>>, name: str, label: str) fails { stem.Refused } {
+    check_single(config, name, label)?
+    if first(config, name) is .Some(text) { if number(text).is_none() { refuse("'$label' should be a number")? } }
+}
+
+priv fn check_boolean(config: std.BTreeMap<str, Vec<str>>, name: str, label: str) fails { stem.Refused } {
+    check_single(config, name, label)?
+    if first(config, name) is .Some(text) { if text != "true" && text != "false" { refuse("'$label' should be 'true' or 'false'")? } }
+}
+
+priv fn check_list(config: std.BTreeMap<str, Vec<str>>, name: str, label: str, options: Vec<str>) fails { stem.Refused } {
+    check_single(config, name, label)?
+    let .Some(text) = first(config, name) else { return }
+    if options.contains(text.to_owned()) { return }
+    let all = std.text.join(options.slice(0, options.len() - 1), ", ")
+    refuse("'$label' should be $all or ${options[options.len() - 1]}")?
+}
+
+priv fn check_required(config: std.BTreeMap<str, Vec<str>>, name: str, label: str) fails { stem.Refused } {
+    check_single(config, name, label)?
+    if !config.contains(name) { refuse("'$label' is required")? }
+}
+
+priv fn put(mut config: std.BTreeMap<str, Vec<str>>, name: str, move value: str) { config.insert(name.clone(), [move value]) }
+
+/// Puts a private key and its public half among the settings, as Keycloak stores them.
+priv fn put_private(mut config: std.BTreeMap<str, Vec<str>>, name: str, pair: clot.Thrombin) {
+    let der = pair.to_pkcs8()
+    put(mut config, name, std.enc.base64_str(der.expose_bytes(), .Standard))
+    der.wipe()
+}
+
+/// Checks the settings of a key as Keycloak does when an administrator saves one, and makes what is
+/// missing: the key itself, its id and its certificate. A key also gets replaced when its size or
+/// curve is no longer the one that the settings ask for.
+///
+/// Making an RSA key takes a good part of a second, so do not call this inside a transaction.
+pub fn prepare(realm_name: str, mut component: plasma.Component) needs { std.sys.Clock, std.sys.Random } fails { stem.Refused, clot.Error } {
+    let .Some(provider) = Provider.from_id(component.provider_id ?? "") else { fail stem.Refused { message: "Invalid provider type or no such provider" } }
+    let config = component.config.take() ?? std.BTreeMap.new()
+    check_number(config, "priority", "Priority")?
+    check_boolean(config, "enabled", "Enabled")?
+    check_boolean(config, "active", "Active")?
+    match provider {
+        .RsaGenerated | .RsaEncGenerated => prepare_rsa(realm_name, mut config)?,
+        .Rsa | .RsaEnc => prepare_upload(realm_name, mut config)?,
+        .HmacGenerated => prepare_secret(mut config, 128)?,
+        .AesGenerated => prepare_secret(mut config, 32)?,
+        .EcdsaGenerated => prepare_curve(realm_name, mut config, "ecdsa")?,
+        .EcdhGenerated => prepare_curve(realm_name, mut config, "ecdh")?,
+        .EddsaGenerated => prepare_edwards(mut config)?,
+        .JavaKeystore => fail stem.Refused { message: "Keys from a key store file on the server are not supported. Upload the key as provider 'rsa' or 'rsa-enc'." },
+    }
+    component.config = .Some(move config)
+}
+
+priv fn prepare_rsa(realm_name: str, mut config: std.BTreeMap<str, Vec<str>>) needs { std.sys.Clock, std.sys.Random } fails { stem.Refused, clot.Error } {
+    // Keycloak also offers 1024 bits, which `clot` refuses because such keys can be broken.
+    check_list(config, "keySize", "Key size", ["2048", "3072", "4096"])?
+    let bits = (number(first(config, "keySize") ?? "2048") ?? 2048).to_u64()
+    if config.contains("privateKey") && config.contains("certificate") {
+        let old = clot.Thrombin.from_pem(first(config, "privateKey") ?? "") catch { _ => fail stem.Refused { message: "Failed to decode private key" } }
+        let kind = old.public().kind()
+        old.wipe()
+        if kind is .Rsa { bits: size } && size == bits { return }
+    }
+    let pair = clot.Thrombin.generate_rsa(bits)?
+    defer pair.wipe()
+    put(mut config, "certificate", clot.Certificate.self_signed(pair, realm_name)?.to_base64())
+    put_private(mut config, "privateKey", pair)
+}
+
+/// An RSA key that an administrator uploads, with its certificate or without.
+priv fn prepare_upload(realm_name: str, mut config: std.BTreeMap<str, Vec<str>>) needs { std.sys.Clock, std.sys.Random } fails { stem.Refused, clot.Error } {
+    check_required(config, "privateKey", "Private RSA Key")?
+    check_single(config, "certificate", "X509 Certificate")?
+    let pair = clot.Thrombin.from_pem(first(config, "privateKey") ?? "") catch { _ => fail stem.Refused { message: "Failed to decode private key" } }
+    defer pair.wipe()
+    if !(pair.public().kind() is .Rsa { .. }) || !pair.is_sound() { fail stem.Refused { message: "Failed to decode private key" } }
+    if !config.contains("certificate") {
+        put(mut config, "certificate", clot.Certificate.self_signed(pair, realm_name)?.to_base64())
+        return
+    }
+    let certificate = clot.Certificate.from_pem(first(config, "certificate") ?? "") catch { _ => fail stem.Refused { message: "Failed to decode certificate" } }
+    if !certificate.key.equals(pair.public()) { fail stem.Refused { message: "Certificate does not match private key" } }
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    if now < certificate.not_before || now > certificate.not_after { fail stem.Refused { message: "Certificate is not valid" } }
+}
+
+/// The bytes of a shared secret. Keycloak writes base64url without padding, and reads both.
+fn secret_bytes(text: str) -> Vec<u8> fails { std.Malformed } { std.enc.base64_decode_vec_with(text, .UrlNoPad, .Lenient)? }
+
+/// A shared secret for HMAC or AES.
+priv fn prepare_secret(mut config: std.BTreeMap<str, Vec<str>>, default: i64) needs { std.sys.Random } fails { stem.Refused, clot.Error } {
+    check_list(config, "secretSize", "Secret size", ["16", "24", "32", "64", "128", "256", "512"])?
+    let wanted: Option<i64> = if first(config, "secretSize") is .Some(text) { number(text) } else { .None }
+    if first(config, "secret") is .Some(text) {
+        let old = secret_bytes(text) catch { _ => fail stem.Refused { message: "Failed to generate secret" } }
+        let size = old.len().to_i64()
+        std.mem.volatile_zero_slice(mut old)
+        if size == (wanted ?? size) {
+            if wanted.is_none() && size != default { put(mut config, "secretSize", "$size") }
+            return
+        }
+    }
+    let secret = clot.Factor.random((wanted ?? default).to_u64())?
+    put(mut config, "secret", std.enc.base64_str(secret.expose(), .UrlNoPad))
+    secret.wipe()
+    put(mut config, "kid", clot.random_uuid()?)
+}
+
+/// A key on a NIST curve. `prefix` starts the names of the settings: `ecdsa` or `ecdh`.
+priv fn prepare_curve(realm_name: str, mut config: std.BTreeMap<str, Vec<str>>, prefix: str) needs { std.sys.Clock, std.sys.Random } fails { stem.Refused, clot.Error } {
+    let (private_name, public_name, curve_name) = ("${prefix}PrivateKey", "${prefix}PublicKey", "${prefix}EllipticCurveKey")
+    check_boolean(config, "ecGenerateCertificate", "Generate Certificate")?
+    check_list(config, curve_name, "Elliptic Curve", ["P-256", "P-384", "P-521"])?
+    let curve = clot.Curve.from_name(first(config, curve_name) ?? "P-256") ?? .P256
+    // Whoever switches the certificate off does not want to see the old one.
+    if first(config, "ecGenerateCertificate") == .Some("false") { let _ = config.remove("certificate") }
+    let keeps = config.contains(private_name) && config.contains(public_name)
+    if keeps {
+        let old = clot.Platelet.from_pem(first(config, public_name) ?? "") catch { _ => fail stem.Refused { message: "Failed to get EC from its public key" } }
+        if old.kind() is .Ec { curve: used } { keeps = used == curve } else { keeps = false }
+    }
+    if keeps && (config.contains("certificate") || !flag(config, "ecGenerateCertificate", false)) { return }
+    let pair = if keeps {
+        clot.Thrombin.from_pem(first(config, private_name) ?? "") catch { _ => fail stem.Refused { message: "Failed to generate EC keys" } }
+    } else {
+        clot.Thrombin.generate_ec(curve)?
+    }
+    defer pair.wipe()
+    if !keeps {
+        let _ = config.remove("certificate")
+        put_private(mut config, private_name, pair)
+        put(mut config, public_name, std.enc.base64_str(pair.public().to_spki(), .Standard))
+        put(mut config, curve_name, curve.name())
+    }
+    // Keycloak makes this certificate each time that it loads the key, so its replicas show
+    // different ones. Here it is stored.
+    if flag(config, "ecGenerateCertificate", false) { put(mut config, "certificate", clot.Certificate.self_signed(pair, realm_name)?.to_base64()) }
+}
+
+priv fn prepare_edwards(mut config: std.BTreeMap<str, Vec<str>>) needs { std.sys.Random } fails { stem.Refused, clot.Error } {
+    check_list(config, "eddsaEllipticCurveKey", "Elliptic Curve", ["Ed25519", "Ed448"])?
+    if first(config, "eddsaEllipticCurveKey") == .Some("Ed448") { fail stem.Refused { message: "The curve Ed448 is not supported. Use Ed25519." } }
+    if config.contains("eddsaPrivateKey") && config.contains("eddsaPublicKey") {
+        let old = clot.Platelet.from_pem(first(config, "eddsaPublicKey") ?? "") catch { _ => fail stem.Refused { message: "Failed to get Twisted Edwards Curve from its public key" } }
+        if old.kind() is .Ed25519 { return }
+    }
+    let pair = clot.Thrombin.generate_ed25519()?
+    defer pair.wipe()
+    put_private(mut config, "eddsaPrivateKey", pair)
+    put(mut config, "eddsaPublicKey", std.enc.base64_str(pair.public().to_spki(), .Standard))
+    put(mut config, "eddsaEllipticCurveKey", "Ed25519")
+}
+
+/// The settings of the key that a realm gets when it has none for `algorithm`, or `.None` when no
+/// provider makes such keys.
+fn fallback(use: plasma.KeyUse, algorithm: str) -> Option<plasma.Component> {
+    let config = stem.singles([("priority", FALLBACK_PRIORITY)])
+    let provider = match use {
+        .Sig => match algorithm {
+            "RS256" | "RS384" | "RS512" | "PS256" | "PS384" | "PS512" => "rsa-generated",
+            "HS256" | "HS384" | "HS512" => "hmac-generated",
+            "ES256" | "ES384" | "ES512" => "ecdsa-generated",
+            "EdDSA" => "eddsa-generated",
+            _ => return .None,
+        },
+        .Enc => match algorithm {
+            "RSA1_5" | "RSA-OAEP" | "RSA-OAEP-256" => "rsa-enc-generated",
+            "ECDH-ES" | "ECDH-ES+A128KW" | "ECDH-ES+A192KW" | "ECDH-ES+A256KW" => "ecdh-generated",
+            "AES" => "aes-generated",
+            _ => return .None,
+        },
+        .JwtSvid => return .None,
+    }
+    match provider {
+        "rsa-generated" | "rsa-enc-generated" | "hmac-generated" => put(mut config, "algorithm", algorithm.clone()),
+        "ecdsa-generated" => put(mut config, "ecdsaEllipticCurveKey", if algorithm == "ES256" { "P-256" } else if algorithm == "ES384" { "P-384" } else { "P-521" }),
+        "eddsa-generated" => put(mut config, "eddsaEllipticCurveKey", "Ed25519"),
+        "ecdh-generated" => {
+            put(mut config, "ecdhEllipticCurveKey", if algorithm == "ECDH-ES+A192KW" { "P-384" } else if algorithm == "ECDH-ES+A256KW" { "P-521" } else { "P-256" })
+            // Keycloak forgets this one, so its own fallback key never matches.
+            put(mut config, "ecdhAlgorithm", algorithm.clone())
+        }
+        _ => {}
+    }
+    .Some(plasma.Component { name: .Some("fallback-$algorithm"), provider_id: .Some(provider.clone()), provider_type: .Some(marrow.component.KEY_PROVIDER), config: .Some(move config) })
+}
+
+priv fn default_key(name: str, provider: str, config: [(str, str)]) -> plasma.Component {
+    plasma.Component {
+        name: .Some(name.clone()), provider_id: .Some(provider.clone()), provider_type: .Some(marrow.component.KEY_PROVIDER), config: .Some(stem.singles(config)),
+    }
+}
+
+/// The four keys of a new realm, already made. From `DefaultKeyProviders`.
+fn defaults(realm_name: str) -> Vec<plasma.Component> needs { std.sys.Clock, std.sys.Random } fails { clot.Error } {
+    let all: Vec<plasma.Component> = [
+        default_key("rsa-generated", "rsa-generated", [("priority", "100"), ("keyUse", "SIG")]),
+        default_key("rsa-enc-generated", "rsa-enc-generated", [("priority", "100"), ("keyUse", "ENC"), ("algorithm", "RSA-OAEP")]),
+        default_key("hmac-generated-hs512", "hmac-generated", [("priority", "100"), ("algorithm", "HS512")]),
+        default_key("aes-generated", "aes-generated", [("priority", "100")]),
+    ]
+    for component in mut all {
+        prepare(realm_name, mut component) catch {
+            stem.Refused { .. } => fail clot.Error.Unsupported { what: "the settings of a new realm's keys" },
+            e => fail e,
+        }
+    }
+    all
+}
+
+/// A component as the database keeps it: the private settings apart from the others.
+fn apart(id: str, move component: plasma.Component) -> marrow.component.RealmKey {
+    let config = component.config.take() ?? std.BTreeMap.new()
+    let secrets = std.BTreeMap.new<str, Vec<u8>>()
+    for own in take_secrets(mut config) { secrets.insert(own.0.clone(), std.bytes.of_str(own.1)) }
+    component.config = .Some(move config)
+    component.id = .Some(id.clone())
+    marrow.component.RealmKey { component: move component, secrets: move secrets }
+}
+
+/// Stores a component as it is, with its private settings as secrets.
+fn store(realm_id: str, id: str, move component: plasma.Component) needs { sql.Db } fails { sql.Error } {
+    marrow.component.create_all(realm_id, [apart(id, move component)])?
+}
+
+priv fn take_secrets(mut config: std.BTreeMap<str, Vec<str>>) -> Vec<(str, str)> {
+    let hidden: Vec<(str, str)> = []
+    for name in secret_names() { if config.remove(name) is .Some(values) { hidden.push((name.clone(), values.get_cloned(0) ?? "")) } }
+    hidden
+}
+
+priv fn put_secrets(realm_id: str, id: str, hidden: Vec<(str, str)>) needs { sql.Db } fails { sql.Error } {
+    for own in hidden { marrow.component.put_secret(realm_id, id, own.0, own.1)? }
+}
+
+/// The settings of a key together with its secrets, as an export of Keycloak has them.
+pub fn with_secrets(key: marrow.component.RealmKey) -> plasma.Component {
+    let component = key.component.clone()
+    let config = component.config.take() ?? std.BTreeMap.new()
+    for name in key.secrets.keys_cloned() {
+        // Secrets that this crate wrote are text.
+        let text = if key.secrets.get_cloned(name) is .Some(bytes) { std.bytes.to_str(bytes) ?? "" } else { "" }
+        put(mut config, name, move text)
+    }
+    component.config = .Some(move config)
+    component
+}
+
+/// Removes blank values, and settings that have no other. From `RepresentationToModel.toModel`.
+priv fn drop_blanks(mut component: plasma.Component) {
+    let given = component.config.take() ?? std.BTreeMap.new()
+    let kept = std.BTreeMap.new<str, Vec<str>>()
+    for name in given.keys_cloned() {
+        let values = [value.clone() for value in given.get_cloned(name) ?? [] if !value.trim().is_empty()]
+        if !values.is_empty() { kept.insert(name.clone(), move values) }
+    }
+    component.config = .Some(move kept)
+}
+
+/// Adds a key to a realm, as `POST /admin/realms/{realm}/components` does: [[prepare]] and store.
+/// Replicas use it from their next look at the realm on.
+pub fn create(realm_id: str, id: str, move component: plasma.Component) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, stem.Refused, clot.Error } {
+    drop_blanks(mut component)
+    prepare(realm_name(realm_id)?, mut component)?
+    component.provider_type = .Some(marrow.component.KEY_PROVIDER)
+    store(realm_id, id, move component)?
+}
+
+priv fn realm_name(realm_id: str) -> str needs { sql.Db } fails { sql.Error } {
+    let found = marrow.realm.find(realm_id)?
+    if found is .Some(realm) { realm.realm.clone() ?? "" } else { fail sql.Error.NotFound }
+}
+
+/// The key with its secrets.
+priv fn find(realm_id: str, id: str) -> plasma.Component needs { sql.Db } fails { sql.Error } {
+    for key in marrow.component.realm_keys(realm_id)? { if key.component.id is .Some(own) && own == id { return with_secrets(key) } }
+    fail sql.Error.NotFound
+}
+
+/// How often [[update]] starts again because someone else changed the same key meanwhile.
+priv const ATTEMPTS: u64 = 5
+
+/// Changes a key, as `PUT /admin/realms/{realm}/components/{id}` does. `patch` holds the settings
+/// to change. A blank one is removed, and [[MASK]] keeps the old value. It fails with `NotFound` if
+/// the realm has no such key.
+///
+/// The change is based on what the database holds at that moment. Otherwise two administrators who
+/// save at once could bring back a private key that was just replaced.
+pub fn update(realm_id: str, id: str, patch: plasma.Component) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, stem.Refused, clot.Error } {
+    for _ in 0..ATTEMPTS {
+        let component = find(realm_id, id)?
+        let before = plasma.encode(component)
+        merge(mut component, patch)
+        prepare(realm_name(realm_id)?, mut component)?
+        let config = component.config.take() ?? std.BTreeMap.new()
+        let hidden = take_secrets(mut config)
+        component.config = .Some(move config)
+        let saved = try sql.tx_write(|mut tx: sql.Tx| -> () {
+            provide { sql.InTx(tx.id()) } {
+                // It locks the realm, so nothing changes between this check and the end.
+                marrow.realm.touch(realm_id)?
+                if plasma.encode(find(realm_id, id)?) != before { fail sql.Error.Busy }
+                marrow.component.update(realm_id, id, component)?
+                put_secrets(realm_id, id, hidden)?
+            }
+        })
+        match saved { .Ok(_) => return, .Err(sql.Error.Busy) => {}, .Err(e) => fail e }
+    }
+    fail sql.Error.Busy
+}
+
+/// Keycloak's `RepresentationToModel.updateComponent`.
+priv fn merge(mut component: plasma.Component, patch: plasma.Component) {
+    if patch.name is .Some(name) { component.name = .Some(name.clone()) }
+    if patch.sub_type is .Some(sub_type) { component.sub_type = .Some(sub_type.clone()) }
+    let .Some(changes) = patch.config else { return }
+    let config = component.config.take() ?? std.BTreeMap.new()
+    for name in changes.keys_cloned() {
+        // What the key provider made is not a setting that anyone may write.
+        if !is_setting(component.provider_id ?? "", name) { continue }
+        let values = changes.get_cloned(name) ?? []
+        if (values.get_view(0) ?? "").trim().is_empty() { let _ = config.remove(name); continue }
+        let kept: Vec<str> = []
+        for value in values { if !value.trim().is_empty() && value != MASK { kept.push(value.clone()) } }
+        if !kept.is_empty() { config.insert(name.clone(), move kept) }
+    }
+    component.config = .Some(move config)
+}
+
+/// Whether an administrator chooses this setting. The admin API shows no others, so that a key that
+/// the server made stays inside it.
+pub fn is_setting(provider_id: str, name: str) -> bool {
+    if name == "priority" || name == "enabled" || name == "active" { return true }
+    match Provider.from_id(provider_id) ?? return false {
+        .RsaGenerated | .RsaEncGenerated => name == "keySize" || name == "algorithm",
+        .Rsa | .RsaEnc => name == "privateKey" || name == "certificate" || name == "algorithm",
+        .HmacGenerated => name == "secretSize" || name == "algorithm",
+        .AesGenerated => name == "secretSize",
+        .EcdsaGenerated => name == "ecdsaEllipticCurveKey" || name == "ecGenerateCertificate",
+        .EcdhGenerated => name == "ecdhEllipticCurveKey" || name == "ecdhAlgorithm" || name == "ecGenerateCertificate",
+        .EddsaGenerated => name == "eddsaEllipticCurveKey",
+        .JavaKeystore => false,
+    }
+}
+
+/// Whether the admin API must show [[MASK]] instead of this setting.
+pub fn is_secret(name: str) -> bool { secret_names().contains(name.clone()) }

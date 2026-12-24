@@ -1,6 +1,6 @@
 #!/bin/sh
-# Runs every storage test on SQLite and on PostgreSQL 19. It fails if any of the tests did not
-# really use PostgreSQL. Needs Docker.
+# Runs every test that needs a database on SQLite and on PostgreSQL 19. It fails if any of the tests
+# did not really use PostgreSQL. Needs Docker.
 #
 # POSTGRES_CONTAINER names a running container to use, as CI does. Without it, the script starts
 # one and removes it again. Arguments go to `blood test`, for example: scripts/test-marrow.sh -k lease
@@ -38,14 +38,14 @@ echo "Testing on PostgreSQL 19, port $port"
 # Blood would otherwise repeat the verdict of a run without a database.
 BLOOD_NO_VERDICT_CACHE=1 \
 HEMLOCK_TEST_PG_URL="postgres://postgres:marrow@127.0.0.1:$port/postgres?sslmode=disable" \
-    blood test crates/plasma crates/marrow "$@"
+    blood test crates/plasma crates/marrow crates/stem "$@"
 
 # Each test that uses PostgreSQL creates a schema of its own, so the server knows how many did.
 used="$(docker exec "$container" psql --username postgres --tuples-only --no-align \
     --command "SELECT count(*) FROM pg_namespace WHERE nspname LIKE 't\_%'")"
 expected=1
 if [ "$#" -eq 0 ]; then
-    expected="$(cat crates/marrow/src/*_tests.blood | grep -c 'let pool = postgres_specimen(url)?')"
+    expected="$(cat crates/marrow/src/*_tests.blood crates/stem/src/*_tests.blood | grep -c 'let pool = postgres_specimen(url)?')"
     # One test also needs a Keycloak checkout, which CI does not have.
     if [ ! -d "${HEMLOCK_KEYCLOAK_SRC:-.tmp/ref/keycloak}" ]; then
         echo "Storing Keycloak's test realms WAS NOT TESTED: set HEMLOCK_KEYCLOAK_SRC"

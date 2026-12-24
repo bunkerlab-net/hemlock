@@ -106,6 +106,7 @@ Each crate is laid out like a Rust crate: `crates/<name>/package.blood`, `src/`,
 | `clot` | RSA, elliptic curves, JOSE, password hashing, OTP | It seals |
 | `marrow` | Schema, migrations, repositories, leases | It makes the cells |
 | `plasma` | Realm, client, user, role, group and session types | It carries everything else |
+| `stem` | What a new realm contains, realm keys, the first start | Every other cell grows from stem cells |
 | `vein` | OpenID Connect and OAuth 2.0 | It carries tokens back |
 | `artery` | SAML 2.0 | It carries assertions out |
 | `capillary` | Docker registry, SCIM, OID4VC and other small protocols | The finest vessels |

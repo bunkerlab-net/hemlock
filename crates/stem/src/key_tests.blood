@@ -1,0 +1,252 @@
+/// Keys compared with those that Keycloak 26.8.4 loaded from the same settings, and what happens to
+/// settings that an administrator saves.
+namespace stem.key
+
+priv const NOW: i64 = 1_800_000_000_000
+
+/// The keys of the recorded realm, whose private halves are throwaway keys.
+priv fn grove_keys() -> Vec<plasma.Component> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, plasma.Rejected } {
+    let realm = plasma.decode<plasma.Realm>(std.sys.Fs.read_text("crates/stem/testdata/grove.json")?)?
+    let components = realm.components ?? std.BTreeMap.new()
+    [plasma.Component { id: own.id.clone(), name: own.name.clone(), provider_id: own.provider_id.clone(), provider_type: .Some(marrow.component.KEY_PROVIDER), config: own.config.clone() }
+        for own in components.get_cloned(marrow.component.KEY_PROVIDER) ?? []]
+}
+
+/// Keys as the database would return them.
+fn ring_of(components: Vec<plasma.Component>) -> Keyring {
+    let none = std.BTreeMap.new<str, Vec<u8>>()
+    Keyring.load([marrow.component.RealmKey { component: own.clone(), secrets: none.clone() } for own in components])
+}
+
+/// A key that was just made, for tests. It has the id `name`.
+fn fresh(name: str, provider: str, settings: [(str, str)]) -> plasma.Component needs { std.sys.Clock, std.sys.Random } fails { stem.Refused, clot.Error } {
+    let own = default_key(name, provider, settings)
+    own.id = .Some(name.clone())
+    prepare("grove", mut own)?
+    own
+}
+
+priv fn setting(own: plasma.Component, name: str) -> str {
+    let config = own.config ?? std.BTreeMap.new()
+    (first(config, name) ?? "").to_owned()
+}
+
+/// Why Keycloak would refuse these settings, or `""`.
+priv fn refusal(provider: str, settings: [(str, str)]) -> str needs { std.sys.Clock, std.sys.Random } {
+    try {
+        let _ = fresh("k", provider, settings)?
+        ""
+    } catch { stem.Refused { message } => message.clone(), _ => "clot" }
+}
+
+test "a realm of Keycloak has the same keys here" {
+    provide { std.sys.Host } {
+        let ring = ring_of(grove_keys()?)
+        defer ring.wipe()
+        assert ring.broken.is_empty()
+        let ours = ring.metadata(NOW)
+        let theirs = plasma.decode<plasma.KeysMetadata>(std.sys.Fs.read_text("crates/stem/testdata/grove-keys.json")?)?
+        assert plasma.encode(plasma.KeysMetadata { active: ours.active }) == plasma.encode(plasma.KeysMetadata { active: theirs.active })
+        let (mine, wanted) = (ours.keys ?? [], theirs.keys ?? [])
+        assert mine.len() == wanted.len() && mine.len() == 19
+        for i in 0..mine.len() {
+            let own = wanted[i].clone()
+            // Keycloak makes the certificate of such a key each time that it loads the key, and does
+            // not store it. [[prepare]] stores one for keys that are made here.
+            if own.type == .Some("EC") { own.certificate = .None; own.valid_to = .None }
+            assert plasma.encode(mine[i]) == plasma.encode(own)
+        }
+    }
+}
+
+test "every key of the recorded realm signs and checks what it may" {
+    provide { std.sys.Host } {
+        let ring = ring_of(grove_keys()?)
+        defer ring.wipe()
+        let signed: u64 = 0
+        for key in ring.keys() {
+            let .Some(seal) = key.seal() else { continue }
+            let token = key.sign(clot.JwsHeader { seal, typ: .Some("JWT") }, "{}")?
+            let read = clot.Jws.parse(token)?
+            assert read.header.kid == .Some(key.kid.clone()) && read.header.seal == seal
+            // A passive key still checks. One that is switched off does not.
+            assert (try ring.verify(read)).is_ok() == (key.status(NOW) != .Disabled)
+            signed += 1
+        }
+        assert signed == 12
+    }
+}
+
+test "a token with a wrong key id, algorithm or signature is refused" {
+    provide { std.sys.Host } {
+        let ring = ring_of([fresh("a", "ecdsa-generated", [])?, fresh("b", "ecdsa-generated", [])?, fresh("h", "hmac-generated", [("algorithm", "HS256")])?])
+        defer ring.wipe()
+        let keys = ring.keys()
+        let token = keys[0].sign(clot.JwsHeader { seal: .ES256 }, "{}")?
+        assert (try ring.verify(clot.Jws.parse(token)?)).is_ok()
+        let end = token.len() - 1
+        let forged = "${token[0..end]}${if token.ends_with("A") { "Q" } else { "A" }}"
+        assert (try ring.verify(clot.Jws.parse(forged)?)).is_err()
+        // The signature of one key under the id of another, and the id of a key of another kind.
+        let .Some(pair) = move keys[0].pair() else { fail std.NotFound {} }
+        defer pair.wipe()
+        for kid in [keys[1].kid.clone(), keys[2].kid.clone(), "unknown"] {
+            let other = clot.JwsHeader { seal: .ES256, kid: .Some(kid.clone()) }.sign("{}", pair)?
+            assert (try ring.verify(clot.Jws.parse(other)?)).is_err()
+        }
+        let nameless = clot.JwsHeader { seal: .ES256 }.sign("{}", pair)?
+        assert (try ring.verify(clot.Jws.parse(nameless)?)).is_err()
+    }
+}
+
+test "the active key is the first by priority and then by id" {
+    provide { std.sys.Host } {
+        let low = fresh("c", "ecdsa-generated", [("priority", "5")])?
+        let high = fresh("d", "ecdsa-generated", [("priority", "10")])?
+        let passive = fresh("a", "ecdsa-generated", [("priority", "20"), ("active", "false")])?
+        let off = fresh("b", "ecdsa-generated", [("priority", "30"), ("enabled", "false")])?
+        let same = fresh("e", "ecdsa-generated", [("priority", "10")])?
+        let ring = ring_of([low, same, passive, off, high])
+        defer ring.wipe()
+        assert ring.active(.Sig, "ES256", NOW) is .Some(key) && key.provider == "d"
+        assert ring.active(.Enc, "ES256", NOW).is_none() && ring.active(.Sig, "ES384", NOW).is_none()
+        let order = [key.provider.clone() for key in ring.keys()]
+        assert order == ["b", "a", "d", "e", "c"]
+        assert ring.keys()[0].status(NOW) == .Disabled && ring.keys()[1].status(NOW) == .Passive
+    }
+}
+
+test "the end of a certificate stops the keys that Keycloak stops" {
+    provide { std.sys.Host } {
+        let ring = ring_of(grove_keys()?)
+        defer ring.wipe()
+        let stopped: Vec<str> = []
+        for key in ring.keys() {
+            if key.certificate is .Some(own) {
+                let end = own.not_after * 1_000
+                if key.status(end) == .Active && key.status(end + 1_000) == .Passive { stopped.push(key.algorithm.clone()) }
+            }
+        }
+        // `rsa`, `rsa-enc` and `rsa-enc-generated`, but not `rsa-generated`.
+        stopped.sort()
+        assert stopped == ["RS256", "RSA-OAEP", "RSA-OAEP", "RSA-OAEP-256"]
+    }
+}
+
+test "settings of a key are refused with the words of Keycloak" {
+    provide { std.sys.Host } {
+        assert refusal("ecdsa-generated", [("priority", "high")]) == "'Priority' should be a number"
+        assert refusal("ecdsa-generated", [("enabled", "yes")]) == "'Enabled' should be 'true' or 'false'"
+        assert refusal("ecdsa-generated", [("ecdsaEllipticCurveKey", "P-1")]) == "'Elliptic Curve' should be P-256, P-384 or P-521"
+        assert refusal("hmac-generated", [("secretSize", "7")]) == "'Secret size' should be 16, 24, 32, 64, 128, 256 or 512"
+        assert refusal("rsa-generated", [("keySize", "1234")]) == "'Key size' should be 2048, 3072 or 4096"
+        assert refusal("rsa", [("privateKey", "nonsense")]) == "Failed to decode private key"
+        assert refusal("nothing", []) == "Invalid provider type or no such provider"
+        // Not in Keycloak: see `docs/parity/decisions.md`.
+        assert refusal("java-keystore", []).starts_with("Keys from a key store file")
+        assert refusal("eddsa-generated", [("eddsaEllipticCurveKey", "Ed448")]).starts_with("The curve Ed448")
+    }
+}
+
+test "saving a key again keeps it unless its size or curve changed" {
+    provide { std.sys.Host } {
+        let own = fresh("k", "ecdsa-generated", [("ecdsaEllipticCurveKey", "P-256")])?
+        let before = setting(own, "ecdsaPrivateKey")
+        prepare("grove", mut own)?
+        assert setting(own, "ecdsaPrivateKey") == before
+        let config = own.config.take() ?? std.BTreeMap.new()
+        config.insert("ecdsaEllipticCurveKey", ["P-384"])
+        own.config = .Some(move config)
+        prepare("grove", mut own)?
+        assert setting(own, "ecdsaPrivateKey") != before && setting(own, "ecdsaEllipticCurveKey") == "P-384"
+
+        let secret = fresh("s", "hmac-generated", [("secretSize", "32")])?
+        let (kid, bytes) = (setting(secret, "kid"), setting(secret, "secret"))
+        prepare("grove", mut secret)?
+        assert setting(secret, "secret") == bytes && setting(secret, "kid") == kid
+        let sizes = secret.config.take() ?? std.BTreeMap.new()
+        sizes.insert("secretSize", ["64"])
+        secret.config = .Some(move sizes)
+        prepare("grove", mut secret)?
+        assert setting(secret, "secret") != bytes && setting(secret, "kid") != kid
+    }
+}
+
+test "a key for every algorithm can be made when it is missing" {
+    provide { std.sys.Host } {
+        // The RSA ones take a second each here, and `rsa-generated` is made in other tests.
+        for case in [(plasma.KeyUse.Sig, "HS256"), (plasma.KeyUse.Sig, "HS384"), (plasma.KeyUse.Sig, "HS512"), (plasma.KeyUse.Sig, "ES256"), (plasma.KeyUse.Sig, "ES384"),
+            (plasma.KeyUse.Sig, "ES512"), (plasma.KeyUse.Sig, "EdDSA"), (plasma.KeyUse.Enc, "AES"), (plasma.KeyUse.Enc, "ECDH-ES"), (plasma.KeyUse.Enc, "ECDH-ES+A128KW"),
+            (plasma.KeyUse.Enc, "ECDH-ES+A192KW"), (plasma.KeyUse.Enc, "ECDH-ES+A256KW")] {
+            let .Some(own) = fallback(case.0, case.1) else { fail std.NotFound {} }
+            assert own.name == .Some("fallback-${case.1}") && setting(own, "priority") == "-100"
+            prepare("grove", mut own)?
+            let ring = ring_of([own])
+            assert ring.active(case.0, case.1, NOW).is_some()
+            ring.wipe()
+        }
+        for name in ["RS256", "RS384", "RS512", "PS256", "PS384", "PS512"] { assert fallback(.Sig, name) is .Some(own) && setting(own, "algorithm") == name }
+        for name in ["RSA1_5", "RSA-OAEP", "RSA-OAEP-256"] { assert fallback(.Enc, name) is .Some(own) && setting(own, "algorithm") == name }
+        assert fallback(.Sig, "none").is_none() && fallback(.Enc, "HS256").is_none()
+    }
+}
+
+test "a broken key does not stop the others and says nothing private" {
+    provide { std.sys.Host } {
+        let good = fresh("good", "ecdsa-generated", [])?
+        let bad = plasma.Component { id: .Some("bad"), provider_id: .Some("ecdsa-generated"), config: .Some(stem.singles([("ecdsaPrivateKey", "topsecret"), ("ecdsaEllipticCurveKey", "P-256")])) }
+        let odd = plasma.Component { id: .Some("odd"), provider_id: .Some("ecdsa-generated"), config: .Some(stem.singles([("priority", "soon")])) }
+        let private = setting(good, "ecdsaPrivateKey")
+        let ring = ring_of([bad, good, odd])
+        defer ring.wipe()
+        assert ring.keys().len() == 1 && ring.broken.len() == 2
+        for own in ring.broken { assert !own.1.contains("topsecret") }
+        assert !"$ring ${ring.keys()[0]}".contains(private)
+    }
+}
+
+/// `own` with one more setting.
+priv fn with_setting(move own: plasma.Component, name: str, value: str) -> plasma.Component {
+    let config = own.config.take() ?? std.BTreeMap.new()
+    put(mut config, name, value.clone())
+    own.config = .Some(move config)
+    own
+}
+
+test "a key never works with an algorithm of another kind" {
+    provide { std.sys.Host } {
+        // Keycloak stores any algorithm for these two kinds.
+        let all: Vec<plasma.Component> = [with_setting(fresh("mac", "hmac-generated", [])?, "algorithm", "ES256")]
+        for own in grove_keys()? { if own.name == .Some("uploaded") { all.push(with_setting(own.clone(), "algorithm", "HS256")) } }
+        let ring = ring_of(all)
+        defer ring.wipe()
+        assert ring.keys().len() == 2 && ring.broken.is_empty()
+        for key in ring.keys() {
+            assert (try key.sign(clot.JwsHeader { seal: .HS256 }, "{}")).is_err()
+            // The classic attack: the public key, which everyone has, as an HMAC secret.
+            let .Some(public) = key.public() else { continue }
+            for bytes in [public.to_spki(), std.bytes.of_str(std.enc.base64_str(public.to_spki(), .Standard))] {
+                let secret = clot.Factor.new(bytes)?
+                defer secret.wipe()
+                let forged = clot.JwsHeader { seal: .HS256, kid: .Some(key.kid.clone()) }.sign_shared("{}", secret)?
+                assert (try ring.verify(clot.Jws.parse(forged)?)).is_err()
+            }
+        }
+    }
+}
+
+test "a component whose key is of another kind does not load" {
+    provide { std.sys.Host } {
+        let ec = fresh("ec", "ecdsa-generated", [])?
+        let private = setting(ec, "ecdsaPrivateKey")
+        let ed = setting(fresh("ed", "eddsa-generated", [])?, "eddsaPrivateKey")
+        let rsa = plasma.Component { id: .Some("x"), provider_id: .Some("rsa"), config: .Some(stem.singles([("privateKey", private.clone())])) }
+        let curve = with_setting(ec.clone(), "ecdsaEllipticCurveKey", "P-384")
+        let edwards = plasma.Component { id: .Some("y"), provider_id: .Some("eddsa-generated"), config: .Some(stem.singles([("eddsaPrivateKey", private)])) }
+        let agree = plasma.Component { id: .Some("z"), provider_id: .Some("ecdh-generated"), config: .Some(stem.singles([("ecdhPrivateKey", ed), ("ecdhAlgorithm", "ECDH-ES")])) }
+        let odd = with_setting(fresh("mac", "hmac-generated", [])?, "algorithm", "nope")
+        let ring = ring_of([rsa, curve, edwards, agree, odd])
+        defer ring.wipe()
+        assert ring.keys().len() == 0 && ring.broken.len() == 5
+    }
+}

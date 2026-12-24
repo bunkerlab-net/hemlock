@@ -1,0 +1,202 @@
+/// Making a realm, and the first start of a server.
+namespace stem
+
+/// The user attribute, and client attribute, that marks a temporary administrator.
+pub const TEMPORARY_ADMIN: str = "is_temporary_admin"
+/// The name of a temporary administrator that nobody named.
+pub const DEFAULT_ADMIN: str = "temp-admin"
+/// Where Keycloak puts the names of service accounts.
+priv const SERVICE_ACCOUNT_PREFIX: str = "service-account-"
+
+/// Refuses what Keycloak's `ReservedCharValidator` refuses in the name and the id of a realm.
+pub fn check_name(name: str) fails { Refused } {
+    for c in name.chars() {
+        if c < 128 && has_byte(":/?#@!$$&()*+,;=[]\\", c.to_u8()) {
+            let shown = std.bytes.Bytes.new()
+            let _ = shown.push_scalar(c)
+            fail Refused { message: "Character '${shown.to_str() ?? ""}' not allowed." }
+        }
+    }
+}
+
+/// Makes a realm with everything that a new Keycloak realm has, and keys of its own.
+///
+/// `settings.realm` is the name. The other settings replace a default where they are set. Lists of
+/// other entities in it, such as `clients`, are not read. `creator` is the user of the master realm
+/// who asked for the realm without having the role `admin`: they get the admin roles of the new
+/// realm.
+///
+/// Everything happens in one transaction, so nobody ever sees half a realm. It fails with
+/// `UniqueViolation` if the name or id is taken, and with `NotFound` if there is no master realm
+/// yet. The keys are made before the transaction, which takes a good part of a second.
+pub fn sprout(id: str, move settings: plasma.Realm, features: Features, creator: Option<str>)
+    needs { sql.Db, std.sys.Clock, std.sys.Random }
+    fails { sql.Error, Refused, clot.Error }
+{
+    let name = settings.realm.clone() ?? ""
+    if name.trim().is_empty() { fail Refused { message: "Realm name cannot be empty" } }
+    check_name(id)?
+    check_name(name)?
+    if marrow.realm.find_by_name(name)?.is_some() { fail sql.Error.UniqueViolation }
+    let realm = seed(name, move settings, features)
+    let keys = stem.key.defaults(name)?
+    sql.tx_write(|mut tx: sql.Tx| -> () { provide { sql.InTx(tx.id()) } { grow(id, name, realm, keys, creator)? } })?
+}
+
+/// Stores a realm with its keys, and tells the master realm about it.
+priv fn grow(id: str, name: str, realm: plasma.Realm, keys: Vec<plasma.Component>, creator: Option<str>) needs { sql.Db, std.sys.Random } fails { sql.Error, clot.Error } {
+    plant(id, realm, keys)?
+    if name == MASTER { return }
+    let .Some(master) = marrow.realm.find_by_name(MASTER)? else { fail sql.Error.NotFound }
+    hand_over(master.id ?? "", name, creator)?
+}
+
+/// Who may log in to a server that has no administrator yet. The server fills it from its settings:
+///
+/// | Field | Setting | Keycloak's name |
+/// |---|---|---|
+/// | `username` | `HEMLOCK_BOOTSTRAP_ADMIN_USERNAME` | `bootstrap-admin-username` |
+/// | `password` | `HEMLOCK_BOOTSTRAP_ADMIN_PASSWORD` | `bootstrap-admin-password` |
+/// | `client_id` | `HEMLOCK_BOOTSTRAP_ADMIN_CLIENT_ID` | `bootstrap-admin-client-id` |
+/// | `client_secret` | `HEMLOCK_BOOTSTRAP_ADMIN_CLIENT_SECRET` | `bootstrap-admin-client-secret` |
+///
+/// Without a password there is no user, and without a secret there is no client. Blank counts as
+/// unset. A name that is unset is [[DEFAULT_ADMIN]].
+pub struct Bootstrap {
+    pub username: Option<str> = .None,
+    pub password: Option<str> = .None,
+    pub client_id: Option<str> = .None,
+    pub client_secret: Option<str> = .None,
+}
+
+impl std.Show for Bootstrap {
+    fn show(_x: Self, mut s: str) { s.push("<first administrator>") }
+}
+
+/// Refuses a name without its password or secret, which somebody forgot. Keycloak does not start
+/// then, not even when the master realm exists. Call it before [[start]].
+pub fn Bootstrap.check(b: Bootstrap) fails { Refused } {
+    if filled(b.username).is_some() && filled(b.password).is_none() { fail Refused { message: "HEMLOCK_BOOTSTRAP_ADMIN_USERNAME needs HEMLOCK_BOOTSTRAP_ADMIN_PASSWORD" } }
+    if filled(b.client_id).is_some() && filled(b.client_secret).is_none() { fail Refused { message: "HEMLOCK_BOOTSTRAP_ADMIN_CLIENT_ID needs HEMLOCK_BOOTSTRAP_ADMIN_CLIENT_SECRET" } }
+}
+
+/// What [[start]] did.
+@derive(Copy, Eq, Show)
+pub enum Started {
+    /// The master realm was already there, or another replica was faster. The administrators in
+    /// [[Bootstrap]] were ignored.
+    Existing,
+    /// This replica made the master realm, with these administrators.
+    Created { user: bool, client: bool },
+}
+
+priv fn filled(text: Option<str>) -> Option<str> {
+    let .Some(own) = text else { return .None }
+    if own.trim().is_empty() { .None } else { .Some(own.clone()) }
+}
+
+/// Makes the master realm and the first administrators, if there is no master realm yet. Call it at
+/// each start, after the migrations and before the server is ready.
+///
+/// Any number of replicas may call it at the same moment. One of them does the work, and the others
+/// return when it is done. The administrators are made together with the master realm or not at all,
+/// so a server that failed at its first start tries both again. Later starts never add one, not even
+/// if all administrators are gone: that is what [[add_admin]] is for.
+pub fn start(bootstrap: Bootstrap, features: Features) -> Started needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, clot.Error } {
+    if marrow.realm.find_by_name(MASTER)?.is_some() { return .Existing }
+    let password = filled(bootstrap.password)
+    let scar: Option<clot.Scar> = if password is .Some(text) { .Some(clot.Scar.hash(text, clot.ScarPolicy.default(.Argon2))?) } else { .None }
+    settle(seed(MASTER, plasma.Realm { enabled: .Some(true) }, features), stem.key.defaults(MASTER)?, bootstrap, scar)?
+}
+
+/// Stores the master realm and its administrators, unless another replica was faster. `scar` is the
+/// hash of the password in `bootstrap`.
+priv fn settle(realm: plasma.Realm, keys: Vec<plasma.Component>, bootstrap: Bootstrap, scar: Option<clot.Scar>) -> Started
+    needs { sql.Db, std.sys.Clock, std.sys.Random }
+    fails { sql.Error, clot.Error }
+{
+    let id = clot.random_uuid()?
+    let secret = filled(bootstrap.client_secret)
+    try {
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            provide { sql.InTx(tx.id()) } {
+                grow(id, MASTER, realm, keys, .None)?
+                if scar is .Some(own) { store_admin(id, filled(bootstrap.username) ?? DEFAULT_ADMIN, own, true)? }
+                if secret is .Some(own) { store_admin_client(id, filled(bootstrap.client_id) ?? DEFAULT_ADMIN, own)? }
+            }
+        })?
+    } catch {
+        // The name of a realm is unique, so a replica that was slower waits for the faster one and
+        // then ends up here.
+        sql.Error.UniqueViolation => {
+            if marrow.realm.find_by_name(MASTER)?.is_some() { return .Existing }
+            fail sql.Error.UniqueViolation
+        }
+        e => fail e
+    }
+    .Created { user: scar.is_some(), client: secret.is_some() }
+}
+
+priv fn master_id() -> str needs { sql.Db } fails { sql.Error } {
+    let .Some(master) = marrow.realm.find_by_name(MASTER)? else { fail sql.Error.NotFound }
+    master.id ?? ""
+}
+
+/// Adds an administrator of all realms at any time, as `kc.sh bootstrap-admin user` does. It fails
+/// with `UniqueViolation` if the username is taken. A blank username is [[DEFAULT_ADMIN]].
+/// `temporary` marks the account, so that the consoles warn about it.
+pub fn add_admin(username: Option<str>, password: str, temporary: bool) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused, clot.Error } {
+    if password.trim().is_empty() { fail Refused { message: "Password must not be blank" } }
+    let scar = clot.Scar.hash(password, clot.ScarPolicy.default(.Argon2))?
+    let master = master_id()?
+    sql.tx_write(|mut tx: sql.Tx| -> () { provide { sql.InTx(tx.id()) } { store_admin(master, filled(username) ?? DEFAULT_ADMIN, scar, temporary)? } })?
+}
+
+/// Adds a temporary administrator that is a client with a service account, as
+/// `kc.sh bootstrap-admin service` does. It fails with `UniqueViolation` if the client id is taken.
+pub fn add_admin_client(client_id: Option<str>, secret: str) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused, clot.Error } {
+    if secret.trim().is_empty() { fail Refused { message: "Client secret must not be blank" } }
+    let master = master_id()?
+    sql.tx_write(|mut tx: sql.Tx| -> () { provide { sql.InTx(tx.id()) } { store_admin_client(master, filled(client_id) ?? DEFAULT_ADMIN, secret)? } })?
+}
+
+/// Stores a user with what every new user of the realm gets: the default role, the default groups
+/// and the default required actions. From `JpaUserProvider.addUser`.
+priv fn add_user(realm_id: str, id: str, move user: plasma.User) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let .Some(realm) = marrow.realm.find(realm_id)? else { fail sql.Error.NotFound }
+    user.required_actions = .Some([action.alias.clone() ?? "" for action in marrow.flow.required_actions(realm_id)? if action.enabled && action.default_action])
+    marrow.user.create(realm_id, id, user, stem.key.wall_ms())?
+    if realm.default_role is .Some(role) { marrow.user.add_role(realm_id, id, role.id ?? "")? }
+    for group in marrow.realm.default_groups(realm_id)? { marrow.user.join_group(realm_id, id, group.id ?? "", .Unmanaged)? }
+}
+
+priv fn make_admin(master: str, user_id: str) needs { sql.Db } fails { sql.Error } {
+    let .Some(role) = marrow.role.find_by_name(master, .None, ADMIN_ROLE)? else { fail sql.Error.NotFound }
+    marrow.user.add_role(master, user_id, role.id ?? "")?
+}
+
+priv fn store_admin(master: str, username: str, scar: clot.Scar, temporary: bool) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, clot.Error } {
+    let id = clot.random_uuid()?
+    let user = plasma.User { username: .Some(username.clone()), enabled: .Some(true) }
+    if temporary { user.attributes = .Some(singles([(TEMPORARY_ADMIN, "true")])) }
+    add_user(master, id, move user)?
+    marrow.credential.create(master, id, clot.random_uuid()?, plasma.Credential {
+        type: .Some("password"), secret_data: .Some(scar.secret_data()), credential_data: .Some(scar.credential_data()),
+    }, stem.key.wall_ms())?
+    make_admin(master, id)?
+}
+
+priv fn store_admin_client(master: str, client_id: str, secret: str) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, clot.Error } {
+    let id = clot.random_uuid()?
+    // Unset scope lists give it those of the realm, as any new client gets them.
+    let client = service_client(client_id, secret)
+    client.id = .Some(id.clone())
+    create_clients(master, [move client])?
+    for name in [SERVICE_ACCOUNT, ADMIN_API] {
+        if marrow.scope.find_by_name(master, name)? is .Some(scope) { marrow.client.add_scope(master, id, scope.id ?? "", true)? }
+    }
+    let user_id = clot.random_uuid()?
+    add_user(master, user_id, plasma.User { username: .Some("$SERVICE_ACCOUNT_PREFIX$client_id"), enabled: .Some(true) })?
+    marrow.user.link_service_account(master, user_id, id)?
+    make_admin(master, user_id)?
+}

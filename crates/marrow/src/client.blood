@@ -38,30 +38,66 @@ priv fn settings_of(move c: plasma.Client) -> str {
     plasma.encode(c)
 }
 
-/// Sets the attributes that have text and removes the others. Keycloak never keeps a blank one.
-priv fn write_attributes(id: str, attributes: std.BTreeMap<str, Option<str>>) needs { sql.Db } fails { sql.Error } {
+/// The statements that set the attributes that have text and remove the others. Keycloak never keeps
+/// a blank one.
+priv fn attribute_changes(id: str, attributes: std.BTreeMap<str, Option<str>>) -> Vec<sql.Query> {
+    let changes: Vec<sql.Query> = []
     for name in attributes.keys_cloned() {
         let value = attributes.get_cloned(name) ?? .None
         let text = value ?? ""
-        let _ = if text.trim().is_empty() {
-            sql"DELETE FROM client_attribute WHERE client_id = $id AND name = $name".exec()?
+        changes.push(if text.trim().is_empty() {
+            sql"DELETE FROM client_attribute WHERE client_id = $id AND name = $name"
         } else {
             sql"""
                 INSERT INTO client_attribute (client_id, name, value) VALUES ($id, $name, $text)
                 ON CONFLICT (client_id, name) DO UPDATE SET value = excluded.value
-            """.exec()?
-        }
+            """
+        })
     }
+    changes
 }
 
-priv fn link_scopes(realm_id: str, id: str, names: [str], is_default: bool) needs { sql.Db } fails { sql.Error } {
-    if names.len == 0 { return }
-    let _ = sql"""
+priv fn scope_links(realm_id: str, id: str, names: [str], is_default: bool) -> sql.Query {
+    sql"""
         INSERT INTO client_client_scope (client_id, scope_id, is_default)
         SELECT c.id, s.id, $is_default FROM client c JOIN client_scope s ON s.realm_id = c.realm_id
         WHERE c.id = $id AND c.realm_id = $realm_id AND s.name IN ${sql.list(names)}
         ON CONFLICT (client_id, scope_id) DO NOTHING
-    """.exec()?
+    """
+}
+
+/// The statements that store a client.
+priv fn insertion(realm_id: str, id: str, move client: plasma.Client) -> Vec<sql.Query> fails { sql.Error, Unsupported } {
+    refuse_unsupported(id, client)?
+    let client_id = client.client_id.clone() ?? id.clone()
+    let client_id_lower = std.text.lower(client_id)
+    let enabled = client.enabled ?? true
+    let protocol = client.protocol.clone() ?? "openid-connect"
+    let attributes = client.attributes.take() ?? std.BTreeMap.new()
+    let mappers = client.protocol_mappers.take() ?? []
+    let default_scopes = client.default_client_scopes.take()
+    let optional_scopes = client.optional_client_scopes.take()
+    let settings = settings_of(move client)
+    let rows: Vec<sql.Query> = [sql"""
+        INSERT INTO client (id, realm_id, client_id, client_id_lower, enabled, settings)
+        VALUES ($id, $realm_id, $client_id, $client_id_lower, $enabled, $settings)
+    """]
+    std.Vec.append_move(mut rows, attribute_changes(id, attributes))
+    for mapper in mappers { rows.push(marrow.mapper.insertion(.Client(id.clone()), mapper)?) }
+    if default_scopes is .Some(names) { if !names.is_empty() { rows.push(scope_links(realm_id, id, names, true)) } }
+    if optional_scopes is .Some(names) { if !names.is_empty() { rows.push(scope_links(realm_id, id, names, false)) } }
+    let unset_default = default_scopes.is_none()
+    let unset_optional = optional_scopes.is_none()
+    if unset_default || unset_optional {
+        rows.push(sql"""
+            INSERT INTO client_client_scope (client_id, scope_id, is_default)
+            SELECT $id, s.id, d.is_default FROM realm_client_scope d JOIN client_scope s ON s.id = d.scope_id
+            WHERE d.realm_id = $realm_id AND s.protocol = $protocol
+            AND ((d.is_default = TRUE AND $unset_default) OR (d.is_default = FALSE AND $unset_optional))
+            ON CONFLICT (client_id, scope_id) DO NOTHING
+        """)
+    }
+    rows
 }
 
 /// Adds a client with its attributes, protocol mappers and scopes. Each mapper needs an id: see
@@ -73,40 +109,14 @@ priv fn link_scopes(realm_id: str, id: str, names: [str], is_default: bool) need
 /// client the realm's scopes for its protocol. `default_roles` are not stored: they are roles of
 /// their own. `authorization_settings` have no tables yet, so a client that has them is refused.
 pub fn create(realm_id: str, id: str, move client: plasma.Client) needs { sql.Db } fails { sql.Error, Unsupported } {
-    refuse_unsupported(id, client)?
-    let client_id = client.client_id.clone() ?? id.clone()
-    let client_id_lower = std.text.lower(client_id)
-    let enabled = client.enabled ?? true
-    let protocol = client.protocol.clone() ?? "openid-connect"
-    let attributes = client.attributes.take() ?? std.BTreeMap.new()
-    let mappers = client.protocol_mappers.take() ?? []
-    let default_scopes = client.default_client_scopes.take()
-    let optional_scopes = client.optional_client_scopes.take()
-    let settings = settings_of(move client)
-    sql.tx_write(|mut tx: sql.Tx| -> () {
-        provide { sql.InTx(tx.id()) } {
-            marrow.realm.touch(realm_id)?
-            let _ = sql"""
-                INSERT INTO client (id, realm_id, client_id, client_id_lower, enabled, settings)
-                VALUES ($id, $realm_id, $client_id, $client_id_lower, $enabled, $settings)
-            """.exec()?
-            write_attributes(id, attributes)?
-            for mapper in mappers { marrow.mapper.insert(.Client(id.clone()), mapper)? }
-            if default_scopes is .Some(names) { link_scopes(realm_id, id, names, true)? }
-            if optional_scopes is .Some(names) { link_scopes(realm_id, id, names, false)? }
-            let unset_default = default_scopes.is_none()
-            let unset_optional = optional_scopes.is_none()
-            if unset_default || unset_optional {
-                let _ = sql"""
-                    INSERT INTO client_client_scope (client_id, scope_id, is_default)
-                    SELECT $id, s.id, d.is_default FROM realm_client_scope d JOIN client_scope s ON s.id = d.scope_id
-                    WHERE d.realm_id = $realm_id AND s.protocol = $protocol
-                    AND ((d.is_default = TRUE AND $unset_default) OR (d.is_default = FALSE AND $unset_optional))
-                    ON CONFLICT (client_id, scope_id) DO NOTHING
-                """.exec()?
-            }
-        }
-    })?
+    marrow.realm.change(realm_id, insertion(realm_id, id, move client)?)?
+}
+
+/// Adds several clients in one round trip. Each needs an id. See [[create]].
+pub fn create_all(realm_id: str, move clients: Vec<plasma.Client>) needs { sql.Db } fails { sql.Error, Unsupported } {
+    let rows: Vec<sql.Query> = []
+    for client in move clients { std.Vec.append_move(mut rows, insertion(realm_id, marrow.required(client.id)?, client)?) }
+    marrow.realm.change(realm_id, rows)?
 }
 
 /// Changes the settings that `patch` sets. Attributes are merged, and a `null` or blank one is
@@ -128,7 +138,7 @@ pub fn update(realm_id: str, id: str, move patch: plasma.Client) needs { sql.Db 
                 UPDATE client SET client_id = COALESCE($client_id, client_id), client_id_lower = COALESCE($client_id_lower, client_id_lower),
                 enabled = COALESCE($enabled, enabled), settings = $settings WHERE id = $id
             """.exec()?
-            write_attributes(id, attributes)?
+            let _ = marrow.run_all(attribute_changes(id, attributes))?
         }
     })?
 }

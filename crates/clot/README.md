@@ -10,6 +10,7 @@ Nobody has audited this crate. Do not protect anything real with it until an ind
 | --- | --- |
 | `Platelet` | A public key: RSA, P-256, P-384, P-521, Ed25519 or X25519 |
 | `Thrombin` | A private key. Linear, so the compiler makes the owner call `wipe` |
+| `Prothrombin` | A private key at rest, which tasks can share. It becomes a `Thrombin` for each use. Linear too |
 | `Factor` | A shared secret for HMAC or symmetric encryption. Linear too |
 | `Seal` | A signature algorithm, such as `RS256` |
 | `Scar` | A stored password hash |

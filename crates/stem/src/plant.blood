@@ -1,0 +1,226 @@
+/// Stores what [[seed]] describes. An export names things, and the database links ids, so this file
+/// finds the id for each name.
+///
+/// A new realm is some 300 rows. They go to the database in groups, because a round trip for each
+/// row would take most of the time.
+namespace stem
+
+/// The ids of what was stored so far.
+priv struct Bed {
+    realm_id: str,
+    /// Internal client ids by `clientId`.
+    clients: std.BTreeMap<str, str> = std.BTreeMap.new(),
+    /// Role ids by name, realm roles under the empty client.
+    roles: std.BTreeMap<str, std.BTreeMap<str, str>> = std.BTreeMap.new(),
+}
+
+/// The id under a name that this package itself put in the description. A miss is our own mistake.
+priv fn known(ids: std.BTreeMap<str, str>, name: str) -> str fails { sql.Error } {
+    if ids.get_view(name) is .Some(id) { id.clone() } else { fail sql.Error.NotFound }
+}
+
+priv fn Bed.role(b: Bed, client: str, name: str) -> str fails { sql.Error } {
+    let .Some(own) = b.roles.get_view(client) else { fail sql.Error.NotFound }
+    known(own, name)?
+}
+
+/// Stores clients. `Unsupported` is for authorization settings, which no client here has.
+fn create_clients(realm_id: str, move clients: Vec<plasma.Client>) needs { sql.Db, std.sys.Random } fails { sql.Error, clot.Error } {
+    for client in mut clients { name_mappers(mut client.protocol_mappers)? }
+    marrow.client.create_all(realm_id, move clients) catch {
+        marrow.client.Unsupported { .. } => fail sql.Error.Usage,
+        e => fail e,
+    }
+}
+
+/// Gives each protocol mapper an id.
+priv fn name_mappers(mut mappers: Option<Vec<plasma.ProtocolMapper>>) needs { std.sys.Random } fails { clot.Error } {
+    let .Some(list) = mappers.take() else { return }
+    for mapper in mut list { mapper.id = .Some(clot.random_uuid()?) }
+    mappers = .Some(move list)
+}
+
+/// Stores the roles of one owner. `client` is a `clientId`, or empty for realm roles.
+priv fn plant_roles(mut bed: Bed, client: str, move roles: Vec<plasma.Role>) needs { sql.Db, std.sys.Random } fails { sql.Error, clot.Error } {
+    let owner: Option<str> = if client.is_empty() { .None } else { .Some(known(bed.clients, client)?) }
+    let ids = std.BTreeMap.new<str, str>()
+    for role in mut roles {
+        let id = clot.random_uuid()?
+        role.id = .Some(id.clone())
+        ids.insert(role.name.clone() ?? "", move id)
+    }
+    marrow.role.create_all(bed.realm_id, owner, roles)?
+    bed.roles.insert(client.clone(), move ids)
+}
+
+/// Which roles are inside which, as pairs of a parent and a child.
+priv fn role_links(bed: Bed, client: str, roles: Vec<plasma.Role>) -> Vec<(str, str)> fails { sql.Error } {
+    let links: Vec<(str, str)> = []
+    for role in roles {
+        let .Some(children) = role.composites else { continue }
+        let parent = bed.role(client, role.name ?? "")?
+        for name in children.realm ?? [] { links.push((parent.clone(), bed.role("", name)?)) }
+        let .Some(clients) = children.client else { continue }
+        for owner in clients.keys_cloned() {
+            for name in clients.get_cloned(owner) ?? [] { links.push((parent.clone(), bed.role(owner, name)?)) }
+        }
+    }
+    links
+}
+
+priv fn plant_flows(realm_id: str, realm: plasma.Realm) needs { sql.Db, std.sys.Random } fails { sql.Error, clot.Error } {
+    let config_ids = std.BTreeMap.new<str, str>()
+    let configs = realm.authenticator_config.clone() ?? []
+    for config in mut configs {
+        let id = clot.random_uuid()?
+        config.id = .Some(id.clone())
+        config_ids.insert(config.alias.clone() ?? "", move id)
+    }
+    marrow.flow.put_configs(realm_id, configs)?
+    let flow_ids = std.BTreeMap.new<str, str>()
+    let flows = realm.authentication_flows.clone() ?? []
+    for flow in mut flows {
+        let id = clot.random_uuid()?
+        flow.id = .Some(id.clone())
+        flow_ids.insert(flow.alias.clone() ?? "", move id)
+    }
+    marrow.flow.create_all(realm_id, flows)?
+    let steps: Vec<plasma.Execution> = []
+    for flow in flows {
+        for step in flow.authentication_executions ?? [] {
+            steps.push(plasma.Execution {
+                id: .Some(clot.random_uuid()?),
+                parent_flow: flow.id.clone(),
+                authenticator: step.authenticator.clone(),
+                authenticator_flow: step.authenticator_flow,
+                authenticator_config: if step.authenticator_config is .Some(alias) { .Some(known(config_ids, alias)?) } else { .None },
+                flow_id: if step.flow_alias is .Some(alias) { .Some(known(flow_ids, alias)?) } else { .None },
+                requirement: match step.requirement ?? "" {
+                    "REQUIRED" => .Some(.Required),
+                    "ALTERNATIVE" => .Some(.Alternative),
+                    "CONDITIONAL" => .Some(.Conditional),
+                    _ => .Some(.Disabled),
+                },
+                priority: step.priority,
+            })
+        }
+    }
+    marrow.flow.add_executions(realm_id, steps)?
+    let logins: Vec<(marrow.realm.Binding, Option<str>)> = [
+        (.Browser, realm.browser_flow.clone()),
+        (.Registration, realm.registration_flow.clone()),
+        (.DirectGrant, realm.direct_grant_flow.clone()),
+        (.ResetCredentials, realm.reset_credentials_flow.clone()),
+        (.ClientAuthentication, realm.client_authentication_flow.clone()),
+        (.Docker, realm.docker_authentication_flow.clone()),
+        (.FirstBrokerLogin, realm.first_broker_login_flow.clone()),
+    ]
+    let bindings: Vec<(marrow.realm.Binding, str)> = []
+    for own in logins { if own.1 is .Some(alias) { bindings.push((own.0, known(flow_ids, alias)?)) } }
+    marrow.realm.bind_flows(realm_id, bindings)?
+    marrow.flow.put_required_actions(realm_id, realm.required_actions ?? [])?
+}
+
+priv fn plant_scopes(realm_id: str, realm: plasma.Realm) -> std.BTreeMap<str, str> needs { sql.Db, std.sys.Random } fails { sql.Error, clot.Error } {
+    let ids = std.BTreeMap.new<str, str>()
+    let scopes = realm.client_scopes.clone() ?? []
+    for scope in mut scopes {
+        let id = clot.random_uuid()?
+        scope.id = .Some(id.clone())
+        name_mappers(mut scope.protocol_mappers)?
+        ids.insert(scope.name.clone() ?? "", move id)
+    }
+    marrow.scope.create_all(realm_id, move scopes)?
+    let given: Vec<(str, bool)> = []
+    for name in realm.default_default_client_scopes ?? [] { given.push((known(ids, name)?, true)) }
+    for name in realm.default_optional_client_scopes ?? [] { given.push((known(ids, name)?, false)) }
+    marrow.realm.add_default_scopes(realm_id, given)?
+    ids
+}
+
+/// Stores a realm that [[seed]] made, with its keys. It must run inside a transaction.
+fn plant(realm_id: str, realm: plasma.Realm, keys: Vec<plasma.Component>) needs { sql.Db, std.sys.Random } fails { sql.Error, clot.Error } {
+    // First, because this row makes a second replica wait that wants the same realm.
+    marrow.realm.create(realm_id, realm.clone())?
+    let scopes = plant_scopes(realm_id, realm)?
+
+    let bed = Bed { realm_id: realm_id.clone() }
+    let clients = realm.clients.clone() ?? []
+    for client in mut clients {
+        let id = clot.random_uuid()?
+        client.id = .Some(id.clone())
+        bed.clients.insert(client.client_id.clone() ?? "", move id)
+    }
+    create_clients(realm_id, move clients)?
+
+    let realm_roles = (realm.roles ?? plasma.Roles {}).realm ?? []
+    let client_roles = (realm.roles ?? plasma.Roles {}).client ?? std.BTreeMap.new()
+    let owners = client_roles.keys_cloned()
+    plant_roles(mut bed, "", realm_roles.clone())?
+    for owner in owners { plant_roles(mut bed, owner, client_roles.get_cloned(owner) ?? [])? }
+    let links = role_links(bed, "", realm_roles)?
+    for owner in owners { std.Vec.append_move(mut links, role_links(bed, owner, client_roles.get_cloned(owner) ?? [])?) }
+    marrow.role.add_children(realm_id, links)?
+    if realm.default_role is .Some(role) { marrow.realm.set_default_role(realm_id, bed.role("", role.name ?? "")?)? }
+
+    for mapping in realm.scope_mappings ?? [] {
+        for name in mapping.roles ?? [] { marrow.scope.add_role(realm_id, known(scopes, mapping.client_scope ?? "")?, bed.role("", name)?)? }
+    }
+    let client_mappings = realm.client_scope_mappings ?? std.BTreeMap.new()
+    for owner in client_mappings.keys_cloned() {
+        for mapping in client_mappings.get_cloned(owner) ?? [] {
+            let client = known(bed.clients, mapping.client ?? "")?
+            for name in mapping.roles ?? [] { marrow.client.add_role(realm_id, client, bed.role(owner, name)?)? }
+        }
+    }
+
+    plant_flows(realm_id, realm)?
+    let parts = [stem.key.apart(clot.random_uuid()?, key.clone()) for key in keys]
+    let components = realm.components ?? std.BTreeMap.new()
+    for provider_type in components.keys_cloned() {
+        for own in components.get_cloned(provider_type) ?? [] {
+            parts.push(stem.key.apart(clot.random_uuid()?, plasma.Component {
+                name: own.name.clone(), provider_id: own.provider_id.clone(), provider_type: .Some(provider_type.clone()),
+                sub_type: own.sub_type.clone(), config: own.config.clone(),
+            }))
+        }
+    }
+    marrow.component.create_all(realm_id, parts)?
+}
+
+/// Gives the administrators of the master realm the new realm `name`: a client in the master realm
+/// that owns the admin roles, which become part of the role `admin`. `creator` is a user of the
+/// master realm who gets those roles too, except the one to act as another user.
+fn hand_over(master_id: str, name: str, creator: Option<str>) needs { sql.Db, std.sys.Random } fails { sql.Error, clot.Error } {
+    let client_id = admin_client(name)
+    // A realm that was deleted without this client gets its old one back, as in Keycloak.
+    if marrow.client.find_by_client_id(master_id, client_id)? is .Some(old) {
+        if creator is .Some(user) { grant_creator(master_id, old.id ?? "", user)? }
+        return
+    }
+    let .Some(admin) = marrow.role.find_by_name(master_id, .None, ADMIN_ROLE)? else { fail sql.Error.NotFound }
+    let id = clot.random_uuid()?
+    let client = management_client(client_id, "$name Realm")
+    client.id = .Some(id.clone())
+    client.protocol = .None
+    // Unlike the clients of a new realm, it gets no client scopes.
+    client.default_client_scopes = .Some([])
+    client.optional_client_scopes = .Some([])
+    create_clients(master_id, [move client])?
+
+    let bed = Bed { realm_id: master_id.clone() }
+    bed.clients.insert(client_id.clone(), id.clone())
+    let roles = management_roles(client_id)
+    plant_roles(mut bed, client_id, roles.clone())?
+    let links = role_links(bed, client_id, roles)?
+    for role in admin_roles() { links.push((admin.id.clone() ?? "", bed.role(client_id, role)?)) }
+    marrow.role.add_children(master_id, links)?
+    if creator is .Some(user) { grant_creator(master_id, id, user)? }
+}
+
+priv fn grant_creator(master_id: str, client: str, user: str) needs { sql.Db } fails { sql.Error } {
+    let wanted = creator_roles()
+    for role in marrow.role.list(master_id, .Some(client.clone()), "", marrow.Page.all())? {
+        if wanted.contains(role.name ?? "") { marrow.user.add_role(master_id, user, role.id ?? "")? }
+    }
+}

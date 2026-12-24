@@ -1,0 +1,378 @@
+/// What a new realm contains, in the form of an export: settings, roles, clients and components.
+/// From `RealmManager` and `ApplianceBootstrap`.
+namespace stem
+
+/// The provider type of the user profile, and the setting that holds its document.
+pub const USER_PROFILE: str = "org.keycloak.userprofile.UserProfileProvider"
+pub const USER_PROFILE_CONFIG: str = "kc.user.profile.config"
+priv const REGISTRATION_POLICY: str = "org.keycloak.services.clientregistration.policy.ClientRegistrationPolicy"
+
+/// The client that owns the admin roles of a realm. The master realm has none, and uses its
+/// `master-realm` client.
+const REALM_MANAGEMENT: str = "realm-management"
+const ADMIN_ROLE: str = "admin"
+
+/// The client in the master realm that owns the admin roles of `realm`.
+pub fn admin_client(realm: str) -> str { "$realm-realm" }
+
+/// What an administrator may be allowed to do in one realm.
+fn admin_roles() -> Vec<str> {
+    [
+        "create-client", "view-realm", "view-users", "view-clients", "view-events", "view-identity-providers", "view-authorization",
+        "view-organizations", "manage-realm", "manage-users", "manage-clients", "manage-events", "manage-identity-providers",
+        "manage-authorization", "manage-organizations", "query-users", "query-clients", "query-realms", "query-groups", "query-organizations",
+        IMPERSONATION,
+    ]
+}
+priv const IMPERSONATION: str = "impersonation"
+
+/// The roles that someone gets for a realm that they made without being an administrator of all.
+fn creator_roles() -> Vec<str> { [name.clone() for name in admin_roles() if name != IMPERSONATION] }
+
+fn role(name: str, description: str) -> plasma.Role { plasma.Role { name: .Some(name.clone()), description: .Some(description.clone()) } }
+
+/// A role whose description is the message key that Keycloak's consoles translate.
+fn named_role(name: str) -> plasma.Role { role(name, "$${role_$name}") }
+
+/// Puts roles of one client into a role.
+priv fn with_client_roles(move parent: plasma.Role, client: str, move names: Vec<str>) -> plasma.Role {
+    let children = parent.composites.take() ?? plasma.Composites {}
+    let clients = children.client.take() ?? std.BTreeMap.new()
+    clients.insert(client.clone(), move names)
+    children.client = .Some(move clients)
+    parent.composites = .Some(move children)
+    parent.composite = true
+    move parent
+}
+
+/// The admin roles of the client `client`. A role to view something includes the role to look it up.
+fn management_roles(client: str) -> Vec<plasma.Role> {
+    let roles: Vec<plasma.Role> = []
+    for name in admin_roles() {
+        let own = named_role(name)
+        roles.push(match name {
+            "view-clients" => with_client_roles(move own, client, ["query-clients"]),
+            "view-users" => with_client_roles(move own, client, ["query-users", "query-groups"]),
+            "view-organizations" => with_client_roles(move own, client, ["query-organizations"]),
+            _ => move own,
+        })
+    }
+    roles
+}
+
+priv fn account_roles(features: Features) -> Vec<plasma.Role> {
+    let roles: Vec<plasma.Role> = [
+        named_role("view-profile"),
+        with_client_roles(named_role("manage-account"), "account", ["manage-account-links"]),
+        named_role("manage-account-links"),
+        named_role("view-applications"),
+        named_role("view-consent"),
+        with_client_roles(named_role("manage-consent"), "account", ["view-consent"]),
+        named_role("view-groups"),
+        named_role("delete-account"),
+    ]
+    if features.oid4vc_vci {
+        roles.push(named_role("view-verifiable-credentials"))
+        roles.push(with_client_roles(named_role("manage-verifiable-credentials"), "account", ["view-verifiable-credentials"]))
+    }
+    roles
+}
+
+/// A client with Keycloak's plain values, which can do nothing yet.
+priv fn client(client_id: str, name: str, public: bool, attributes: [(str, str)]) -> plasma.Client {
+    let own = pairs(attributes) ?? std.BTreeMap.new()
+    own.insert("realm_client", .Some("false"))
+    plasma.Client {
+        client_id: .Some(client_id.clone()),
+        name: .Some(name.clone()),
+        surrogate_auth_required: .Some(false),
+        enabled: .Some(true),
+        always_display_in_console: .Some(false),
+        client_authenticator_type: .Some("client-secret"),
+        redirect_uris: .Some([]),
+        web_origins: .Some([]),
+        not_before: .Some(0),
+        bearer_only: .Some(false),
+        consent_required: .Some(false),
+        standard_flow_enabled: .Some(true),
+        implicit_flow_enabled: .Some(false),
+        direct_access_grants_enabled: .Some(false),
+        service_accounts_enabled: .Some(false),
+        public_client: .Some(public),
+        frontchannel_logout: .Some(false),
+        protocol: .Some(OIDC),
+        attributes: .Some(move own),
+        authentication_flow_binding_overrides: .Some(std.BTreeMap.new()),
+        full_scope_allowed: .Some(false),
+        node_re_registration_timeout: .Some(0),
+    }
+}
+
+/// A client that only owns roles.
+fn management_client(client_id: str, name: str) -> plasma.Client {
+    let own = client(client_id, name, false, [])
+    own.bearer_only = .Some(true)
+    own.attributes = pairs([("realm_client", "true")])
+    own
+}
+
+/// The confidential client of a temporary administrator.
+fn service_client(client_id: str, secret: str) -> plasma.Client {
+    let own = client(client_id, "", false, [("client.use.lightweight.access.token.enabled", "true"), (TEMPORARY_ADMIN, "true")])
+    own.name = .None
+    own.secret = .Some(secret.clone())
+    own.standard_flow_enabled = .Some(false)
+    own.service_accounts_enabled = .Some(true)
+    own.full_scope_allowed = .Some(true)
+    own.node_re_registration_timeout = .Some(-1)
+    own
+}
+
+/// A realm's name inside a URL, as RESTEasy's `Encode.encodePathAsIs` writes it.
+priv fn encoded(name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(name.len())
+    let bytes: [u8] = name
+    for b in bytes {
+        let is_plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || has_byte("-._~!$$&'()*+,/;=:@", b)
+        if is_plain { out.push_byte(b) } else { out.push_str("%"); out.push_hex(b.to_u64(), 2, .Upper) }
+    }
+    out.to_str() ?? ""
+}
+
+/// The clients that every realm has.
+priv fn clients(name: str, is_master: bool, features: Features) -> Vec<plasma.Client> {
+    let segment = encoded(name)
+    let account_url = "/realms/$segment/account/"
+    let account = client("account", "$${client_account}", true, [("post.logout.redirect.uris", "+")])
+    account.root_url = .Some("$${authBaseUrl}")
+    account.base_url = .Some(account_url.clone())
+    account.redirect_uris = .Some(["$account_url*"])
+
+    let console = client("account-console", "$${client_account-console}", true, [("post.logout.redirect.uris", "+"), ("pkce.code.challenge.method", "S256")])
+    console.root_url = .Some("$${authBaseUrl}")
+    console.base_url = .Some(account_url.clone())
+    console.redirect_uris = .Some(["$account_url*"])
+    console.protocol_mappers = .Some([plasma.ProtocolMapper {
+        name: .Some("audience resolve"), protocol: .Some(OIDC), protocol_mapper: .Some("oidc-audience-resolve-mapper"),
+    }])
+
+    let cli = client("admin-cli", "$${client_admin-cli}", true, [("client.use.lightweight.access.token.enabled", "true")])
+    cli.standard_flow_enabled = .Some(false)
+    cli.direct_access_grants_enabled = .Some(true)
+    cli.full_scope_allowed = .Some(true)
+
+    let admin_url = "/admin/$segment/console/"
+    let admin = client("security-admin-console", "$${client_security-admin-console}", true, [
+        ("post.logout.redirect.uris", "+"), ("pkce.code.challenge.method", "S256"), ("client.use.lightweight.access.token.enabled", "true"),
+    ])
+    admin.root_url = .Some("$${authAdminUrl}")
+    admin.base_url = .Some(admin_url.clone())
+    admin.redirect_uris = .Some(["$admin_url*"])
+    admin.web_origins = .Some(["+"])
+    admin.full_scope_allowed = .Some(true)
+    admin.protocol_mappers = .Some([attribute_mapper("locale", "locale", "locale", "String")])
+
+    let all: Vec<plasma.Client> = [move account, move console, move cli, move admin]
+    if features.identity_brokering_api { all.push(management_client("broker", "$${client_broker}")) }
+    if is_master {
+        let own = management_client(admin_client(name), "$name Realm")
+        own.protocol = .None
+        all.push(move own)
+    } else {
+        all.push(management_client(REALM_MANAGEMENT, "$${client_realm-management}"))
+    }
+    if features.docker {
+        for own in mut all {
+            if own.protocol.is_none() { continue }
+            let mappers = own.protocol_mappers.take() ?? []
+            mappers.push(plasma.ProtocolMapper {
+                name: .Some("docker-v2-allow-all-mapper"), protocol: .Some("docker-v2"), protocol_mapper: .Some("docker-v2-allow-all-mapper"),
+            })
+            own.protocol_mappers = .Some(move mappers)
+        }
+    }
+    all
+}
+
+priv fn policy(name: str, provider: str, sub_type: str, move config: std.BTreeMap<str, Vec<str>>) -> plasma.ComponentExport {
+    plasma.ComponentExport { name: .Some(name.clone()), provider_id: .Some(provider.clone()), sub_type: .Some(sub_type.clone()), config: .Some(move config) }
+}
+
+/// Who may register a client without an administrator, and what such a client may do. From
+/// `DefaultClientRegistrationPolicies`.
+priv fn registration_policies() -> Vec<plasma.ComponentExport> {
+    let all: Vec<plasma.ComponentExport> = [
+        policy("Trusted Hosts", "trusted-hosts", "anonymous", singles([
+            ("host-sending-registration-request-must-match", "true"), ("client-uris-must-match", "true"),
+        ])),
+        policy("Consent Required", "consent-required", "anonymous", singles([])),
+        policy("Max Clients Limit", "max-clients", "anonymous", singles([("max-clients", "200")])),
+    ]
+    for sub_type in ["anonymous", "authenticated"] {
+        all.push(policy("Full Scope Disabled", "scope", sub_type, singles([])))
+        all.push(policy("Default Roles Disabled", "default-roles", sub_type, singles([])))
+        let mappers = std.BTreeMap.new<str, Vec<str>>()
+        mappers.insert("allowed-protocol-mapper-types", [
+            "saml-user-attribute-mapper", "oidc-usermodel-attribute-mapper", "saml-user-property-mapper", "oidc-usermodel-property-mapper",
+            "oidc-full-name-mapper", "oidc-address-mapper", "oidc-sha256-pairwise-sub-mapper", "saml-role-list-mapper",
+        ])
+        all.push(policy("Allowed Protocol Mapper Types", "allowed-protocol-mappers", sub_type, move mappers))
+        all.push(policy("Allowed Client Scopes", "allowed-client-templates", sub_type, singles([("allow-default-scopes", "true")])))
+        all.push(policy("Allowed Registration Web Origins", "registration-web-origins", sub_type, singles([])))
+    }
+    all
+}
+
+/// The user profile of a realm that has no component of type [[USER_PROFILE]], as JSON. An export
+/// leaves it out then, and so does [[seed]].
+pub fn default_user_profile() -> str { user_profile(true) }
+
+/// `strict` asks users for their email address and names, which the master realm does not.
+priv fn user_profile(strict: bool) -> str {
+    let required = if strict { r#""required":{"roles":["user"]},"# } else { "" }
+    let rest = r#""permissions":{"view":["admin","user"],"edit":["admin","user"]},"multivalued":false}"#
+    let out = r#"{"attributes":[{"name":"username","displayName":"${username}","validations":{"length":{"min":3,"max":255},"username-prohibited-characters":{},"up-username-not-idn-homograph":{}},"#
+    out.push(rest)
+    out.push(r#",{"name":"email","displayName":"${email}","validations":{"email":{},"length":{"max":255}},"#)
+    out.push(required)
+    out.push(rest)
+    for name in ["firstName", "lastName"] {
+        out.push(",{\"name\":\"$name\",\"displayName\":\"$${$name}\",\"validations\":{\"length\":{\"max\":255},\"person-name-prohibited-characters\":{}},")
+        out.push(required)
+        out.push(rest)
+    }
+    out.push(r#"],"groups":[{"name":"user-metadata","displayHeader":"User metadata","displayDescription":"Attributes, which refer to user metadata"}]}"#)
+    out
+}
+
+priv fn attribute(attributes: std.BTreeMap<str, Option<str>>, name: str) -> Option<str> { attributes.get_cloned(name) ?? .None }
+
+/// Keycloak has some lifespans twice, as a field and as an attribute, and the attribute counts.
+priv fn twin(mut attributes: std.BTreeMap<str, Option<str>>, name: str, mut field: Option<i32>) {
+    if attribute(attributes, name) is .Some(text) {
+        field = (try std.num.parse_i64(text)).ok().map { move n => std.num.clamp(n, 0, std.i32.MAX.to_i64()).to_i32() }
+    } else if field is .Some(seconds) {
+        attributes.insert(name.clone(), .Some("$seconds"))
+    }
+}
+
+/// Gives unset settings the values that a new Keycloak realm has, as far as `plasma` does not know
+/// them already. Keycloak computes some of these when it writes a realm, and they are stored here.
+fn fill_settings(mut realm: plasma.Realm, is_master: bool) {
+    let attributes = realm.attributes.take() ?? std.BTreeMap.new()
+    if is_master {
+        if realm.display_name.is_none() { realm.display_name = .Some("Keycloak") }
+        if realm.display_name_html.is_none() { realm.display_name_html = .Some("<div class=\"kc-logo-text\"><span>Keycloak</span></div>") }
+        if realm.access_token_lifespan.is_none() { realm.access_token_lifespan = .Some(60) }
+    } else {
+        if realm.oauth2_device_code_lifespan.is_none() { realm.oauth2_device_code_lifespan = .Some(600) }
+        if realm.oauth2_device_polling_interval.is_none() { realm.oauth2_device_polling_interval = .Some(5) }
+    }
+    twin(mut attributes, "oauth2DeviceCodeLifespan", mut realm.oauth2_device_code_lifespan)
+    twin(mut attributes, "oauth2DevicePollingInterval", mut realm.oauth2_device_polling_interval)
+    twin(mut attributes, "clientSessionIdleTimeout", mut realm.client_session_idle_timeout)
+    twin(mut attributes, "clientSessionMaxLifespan", mut realm.client_session_max_lifespan)
+    twin(mut attributes, "clientOfflineSessionIdleTimeout", mut realm.client_offline_session_idle_timeout)
+    twin(mut attributes, "clientOfflineSessionMaxLifespan", mut realm.client_offline_session_max_lifespan)
+    realm.fill_defaults()
+    let defaults: Vec<(str, str)> = [
+        ("cibaBackchannelTokenDeliveryMode", "poll"), ("cibaExpiresIn", "120"), ("cibaInterval", "5"), ("cibaAuthRequestedUserHint", "login_hint"),
+        ("parRequestUriLifespan", "60"), ("realmReusableOtpCode", "${realm.otp_policy_code_reusable ?? false}"),
+    ]
+    for entry in defaults { if attribute(attributes, entry.0).is_none() { attributes.insert(entry.0.clone(), .Some(entry.1.clone())) } }
+    realm.otp_policy_code_reusable = .Some(attribute(attributes, "realmReusableOtpCode") == .Some("true"))
+    realm.attributes = .Some(move attributes)
+}
+
+/// Everything that a new realm of this name contains, except its keys and ids. `settings` holds
+/// what the caller wants instead of the defaults. Its lists of other entities are replaced, but its
+/// default role keeps its name, description and attributes.
+pub fn seed(name: str, move settings: plasma.Realm, features: Features) -> plasma.Realm {
+    let is_master = name == MASTER
+    let realm = move settings
+    realm.realm = .Some(name.clone())
+    fill_settings(mut realm, is_master)
+
+    let usual_name = "default-roles-${std.text.lower(name)}"
+    let given = realm.default_role.take() ?? role(usual_name, "$${role_default-roles}")
+    let default_role_name = given.name.clone() ?? usual_name
+    let default_scopes: Vec<str> = []
+    let optional_scopes: Vec<str> = []
+    // Clients get the scopes of their own protocol, and none of the clients here uses SAML.
+    let client_defaults: Vec<str> = []
+    let client_optionals: Vec<str> = []
+    let all_scopes: Vec<plasma.ClientScope> = []
+    for own in move scopes(features) {
+        let title = own.scope.name.clone() ?? ""
+        if own.reach == .Default {
+            default_scopes.push(title.clone())
+            if own.scope.protocol == .Some(OIDC) { client_defaults.push(title.clone()) }
+        }
+        if own.reach == .Optional || own.reach == .Later { optional_scopes.push(title.clone()) }
+        if own.reach == .Optional { client_optionals.push(move title) }
+        all_scopes.push(own.scope)
+    }
+    realm.client_scopes = .Some(move all_scopes)
+    realm.default_default_client_scopes = .Some(move default_scopes)
+    realm.scope_mappings = .Some([plasma.ScopeMapping { client_scope: .Some("offline_access"), roles: .Some(["offline_access"]) }])
+
+    let all_clients = clients(name, is_master, features)
+    for own in mut all_clients {
+        let given = client_defaults.clone()
+        if own.client_id == .Some("admin-cli") || own.client_id == .Some("security-admin-console") { given.push(ADMIN_API.clone()) }
+        own.default_client_scopes = .Some(move given)
+        own.optional_client_scopes = .Some(client_optionals.clone())
+    }
+    realm.clients = .Some(move all_clients)
+    realm.default_optional_client_scopes = .Some(move optional_scopes)
+    let console_roles = std.BTreeMap.new<str, Vec<plasma.ScopeMapping>>()
+    console_roles.insert("account", [plasma.ScopeMapping { client: .Some("account-console"), roles: .Some(["manage-account", "view-groups"]) }])
+    realm.client_scope_mappings = .Some(move console_roles)
+
+    let default_role = plasma.Role { name: .Some(default_role_name.clone()), description: given.description.clone(), attributes: given.attributes.clone() }
+    default_role.composites = .Some(plasma.Composites { realm: .Some(["offline_access", "uma_authorization"]) })
+    let realm_roles: Vec<plasma.Role> = [
+        with_client_roles(move default_role, "account", ["view-profile", "manage-account"]),
+        role("offline_access", "$${role_offline-access}"),
+        named_role("uma_authorization"),
+    ]
+    if features.oid4vc_vci_rest_credential_offer { realm_roles.push(role("credential-offer-create", "Allow credential offer creation")) }
+    let client_roles = std.BTreeMap.new<str, Vec<plasma.Role>>()
+    client_roles.insert("account", account_roles(features))
+    if features.identity_brokering_api { client_roles.insert("broker", [named_role("read-token")]) }
+    if is_master {
+        let own = admin_client(name)
+        let admin = named_role(ADMIN_ROLE)
+        admin.composites = .Some(plasma.Composites { realm: .Some(["create-realm"]) })
+        realm_roles.push(with_client_roles(move admin, own, admin_roles()))
+        realm_roles.push(named_role("create-realm"))
+        client_roles.insert(own.clone(), management_roles(own))
+    } else {
+        let roles = management_roles(REALM_MANAGEMENT)
+        roles.push(with_client_roles(named_role("realm-admin"), REALM_MANAGEMENT, admin_roles()))
+        client_roles.insert(REALM_MANAGEMENT.clone(), move roles)
+    }
+    realm.roles = .Some(plasma.Roles { realm: .Some(move realm_roles), client: .Some(move client_roles) })
+    realm.default_role = .Some(plasma.Role { name: .Some(default_role_name) })
+
+    realm.authentication_flows = .Some(flows(is_master, features))
+    realm.authenticator_config = .Some(flow_configs(features))
+    realm.required_actions = .Some(required_actions(features))
+    realm.browser_flow = .Some("browser")
+    realm.registration_flow = .Some("registration")
+    realm.direct_grant_flow = .Some("direct grant")
+    realm.reset_credentials_flow = .Some("reset credentials")
+    realm.client_authentication_flow = .Some("clients")
+    realm.docker_authentication_flow = .Some("docker auth")
+    realm.first_broker_login_flow = .Some("first broker login")
+
+    let components = std.BTreeMap.new<str, Vec<plasma.ComponentExport>>()
+    components.insert(REGISTRATION_POLICY.clone(), registration_policies())
+    if is_master {
+        components.insert(USER_PROFILE.clone(), [plasma.ComponentExport {
+            provider_id: .Some("declarative-user-profile"), config: .Some(singles([(USER_PROFILE_CONFIG, user_profile(false))])),
+        }])
+    }
+    realm.components = .Some(move components)
+    realm
+}

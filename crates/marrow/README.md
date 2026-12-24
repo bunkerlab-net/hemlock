@@ -17,7 +17,9 @@ The functions are grouped by entity, for example `marrow.client.find`. They decl
 - An update leaves unset fields alone, unless its comment says that it replaces the entity.
 - `Page` has no default size. Keycloak's endpoints have defaults that differ, so the caller sets them.
 - A nested list in `plasma.Realm`, such as `clients`, is not stored with the realm. An importer walks
-  the lists and calls the function for each entity.
+  the lists and calls the function for each kind of entity.
+- To add many rows, call the function that takes a list, such as `client.create_all` or
+  `role.add_children`. It is one round trip, where a loop over `create` makes several for each row.
 - `client.create` and `client.update` refuse a client that has `authorizationSettings`, and fail with
   `client.Unsupported`, which names the client and the field. Nothing stores these settings yet, and
   dropping them would remove access rules without a trace.
@@ -97,8 +99,9 @@ subquery in `VALUES`.
 
 This crate stores the bytes it gets. It does not encrypt, and it cannot tell what is secret.
 
-- Realm keys are components of type `org.keycloak.keys.KeyProvider`. Put key material in
-  `component.put_secret`, encrypted by the caller. `component.realm_keys` loads all of a realm's keys.
+- Realm keys are components of type `org.keycloak.keys.KeyProvider`. Their key material goes in
+  `component.put_secret`, and `component.realm_keys` loads all of a realm's keys. `stem` writes it
+  there without encryption, as Keycloak does, so who can read the database can sign tokens.
 - A credential is stored as `secret_data` and `credential_data`. A plain `value` is refused.
 - Single-use values are stored under a digest, so a copy of the database holds no usable codes.
 

@@ -22,31 +22,47 @@ priv struct ComponentRow {
     settings: str,
 }
 
-@derive(sql.Row)
-priv struct SecretRow { component_id: str, name: str, value: Vec<u8> }
-
 /// The parent that a row stores: `.None` when it is the realm itself.
 priv fn parent_of(realm_id: str, component: plasma.Component) -> Option<str> {
     let parent = component.parent_id.clone() ?? realm_id.clone()
     if parent == realm_id { .None } else { .Some(parent) }
 }
 
-/// Adds a component. An unset `parent_id` means the realm.
-pub fn create(realm_id: str, id: str, component: plasma.Component) needs { sql.Db } fails { sql.Error } {
+priv fn insertion(realm_id: str, id: str, component: plasma.Component) -> sql.Query fails { sql.Error } {
     let provider_type = marrow.required(component.provider_type)?
     let provider_id = marrow.required(component.provider_id)?
-    let parent = parent_of(realm_id, component)
     let settings = plasma.encode(plasma.Component { config: component.config.clone() })
+    sql"""
+        INSERT INTO component (id, realm_id, parent_component_id, provider_type, provider_id, sub_type, name, settings)
+        VALUES ($id, $realm_id, ${parent_of(realm_id, component)}, $provider_type, $provider_id, ${component.sub_type}, ${component.name}, $settings)
+    """
+}
+
+/// Adds a component. An unset `parent_id` means the realm.
+pub fn create(realm_id: str, id: str, component: plasma.Component) needs { sql.Db } fails { sql.Error } {
+    let row = insertion(realm_id, id, component)?
+    let parent = parent_of(realm_id, component)
     sql.tx_write(|mut tx: sql.Tx| -> () {
         provide { sql.InTx(tx.id()) } {
             marrow.realm.touch(realm_id)?
             if parent is .Some(owner) { if find(realm_id, owner)?.is_none() { fail sql.Error.NotFound } }
+            let _ = row.exec()?
         }
-        let _ = tx.exec(sql"""
-            INSERT INTO component (id, realm_id, parent_component_id, provider_type, provider_id, sub_type, name, settings)
-            VALUES ($id, $realm_id, $parent, $provider_type, $provider_id, ${component.sub_type}, ${component.name}, $settings)
-            """)?
     })?
+}
+
+/// Adds several components with their secrets, in one round trip. Each needs an id. They belong to
+/// the realm itself, whatever their `parent_id` says.
+pub fn create_all(realm_id: str, all: Vec<RealmKey>) needs { sql.Db } fails { sql.Error } {
+    let rows: Vec<sql.Query> = []
+    for own in all {
+        let component = own.component.clone()
+        component.parent_id = .None
+        let id = marrow.required(component.id)?
+        rows.push(insertion(realm_id, id, component)?)
+        own.secrets.for_each { name, value => rows.push(secret_row(realm_id, id, name, value)) }
+    }
+    marrow.realm.link(realm_id, rows)?
 }
 
 /// Changes what `patch` sets. A set `config` replaces the old one whole. The parent stays.
@@ -73,19 +89,21 @@ pub fn delete(realm_id: str, id: str) -> bool needs { sql.Db } fails { sql.Error
     })?
 }
 
+priv fn thaw_row(move row: ComponentRow) -> plasma.Component fails { sql.Error } {
+    let component: plasma.Component = marrow.thaw(row.settings)?
+    component.id = .Some(row.id)
+    component.parent_id = .Some(row.parent_component_id ?? row.realm_id)
+    component.provider_type = .Some(row.provider_type)
+    component.provider_id = .Some(row.provider_id)
+    component.sub_type = row.sub_type
+    component.name = row.name
+    component
+}
+
 priv fn query(tail: sql.Query) -> Vec<plasma.Component> needs { sql.Db } fails { sql.Error } {
     let rows = sql"SELECT id, realm_id, parent_component_id, provider_type, provider_id, sub_type, name, settings FROM component $tail".query_as<ComponentRow>()?
     let components: Vec<plasma.Component> = Vec.with_capacity(rows.len())
-    for row in move rows {
-        let component: plasma.Component = marrow.thaw(row.settings)?
-        component.id = .Some(row.id)
-        component.parent_id = .Some(row.parent_component_id ?? row.realm_id)
-        component.provider_type = .Some(row.provider_type)
-        component.provider_id = .Some(row.provider_id)
-        component.sub_type = row.sub_type
-        component.name = row.name
-        components.push(move component)
-    }
+    for row in move rows { components.push(thaw_row(row)?) }
     components
 }
 
@@ -113,14 +131,15 @@ pub fn list(realm_id: str, parent_id: Option<str>, provider_type: Option<str>, n
 /// Stores a secret of a component, or replaces it. It counts as a configuration change, so replicas
 /// notice a new key.
 pub fn put_secret(realm_id: str, id: str, name: str, value: [u8]) needs { sql.Db } fails { sql.Error } {
+    marrow.realm.link(realm_id, [secret_row(realm_id, id, name, value)])?
+}
+
+priv fn secret_row(realm_id: str, id: str, name: str, value: [u8]) -> sql.Query {
     let bytes = value.to_vec()
-    sql.tx_write(|mut tx: sql.Tx| -> () {
-        provide { sql.InTx(tx.id()) } { marrow.realm.touch(realm_id)? }
-        marrow.must_change(tx.exec(sql"""
-            INSERT INTO component_secret (component_id, name, value) SELECT id, $name, $bytes FROM component WHERE id = $id AND realm_id = $realm_id
-            ON CONFLICT (component_id, name) DO UPDATE SET value = excluded.value
-            """)?)?
-    })?
+    sql"""
+        INSERT INTO component_secret (component_id, name, value) SELECT id, $name, $bytes FROM component WHERE id = $id AND realm_id = $realm_id
+        ON CONFLICT (component_id, name) DO UPDATE SET value = excluded.value
+    """
 }
 
 pub fn secret(realm_id: str, id: str, name: str) -> Option<Vec<u8>> needs { sql.Db } fails { sql.Error } {
@@ -140,29 +159,50 @@ pub fn delete_secret(realm_id: str, id: str, name: str) -> bool needs { sql.Db }
     })?
 }
 
-/// A realm key with its secret bytes, by name.
+/// A component with its secret bytes by name, such as a realm key.
 pub struct RealmKey {
     pub component: plasma.Component,
     pub secrets: std.BTreeMap<str, Vec<u8>>,
 }
 
-/// Every key component of the realm with its secrets, in two queries. Keep them with the realm's
-/// version, and load them again when it changes.
+/// A key component with one of its secrets, or with none if it has none.
+@derive(sql.Row)
+priv struct KeyRow {
+    id: str,
+    realm_id: str,
+    parent_component_id: Option<str>,
+    provider_type: str,
+    provider_id: str,
+    sub_type: Option<str>,
+    name: Option<str>,
+    settings: str,
+    secret_name: Option<str>,
+    secret: Option<Vec<u8>>,
+}
+
+/// Every key component of the realm with its secrets. Keep them with the realm's version, and load
+/// them again when it changes.
+///
+/// It is one query on purpose. Between two of them another replica could replace a key, and its new
+/// id would come with its old secret.
 pub fn realm_keys(realm_id: str) -> Vec<RealmKey> needs { sql.Db } fails { sql.Error } {
     let rows = sql"""
-        SELECT component_id, name, value FROM component_secret
-        WHERE component_id IN (SELECT id FROM component WHERE realm_id = $realm_id AND provider_type = $KEY_PROVIDER)
-        """.query_as<SecretRow>()?
-    let secrets = std.BTreeMap.new<str, std.BTreeMap<str, Vec<u8>>>()
-    for row in move rows {
-        let own = secrets.remove(row.component_id) ?? std.BTreeMap.new()
-        own.insert(row.name, row.value)
-        secrets.insert(row.component_id, move own)
-    }
+        SELECT c.id, c.realm_id, c.parent_component_id, c.provider_type, c.provider_id, c.sub_type, c.name, c.settings,
+        s.name AS secret_name, s.value AS secret FROM component c LEFT JOIN component_secret s ON s.component_id = c.id
+        WHERE c.realm_id = $realm_id AND c.provider_type = $KEY_PROVIDER ORDER BY c.name, c.id
+        """.query_as<KeyRow>()?
     let keys: Vec<RealmKey> = []
-    for component in move list(realm_id, .None, .Some(KEY_PROVIDER), .None)? {
-        let own = secrets.remove(component.id.clone() ?? "") ?? std.BTreeMap.new()
-        keys.push(RealmKey { component: move component, secrets: move own })
+    let last = ""
+    for row in move rows {
+        if keys.is_empty() || last != row.id {
+            last = row.id.clone()
+            let component = thaw_row(ComponentRow {
+                id: row.id, realm_id: row.realm_id, parent_component_id: row.parent_component_id, provider_type: row.provider_type,
+                provider_id: row.provider_id, sub_type: row.sub_type, name: row.name, settings: row.settings,
+            })?
+            keys.push(RealmKey { component: move component, secrets: std.BTreeMap.new() })
+        }
+        if row.secret_name is .Some(name) { keys[keys.len() - 1].secrets.insert(name.clone(), row.secret ?? []) }
     }
     keys
 }

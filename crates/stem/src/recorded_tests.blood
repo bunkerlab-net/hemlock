@@ -1,0 +1,199 @@
+/// New realms compared with those of Keycloak 26.8.4, which `scripts/record-realms.sh` recorded.
+namespace stem
+
+/// What an element of a JSON list is called. Keycloak writes most lists in an order that differs
+/// from run to run, so the place in the list says nothing.
+priv fn title(v: std.json.Value) -> str {
+    let .Object { .. } = v else { return "" }
+    let out = ""
+    for name in ["clientId", "username", "alias", "name", "subType", "providerId", "priority", "clientScope", "client", "type"] {
+        if (try v.get(name)).ok() is .Some(own) { out.push("$own ") }
+    }
+    out
+}
+
+/// Values that are new in every realm. The test only checks that both sides have one.
+priv fn is_random(name: str) -> bool {
+    for own in ["id", "containerId", "createdTimestamp", "createdDate", "secretData", "credentialData", "secret", "privateKey", "certificate", "kid"] { if own == name { return true } }
+    false
+}
+
+/// Writes a JSON document as one line for each value.
+priv fn flatten(v: std.json.Value, path: str, mut lines: Vec<str>) {
+    match v {
+        .Object { keys, values } => {
+            if keys.len() == 0 { lines.push("$path = {}") }
+            for i in 0..keys.len() {
+                let own = "$path.${keys[i]}"
+                // A secret in the settings of a component is a list with one text.
+                if is_random(keys[i]) { lines.push("$own is set") } else { flatten(values[i], own, mut lines) }
+            }
+        }
+        .List { items } => {
+            if items.len() == 0 { lines.push("$path = []") }
+            for i in 0..items.len() { flatten(items[i], "$path[${title(items[i])}]", mut lines) }
+        }
+        _ => lines.push("$path = $v"),
+    }
+}
+
+/// Differences that are not about what a realm contains, each with its reason.
+priv fn is_expected(line: str) -> bool {
+    // Hemlock has its own version, which the export command writes.
+    if line.starts_with(".keycloakVersion") { return true }
+    // Exports always write these lists. A new realm stores nothing for them, and here they are empty.
+    for name in [".groups", ".localizationTexts", ".identityProviders", ".identityProviderMappers", ".disableableCredentialTypes"] {
+        if line.ends_with("$name = []") || line.ends_with("$name = {}") { return true }
+    }
+    false
+}
+
+/// The lines of `a` that `b` does not have, counting repeated ones.
+priv fn missing_from(a: Vec<str>, b: Vec<str>) -> Vec<str> {
+    let counts = std.BTreeMap.new<str, u64>()
+    for line in b { counts.insert(line.clone(), (counts.get_cloned(line) ?? 0) + 1) }
+    let out: Vec<str> = []
+    for line in a {
+        let left = counts.get_cloned(line) ?? 0
+        if left == 0 { if !is_expected(line) { out.push(line.clone()) } } else { counts.insert(line.clone(), left - 1) }
+    }
+    out
+}
+
+priv fn recorded(file: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let lines: Vec<str> = []
+    flatten(std.json.Value.parse(std.sys.Fs.read_text("crates/stem/testdata/$file")?)?, "", mut lines)
+    lines
+}
+
+priv const KEY_LINES: str = ".components.org.keycloak.keys.KeyProvider"
+
+/// Prints what differs, and says whether nothing does.
+priv fn is_same(title: str, theirs: Vec<str>, ours: Vec<str>) -> bool needs { std.sys.Stdio } {
+    let absent = missing_from(theirs, ours)
+    let extra = missing_from(ours, theirs)
+    for line in absent { std.sys.Stdio.eprintln("$title: Keycloak has $line") }
+    for line in extra { std.sys.Stdio.eprintln("$title: Hemlock has  $line") }
+    absent.is_empty() && extra.is_empty()
+}
+
+/// Compares an export with a recorded one. A realm that the test made without keys is compared
+/// without them.
+priv fn matches(realm_id: str, file: str, with_keys: bool) -> bool needs { sql.Db, std.sys.Fs, std.sys.Stdio } fails { sql.Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let theirs = [line.clone() for line in recorded(file)? if with_keys || !line.starts_with(KEY_LINES)]
+    let ours: Vec<str> = []
+    flatten(std.json.Value.parse(plasma.encode(export_realm(realm_id)?))?, "", mut ours)
+    is_same(file, theirs, ours)
+}
+
+priv fn realm_id(name: str) -> str needs { sql.Db } fails { sql.Error } {
+    let .Some(realm) = marrow.realm.find_by_name(name)? else { fail sql.Error.NotFound }
+    realm.id ?? ""
+}
+
+priv fn first_admins() -> Bootstrap {
+    Bootstrap { username: .Some("gardener"), password: .Some("gardener"), client_id: .Some("gardener-service"), client_secret: .Some("gardener-service") }
+}
+
+priv fn new_realm(name: str) -> plasma.Realm { plasma.Realm { realm: .Some(name.clone()), enabled: .Some(true) } }
+
+/// Stores a realm without keys. Making them takes most of the time of a test, and [[start]] tests
+/// them.
+priv fn grow_bare(name: str, features: Features) needs { sql.Db, std.sys.Random } fails { sql.Error, clot.Error } {
+    grow(name, name, seed(name, new_realm(name), features), [], .None)?
+}
+
+priv fn check_master() needs { sql.Db, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.test.Asserts }
+    fails { sql.Error, clot.Error, std.sys.IoError, std.Malformed, std.json.Bad }
+{
+    let _ = marrow.migrate()?
+    assert start(first_admins(), Features {})? == .Created { user: true, client: true }
+    grow_bare("sprout", Features {})?
+    grow_bare("Grove Äpfel", Features {})?
+    let master = realm_id(MASTER)?
+    assert matches(master, "master.json", true)?
+}
+
+/// Random bytes, except that every RSA key grows from the same seed. How long it takes to find
+/// primes is a matter of luck, and a test should not be. With this seed it is quick.
+priv layer SteadyPrimes: std.sys.Random needs { std.sys.Random } {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } { if n == 48 { std.rand.stream_bytes(49, n) } else { std.sys.Random.bytes(n)? } }
+}
+
+test "the first start makes the master realm of Keycloak" {
+    provide { std.sys.Host } { provide { SteadyPrimes, sql.sqlite.Memory } { check_master()? } }
+}
+
+test "the first start on PostgreSQL makes the master realm of Keycloak" {
+    provide { std.sys.Host } {
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { SteadyPrimes, sql.pg.Pooled(pool) } { check_master()? }
+        }
+    }
+}
+
+/// The second realm of a server, made through the same call as in the admin API.
+priv fn check_sprout() needs { sql.Db, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.test.Asserts }
+    fails { sql.Error, Refused, clot.Error, std.sys.IoError, std.Malformed, std.json.Bad }
+{
+    let _ = marrow.migrate()?
+    grow_bare(MASTER, Features {})?
+    sprout("sprout-id", new_realm("sprout"), Features {}, .None)?
+    assert matches("sprout-id", "sprout.json", true)?
+}
+
+test "a new realm is that of Keycloak" {
+    provide { std.sys.Host } { provide { SteadyPrimes, sql.sqlite.Memory } { check_sprout()? } }
+}
+
+test "a new realm on PostgreSQL is that of Keycloak" {
+    provide { std.sys.Host } {
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { SteadyPrimes, sql.pg.Pooled(pool) } { check_sprout()? }
+        }
+    }
+}
+
+test "the feature switches change a new realm as in Keycloak" {
+    let more = Features {
+        oid4vc_vci: true, oid4vc_vci_rest_credential_offer: true, oid4vc_mdoc: true, token_exchange_delegation: true, client_auth_abca: true, docker: true, ssf: true,
+    }
+    let less = Features {
+        organization: false, web_authn: false, passkeys: false, recovery_codes: false, update_email: false, step_up_authentication: false,
+        step_up_authentication_saml: false, client_auth_federated: false, identity_brokering_api: false,
+    }
+    let cases: Vec<(str, str, Features)> = [("sprout", "sprout-more.json", more), ("sprout", "sprout-less.json", less), ("Grove Äpfel", "grove.json", Features {})]
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let _ = marrow.migrate()?
+        grow_bare(MASTER, Features {})?
+        for own in cases {
+            grow_bare(own.0, own.2)?
+            assert matches(own.0, own.1, false)?
+            assert marrow.realm.delete(own.0)?
+        }
+    }
+}
+
+test "a realm with a few settings gets the others from Keycloak" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let _ = marrow.migrate()?
+        let .List { items } = std.json.Value.parse(std.sys.Fs.read_text("crates/stem/testdata/few.json")?)? else { fail std.NotFound {} }
+        let all_same = true
+        for i in 0..items.len() {
+            let own = items[i]
+            let settings = plasma.decode<plasma.Realm>(own.get("request")?.encode())?
+            let name = settings.realm.clone() ?? ""
+            plant(name, seed(name, move settings, Features {}), [])?
+            let theirs: Vec<str> = []
+            flatten(own.get("realm")?, "", mut theirs)
+            let ours: Vec<str> = []
+            flatten(std.json.Value.parse(plasma.encode(marrow.realm.find(name)? ?? plasma.Realm {}))?, "", mut ours)
+            all_same = is_same(name, theirs, ours) && all_same
+        }
+        assert all_same
+    }
+}

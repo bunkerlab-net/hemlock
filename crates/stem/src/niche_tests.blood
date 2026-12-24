@@ -1,0 +1,230 @@
+/// Several replicas that start at the same moment, make the same missing key, or replace a key while
+/// others use it. A replica is a [[stem.key.Niche]] of its own with connections of its own.
+namespace stem
+
+priv const REPLICAS: u64 = 6
+
+/// What one replica does on a SQLite file, over connections of its own. `.None` is a failure.
+priv fn start_on_file(path: str, i: u64) -> Option<Started> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    try { provide { sql.sqlite.Open(path, trusted: true) } { start_replica(i) } } catch { _ => .None }
+}
+
+priv fn key_on_file(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    try { provide { sql.sqlite.Open(path, trusted: true) } { missing_key() } } catch { _ => .None }
+}
+
+priv fn rotation_on_file(path: str, i: u64, first: stem.key.Niche, second: stem.key.Niche) -> Option<u64> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    try { provide { sql.sqlite.Open(path, trusted: true) } { rotation(i, first, second) } } catch { _ => .None }
+}
+
+priv fn start_on_postgres(pool: sql.pg.Pool, i: u64) -> Option<Started>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    provide { sql.pg.Pooled(pool) } { start_replica(i) }
+}
+
+priv fn key_on_postgres(pool: sql.pg.Pool) -> Option<str>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    provide { sql.pg.Pooled(pool) } { missing_key() }
+}
+
+priv fn rotation_on_postgres(pool: sql.pg.Pool, i: u64, first: stem.key.Niche, second: stem.key.Niche) -> Option<u64>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    provide { sql.pg.Pooled(pool) } { rotation(i, first, second) }
+}
+
+/// A folder for a SQLite file that no other test uses.
+priv fn fresh_folder(name: str) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let (pid, seed) = std.sys.Fs.temp_seed(name)
+    let folder = "${std.sys.temp_dir()}/hemlock-$pid-$seed-$name"
+    std.sys.Fs.create_dir(folder)?
+    folder
+}
+
+priv fn remove_folder(folder: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list(folder)? { std.sys.Fs.remove("$folder/${entry.name}")? }
+    std.sys.Fs.remove(folder)?
+}
+
+/// A key pair and a secret, which are quick to make.
+priv fn quick_keys() -> Vec<plasma.Component> needs { std.sys.Clock, std.sys.Random } fails { Refused, clot.Error } {
+    [stem.key.fresh("sign", "ecdsa-generated", [("priority", "100")])?, stem.key.fresh("mac", "hmac-generated", [("priority", "100"), ("algorithm", "HS512")])?]
+}
+
+/// The first start of one replica. The keys come from outside only because RSA keys take long here.
+priv fn start_replica(i: u64) -> Option<Started> needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    let bootstrap = Bootstrap { password: .Some("secret-$i"), client_secret: .Some("secret-$i") }
+    try {
+        let scar = clot.Scar.hash("secret-$i", clot.ScarPolicy.default(.Argon2))?
+        .Some(settle(seed(MASTER, plasma.Realm { enabled: .Some(true) }, Features {}), quick_keys()?, bootstrap, .Some(scar))?)
+    } catch { _ => .None }
+}
+
+priv fn check_single_master(outcomes: Vec<Option<Started>>) needs { sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { sql.Error, clot.Error } {
+    let made: u64 = 0
+    for own in outcomes {
+        assert own.is_some()
+        if own == .Some(.Created { user: true, client: true }) { made += 1 }
+    }
+    assert made == 1
+    let realms = marrow.realm.list()?
+    assert realms.len() == 1
+    let id = realms[0].id ?? ""
+    assert marrow.component.realm_keys(id)?.len() == 2
+    assert marrow.user.find_by_username(id, DEFAULT_ADMIN)?.is_some()
+    assert sql"SELECT count(*) FROM user_account WHERE realm_id = $id".scalar<i64>()? == 2
+    // A later start finds the realm and adds nobody.
+    assert start(Bootstrap { username: .Some("late"), password: .Some("late") }, Features {})? == .Existing
+    assert marrow.user.find_by_username(id, "late")?.is_none()
+}
+
+test "of several replicas one makes the master realm" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = fresh_folder("start")?
+        let path = "$folder/realm.sqlite"
+        provide { sql.sqlite.Open(path, trusted: true) } { let _ = marrow.migrate()? }
+        let outcomes = std.tasks.run_workers(REPLICAS, |i: u64| -> Option<Started> { start_on_file(path, i) })
+        provide { sql.sqlite.Open(path, trusted: true) } { check_single_master(outcomes)? }
+        remove_folder(folder)?
+    }
+}
+
+test "of several replicas on PostgreSQL one makes the master realm" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { let _ = marrow.migrate()? }
+            let outcomes = std.tasks.run_workers(REPLICAS, |i: u64| -> Option<Started> { start_on_postgres(pool, i) })
+            provide { sql.pg.Pooled(pool) } { check_single_master(outcomes)? }
+        }
+    }
+}
+
+/// The id of the key that this replica signs with, after it made the key or saw another do so.
+priv fn missing_key() -> Option<str> needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    let niche = stem.key.Niche.new()
+    defer niche.close()
+    try {
+        let ring = niche.ring_for("r1", .Sig, "ES384")?
+        defer ring.release()
+        let now = stem.key.wall_ms()
+        ring.with { keys => if keys.active(.Sig, "ES384", now) is .Some(key) { .Some(key.kid.clone()) } else { .None } }
+    } catch { _ => .None }
+}
+
+/// A realm without keys.
+priv fn bare_realm() needs { sql.Db } fails { sql.Error } {
+    let _ = marrow.migrate()?
+    marrow.realm.create("r1", new_realm("r1"))?
+}
+
+priv fn check_single_key(kids: Vec<Option<str>>) needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    let stored = marrow.component.realm_keys("r1")?
+    assert stored.len() == 1 && stored[0].component.name == .Some("fallback-ES384")
+    for kid in kids { assert kid.is_some() && kid == kids[0] }
+}
+
+test "replicas that miss a key end with one" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = fresh_folder("missing")?
+        let path = "$folder/realm.sqlite"
+        provide { sql.sqlite.Open(path, trusted: true) } { bare_realm()? }
+        let kids = std.tasks.run_workers(REPLICAS, |_i: u64| -> Option<str> { key_on_file(path) })
+        provide { sql.sqlite.Open(path, trusted: true) } { check_single_key(kids)? }
+        remove_folder(folder)?
+    }
+}
+
+test "replicas on PostgreSQL that miss a key end with one" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { bare_realm()? }
+            let kids = std.tasks.run_workers(REPLICAS, |_i: u64| -> Option<str> { key_on_postgres(pool) })
+            provide { sql.pg.Pooled(pool) } { check_single_key(kids)? }
+        }
+    }
+}
+
+priv const ROTATIONS: u64 = 6
+
+/// Puts a new key in front and makes the old one passive, several times.
+priv fn rotate() needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused, clot.Error } {
+    for i in 1..ROTATIONS + 1 {
+        let next = plasma.Component { name: .Some("k$i"), provider_id: .Some("ecdsa-generated"), config: .Some(singles([("priority", "${100 + i}")])) }
+        stem.key.create("r1", "k$i", move next)?
+        stem.key.update("r1", "k${i - 1}", plasma.Component { config: .Some(singles([("active", "false")])) })?
+    }
+    marrow.realm.update("r1", plasma.Realm { display_name: .Some("done") })?
+}
+
+/// Signs on one replica and checks on another, until the rotation is over. Returns how many
+/// different keys signed. It returns `.None` if a check failed, or if the last key is not in use
+/// although the rotation is over.
+priv fn sign_and_check(signer: stem.key.Niche, checker: stem.key.Niche) -> Option<u64> needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    try {
+        let kids = std.BTreeMap.new<str, bool>()
+        loop {
+            let over = marrow.realm.find("r1")? is .Some(realm) && realm.display_name == .Some("done")
+            let ring = signer.ring_for("r1", .Sig, "ES256")?
+            let now = stem.key.wall_ms()
+            let signed: Option<str> = ring.with { keys => if keys.active(.Sig, "ES256", now) is .Some(key) { (try key.sign(clot.JwsHeader { seal: .ES256 }, "{}")).ok() } else { Option<str>.None } }
+            let is_last = ring.with { keys => keys.active(.Sig, "ES256", now) is .Some(key) && key.provider == "k$ROTATIONS" }
+            ring.release()
+            let .Some(text) = signed else { return .None }
+            let token = clot.Jws.parse(text)?
+            let theirs = checker.ring("r1")?
+            let valid = theirs.with { keys => (try keys.verify(token)).is_ok() }
+            theirs.release()
+            if !valid || (over && !is_last) { return .None }
+            kids.insert(token.header.kid ?? "", true)
+            if over { return .Some(kids.len()) }
+        }
+    } catch { _ => .None }
+}
+
+/// Replica 0 rotates while the others sign and check, all on two shared views.
+priv fn rotation(i: u64, first: stem.key.Niche, second: stem.key.Niche) -> Option<u64> needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    if i == 0 { return (try { rotate()?; ROTATIONS }).ok() }
+    if i % 2 == 0 { sign_and_check(first, second) } else { sign_and_check(second, first) }
+}
+
+priv fn realm_to_rotate() needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused, clot.Error } {
+    bare_realm()?
+    stem.key.create("r1", "k0", plasma.Component { name: .Some("k0"), provider_id: .Some("ecdsa-generated"), config: .Some(singles([("priority", "100")])) })?
+}
+
+test "no valid token is refused while keys are replaced" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = fresh_folder("rotation")?
+        let path = "$folder/realm.sqlite"
+        provide { sql.sqlite.Open(path, trusted: true) } { realm_to_rotate()? }
+        let first = stem.key.Niche.new()
+        defer first.close()
+        let second = stem.key.Niche.new()
+        defer second.close()
+        let results = std.tasks.run_workers(REPLICAS, |i: u64| -> Option<u64> { rotation_on_file(path, i, first, second) })
+        for kids in results { assert kids is .Some(n) && n > 0 }
+        remove_folder(folder)?
+    }
+}
+
+test "no valid token is refused on PostgreSQL while keys are replaced" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { realm_to_rotate()? }
+            let first = stem.key.Niche.new()
+            defer first.close()
+            let second = stem.key.Niche.new()
+            defer second.close()
+            let results = std.tasks.run_workers(REPLICAS, |i: u64| -> Option<u64> { rotation_on_postgres(pool, i, first, second) })
+            for kids in results { assert kids is .Some(n) && n > 0 }
+        }
+    }
+}

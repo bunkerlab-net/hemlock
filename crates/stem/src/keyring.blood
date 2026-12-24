@@ -1,0 +1,235 @@
+/// The keys of one realm, loaded and ready for use.
+namespace stem.key
+
+priv enum Material { Pair(clot.Prothrombin), Shared(std.sync.Shared<Vec<u8>>) }
+
+/// One key of a [[Keyring]], which wipes it. The key material inside is linear, so nobody can copy a
+/// key out of its keyring or drop one without wiping it.
+pub struct Key {
+    /// The id of the component that holds it.
+    pub provider: str,
+    pub priority: i64,
+    pub kid: str,
+    pub use: plasma.KeyUse,
+    /// The JOSE name, or `AES`.
+    pub algorithm: str,
+    pub certificate: Option<clot.Certificate>,
+    priv status: plasma.KeyStatus,
+    /// Whether the key becomes passive when its certificate ends. Keycloak only looks at the end of
+    /// certificates that an administrator can upload.
+    priv heeds_end: bool,
+    priv material: Material,
+}
+
+impl std.Show for Key {
+    fn show(x: Self, mut s: str) { s.push("<key ${x.kid}>") }
+}
+
+priv fn wipe_bytes(move bytes: Vec<u8>) { std.mem.volatile_zero_slice(mut bytes) }
+
+priv fn Key.wipe(move k: Key) {
+    let Key { material, .. } = move k
+    match move material {
+        .Pair(pair) => pair.wipe(),
+        .Shared(secret) => std.sync.Shared.release_with(move secret) { move own => wipe_bytes(move own) },
+    }
+}
+
+/// Whether the key may sign (`Active`), may only check signatures (`Passive`), or is off. `now` is
+/// in milliseconds since 1970.
+pub fn Key.status(k: Key, now: i64) -> plasma.KeyStatus {
+    if k.heeds_end && k.status == .Active {
+        if k.certificate is .Some(certificate) { if now / 1_000 > certificate.not_after { return .Passive } }
+    }
+    k.status
+}
+
+/// The public half, unless the key is a shared secret.
+pub fn Key.public(k: Key) -> Option<view clot.Platelet> { if k.material is .Pair(pair) { .Some(pair.public) } else { .None } }
+
+/// A copy of the key pair, unless the key is a shared secret.
+pub fn Key.pair(k: Key) -> Option<clot.Thrombin> { if k.material is .Pair(pair) { .Some(pair.activate()) } else { .None } }
+
+/// A copy of the shared secret, unless the key is a pair.
+pub fn Key.secret(k: Key) -> Option<clot.Factor> { if k.material is .Shared(secret) { std.sync.Shared.with(secret) { own => (try clot.Factor.new(own)).ok() } } else { .None } }
+
+/// The algorithm of the key as a signature algorithm.
+pub fn Key.seal(k: Key) -> Option<clot.Seal> { clot.Seal.from_name(k.algorithm) }
+
+/// Signs a token. The header gets the id and the algorithm of this key.
+pub fn Key.sign(k: Key, move header: clot.JwsHeader, payload: [u8]) -> str needs { std.sys.Random } fails { clot.Error } {
+    let .Some(seal) = k.seal() else { fail clot.Error.Unsupported { what: "signing with this key" } }
+    header.seal = seal
+    header.kid = .Some(k.kid.clone())
+    if move k.pair() is .Some(pair) {
+        defer pair.wipe()
+        return header.sign(payload, pair)?
+    }
+    let .Some(secret) = move k.secret() else { fail clot.Error.Unsupported { what: "signing with this key" } }
+    defer secret.wipe()
+    header.sign_shared(payload, secret)?
+}
+
+/// Checks the signature of a token with this key and returns its payload.
+pub fn Key.verify(k: Key, token: clot.Jws) -> [u8] from { token } fails { clot.Error } {
+    let .Some(seal) = k.seal() else { fail clot.Error.BadSignature }
+    if k.public() is .Some(public) { return token.verify(public, [seal])? }
+    let .Some(secret) = move k.secret() else { fail clot.Error.BadSignature }
+    defer secret.wipe()
+    let _ = token.verify_shared(secret, [seal])?
+    token.unverified_payload()
+}
+
+/// Every key of a realm, in the order in which Keycloak chooses among them. Only [[Niche]] hands
+/// them out, and it wipes them after the last use.
+pub struct Keyring {
+    priv keys: Vec<Key>,
+    /// The ids of the components that could not be loaded, each with the reason. The realm works
+    /// without them, as in Keycloak. Log them.
+    pub broken: Vec<(str, str)>,
+}
+
+impl std.Show for Keyring {
+    fn show(x: Self, mut s: str) { s.push("<${x.keys.len()} keys>") }
+}
+
+fn Keyring.wipe(move r: Keyring) {
+    let Keyring { keys, .. } = move r
+    Vec.drain_with(move keys) { move key => key.wipe() }
+}
+
+pub fn Keyring.keys(r: Keyring) -> [Key] { r.keys }
+
+/// The key that signs or encrypts with `algorithm`: the first active one.
+pub fn Keyring.active(r: Keyring, use: plasma.KeyUse, algorithm: str, now: i64) -> Option<view Key> {
+    for key in r.keys { if key.use == use && key.algorithm == algorithm && key.status(now) == .Active { return .Some(key) } }
+    .None
+}
+
+/// The key with this id, if it may still check or decrypt what it made.
+pub fn Keyring.find(r: Keyring, kid: str, use: plasma.KeyUse, algorithm: str) -> Option<view Key> {
+    for key in r.keys { if key.kid == kid && key.use == use && key.algorithm == algorithm && key.status != .Disabled { return .Some(key) } }
+    .None
+}
+
+/// Checks a token that this realm signed and returns its payload. It fails with `BadSignature` for
+/// a key that the realm does not have, or has switched off.
+pub fn Keyring.verify(r: Keyring, token: clot.Jws) -> [u8] from { token } fails { clot.Error } {
+    let .Some(kid) = token.header.kid else { fail clot.Error.BadSignature }
+    let .Some(key) = r.find(kid, .Sig, token.header.seal.name()) else { fail clot.Error.BadSignature }
+    key.verify(token)?
+}
+
+/// What `GET /admin/realms/{realm}/keys` answers. It holds nothing secret.
+pub fn Keyring.metadata(r: Keyring, now: i64) -> plasma.KeysMetadata {
+    let active = std.BTreeMap.new<str, Option<str>>()
+    let keys: Vec<plasma.KeyMetadata> = Vec.with_capacity(r.keys.len())
+    for key in r.keys {
+        let status = key.status(now)
+        if status == .Active && active.get_view(key.algorithm).is_none() { active.insert(key.algorithm.clone(), .Some(key.kid.clone())) }
+        let public: Option<str> = if key.public() is .Some(own) { .Some(std.enc.base64_str(own.to_spki(), .Standard)) } else { .None }
+        let type = if key.public() is .Some(own) { own.key_type() } else { "OCT" }
+        keys.push(plasma.KeyMetadata {
+            provider_id: .Some(key.provider.clone()),
+            provider_priority: key.priority,
+            kid: .Some(key.kid.clone()),
+            status: .Some(status),
+            type: .Some(type),
+            algorithm: .Some(key.algorithm.clone()),
+            public_key: public,
+            certificate: if key.certificate is .Some(own) { .Some(own.to_base64()) } else { .None },
+            use: .Some(key.use),
+            valid_to: if key.certificate is .Some(own) { .Some(own.not_after * 1_000) } else { .None },
+        })
+    }
+    plasma.KeysMetadata { active: .Some(move active), keys: .Some(move keys) }
+}
+
+/// Loads keys. A key that cannot be read ends up in `broken` and does not stop the others.
+fn Keyring.load(stored: Vec<marrow.component.RealmKey>) -> Keyring {
+    let ring = Keyring { keys: Vec.new_linear<Key>(), broken: [] }
+    let ordered: Vec<(i64, str, plasma.Component)> = []
+    for own in stored {
+        let component = with_secrets(own)
+        let id = component.id.clone() ?? ""
+        let priority: Option<i64> = if component.config is .Some(config) { number(first(config, "priority") ?? "0") } else { .Some(0) }
+        if priority is .Some(n) { ordered.push((n, id, move component)) } else { ring.broken.push((id, "the priority is not a number")) }
+    }
+    // Component ids are UUIDs, so comparing bytes is what Java's `compareTo` does.
+    ordered.sort_by { (a: (i64, str, plasma.Component), b: (i64, str, plasma.Component)) -> std.Ordering => if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) } }
+    for own in ordered {
+        match move try load_key(own.1, own.0, own.2) {
+            .Ok(key) => ring.keys.push_linear(move key),
+            .Err(e) => ring.broken.push((own.1.clone(), e.message.clone())),
+        }
+    }
+    move ring
+}
+
+/// The key inside a component. The reason for a failure never quotes a setting.
+priv fn load_key(id: str, priority: i64, component: plasma.Component) -> Key fails { stem.Refused } {
+    let .Some(provider) = Provider.from_id(component.provider_id ?? "") else { fail stem.Refused { message: "no such key provider" } }
+    let config = component.config ?? std.BTreeMap.new()
+    let status: plasma.KeyStatus = if !flag(config, "enabled", true) { .Disabled } else if flag(config, "active", true) { .Active } else { .Passive }
+    let (use, algorithm) = purpose(provider, config)?
+    let certificate: Option<clot.Certificate> = if first(config, "certificate") is .Some(text) {
+        .Some(clot.Certificate.from_pem(text) catch { _ => fail stem.Refused { message: "the certificate cannot be read" } })
+    } else {
+        .None
+    }
+    if provider is .HmacGenerated | .AesGenerated {
+        let .Some(kid) = first(config, "kid") else { fail stem.Refused { message: "the key has no id" } }
+        let secret = secret_bytes(first(config, "secret") ?? "") catch { _ => fail stem.Refused { message: "the secret cannot be read" } }
+        if secret.is_empty() { fail stem.Refused { message: "the secret is empty" } }
+        if use == .Sig && clot.Seal.from_name(algorithm).is_none() { fail stem.Refused { message: "the algorithm is unknown" } }
+        return Key { provider: id.clone(), priority, kid: kid.to_owned(), use, algorithm, certificate, status, heeds_end: false, material: .Shared(std.sync.Shared.new(move secret)) }
+    }
+    let name = match provider { .EcdsaGenerated => "ecdsaPrivateKey", .EcdhGenerated => "ecdhPrivateKey", .EddsaGenerated => "eddsaPrivateKey", _ => "privateKey" }
+    let pair = clot.Thrombin.from_pem(first(config, name) ?? "") catch { _ => fail stem.Refused { message: "the private key cannot be read" } }
+    // An import can put any key anywhere.
+    let kind = pair.public().kind()
+    let fits = match provider {
+        .EcdsaGenerated => if kind is .Ec { curve } { curve.name() == (first(config, "ecdsaEllipticCurveKey") ?? "") } else { false },
+        .EcdhGenerated => kind is .Ec { .. },
+        .EddsaGenerated => kind is .Ed25519,
+        _ => kind is .Rsa { .. },
+    }
+    if !fits { pair.wipe(); fail stem.Refused { message: "the private key is of another kind" } }
+    let kid = pair.public().key_id()
+    let is_rsa = provider is .Rsa | .RsaEnc | .RsaGenerated | .RsaEncGenerated
+    if is_rsa { if first(config, "kid") is .Some(own) { kid = own.to_owned() } }
+    Key { provider: id.clone(), priority, kid, use, algorithm, certificate, status, heeds_end: is_rsa && !(provider is .RsaGenerated), material: .Pair(pair.deactivate()) }
+}
+
+/// The algorithm that the settings name.
+priv fn algorithm_of(config: std.BTreeMap<str, Vec<str>>, default: str) -> str { if first(config, "algorithm") is .Some(name) { name.to_owned() } else { default.clone() } }
+
+/// What a key is for.
+priv fn purpose(provider: Provider, config: std.BTreeMap<str, Vec<str>>) -> (plasma.KeyUse, str) fails { stem.Refused } {
+    match provider {
+        .RsaEncGenerated | .RsaEnc => (.Enc, algorithm_of(config, "RSA-OAEP")),
+        .HmacGenerated => (.Sig, algorithm_of(config, "HS256")),
+        .AesGenerated => (.Enc, "AES"),
+        .EddsaGenerated => (.Sig, "EdDSA"),
+        .EcdsaGenerated => match first(config, "ecdsaEllipticCurveKey") ?? "" {
+            "P-256" => (.Sig, "ES256"),
+            "P-384" => (.Sig, "ES384"),
+            "P-521" => (.Sig, "ES512"),
+            _ => fail stem.Refused { message: "the curve is unknown" },
+        },
+        .EcdhGenerated => if first(config, "ecdhAlgorithm") is .Some(name) { (.Enc, name.to_owned()) } else { fail stem.Refused { message: "the key has no algorithm" } },
+        .RsaGenerated | .Rsa => {
+            // Old realms have encryption keys of these two kinds. Keycloak derives the algorithm only
+            // from the name in capitals.
+            let name = first(config, "keyUse") ?? "SIG"
+            let default = if name == "ENC" { "RSA-OAEP" } else { "RS256" }
+            match std.text.lower(name) {
+                "sig" => (.Sig, algorithm_of(config, default)),
+                "enc" => (.Enc, algorithm_of(config, default)),
+                "jwt_svid" => (.JwtSvid, algorithm_of(config, default)),
+                _ => fail stem.Refused { message: "the use of the key is unknown" },
+            }
+        }
+        .JavaKeystore => fail stem.Refused { message: "keys from a key store file are not supported" },
+    }
+}

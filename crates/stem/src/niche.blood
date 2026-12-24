@@ -1,0 +1,188 @@
+/// The keys of all realms that this replica uses, in memory.
+///
+/// Every look at a realm compares the realm's version in the database with the one that the keys
+/// were loaded at, so a change on another replica counts from the next look on. That is one short
+/// query. A caller that already read the version for this request passes it on and saves the query.
+///
+/// This is also why a rotation never refuses a valid token. A token exists only after its key was
+/// committed, so whoever checks it reads a version that has the key.
+namespace stem.key
+
+/// How many realms stay in memory. Beyond that, the one that was loaded first goes.
+priv const MAX_RINGS: u64 = 1_000
+
+priv struct Entry {
+    realm_id: str,
+    version: i64,
+    /// Tells whether a new version of the realm has other keys. Most changes to a realm do not touch
+    /// them, and reading a private key takes longer than reading its row.
+    digest: [u8; 32],
+    ring: std.sync.Shared<Keyring>,
+}
+
+/// Where stem cells live. Make one for each process, share it between tasks, and end it with
+/// [[Niche.close]]. It is linear through its field. Marked as linear, tasks could not share it.
+pub struct Niche { priv entries: std.sync.Shared<std.sync.Mutex<Vec<Entry>>> }
+
+/// The keys of one realm, on loan. They do not change while someone holds them. End it with
+/// [[Ring.release]].
+pub struct Ring { priv keys: std.sync.Shared<Keyring> }
+
+pub fn Niche.new() -> Niche { Niche { entries: std.sync.Shared.new_mutex(Vec.new_linear<Entry>()) } }
+
+/// Another handle on the same keys, for another worker. Each handle needs its own `close`.
+pub fn Niche.share(n: Niche) -> Niche { Niche { entries: std.sync.Shared.share(n.entries) } }
+
+/// Wipes the keys, once nobody holds them any more.
+pub fn Niche.close(move n: Niche) {
+    let Niche { entries } = move n
+    std.sync.Shared.release_mutex_with(move entries) { move all => Vec.drain_with(move all) { move entry => drop_entry(move entry) } }
+}
+
+priv fn drop_entry(move entry: Entry) {
+    let Entry { ring, .. } = move entry
+    release_keys(move ring)
+}
+
+priv fn release_keys(move keys: std.sync.Shared<Keyring>) { std.sync.Shared.release_with(move keys) { move ring => ring.wipe() } }
+
+/// Uses the keys. What `f` returns cannot point into them.
+pub fn Ring.with<R: ?Discard>(r: Ring, f: |Keyring| -> R from { f }) -> R { std.sync.Shared.with(r.keys, f) }
+
+pub fn Ring.release(move r: Ring) {
+    let Ring { keys } = move r
+    release_keys(move keys)
+}
+
+/// The keys of a realm as they are now. Fails with `NotFound` if there is no such realm.
+pub fn Niche.ring(n: Niche, realm_id: str) -> Ring needs { sql.Db } fails { sql.Error } {
+    // Before the keys: see [[marrow.realm.version]].
+    let .Some(version) = marrow.realm.version(realm_id)? else {
+        n.forget(realm_id)
+        fail sql.Error.NotFound
+    }
+    n.ring_at(realm_id, version)?
+}
+
+/// [[Niche.ring]] for a caller that knows the realm's version from this request. The keys are at
+/// least as new as that.
+pub fn Niche.ring_at(n: Niche, realm_id: str, version: i64) -> Ring needs { sql.Db } fails { sql.Error } {
+    let wanted = version
+    if n.known(realm_id) is .Some(known) && known > version {
+        // Either another request read a newer version than this one, or the realm was deleted and made
+        // again under its old id while the clock of the database went back. Versions of one realm only
+        // grow, so looking again tells which.
+        let .Some(current) = marrow.realm.version(realm_id)? else {
+            n.forget(realm_id)
+            fail sql.Error.NotFound
+        }
+        if current < known { n.forget(realm_id); wanted = current }
+    }
+    if move n.lookup(realm_id, wanted) is .Some(ring) { return move ring }
+    let stored = marrow.component.realm_keys(realm_id)?
+    let digest = digest_of(stored)
+    if move n.confirm(realm_id, wanted, digest) is .Some(ring) { return move ring }
+    let keys = std.sync.Shared.new(Keyring.load(stored))
+    let ring = Ring { keys: std.sync.Shared.share(keys) }
+    n.keep(Entry { realm_id: realm_id.clone(), version: wanted, digest, ring: move keys })
+    move ring
+}
+
+/// Where the realm's entry is.
+priv fn place(all: Vec<Entry>, realm_id: str) -> Option<u64> {
+    for i in 0..all.len() { if all[i].realm_id == realm_id { return .Some(i) } }
+    .None
+}
+
+/// The version of the keys in memory.
+priv fn Niche.known(n: Niche, realm_id: str) -> Option<i64> {
+    std.sync.Shared.with_mutex(n.entries) { mut all => if place(all, realm_id) is .Some(i) { .Some(all[i].version) } else { .None } }
+}
+
+priv fn Niche.lookup(n: Niche, realm_id: str, version: i64) -> Option<Ring> {
+    std.sync.Shared.with_mutex(n.entries) { mut all =>
+        let .Some(i) = place(all, realm_id) else { return .None }
+        if all[i].version >= version { .Some(Ring { keys: std.sync.Shared.share(all[i].ring) }) } else { .None }
+    }
+}
+
+/// Moves the entry to a newer version if its keys are still the same.
+priv fn Niche.confirm(n: Niche, realm_id: str, version: i64, digest: [u8; 32]) -> Option<Ring> {
+    std.sync.Shared.with_mutex(n.entries) { mut all =>
+        let .Some(i) = place(all, realm_id) else { return .None }
+        if all[i].digest != digest { return .None }
+        all[i].version = std.num.max(all[i].version, version)
+        .Some(Ring { keys: std.sync.Shared.share(all[i].ring) })
+    }
+}
+
+/// Puts an entry in place of the realm's old one, unless another worker already has a newer one.
+priv fn Niche.keep(n: Niche, move fresh: Entry) {
+    let extra: Option<Entry> = std.sync.Shared.with_mutex(n.entries) { mut all =>
+        let old = place(all, fresh.realm_id)
+        if old is .Some(i) && all[i].version > fresh.version { return .Some(move fresh) }
+        all.push_linear(move fresh)
+        if old is .Some(i) { (try all.remove(i)).ok() } else if all.len() > MAX_RINGS { (try all.remove(0)).ok() } else { .None }
+    }
+    // Outside the lock, because it wipes the keys.
+    if move extra is .Some(entry) { drop_entry(move entry) }
+}
+
+/// Drops the keys of a realm that was deleted.
+pub fn Niche.forget(n: Niche, realm_id: str) {
+    let gone: Option<Entry> = std.sync.Shared.with_mutex(n.entries) { mut all => if place(all, realm_id) is .Some(i) { (try all.remove(i)).ok() } else { .None } }
+    if move gone is .Some(entry) { drop_entry(move entry) }
+}
+
+/// The keys of a realm with an active key for `algorithm`, which is made if there is none. Use it to
+/// sign or encrypt, and [[Niche.ring]] to check or decrypt.
+///
+/// It fails with `Refused` if no provider makes keys for this algorithm.
+pub fn Niche.ring_for(n: Niche, realm_id: str, use: plasma.KeyUse, algorithm: str) -> Ring
+    needs { sql.Db, std.sys.Clock, std.sys.Random }
+    fails { sql.Error, stem.Refused, clot.Error }
+{
+    let ring = n.ring(realm_id)?
+    if ring.has_active(use, algorithm) { return move ring }
+    ring.release()
+    let .Some(component) = fallback(use, algorithm) else { fail stem.Refused { message: "No key provider supports the algorithm $algorithm" } }
+    prepare(realm_name(realm_id)?, mut component)?
+    let id = clot.random_uuid()?
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            // From here on no other replica can add a key to this realm. One that did it before gets
+            // its key used, and ours was made for nothing.
+            marrow.realm.touch(realm_id)?
+            if !stored_active(realm_id, use, algorithm)? { store(realm_id, id, move component)? }
+        }
+    })?
+    let filled = n.ring(realm_id)?
+    if filled.has_active(use, algorithm) { return move filled }
+    filled.release()
+    fail stem.Refused { message: "No key provider supports the algorithm $algorithm" }
+}
+
+priv fn Ring.has_active(r: Ring, use: plasma.KeyUse, algorithm: str) -> bool needs { std.sys.Clock } {
+    let now = wall_ms()
+    r.with { ring => ring.active(use, algorithm, now).is_some() }
+}
+
+/// Whether the database has an active key for the algorithm.
+priv fn stored_active(realm_id: str, use: plasma.KeyUse, algorithm: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let ring = Keyring.load(marrow.component.realm_keys(realm_id)?)
+    let found = ring.active(use, algorithm, wall_ms()).is_some()
+    ring.wipe()
+    found
+}
+
+/// This server's clock in milliseconds since 1970, which the functions of [[Keyring]] want.
+pub fn wall_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+priv fn digest_of(stored: Vec<marrow.component.RealmKey>) -> [u8; 32] {
+    let all = std.bytes.Bytes.new()
+    for key in stored { all.push_str(plasma.encode(with_secrets(key))); all.push_byte('\n') }
+    let digest = std.crypto.sha256(all)
+    let bytes = all.into_vec()
+    std.mem.volatile_zero_slice(mut bytes)
+    digest
+}

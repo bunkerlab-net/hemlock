@@ -30,3 +30,9 @@ The customer's answers to [conflicts.md](conflicts.md), given on 2026-12-24.
 ## Open
 
 CONF-06, CONF-07, CONF-10, CONF-13, CONF-14, CONF-17 and CONF-22 to CONF-25 are not decided. Decide each one in the unit that needs it, and record it here.
+
+Until CONF-17 and CONF-24 are decided, a realm refuses these keys with a clear message (`crates/stem`):
+
+- Ed448 keys, because Blood has no Ed448. Ed25519 works.
+- Keys in a Java key store file. The replicas have no files of their own, and the admin API can take the same key as provider `rsa` or `rsa-enc`.
+- RSA keys of 1024 bits, which can be broken. Keycloak still offers them.

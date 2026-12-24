@@ -1,0 +1,113 @@
+/// Keys that change while a replica looks at them.
+namespace stem
+
+/// What another replica does while this one works.
+@derive(Copy, Eq)
+priv enum Deed {
+    /// Gives the realm a new HMAC key, right after the first query.
+    ReplaceKey,
+    /// Changes something else in the realm after every query, as an import does.
+    Import,
+}
+
+priv fn Deed.happen(d: Deed) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    match d {
+        // A new size makes a new secret with a new id.
+        .ReplaceKey => stem.key.update("r1", "mac", plasma.Component { config: .Some(singles([("secretSize", "32")])) }) catch { _ => fail sql.Error.Internal },
+        .Import => marrow.realm.touch("r1")?,
+    }
+}
+
+priv layer Meddler(deed: Deed): sql.Db needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    let queries: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+
+    fn dialect() -> sql.Dialect { sql.Db.dialect() }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        let out = sql.Db.run(tx, kind, s, params, stmt_id)?
+        let is_first = queries.fetch_add(1, .AcqRel) == 0
+        if tx is .Auto && (is_first || deed == .Import) { deed.happen()? }
+        out
+    }
+    fn exec_script(s: str) fails { sql.Error } { sql.Db.exec_script(s)? }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { sql.Db.begin(mode)? }
+    fn commit(tx_id: u64) fails { sql.Error } { sql.Db.commit(tx_id)? }
+    fn rollback(tx_id: u64) fails { sql.Error } { sql.Db.rollback(tx_id)? }
+}
+
+/// A token signed with the HMAC key that this view has.
+priv fn mac_token(niche: stem.key.Niche, version: i64) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let ring = niche.ring_at("r1", version)?
+    defer ring.release()
+    let signed: Option<str> = ring.with { keys => if keys.active(.Sig, "HS512", 0) is .Some(key) { (try key.sign(clot.JwsHeader { seal: .HS512 }, "{}")).ok() } else { Option<str>.None } }
+    if signed is .Some(token) { token.clone() } else { fail sql.Error.NotFound }
+}
+
+test "a key that is replaced while it loads never signs under the wrong id" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        bare_realm()?
+        for own in quick_keys()? { stem.key.store("r1", own.id ?? "", own.clone())? }
+        let version = marrow.realm.version("r1")? ?? 0
+        let niche = stem.key.Niche.new()
+        defer niche.close()
+        let before = niche.ring("r1")?
+        defer before.release()
+        let late = stem.key.Niche.new()
+        defer late.close()
+        let text = ""
+        provide { Meddler(.ReplaceKey) } { text = mac_token(late, version)? }
+        let after = niche.ring("r1")?
+        defer after.release()
+        let token = clot.Jws.parse(text)?
+        assert before.with { keys => (try keys.verify(token)).is_ok() } || after.with { keys => (try keys.verify(token)).is_ok() }
+    }
+}
+
+test "a realm that was made again under its old id gets its own keys" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        bare_realm()?
+        stem.key.store("r1", "old", quick_keys()?[0].clone())?
+        let niche = stem.key.Niche.new()
+        defer niche.close()
+        assert kids(niche, "r1")? == ["old"]
+        // Another replica deleted the realm and imported it again. The clock of the database went back
+        // meanwhile, as it does when a standby takes over.
+        assert marrow.realm.delete("r1")?
+        marrow.realm.create("r1", new_realm("r1"))?
+        stem.key.store("r1", "new", quick_keys()?[0].clone())?
+        let _ = sql"UPDATE realm SET version = 5 WHERE id = 'r1'".exec()?
+        assert kids(niche, "r1")? == ["new"]
+        // A request that read the version earlier than another one gets the newer keys.
+        let ring = niche.ring_at("r1", 4)?
+        defer ring.release()
+        assert ring.with { keys => keys.keys()[0].provider.clone() } == "new"
+    }
+}
+
+test "blank settings of a new key count as unset" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        bare_realm()?
+        // The admin console sends every field of its form.
+        let config = singles([("priority", ""), ("enabled", " "), ("algorithm", "HS256")])
+        config.insert("secretSize", ["", "32"])
+        config.insert("active", [])
+        stem.key.create("r1", "k", plasma.Component { name: .Some("k"), provider_id: .Some("hmac-generated"), config: .Some(move config) })?
+        let stored = marrow.component.realm_keys("r1")?[0].component.config ?? std.BTreeMap.new()
+        assert stored.keys_cloned() == ["algorithm", "kid", "secretSize"] && stored.get_cloned("secretSize") == .Some(["32"])
+    }
+}
+
+test "a key can be changed while the realm is busy" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        bare_realm()?
+        for own in quick_keys()? { stem.key.store("r1", own.id ?? "", own.clone())? }
+        let patch = plasma.Component { config: .Some(singles([("priority", "7")])) }
+        provide { Meddler(.Import) } { stem.key.update("r1", "sign", patch)? }
+        // But not on top of a change to the same key, which counts too.
+        provide { Meddler(.ReplaceKey) } { stem.key.update("r1", "mac", patch)? }
+        for key in marrow.component.realm_keys("r1")? {
+            let config = key.component.config ?? std.BTreeMap.new()
+            assert config.get_cloned("priority") == .Some(["7"])
+            if key.component.id == .Some("mac") { assert config.get_cloned("secretSize") == .Some(["32"]) }
+        }
+    }
+}
