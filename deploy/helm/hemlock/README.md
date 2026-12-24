@@ -45,6 +45,12 @@ Empty passwords are generated once and stored in the Secret. Helm keeps this Sec
 | `postgresql.userDatabase.name.secretKey` | Key of the database name. | `POSTGRES_DB` |
 | `postgresql.userDatabase.user.secretKey` | Key of the user name. | `USERDB_USER` |
 | `postgresql.userDatabase.password.secretKey` | Key of the user's password. | `USERDB_PASSWORD` |
+| `postgresql.image.repository` | Database image. | `postgres` |
+| `postgresql.image.tag` | Database version. | `19.0-alpine` |
+| `postgresql.podSecurityContext.fsGroup` | Group of the volume. 70 is `postgres` in the Alpine image. | `70` |
+| `postgresql.podSecurityContext.supplementalGroups` | Further groups of the database pod. | `[70]` |
+| `postgresql.securityContext.runAsUser` | Numeric user ID of `postgres`. | `70` |
+| `postgresql.securityContext.runAsGroup` | Numeric group ID of `postgres`. | `70` |
 | `postgresql.podLabels` | Labels for the database pod. | `{sidecar.istio.io/inject: "false"}` |
 | `postgresql.storage.requestedSize` | Volume size. | `8Gi` |
 
