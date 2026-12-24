@@ -1,0 +1,158 @@
+/// Reads and writes every realm in Keycloak's own test resources.
+///
+/// The files are not copied into this repository. The test looks for a Keycloak checkout in
+/// `HEMLOCK_KEYCLOAK_SRC`, or in `.tmp/ref/keycloak`, and says so when there is none.
+namespace plasma
+
+priv struct Differences {
+    /// Values that the input has and the output does not, by path.
+    lost: std.BTreeMap<str, u64> = std.BTreeMap.new(),
+    /// Values that only the output has. They are Java's defaults.
+    added: std.BTreeMap<str, u64> = std.BTreeMap.new(),
+}
+
+priv fn count(mut into: std.BTreeMap<str, u64>, path: str) {
+    let seen = into.get_cloned(path) ?? 0
+    into.insert(path.clone(), seen + 1)
+}
+
+/// The text that Keycloak would keep, because it turns numbers and booleans into text where the
+/// field holds text, and text into numbers and booleans where it does not.
+priv fn scalar(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone(),
+        .Number { value } => value.text.clone(),
+        .Bool { value } => "$value",
+        _ => "",
+    }
+}
+
+priv fn is_container(v: std.json.Value) -> bool { v.is_array() || v.is_object() }
+
+priv fn compare(before: std.json.Value, after: std.json.Value, path: str, mut found: Differences) {
+    match before {
+        .Object { keys, values } if after.is_object() => {
+            for i in 0..keys.len() {
+                // Keys of maps vary, so they would hide which field is meant.
+                let step = "$path.${keys[i]}"
+                if values[i].is_null() { continue }
+                if after.get_view(keys[i]) is .Some(value) {
+                    compare(values[i], value, step, mut found)
+                } else {
+                    count(mut found.lost, step)
+                }
+            }
+            if after is .Object { keys: written, .. } {
+                for i in 0..written.len() {
+                    if before.get_view(written[i]).is_none() { count(mut found.added, "$path.${written[i]}") }
+                }
+            }
+        },
+        .List { items } if after.is_array() => {
+            let kept: Vec<std.json.Value> = []
+            for i in 0..items.len() { if !items[i].is_null() { kept.push(items[i].clone()) } }
+            if kept.len() != after.len() { count(mut found.lost, "$path[]"); return }
+            for i in 0..kept.len() {
+                if after.at_view(i) is .Some(value) { compare(kept[i], value, "$path[]", mut found) }
+            }
+        },
+        _ => if is_container(before) || is_container(after) || scalar(before) != scalar(after) { count(mut found.lost, path) },
+    }
+}
+
+priv fn find_json(dir: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for item in std.sys.Fs.list(dir)? {
+        let path = std.path.join(dir, item.name)
+        if item.kind is .Dir {
+            let skipped: Vec<str> = ["node_modules", "target", "java", ".git", "messages"]
+            if !skipped.contains(item.name) { find_json(path, mut out)? }
+        } else if item.name.ends_with(".json") {
+            out.push(path)
+        }
+    }
+}
+
+/// The realms in a file: itself, or its elements. Adapter configurations and server information
+/// also have a `realm` field, and are not realms.
+priv fn realms_in(text: str) -> Vec<std.json.Value> {
+    let doc = std.json.Value.parse(text) catch { _ => return [] }
+    let found: Vec<std.json.Value> = []
+    if is_realm(doc) { found.push(doc.clone()) }
+    for i in 0..doc.len() {
+        if doc.at_view(i) is .Some(item) { if is_realm(item) { found.push(item.to_owned()) } }
+    }
+    found
+}
+
+priv fn is_realm(v: std.json.Value) -> bool {
+    if !(v.get_view("auth-server-url").is_none() && v.get_view("resource").is_none()) { return false }
+    if v.get_view("realm") is .Some(name) { name.is_str() } else { false }
+}
+
+/// Where the output differs from the input, and why Keycloak's own output differs the same way.
+priv fn expected_losses() -> Vec<str> {
+    [
+        // A scope given by name becomes an object.
+        ".clients[].authorizationSettings.resources[].scopes[]",
+        // Becomes `uris`.
+        ".clients[].authorizationSettings.resources[].uri",
+        // A single attribute value becomes a list.
+        ".users[].attributes.old-email",
+        ".users[].attributes.phone",
+        // Dropped since Keycloak 4. Keycloak skips every unknown field of a consent.
+        ".users[].clientConsents[].grantedClientRoles",
+        ".users[].clientConsents[].grantedProtocolMappers",
+        // Keycloak marks it `@JsonIgnore`.
+        ".identityFederationEnabled",
+    ]
+}
+
+/// Fields that Keycloak writes even when the input does not have them.
+priv fn expected_defaults() -> Vec<str> {
+    [
+        "authenticatorFlow", "autheticatorFlow", "allowRemoteResourceManagement", "policyEnforcementMode", "resources", "policies",
+        "scopes", "uris", "logic", "decisionStrategy", "consentRequired", "subGroups", "priority", "composite", "fullSyncPeriod",
+        "changedSyncPeriod", "lastSync",
+    ]
+}
+
+test "every realm in Keycloak's test resources survives reading and writing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let root = std.sys.Env.var("HEMLOCK_KEYCLOAK_SRC") ?? ".tmp/ref/keycloak"
+        if !std.sys.Fs.exists(root)? {
+            std.sys.Stdio.eprintln("NOT TESTED: no Keycloak checkout at $root, set HEMLOCK_KEYCLOAK_SRC")
+            return
+        }
+        let files: Vec<str> = []
+        find_json(root, mut files)?
+        let realms: u64 = 0
+        let problems: Vec<str> = []
+        let found = Differences {}
+        for file in files {
+            let text = try { std.sys.Fs.read_text(file)? } catch { _ => continue }
+            if !text.contains("\"realm\"") { continue }
+            for realm in realms_in(text) {
+                realms += 1
+                try {
+                    let written = encode(decode<Realm>(std.json.encode(realm))?)
+                    compare(realm, std.json.Value.parse(written)?, "", mut found)
+                    // Writing what was read must change nothing more.
+                    if encode(decode<Realm>(written)?) != written { problems.push("$file: the second writing differs") }
+                } catch {
+                    Rejected { path, reason } => problems.push("$file: $path: $reason"),
+                    std.json.Bad { at, .. } => problems.push("$file: wrote bad JSON at $at"),
+                }
+            }
+        }
+        let losses = expected_losses()
+        for path in found.lost.keys_cloned() { if !losses.contains(path) { problems.push("lost $path") } }
+        let defaults = expected_defaults()
+        for path in found.added.keys_cloned() {
+            let steps = path.split(".")
+            if !defaults.contains(steps[steps.len() - 1]) { problems.push("added $path") }
+        }
+        for line in problems { std.sys.Stdio.eprintln(line) }
+        assert problems.is_empty()
+        assert realms >= 77
+    }
+}

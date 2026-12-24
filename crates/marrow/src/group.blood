@@ -1,0 +1,311 @@
+/// Groups, which form a tree in each realm.
+///
+/// The groups of organizations live in the same tables. [[list]], [[search]] and [[count]] leave
+/// them out, as Keycloak does.
+namespace marrow.group
+
+@derive(sql.Row)
+priv struct GroupRow { id: str, parent_id: Option<str>, name: str, description: Option<str>, children: i64 }
+
+@derive(sql.Row)
+priv struct AttributeRow { group_id: str, name: str, value: str }
+
+/// A group's place in the tree.
+@derive(sql.Row)
+priv struct Node { id: str, parent_id: Option<str>, name: str }
+
+priv fn write_attributes(id: str, attributes: std.BTreeMap<str, Vec<str>>) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM group_attribute WHERE group_id = $id".exec()?
+    let rows: Vec<(str, i64, str)> = []
+    attributes.for_each { name, values =>
+        for i in 0..values.len() { rows.push((name.clone(), i.to_i64(), values[i].clone())) }
+    }
+    let _ = sql.insert_many_chunked("group_attribute", ["group_id", "name", "position", "value"], rows, marrow.MAX_BINDS, |row: (str, i64, str), mut out: Vec<sql.Val>| -> () {
+        out.push(sql.text(id))
+        out.push(sql.text(row.0))
+        out.push(sql.int(row.1))
+        out.push(sql.text(row.2))
+    })?
+}
+
+/// Adds a group at the top, or inside `parent_id`. Its `sub_groups` are not created.
+pub fn create(realm_id: str, parent_id: Option<str>, id: str, group: plasma.Group) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            marrow.realm.touch(realm_id)?
+            insert(realm_id, parent_id, id, group, false)?
+        }
+    })?
+}
+
+/// Inserts without raising the realm's version. A child belongs to an organization if its parent
+/// does.
+fn insert(realm_id: str, parent_id: Option<str>, id: str, group: plasma.Group, is_organization: bool) needs { sql.Db } fails { sql.Error } {
+    let name = marrow.required(group.name)?
+    let name_lower = std.text.lower(name)
+    if parent_id is .Some(parent) {
+        marrow.must_change(sql"""
+            INSERT INTO user_group (id, realm_id, parent_id, is_organization, name, name_lower, description)
+            SELECT $id, realm_id, id, is_organization, $name, $name_lower, ${group.description} FROM user_group
+            WHERE id = $parent AND realm_id = $realm_id
+        """.exec()?)?
+    } else {
+        let _ = sql"""
+            INSERT INTO user_group (id, realm_id, is_organization, name, name_lower, description)
+            VALUES ($id, $realm_id, $is_organization, $name, $name_lower, ${group.description})
+        """.exec()?
+    }
+    if group.attributes is .Some(attributes) { write_attributes(id, attributes)? }
+}
+
+/// Changes the name, description and attributes. As in Keycloak, the description is always
+/// replaced, and unset attributes stay.
+pub fn update(realm_id: str, id: str, group: plasma.Group) needs { sql.Db } fails { sql.Error } {
+    let name_lower: Option<str> = if group.name is .Some(name) { .Some(std.text.lower(name)) } else { .None }
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            marrow.realm.touch(realm_id)?
+            marrow.must_change(sql"""
+                UPDATE user_group SET name = COALESCE(${group.name}, name), name_lower = COALESCE($name_lower, name_lower),
+                description = ${group.description} WHERE id = $id AND realm_id = $realm_id
+            """.exec()?)?
+            if group.attributes is .Some(attributes) { write_attributes(id, attributes)? }
+        }
+    })?
+}
+
+/// Moves a group, with everything below it, to the top or into another group. Fails with `Usage`
+/// if the new parent is the group itself or below it.
+pub fn move_to(realm_id: str, id: str, parent_id: Option<str>) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            // This also stops two moves from building a loop together.
+            marrow.realm.touch(realm_id)?
+            if parent_id is .Some(parent) {
+                marrow.must_change(sql"""
+                    SELECT count(*) FROM user_group p JOIN user_group g ON g.realm_id = p.realm_id AND g.is_organization = p.is_organization
+                    WHERE p.id = $parent AND g.id = $id AND p.realm_id = $realm_id
+                """.scalar<i64>()?)?
+                if with_ancestors([parent.clone()])?.contains(id) { fail sql.Error.Usage }
+            }
+            marrow.must_change(sql"UPDATE user_group SET parent_id = $parent_id WHERE id = $id AND realm_id = $realm_id".exec()?)?
+        }
+    })?
+}
+
+/// Deletes the group and everything below it. Returns whether it existed.
+pub fn delete(realm_id: str, id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> bool {
+        provide { sql.InTx(tx.id()) } { marrow.realm.touch(realm_id)? }
+        tx.exec(sql"DELETE FROM user_group WHERE id = $id AND realm_id = $realm_id")? > 0
+    })?
+}
+
+pub fn find(realm_id: str, id: str) -> Option<plasma.Group> needs { sql.Db } fails { sql.Error } {
+    marrow.only(query(sql"WHERE g.id = $id AND g.realm_id = $realm_id")?)
+}
+
+/// Finds by path, such as `/staff/on-call`. A name that contains `/` matches too.
+pub fn find_by_path(realm_id: str, path: str) -> Option<plasma.Group> needs { sql.Db } fails { sql.Error } {
+    let wanted = path.trim()
+    if !wanted.starts_with("/") { wanted = "/$wanted" }
+    if wanted.len() > 1 && wanted.ends_with("/") { wanted = wanted[..wanted.len() - 1].clone() }
+    // Only the last name must match, so a name with a slash in it is found by its full path.
+    let candidates = query(sql"WHERE g.realm_id = $realm_id AND g.is_organization = FALSE AND g.name IN ${sql.list(endings(wanted))}")?
+    for group in move candidates { if (group.path.clone() ?? "") == wanted { return .Some(move group) } }
+    .None
+}
+
+/// Everything after each `/` of a path: each possible name of the group at its end.
+priv fn endings(path: str) -> Vec<str> {
+    let found: Vec<str> = []
+    for i in 0..path.len() { if path.byte(i) == '/' { found.push(path[i + 1..].clone()) } }
+    found
+}
+
+/// The groups at the top, or directly inside `parent_id`, by name. `search` looks for a part of the
+/// name, ignoring case, or with `exact` for the whole name.
+pub fn list(realm_id: str, parent_id: Option<str>, search: str, exact: bool, page: marrow.Page) -> Vec<plasma.Group> needs { sql.Db } fails { sql.Error } {
+    let place = if parent_id is .Some(parent) { sql"g.parent_id = $parent" } else { sql"g.parent_id IS NULL AND g.is_organization = FALSE" }
+    let matching = if search.is_empty() {
+        sql.frag("")
+    } else if exact {
+        sql"g.name = $search"
+    } else {
+        sql"g.name_lower LIKE ${marrow.contains_pattern(search)} ESCAPE '\\'"
+    }
+    query(sql"${sql.where_all([sql"g.realm_id = $realm_id", place, matching])} ORDER BY g.name, g.id ${page.clause()}")?
+}
+
+priv fn name_matches(search: str, exact: bool) -> sql.Query {
+    if exact { return sql"g.name = $search" }
+    // In this search a `*` stands for anything.
+    let pattern = "%${marrow.wildcards(std.text.lower(search))}%"
+    sql"g.name_lower LIKE $pattern ESCAPE '\\'"
+}
+
+/// Groups at any depth whose name matches, by name.
+pub fn search(realm_id: str, text: str, exact: bool, page: marrow.Page) -> Vec<plasma.Group> needs { sql.Db } fails { sql.Error } {
+    query(sql"WHERE g.realm_id = $realm_id AND g.is_organization = FALSE AND ${name_matches(text, exact)} ORDER BY g.name, g.id ${page.clause()}")?
+}
+
+/// Groups at any depth that have all these attributes with exactly these values, by name.
+pub fn search_by_attributes(realm_id: str, attributes: [(str, str)], page: marrow.Page) -> Vec<plasma.Group> needs { sql.Db } fails { sql.Error } {
+    let conditions: Vec<sql.Query> = [sql"g.realm_id = $realm_id", sql"g.is_organization = FALSE"]
+    for i in 0..attributes.len {
+        let name = attributes[i].0
+        let value = attributes[i].1
+        conditions.push(sql"g.id IN (SELECT group_id FROM group_attribute WHERE name = $name AND value = $value)")
+    }
+    query(sql"${sql.where_all(conditions)} ORDER BY g.name, g.id ${page.clause()}")?
+}
+
+/// The number of groups that [[search]] finds without a page, or of all groups for an empty text.
+pub fn count(realm_id: str, text: str, top_only: bool) -> i64 needs { sql.Db } fails { sql.Error } {
+    let top = if top_only { sql"g.parent_id IS NULL" } else { sql.frag("") }
+    let matching = if text.is_empty() { sql.frag("") } else { name_matches(text, false) }
+    let conditions = sql.where_all([sql"g.realm_id = $realm_id", sql"g.is_organization = FALSE", top, matching])
+    sql"SELECT count(*) FROM user_group g $conditions".scalar<i64>()?
+}
+
+/// Arranges found groups as a tree: each one inside its parents, up to the top. Keycloak answers a
+/// search this way. Parents that did not match are there without attributes.
+pub fn tree(realm_id: str, found: Vec<plasma.Group>) -> Vec<plasma.Group> needs { sql.Db } fails { sql.Error } {
+    let known = std.BTreeMap.new<str, plasma.Group>()
+    for group in found { known.insert(group.id.clone() ?? "", group.clone()) }
+    let missing: Vec<str> = []
+    for id in with_ancestors(known.keys_cloned())? { if !known.contains(id) { missing.push(id.clone()) } }
+    for chunk in marrow.chunks(missing) {
+        for parent in move query(sql"WHERE g.realm_id = $realm_id AND g.id IN ${sql.list(chunk)}")? {
+            parent.attributes = .None
+            known.insert(parent.id.clone() ?? "", move parent)
+        }
+    }
+    // Deepest first, so that each group is complete when it goes into its parent.
+    let order: Vec<(u64, str)> = []
+    known.for_each { id, group => order.push(((group.path.clone() ?? "").split("/").len(), id.clone())) }
+    order.sort_by { (a: (u64, str), b: (u64, str)) -> Ordering => b.0.cmp(a.0) }
+    let top: Vec<plasma.Group> = []
+    let inside = std.BTreeMap.new<str, Vec<plasma.Group>>()
+    for (_, id) in order {
+        let .Some(group) = known.remove(id) else { continue }
+        group.sub_groups = inside.remove(id) ?? []
+        group.sub_groups.sort_by { (a: plasma.Group, b: plasma.Group) -> Ordering => (a.name ?? "").cmp(b.name ?? "") }
+        if group.parent_id.clone() is .Some(parent) { marrow.gather(mut inside, parent, move group) } else { top.push(move group) }
+    }
+    top.sort_by { (a: plasma.Group, b: plasma.Group) -> Ordering => (a.name ?? "").cmp(b.name ?? "") }
+    top
+}
+
+/// The groups that `tail` selects from `user_group g`, each with its path, attributes and number of
+/// subgroups. The number of queries depends on the depth of the tree, not on the number of groups.
+fn query(tail: sql.Query) -> Vec<plasma.Group> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"""
+        SELECT g.id, g.parent_id, g.name, g.description,
+        (SELECT count(*) FROM user_group c WHERE c.parent_id = g.id) AS children FROM user_group g $tail
+    """.query_as<GroupRow>()?
+    let ids = [row.id.clone() for row in rows]
+    let attributes = std.BTreeMap.new<str, std.BTreeMap<str, Vec<str>>>()
+    for chunk in marrow.chunks(ids) {
+        for row in move sql"SELECT group_id, name, value FROM group_attribute WHERE group_id IN ${sql.list(chunk)} ORDER BY group_id, name, position".query_as<AttributeRow>()? {
+            let own = attributes.remove(row.group_id) ?? std.BTreeMap.new()
+            marrow.gather(mut own, row.name, row.value)
+            attributes.insert(row.group_id, move own)
+        }
+    }
+    let parents: Vec<str> = []
+    for row in rows { if row.parent_id is .Some(parent) { parents.push(parent.clone()) } }
+    let nodes = load_nodes(parents)?
+    let groups: Vec<plasma.Group> = Vec.with_capacity(rows.len())
+    for row in move rows {
+        let path = path_of(nodes, row.parent_id, row.name)
+        groups.push(plasma.Group {
+            path: .Some(path),
+            attributes: .Some(attributes.remove(row.id) ?? std.BTreeMap.new()),
+            id: .Some(row.id),
+            parent_id: row.parent_id,
+            name: .Some(row.name),
+            description: row.description,
+            sub_group_count: .Some(row.children),
+        })
+    }
+    groups
+}
+
+/// These groups and all their ancestors, one query for each level.
+priv fn load_nodes(ids: [str]) -> std.BTreeMap<str, Node> needs { sql.Db } fails { sql.Error } {
+    let nodes = std.BTreeMap.new<str, Node>()
+    let asked = std.BTreeSet.new<str>()
+    let level: Vec<str> = []
+    for id in ids { if asked.insert(id.clone()) { level.push(id.clone()) } }
+    while !level.is_empty() {
+        let next: Vec<str> = []
+        for chunk in marrow.chunks(level) {
+            for node in move sql"SELECT id, parent_id, name FROM user_group WHERE id IN ${sql.list(chunk)}".query_as<Node>()? {
+                if node.parent_id is .Some(parent) { if asked.insert(parent.clone()) { next.push(parent.clone()) } }
+                nodes.insert(node.id.clone(), move node)
+            }
+        }
+        level = move next
+    }
+    nodes
+}
+
+/// The ids of these groups and of all their ancestors.
+fn with_ancestors(ids: [str]) -> Vec<str> needs { sql.Db } fails { sql.Error } { load_nodes(ids)?.keys_cloned() }
+
+priv fn path_of(nodes: std.BTreeMap<str, Node>, parent_id: Option<str>, name: str) -> str {
+    let names: Vec<str> = [name.clone()]
+    let above = parent_id.clone()
+    while above is .Some(id) {
+        let .Some(node) = nodes.get_view(id) else { break }
+        names.push(node.name.clone())
+        above = node.parent_id.clone()
+    }
+    names.push("")
+    names.reverse()
+    std.text.join(names, "/")
+}
+
+/// Gives a role to everyone in the group and below it.
+pub fn add_role(realm_id: str, id: str, role_id: str) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } { marrow.realm.touch(realm_id)? }
+        marrow.must_change(tx.exec(sql"""
+            INSERT INTO group_role (group_id, role_id)
+            SELECT g.id, r.id FROM user_group g JOIN role r ON r.realm_id = g.realm_id
+            WHERE g.id = $id AND r.id = $role_id AND g.realm_id = $realm_id
+            ON CONFLICT (group_id, role_id) DO UPDATE SET role_id = excluded.role_id
+        """)?)?
+    })?
+}
+
+pub fn remove_role(realm_id: str, id: str, role_id: str) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } { marrow.realm.touch(realm_id)? }
+        let _ = tx.exec(sql"""
+            DELETE FROM group_role WHERE group_id = $id AND role_id = $role_id
+            AND group_id IN (SELECT id FROM user_group WHERE realm_id = $realm_id)
+        """)?
+    })?
+}
+
+/// The roles that the group has directly, by name.
+pub fn roles(realm_id: str, id: str) -> Vec<plasma.Role> needs { sql.Db } fails { sql.Error } {
+    marrow.role.query(sql"WHERE r.realm_id = $realm_id AND r.id IN (SELECT role_id FROM group_role WHERE group_id = $id) ORDER BY r.name, r.id")?
+}
+
+/// The groups that a user is directly in, by name.
+pub fn of_user(realm_id: str, user_id: str, page: marrow.Page) -> Vec<plasma.Group> needs { sql.Db } fails { sql.Error } {
+    query(sql"""
+        WHERE g.realm_id = $realm_id AND g.id IN (SELECT group_id FROM user_group_member WHERE user_id = $user_id) AND g.is_organization = FALSE
+        ORDER BY g.name, g.id ${page.clause()}
+    """)?
+}
+
+/// The users directly in the group, by username.
+pub fn members(realm_id: str, id: str, page: marrow.Page) -> Vec<plasma.User> needs { sql.Db } fails { sql.Error } {
+    marrow.user.query(sql"""
+        WHERE u.realm_id = $realm_id AND u.id IN (SELECT user_id FROM user_group_member WHERE group_id = $id) ORDER BY u.username, u.id ${page.clause()}
+    """, false)?
+}

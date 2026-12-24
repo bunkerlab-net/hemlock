@@ -1,0 +1,177 @@
+/// Realm roles and client roles.
+namespace marrow.role
+
+@derive(sql.Row)
+priv struct RoleRow { id: str, realm_id: str, client_id: Option<str>, name: str, description: Option<str>, settings: str, children: i64 }
+
+priv fn settings_of(attributes: Option<std.BTreeMap<str, Vec<str>>>) -> str { plasma.encode(plasma.Role { attributes: attributes.clone() }) }
+
+priv fn lowered(text: Option<str>) -> Option<str> { if text is .Some(t) { .Some(std.text.lower(t)) } else { .None } }
+
+/// Adds a realm role, or a role of the client with the internal id `client_id`. The roles in
+/// `composites` are not linked: use [[add_child]].
+pub fn create(realm_id: str, client_id: Option<str>, id: str, role: plasma.Role) needs { sql.Db } fails { sql.Error } {
+    let name = marrow.required(role.name)?
+    let name_lower = std.text.lower(name)
+    let description_lower = lowered(role.description)
+    let settings = settings_of(role.attributes)
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } { marrow.realm.touch(realm_id)? }
+        if client_id is .Some(owner) {
+            marrow.must_change(tx.scalar<i64>(sql"SELECT count(*) FROM client WHERE id = $owner AND realm_id = $realm_id")?)?
+        }
+        let _ = tx.exec(sql"""
+            INSERT INTO role (id, realm_id, client_id, name, name_lower, description, description_lower, settings)
+            VALUES ($id, $realm_id, $client_id, $name, $name_lower, ${role.description}, $description_lower, $settings)
+        """)?
+    })?
+}
+
+/// Changes the name, description and attributes. As in Keycloak, the description is always
+/// replaced, and unset attributes stay.
+pub fn update(realm_id: str, id: str, role: plasma.Role) needs { sql.Db } fails { sql.Error } {
+    let name_lower = lowered(role.name)
+    let description_lower = lowered(role.description)
+    let settings: Option<str> = if role.attributes.is_some() { .Some(settings_of(role.attributes)) } else { .None }
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } { marrow.realm.touch(realm_id)? }
+        marrow.must_change(tx.exec(sql"""
+            UPDATE role SET name = COALESCE(${role.name}, name), name_lower = COALESCE($name_lower, name_lower),
+            description = ${role.description}, description_lower = $description_lower, settings = COALESCE($settings, settings)
+            WHERE id = $id AND realm_id = $realm_id
+        """)?)?
+    })?
+}
+
+/// Deletes the role and takes it from everyone who has it. Returns whether it existed.
+pub fn delete(realm_id: str, id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> bool {
+        provide { sql.InTx(tx.id()) } { marrow.realm.touch(realm_id)? }
+        tx.exec(sql"DELETE FROM role WHERE id = $id AND realm_id = $realm_id")? > 0
+    })?
+}
+
+pub fn find(realm_id: str, id: str) -> Option<plasma.Role> needs { sql.Db } fails { sql.Error } {
+    marrow.only(query(sql"WHERE r.id = $id AND r.realm_id = $realm_id")?)
+}
+
+/// Finds a realm role, or a role of one client.
+pub fn find_by_name(realm_id: str, client_id: Option<str>, name: str) -> Option<plasma.Role> needs { sql.Db } fails { sql.Error } {
+    marrow.only(query(sql"WHERE r.realm_id = $realm_id AND r.name = $name AND ${owner(client_id)}")?)
+}
+
+priv fn owner(client_id: Option<str>) -> sql.Query {
+    if client_id is .Some(id) { sql"r.client_id = $id" } else { sql"r.client_id IS NULL" }
+}
+
+/// Realm roles, or the roles of one client, by name. `search` looks in the name and description,
+/// ignoring case.
+pub fn list(realm_id: str, client_id: Option<str>, search: str, page: marrow.Page) -> Vec<plasma.Role> needs { sql.Db } fails { sql.Error } {
+    let matching = if search.trim().is_empty() {
+        sql.frag("")
+    } else {
+        let pattern = marrow.contains_pattern(search.trim())
+        sql"(r.name_lower LIKE $pattern ESCAPE '\\' OR r.description_lower LIKE $pattern ESCAPE '\\')"
+    }
+    query(sql"${sql.where_all([sql"r.realm_id = $realm_id", owner(client_id), matching])} ORDER BY r.name, r.id ${page.clause()}")?
+}
+
+/// The roles that `tail` selects from `role r`. `tail` starts with `WHERE`.
+fn query(tail: sql.Query) -> Vec<plasma.Role> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"""
+        SELECT r.id, r.realm_id, r.client_id, r.name, r.description, r.settings,
+        (SELECT count(*) FROM role_composite c WHERE c.parent_id = r.id) AS children FROM role r $tail
+    """.query_as<RoleRow>()?
+    let roles: Vec<plasma.Role> = Vec.with_capacity(rows.len())
+    for row in move rows {
+        let role: plasma.Role = marrow.thaw(row.settings)?
+        role.client_role = .Some(row.client_id.is_some())
+        role.container_id = .Some(row.client_id ?? row.realm_id)
+        role.id = .Some(row.id)
+        role.name = .Some(row.name)
+        role.description = row.description
+        role.composite = row.children > 0
+        role.attributes = .Some(role.attributes.take() ?? std.BTreeMap.new())
+        roles.push(move role)
+    }
+    roles
+}
+
+/// Puts a role inside another, so that everyone who has the parent has the child too.
+pub fn add_child(realm_id: str, parent_id: str, child_id: str) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } { marrow.realm.touch(realm_id)? }
+        marrow.must_change(tx.exec(sql"""
+            INSERT INTO role_composite (parent_id, child_id)
+            SELECT p.id, c.id FROM role p JOIN role c ON c.realm_id = p.realm_id
+            WHERE p.id = $parent_id AND c.id = $child_id AND p.realm_id = $realm_id
+            ON CONFLICT (parent_id, child_id) DO UPDATE SET child_id = excluded.child_id
+        """)?)?
+    })?
+}
+
+pub fn remove_child(realm_id: str, parent_id: str, child_id: str) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } { marrow.realm.touch(realm_id)? }
+        let _ = tx.exec(sql"""
+            DELETE FROM role_composite WHERE parent_id = $parent_id AND child_id = $child_id
+            AND parent_id IN (SELECT id FROM role WHERE realm_id = $realm_id)
+        """)?
+    })?
+}
+
+/// The roles directly inside a role, by name.
+pub fn children(realm_id: str, id: str) -> Vec<plasma.Role> needs { sql.Db } fails { sql.Error } {
+    query(sql"WHERE r.realm_id = $realm_id AND r.id IN (SELECT child_id FROM role_composite WHERE parent_id = $id) ORDER BY r.name, r.id")?
+}
+
+/// The roles with these ids and every role inside them, at any depth. It takes one query for each
+/// level, and roles that contain each other do not make it loop.
+pub fn expand(realm_id: str, ids: [str]) -> Vec<plasma.Role> needs { sql.Db } fails { sql.Error } {
+    let seen = std.BTreeSet.new<str>()
+    let level: Vec<str> = []
+    for id in ids { if seen.insert(id.clone()) { level.push(id.clone()) } }
+    while !level.is_empty() {
+        let next: Vec<str> = []
+        for chunk in marrow.chunks(level) {
+            for child in move sql.column<str>(sql"SELECT DISTINCT child_id FROM role_composite WHERE parent_id IN ${sql.list(chunk)}")? {
+                if seen.insert(child.clone()) { next.push(move child) }
+            }
+        }
+        level = move next
+    }
+    let roles: Vec<plasma.Role> = []
+    let all = seen.to_vec_cloned()
+    for chunk in marrow.chunks(all) { std.Vec.append_move(mut roles, query(sql"WHERE r.realm_id = $realm_id AND r.id IN ${sql.list(chunk)}")?) }
+    roles
+}
+
+/// The roles that a user has directly.
+pub fn of_user(realm_id: str, user_id: str) -> Vec<plasma.Role> needs { sql.Db } fails { sql.Error } {
+    query(sql"WHERE r.realm_id = $realm_id AND r.id IN (SELECT role_id FROM user_role WHERE user_id = $user_id) ORDER BY r.name, r.id")?
+}
+
+/// Every role that a user has: directly, through groups and their parents, and inside other roles.
+pub fn effective(realm_id: str, user_id: str) -> Vec<plasma.Role> needs { sql.Db } fails { sql.Error } {
+    let ids = sql.column<str>(sql"SELECT role_id FROM user_role WHERE user_id = $user_id")?
+    let groups = sql.column<str>(sql"SELECT group_id FROM user_group_member WHERE user_id = $user_id")?
+    let all = marrow.group.with_ancestors(groups)?
+    for chunk in marrow.chunks(all) {
+        std.Vec.append_move(mut ids, sql.column<str>(sql"SELECT DISTINCT role_id FROM group_role WHERE group_id IN ${sql.list(chunk)}")?)
+    }
+    expand(realm_id, ids)?
+}
+
+/// Users who have the role directly, by username.
+pub fn users(realm_id: str, role_id: str, page: marrow.Page) -> Vec<plasma.User> needs { sql.Db } fails { sql.Error } {
+    marrow.user.query(sql"""
+        WHERE u.realm_id = $realm_id AND u.id IN (SELECT user_id FROM user_role WHERE role_id = $role_id) ORDER BY u.username, u.id ${page.clause()}
+    """, false)?
+}
+
+/// Groups that have the role directly, by name.
+pub fn groups(realm_id: str, role_id: str, page: marrow.Page) -> Vec<plasma.Group> needs { sql.Db } fails { sql.Error } {
+    marrow.group.query(sql"""
+        WHERE g.realm_id = $realm_id AND g.id IN (SELECT group_id FROM group_role WHERE role_id = $role_id) ORDER BY g.name, g.id ${page.clause()}
+    """)?
+}

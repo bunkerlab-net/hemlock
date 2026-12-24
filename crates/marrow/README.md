@@ -1,0 +1,111 @@
+# marrow
+
+Storage for Hemlock. All state is in the database, so any replica can serve any request. The same code
+and the same migrations run on SQLite and PostgreSQL 19.
+
+The functions are grouped by entity, for example `marrow.client.find`. They declare
+`needs { sql.Db }`, and take and return `plasma` types.
+
+## Use
+
+- Pass the realm's id. An id from another realm finds nothing, so a caller cannot reach across. A test
+  tries every function with such an id: add new functions to `isolation_tests.blood`.
+- Pass new ids (`plasma.new_id()`) and the time. The functions do not make their own.
+- `create` fails with `UniqueViolation` for a taken name. A write to a missing row, or a link to one,
+  fails with `NotFound`. Removing a link that is not there does nothing. `Usage` means that a field the
+  entity cannot do without is unset.
+- An update leaves unset fields alone, unless its comment says that it replaces the entity.
+- `Page` has no default size. Keycloak's endpoints have defaults that differ, so the caller sets them.
+- A nested list in `plasma.Realm`, such as `clients`, is not stored with the realm. An importer walks
+  the lists and calls the function for each entity.
+- `client.create` and `client.update` refuse a client that has `authorizationSettings`, and fail with
+  `client.Unsupported`, which names the client and the field. Nothing stores these settings yet, and
+  dropping them would remove access rules without a trace.
+
+## Transactions
+
+Each function is atomic by itself. To join several, open one transaction and provide it as the
+database:
+
+```blood
+sql.tx_write(|mut tx: sql.Tx| -> () {
+    provide { sql.InTx(tx.id()) } {
+        marrow.user.create(realm_id, id, user, now)?
+        marrow.event.record_admin(realm_id, event_id, event)?
+    }
+})?
+```
+
+- Use `sql.tx_write` for anything that writes. With `sql.tx`, two SQLite writers can fail each other.
+- Do no other I/O inside a transaction. It holds locks and a connection.
+- A function that changes a realm's configuration calls `marrow.realm.touch` first. That raises the
+  realm's version, and makes concurrent changes to one realm wait for each other. A new writer must do
+  the same.
+- Cache configuration together with `marrow.realm.version`, and load it again when the version differs.
+  Read the version before the configuration. The other way round, a change in between would leave the
+  old configuration under the new version for good.
+- Changes to users, sessions and events do not raise the version. Do not cache those.
+- Never read a value and then write a decision that depends on it, unless a lock or a condition
+  protects it. The tools for that are:
+
+| Need | Tool |
+| --- | --- |
+| Use a value once | `once.consume`, `once.put` |
+| Change state that a request read earlier | `session.save`, `session.save_client`, `login.save`, `credential.replace_data` |
+| Count failed logins | `failure.lock` and `failure.store` in one transaction |
+| Do a job on one replica | `lease.acquire`, then `lease.guard` in each transaction of the job |
+
+`once.consume` belongs in a transaction of its own. Inside a larger one, a rollback would make the
+value usable again.
+
+## Migrations
+
+`marrow.migrate_postgres(url)` applies them on PostgreSQL, and `marrow.migrate()` on the database that
+is provided. Call it at startup, before the server is ready. One replica migrates and the others wait,
+however long that takes. Therefore a migration must not run under `Tourniquet`, which limits how long
+a database may take to answer.
+
+To add one:
+
+1. Append a `sql.Migration` with the next version to `migrations()` in `src/schema.blood`. Never change
+   one that was released, because `sql.migrate` compares checksums and refuses to start.
+2. Keep the old replicas working. During a rolling update they still run on the new schema, so add
+   first, and remove in a later release. They skip a new field in a `settings` column, but cannot read
+   a new value of an enum: release the version that reads it before the one that writes it.
+3. Run `scripts/test-marrow.sh`.
+
+## Schema
+
+- One text for both databases. Use `TEXT`, `BIGINT`, `BOOLEAN` and `BYTEA`, and no SQL that only one of
+  them has.
+- An id is a UUID as text. A time is a `BIGINT` with milliseconds since 1970.
+- A value gets a column if something looks it up, joins on it, sorts by it, requires it to be unique or
+  updates it alone. Everything else goes in the `settings` column, as the JSON of a `plasma` type.
+- The database enforces relations and uniqueness. Every foreign key names what happens on delete, and
+  has an index that starts with its columns. A test checks the index.
+- `user_session`, `login_failure` and events have no foreign key to `user_account`, because users of an
+  external store have no row there. `user.delete` removes their sessions and failures.
+- Usernames and email addresses are stored in lower case. Client ids and the names of realms, roles and
+  groups keep their case and are compared exactly. A `*_lower` column serves searches that ignore case.
+- `user_account.unique_email` is `NULL` where the realm allows duplicate addresses. The unique index
+  skips those rows.
+
+Blood's SQLite does not support `WITH RECURSIVE`, indexes on expressions, an alias in `DELETE`, or a
+subquery in `VALUES`.
+
+## Secrets
+
+This crate stores the bytes it gets. It does not encrypt, and it cannot tell what is secret.
+
+- Realm keys are components of type `org.keycloak.keys.KeyProvider`. Put key material in
+  `component.put_secret`, encrypted by the caller. `component.realm_keys` loads all of a realm's keys.
+- A credential is stored as `secret_data` and `credential_data`. A plain `value` is refused.
+- Single-use values are stored under a digest, so a copy of the database holds no usable codes.
+
+## Tests
+
+`blood test crates/marrow` uses SQLite only, and hides the notice that says so. `scripts/test-marrow.sh`
+runs every test on SQLite and on PostgreSQL 19 in a container, and fails if PostgreSQL was not used.
+To use a server of your own, set `HEMLOCK_TEST_PG_URL`. Each test leaves a schema behind there.
+
+Set `HEMLOCK_KEYCLOAK_SRC` to a Keycloak checkout to also store the realms from its test resources.

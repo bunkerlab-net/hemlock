@@ -1,0 +1,441 @@
+/// Moves domain types in and out of the JSON that Keycloak clients exchange.
+///
+/// Keycloak binds JSON with Jackson, and clients depend on its habits: an unset field is left out,
+/// `null` means unset, an unknown field is an error, the last of two equal keys wins, and a number
+/// or boolean is accepted where text belongs. `@derive(std.Json)` differs in most of these, so
+/// these types use their own trait.
+namespace plasma
+
+/// Why a JSON text is not the expected type. `path` names the field, such as `clients[2].enabled`.
+@derive(Eq, Show)
+pub struct Rejected {
+    pub path: str,
+    pub reason: str,
+}
+
+/// What `@plasma.Transfuse(..)` may set.
+pub struct TransfuseAttrs {
+    /// On a field: the JSON name, when it is not the field name in camel case.
+    pub rename: str = "",
+    /// On a field: a second JSON name, which Keycloak also reads and writes.
+    pub twin: str = "",
+    /// On a field: leave an empty list out.
+    pub omit_empty: bool = false,
+    /// On a field that maps names to lists of text: accept one value where a list belongs.
+    pub loose_lists: bool = false,
+    /// On a struct: skip unknown fields instead of refusing them.
+    pub ignore_unknown: bool = false,
+    /// On a struct: names, separated by commas, that are accepted and dropped. Keycloak marks these
+    /// with `@JsonIgnore`.
+    pub ignored: str = "",
+    /// On a struct: the JSON name of the one field that a bare text sets.
+    pub from_text: str = "",
+    /// On a struct: call [[Settle.settle]] after reading.
+    pub settle: bool = false,
+}
+
+/// A type with a Keycloak JSON form.
+///
+/// `@derive(plasma.Transfuse)` needs a default on every field: it is the value of a field that is
+/// missing. An explicit `null` gives `unset()` instead, as it does for a Java field that has an
+/// initialiser.
+@deriver(plasma.derive_transfuse, attrs: plasma.TransfuseAttrs, uses: [
+    plasma.Settle, plasma.internal.give_field, plasma.internal.give_filled_field, plasma.internal.fill_field,
+    plasma.internal.fill, plasma.internal.is_text, plasma.internal.check_fields, plasma.internal.reject_unset,
+    plasma.internal.is_named, plasma.internal.reject_name, plasma.internal.fill_loose_lists,
+])
+pub trait Transfuse {
+    /// Writes `x` as one JSON value.
+    fn give(x: Self, mut out: std.json.Writer)
+    /// Reads `x`. Without `strict`, unknown fields are skipped at every depth.
+    fn take(node: std.json.DocNode, strict: bool) -> Self from {} fails { Rejected }
+    /// The value of a field that is `null`.
+    fn unset() -> Self from {} fails { Rejected }
+    /// Whether an object leaves the field out.
+    fn is_unset(x: Self) -> bool
+    /// Whether this is a number or boolean, for which the empty text means unset.
+    fn is_scalar() -> bool
+}
+
+/// Folds fields that only old exports have into the fields that replaced them.
+pub trait Settle {
+    fn settle(mut x: Self)
+}
+
+/// Writes `x` as Keycloak would.
+pub fn encode<T: Transfuse>(x: T) -> str {
+    let out = std.json.Writer.new()
+    T.give(x, mut out)
+    out.finish()
+}
+
+/// Reads JSON from a client. An unknown field is an error, as in Keycloak.
+pub fn decode<T: Transfuse>(text: [u8]) -> T fails { Rejected } { decode_with<T>(text, true)? }
+
+/// Reads JSON that Hemlock wrote and stored. During a rolling update a newer version may have
+/// written it, so unknown fields are skipped.
+pub fn decode_stored<T: Transfuse>(text: [u8]) -> T fails { Rejected } { decode_with<T>(text, false)? }
+
+priv fn decode_with<T: Transfuse>(text: [u8], strict: bool) -> T fails { Rejected } {
+    let doc = std.json.Doc.parse_bytes(text) catch {
+        bad => fail Rejected { path: "", reason: "invalid JSON at byte ${bad.at}" },
+    }
+    T.take(doc.root(), strict)?
+}
+
+priv fn reject<T>(reason: str) -> T fails { Rejected } { fail Rejected { path: "", reason: reason.clone() } }
+
+/// Puts `step` before the path, so that an error names the field it is about.
+priv fn within(step: str, move inner: Rejected) -> Rejected {
+    let path = if inner.path.is_empty() || inner.path.starts_with("[") { "$step${inner.path}" } else { "$step.${inner.path}" }
+    Rejected { path, reason: inner.reason }
+}
+
+pub fn plasma.internal.give_field<T: Transfuse>(name: str, x: T, mut out: std.json.Writer) {
+    if T.is_unset(x) { return }
+    out.key(name)
+    T.give(x, mut out)
+}
+
+pub fn plasma.internal.give_filled_field<T: Transfuse>(name: str, x: Vec<T>, mut out: std.json.Writer) {
+    if !x.is_empty() { plasma.internal.give_field<Vec<T>>(name, x, mut out) }
+}
+
+pub fn plasma.internal.fill<T: Transfuse>(node: std.json.DocNode, strict: bool, mut slot: T) fails { Rejected } {
+    slot = if node.is_null() { T.unset()? } else { T.take(node, strict)? }
+}
+
+/// Sets `slot` when `node` has the field, and leaves its default otherwise.
+pub fn plasma.internal.fill_field<T: Transfuse>(node: std.json.DocNode, strict: bool, name: str, mut slot: T) fails { Rejected } {
+    let .Some(value) = node.get(name) else { return }
+    plasma.internal.fill<T>(value, strict, mut slot) catch { e => fail within(name, move e) }
+}
+
+/// Reads a map of lists in which a single value stands for a list of one.
+pub fn plasma.internal.fill_loose_lists(node: std.json.DocNode, name: str, mut slot: Option<std.BTreeMap<str, Vec<str>>>) fails { Rejected } {
+    let .Some(value) = node.get(name) else { return }
+    if value.is_null() { slot = .None; return }
+    if !value.is_object() { fail Rejected { path: name.clone(), reason: "expected an object" } }
+    let map = std.BTreeMap.new<str, Vec<str>>()
+    let fields = value.fields()
+    while fields.next(value) is .Some(field) {
+        let texts: Vec<str> = []
+        if field.value.is_array() {
+            let elems = field.value.elems()
+            while elems.next(field.value) is .Some(elem) { if scalar_text(elem) is .Some(text) { texts.push(text) } }
+        } else if scalar_text(field.value) is .Some(text) {
+            texts.push(text)
+        }
+        map.insert(field.key_str(), move texts)
+    }
+    slot = .Some(move map)
+}
+
+pub fn plasma.internal.is_text(node: std.json.DocNode) -> bool { node.is_str() }
+
+pub fn plasma.internal.check_fields(node: std.json.DocNode, strict: bool, known: [str], ignore_unknown: bool) fails { Rejected } {
+    if !node.is_object() { fail Rejected { path: "", reason: "expected an object" } }
+    if ignore_unknown || !strict { return }
+    let fields = node.fields()
+    while fields.next(node) is .Some(field) {
+        let is_known = for name in known { if field.key_eq(name) { break true } } else { false }
+        if !is_known { fail Rejected { path: field.key_str(), reason: "unrecognized field" } }
+    }
+}
+
+pub fn plasma.internal.is_named(node: std.json.DocNode, name: str) -> bool { (node.as_str() ?? "") == name }
+
+pub fn plasma.internal.reject_name<T>() -> T from {} fails { Rejected } { reject<T>("not one of the accepted values")? }
+
+pub fn plasma.internal.reject_unset<T>() -> T from {} fails { Rejected } { reject<T>("must not be null")? }
+
+priv fn camel_case(name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(name.len())
+    let raise = false
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == '_' {
+            raise = true
+        } else {
+            out.push_byte(if raise && b >= 'a' && b <= 'z' { b - 32 } else { b })
+            raise = false
+        }
+    }
+    out.to_str() ?? name.clone()
+}
+
+priv fn plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let settle = std.meta.declared_use(s, "plasma.Settle")?
+    let give_field = std.meta.declared_use(s, "plasma.internal.give_field")?
+    let give_filled_field = std.meta.declared_use(s, "plasma.internal.give_filled_field")?
+    let fill_field = std.meta.declared_use(s, "plasma.internal.fill_field")?
+    let fill = std.meta.declared_use(s, "plasma.internal.fill")?
+    let fill_loose_lists = std.meta.declared_use(s, "plasma.internal.fill_loose_lists")?
+    let is_text = std.meta.declared_use(s, "plasma.internal.is_text")?
+    let check_fields = std.meta.declared_use(s, "plasma.internal.check_fields")?
+    let reject_unset = std.meta.declared_use(s, "plasma.internal.reject_unset")?
+    let header = std.meta.def_attrs(s, s.target)
+    let from_text = std.meta.attr_str(header, "from_text", "")?
+    let b = std.meta.builder(s)
+    let first = std.meta.param(mut b, 0)
+    // The second parameter is the writer in `give`, and whether to be strict in `take`.
+    let out = std.meta.param(mut b, 1)
+    let strict = std.meta.param(mut b, 1)
+    let read = std.meta.local(mut b, "read")
+    let names: Vec<std.meta.Expr> = []
+    let gives: Vec<std.meta.Expr> = [quote { std.json.Writer.begin_object(mut $out) }]
+    let fills: Vec<std.meta.Expr> = []
+    let text_fill: Option<std.meta.Expr> = .None
+    for f in s.fields() {
+        if f.default is .Required { fail std.meta.Refused { field: f.name.clone(), reason: "needs a default, the value of a missing field" } }
+        let rename = std.meta.attr_str(f.attrs, "rename", "")?
+        let twin = std.meta.attr_str(f.attrs, "twin", "")?
+        let name = if rename.is_empty() { camel_case(f.name) } else { rename }
+        let given = std.meta.field_expr(mut b, first, f.name)
+        let slot = std.meta.field_expr(mut b, read, f.name)
+        if !twin.is_empty() {
+            gives.push(quote { $give_field($twin, $given, mut $out) })
+            fills.push(quote { $fill_field($first, $strict, $twin, mut $slot)? })
+            names.push(quote { $twin })
+        }
+        gives.push(if std.meta.attr_bool(f.attrs, "omit_empty")? {
+            quote { $give_filled_field($name, $given, mut $out) }
+        } else {
+            quote { $give_field($name, $given, mut $out) }
+        })
+        fills.push(if std.meta.attr_bool(f.attrs, "loose_lists")? {
+            quote { $fill_loose_lists($first, $name, mut $slot)? }
+        } else {
+            quote { $fill_field($first, $strict, $name, mut $slot)? }
+        })
+        if name == from_text { text_fill = .Some(quote { $fill($first, $strict, mut $slot)? }) }
+        names.push(quote { $name })
+    }
+    gives.push(quote { std.json.Writer.end_object(mut $out) })
+    // `split` gives one empty name when nothing is ignored, and no JSON field has an empty name here.
+    for name in std.meta.attr_str(header, "ignored", "")?.split(",") { names.push(quote { $name }) }
+    let known = quote { [..$names] }
+    let ignore = std.meta.bool_lit(mut b, std.meta.attr_bool(header, "ignore_unknown")?)
+    if std.meta.attr_bool(header, "settle")? { fills.push(quote { $settle.settle(mut $read) }) }
+    let checked = quote { $check_fields($first, $strict, $known, $ignore)? }
+    let fill_all = std.meta.block_stmts(mut b, fills)
+    let filled = std.meta.block_stmts(mut b, [checked, fill_all])
+    let body = if text_fill is .Some(take_text) { quote { if $is_text($first) { $take_text } else { $filled } } } else { filled }
+    let blank = std.meta.quote_record(mut b, s.target, [])
+    let target = std.meta.push_ty(mut b, .SelfType)
+    let tail = std.meta.block_tail(mut b, [body], read)
+    let fns: Vec<std.meta.ImplFn> = [
+        std.meta.ImplFn { name: "give", overflow: .Default, body: std.meta.block_stmts(mut b, gives) },
+        std.meta.ImplFn { name: "take", overflow: .Default, body: std.meta.let_expr(mut b, "read", target, blank, tail) },
+        std.meta.ImplFn { name: "unset", overflow: .Default, body: quote { $reject_unset()? } },
+        std.meta.ImplFn { name: "is_unset", overflow: .Default, body: std.meta.bool_lit(mut b, false) },
+        std.meta.ImplFn { name: "is_scalar", overflow: .Default, body: std.meta.bool_lit(mut b, false) },
+    ]
+    std.meta.emit(b, fns)
+}
+
+/// `AutoReply` is the Java constant `AUTO_REPLY`.
+priv fn constant_case(name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(name.len() + 4)
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if i > 0 && b >= 'A' && b <= 'Z' { out.push_byte('_') }
+        out.push_byte(if b >= 'a' && b <= 'z' { b - 32 } else { b })
+    }
+    out.to_str() ?? name.clone()
+}
+
+priv fn plan_enum(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let is_named = std.meta.declared_use(s, "plasma.internal.is_named")?
+    let reject_unset = std.meta.declared_use(s, "plasma.internal.reject_unset")?
+    let reject_name = std.meta.declared_use(s, "plasma.internal.reject_name")?
+    let b = std.meta.builder(s)
+    let first = std.meta.param(mut b, 0)
+    let out = std.meta.param(mut b, 1)
+    let arms: Vec<std.meta.MatchArm> = []
+    let take = quote { $reject_name()? }
+    for v in s.variants() {
+        if !v.fields.is_empty() { fail std.meta.Refused { field: v.name.clone(), reason: "a Java constant has no fields" } }
+        let name = constant_case(v.name)
+        let pat = std.meta.variant_bind_pat(mut b, s.target, v.name, "", [])
+        arms.push(std.meta.arm(mut b, pat, quote { std.json.Writer.str(mut $out, $name) }))
+        let value = std.meta.enum_unit(mut b, s.target, v.name)
+        take = quote { if $is_named($first, $name) { $value } else { $take } }
+    }
+    let fns: Vec<std.meta.ImplFn> = [
+        std.meta.ImplFn { name: "give", overflow: .Default, body: quote { match $first { ..$arms } } },
+        std.meta.ImplFn { name: "take", overflow: .Default, body: take },
+        std.meta.ImplFn { name: "unset", overflow: .Default, body: quote { $reject_unset()? } },
+        std.meta.ImplFn { name: "is_unset", overflow: .Default, body: std.meta.bool_lit(mut b, false) },
+        std.meta.ImplFn { name: "is_scalar", overflow: .Default, body: std.meta.bool_lit(mut b, false) },
+    ]
+    std.meta.emit(b, fns)
+}
+
+/// The deriver behind `@derive(plasma.Transfuse)`. An enum without fields is a Java enum.
+@budget(max_steps: 5000000)
+pub fn derive_transfuse(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        if std.meta.def_info(s, s.target).shape is .Enum { .. } { plan_enum(s)? } else { plan(s)? }
+    } catch {
+        std.meta.Refused { field, reason } => .Refuse { field, reason },
+    }
+}
+
+/// The source text of a number, so that `100` becomes the text `100`.
+priv fn scalar_text(node: std.json.DocNode) -> Option<str> {
+    match node.kind() {
+        .Str => node.as_str(),
+        .Bool => .Some(if node.as_bool() ?? false { "true" } else { "false" }),
+        .Number => (try std.text.from_utf8_slice(node.raw_bytes())).ok(),
+        _ => .None,
+    }
+}
+
+priv fn take_integer(node: std.json.DocNode, min: i64, max: i64) -> i64 fails { Rejected } {
+    let n: i64 = match node.kind() {
+        .Number => if node.as_i64() is .Some(whole) {
+            whole
+        } else {
+            // Jackson cuts the fraction off.
+            let real = node.as_f64() ?? std.f64.NAN
+            if !(real > -9.2e18 && real < 9.2e18) { reject<i64>("number out of range")? } else { real.to_i64() }
+        },
+        .Str => std.num.parse_i64((node.as_str() ?? "").trim()) catch { _ => reject<i64>("expected a whole number")? },
+        _ => reject<i64>("expected a whole number")?,
+    }
+    if n < min || n > max { reject<i64>("number out of range")? } else { n }
+}
+
+/// Jackson reads the empty text as unset where a number or boolean belongs.
+priv fn is_blank(node: std.json.DocNode) -> bool { node.is_str() && (node.as_str() ?? "").trim().is_empty() }
+
+impl Transfuse for str {
+    fn give(x: Self, mut out: std.json.Writer) { out.str(x) }
+    fn take(node: std.json.DocNode, _strict: bool) -> Self fails { Rejected } {
+        if scalar_text(node) is .Some(text) { text } else { reject<str>("expected text")? }
+    }
+    fn unset() -> Self fails { Rejected } { reject<str>("must not be null")? }
+    fn is_unset(_x: Self) -> bool { false }
+    fn is_scalar() -> bool { false }
+}
+
+/// A Java `boolean`: `null` is `false`.
+impl Transfuse for bool {
+    fn give(x: Self, mut out: std.json.Writer) { out.bool(x) }
+    fn take(node: std.json.DocNode, _strict: bool) -> Self fails { Rejected } {
+        match node.kind() {
+            .Bool => node.as_bool() ?? false,
+            .Number => take_integer(node, std.i64.MIN, std.i64.MAX)? != 0,
+            .Str => match (node.as_str() ?? "").trim() {
+                "true" | "True" | "TRUE" => true,
+                "false" | "False" | "FALSE" | "" => false,
+                _ => reject<bool>("expected true or false")?,
+            },
+            _ => reject<bool>("expected true or false")?,
+        }
+    }
+    fn unset() -> Self fails { Rejected } { false }
+    fn is_unset(_x: Self) -> bool { false }
+    fn is_scalar() -> bool { true }
+}
+
+/// A Java `int`: `null` is 0.
+impl Transfuse for i32 {
+    fn give(x: Self, mut out: std.json.Writer) { out.i64(x.to_i64()) }
+    fn take(node: std.json.DocNode, _strict: bool) -> Self fails { Rejected } {
+        if is_blank(node) { return 0 }
+        take_integer(node, std.i32.MIN.to_i64(), std.i32.MAX.to_i64())?.to_i32()
+    }
+    fn unset() -> Self fails { Rejected } { 0 }
+    fn is_unset(_x: Self) -> bool { false }
+    fn is_scalar() -> bool { true }
+}
+
+/// A Java `long`: `null` is 0.
+impl Transfuse for i64 {
+    fn give(x: Self, mut out: std.json.Writer) { out.i64(x) }
+    fn take(node: std.json.DocNode, _strict: bool) -> Self fails { Rejected } {
+        if is_blank(node) { return 0 }
+        take_integer(node, std.i64.MIN, std.i64.MAX)?
+    }
+    fn unset() -> Self fails { Rejected } { 0 }
+    fn is_unset(_x: Self) -> bool { false }
+    fn is_scalar() -> bool { true }
+}
+
+/// A nullable Java field.
+impl<T: Transfuse> Transfuse for Option<T> {
+    fn give(x: Self, mut out: std.json.Writer) {
+        match x {
+            .Some(value) => T.give(value, mut out),
+            .None => out.null(),
+        }
+    }
+    fn take(node: std.json.DocNode, strict: bool) -> Self fails { Rejected } {
+        if node.is_null() || (T.is_scalar() && is_blank(node)) { .None } else { .Some(T.take(node, strict)?) }
+    }
+    fn unset() -> Self fails { Rejected } { .None }
+    fn is_unset(x: Self) -> bool { x.is_none() }
+    fn is_scalar() -> bool { false }
+}
+
+impl<T: Transfuse> Transfuse for Vec<T> {
+    fn give(x: Self, mut out: std.json.Writer) {
+        out.begin_array()
+        for item in x { T.give(item, mut out) }
+        out.end_array()
+    }
+    fn take(node: std.json.DocNode, strict: bool) -> Self fails { Rejected } {
+        if !node.is_array() { return reject<Vec<T>>("expected an array")? }
+        let items: Vec<T> = Vec.with_capacity(node.len())
+        let at: u64 = 0
+        let elems = node.elems()
+        while elems.next(node) is .Some(elem) {
+            // Keycloak drops null elements when it stores a list.
+            if !elem.is_null() {
+                let item = T.take(elem, strict) catch { e => fail within("[$at]", move e) }
+                items.push(move item)
+            }
+            at += 1
+        }
+        items
+    }
+    fn unset() -> Self fails { Rejected } { [] }
+    fn is_unset(_x: Self) -> bool { false }
+    fn is_scalar() -> bool { false }
+}
+
+/// Sorted by key, so that output is stable and hostile keys cannot make it slow. Java uses an
+/// unordered map, so clients cannot rely on another order. An entry that holds `null` survives
+/// reading, where it asks an update to remove the entry, but Keycloak never writes one.
+impl<T: Transfuse> Transfuse for std.BTreeMap<str, T> {
+    fn give(x: Self, mut out: std.json.Writer) {
+        out.begin_object()
+        x.for_each { key, value => plasma.internal.give_field<T>(key, value, mut out) }
+        out.end_object()
+    }
+    fn take(node: std.json.DocNode, strict: bool) -> Self fails { Rejected } {
+        if !node.is_object() { return reject<std.BTreeMap<str, T>>("expected an object")? }
+        let map = std.BTreeMap.new<str, T>()
+        let fields = node.fields()
+        while fields.next(node) is .Some(field) {
+            let key = field.key_str()
+            let value = T.take(field.value, strict) catch { e => fail within(key, move e) }
+            map.insert(move key, move value)
+        }
+        map
+    }
+    fn unset() -> Self fails { Rejected } { std.BTreeMap.new<str, T>() }
+    fn is_unset(_x: Self) -> bool { false }
+    fn is_scalar() -> bool { false }
+}
+
+/// JSON that Keycloak stores without interpreting it.
+impl Transfuse for std.json.Value {
+    fn give(x: Self, mut out: std.json.Writer) { out.value(x) }
+    fn take(node: std.json.DocNode, _strict: bool) -> Self fails { Rejected } { node.to_value() }
+    fn unset() -> Self fails { Rejected } { .Null }
+    fn is_unset(x: Self) -> bool { x.is_null() }
+    fn is_scalar() -> bool { false }
+}

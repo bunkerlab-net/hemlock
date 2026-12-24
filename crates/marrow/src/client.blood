@@ -1,0 +1,277 @@
+/// Clients: the applications that ask for logins and tokens.
+///
+/// `id` is always the internal id. OAuth's `client_id` only appears in [[find_by_client_id]] and in
+/// the searches.
+namespace marrow.client
+
+@derive(sql.Row)
+priv struct ClientRow { id: str, client_id: str, enabled: bool, settings: str }
+
+@derive(sql.Row)
+priv struct AttributeRow { client_id: str, name: str, value: str }
+
+@derive(sql.Row)
+priv struct ScopeRow { client_id: str, name: str, is_default: bool }
+
+/// The client has a field that this crate cannot store yet, so nothing was stored. `client` is its
+/// `clientId`, or its internal id when the request has no `clientId`.
+@derive(Eq, Show)
+pub struct Unsupported { pub client: str, pub field: str }
+
+priv fn refuse_unsupported(id: str, c: plasma.Client) fails { Unsupported } {
+    if c.authorization_settings.is_some() { fail Unsupported { client: c.client_id.clone() ?? id.clone(), field: "authorizationSettings" } }
+}
+
+/// What has columns or tables of its own, and what the server computes, stays out.
+priv fn settings_of(move c: plasma.Client) -> str {
+    c.id = .None
+    c.client_id = .None
+    c.enabled = .None
+    c.attributes = .None
+    c.protocol_mappers = .None
+    c.default_client_scopes = .None
+    c.optional_client_scopes = .None
+    c.default_roles = .None
+    c.access = .None
+    c.origin = .None
+    c.claims = .None
+    plasma.encode(c)
+}
+
+/// Sets the attributes that have text and removes the others. Keycloak never keeps a blank one.
+priv fn write_attributes(id: str, attributes: std.BTreeMap<str, Option<str>>) needs { sql.Db } fails { sql.Error } {
+    for name in attributes.keys_cloned() {
+        let value = attributes.get_cloned(name) ?? .None
+        let text = value ?? ""
+        let _ = if text.trim().is_empty() {
+            sql"DELETE FROM client_attribute WHERE client_id = $id AND name = $name".exec()?
+        } else {
+            sql"""
+                INSERT INTO client_attribute (client_id, name, value) VALUES ($id, $name, $text)
+                ON CONFLICT (client_id, name) DO UPDATE SET value = excluded.value
+            """.exec()?
+        }
+    }
+}
+
+priv fn link_scopes(realm_id: str, id: str, names: [str], is_default: bool) needs { sql.Db } fails { sql.Error } {
+    if names.len == 0 { return }
+    let _ = sql"""
+        INSERT INTO client_client_scope (client_id, scope_id, is_default)
+        SELECT c.id, s.id, $is_default FROM client c JOIN client_scope s ON s.realm_id = c.realm_id
+        WHERE c.id = $id AND c.realm_id = $realm_id AND s.name IN ${sql.list(names)}
+        ON CONFLICT (client_id, scope_id) DO NOTHING
+    """.exec()?
+}
+
+/// Adds a client with its attributes, protocol mappers and scopes. Each mapper needs an id: see
+/// `plasma.assign_ids`.
+///
+/// Without a `client_id` it gets the internal id, as in Keycloak.
+///
+/// Scope lists hold names, and unknown names are skipped, as in Keycloak. An unset list gives the
+/// client the realm's scopes for its protocol. `default_roles` are not stored: they are roles of
+/// their own. `authorization_settings` have no tables yet, so a client that has them is refused.
+pub fn create(realm_id: str, id: str, move client: plasma.Client) needs { sql.Db } fails { sql.Error, Unsupported } {
+    refuse_unsupported(id, client)?
+    let client_id = client.client_id.clone() ?? id.clone()
+    let client_id_lower = std.text.lower(client_id)
+    let enabled = client.enabled ?? true
+    let protocol = client.protocol.clone() ?? "openid-connect"
+    let attributes = client.attributes.take() ?? std.BTreeMap.new()
+    let mappers = client.protocol_mappers.take() ?? []
+    let default_scopes = client.default_client_scopes.take()
+    let optional_scopes = client.optional_client_scopes.take()
+    let settings = settings_of(move client)
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            marrow.realm.touch(realm_id)?
+            let _ = sql"""
+                INSERT INTO client (id, realm_id, client_id, client_id_lower, enabled, settings)
+                VALUES ($id, $realm_id, $client_id, $client_id_lower, $enabled, $settings)
+            """.exec()?
+            write_attributes(id, attributes)?
+            for mapper in mappers { marrow.mapper.insert(.Client(id.clone()), mapper)? }
+            if default_scopes is .Some(names) { link_scopes(realm_id, id, names, true)? }
+            if optional_scopes is .Some(names) { link_scopes(realm_id, id, names, false)? }
+            let unset_default = default_scopes.is_none()
+            let unset_optional = optional_scopes.is_none()
+            if unset_default || unset_optional {
+                let _ = sql"""
+                    INSERT INTO client_client_scope (client_id, scope_id, is_default)
+                    SELECT $id, s.id, d.is_default FROM realm_client_scope d JOIN client_scope s ON s.id = d.scope_id
+                    WHERE d.realm_id = $realm_id AND s.protocol = $protocol
+                    AND ((d.is_default = TRUE AND $unset_default) OR (d.is_default = FALSE AND $unset_optional))
+                    ON CONFLICT (client_id, scope_id) DO NOTHING
+                """.exec()?
+            }
+        }
+    })?
+}
+
+/// Changes the settings that `patch` sets. Attributes are merged, and a `null` or blank one is
+/// removed. Protocol mappers and scopes have functions of their own. As in [[create]], a client with
+/// `authorization_settings` is refused.
+pub fn update(realm_id: str, id: str, move patch: plasma.Client) needs { sql.Db } fails { sql.Error, Unsupported } {
+    refuse_unsupported(id, patch)?
+    let client_id = patch.client_id.clone()
+    let client_id_lower = if patch.client_id is .Some(text) { Option.Some(std.text.lower(text)) } else { Option<str>.None }
+    let enabled = patch.enabled
+    let attributes = patch.attributes.take() ?? std.BTreeMap.new()
+    let changes = settings_of(move patch)
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            marrow.realm.touch(realm_id)?
+            let stored = sql"SELECT settings FROM client WHERE id = $id AND realm_id = $realm_id".scalar<str>()?
+            let settings = marrow.overlay(stored, changes)?
+            let _ = sql"""
+                UPDATE client SET client_id = COALESCE($client_id, client_id), client_id_lower = COALESCE($client_id_lower, client_id_lower),
+                enabled = COALESCE($enabled, enabled), settings = $settings WHERE id = $id
+            """.exec()?
+            write_attributes(id, attributes)?
+        }
+    })?
+}
+
+/// Deletes the client with its roles, sessions, consents and service account. Returns whether it
+/// existed.
+pub fn delete(realm_id: str, id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> bool {
+        provide { sql.InTx(tx.id()) } {
+            marrow.realm.touch(realm_id)?
+            if sql"SELECT id FROM user_account WHERE service_client_id = $id AND realm_id = $realm_id".scalar_opt<str>()? is .Some(user) {
+                let _ = marrow.user.delete(realm_id, user)?
+            }
+            sql"DELETE FROM client WHERE id = $id AND realm_id = $realm_id".exec()? > 0
+        }
+    })?
+}
+
+pub fn find(realm_id: str, id: str) -> Option<plasma.Client> needs { sql.Db } fails { sql.Error } {
+    marrow.only(query(sql"WHERE id = $id AND realm_id = $realm_id")?)
+}
+
+/// Finds by OAuth's `client_id`, which is case-sensitive.
+pub fn find_by_client_id(realm_id: str, client_id: str) -> Option<plasma.Client> needs { sql.Db } fails { sql.Error } {
+    marrow.only(query(sql"WHERE client_id = $client_id AND realm_id = $realm_id")?)
+}
+
+/// Every client of the realm, by `client_id`.
+pub fn list(realm_id: str, page: marrow.Page) -> Vec<plasma.Client> needs { sql.Db } fails { sql.Error } {
+    query(sql"WHERE realm_id = $realm_id ORDER BY client_id ${page.clause()}")?
+}
+
+/// Clients whose `client_id` contains `text`, ignoring case.
+pub fn search(realm_id: str, text: str, page: marrow.Page) -> Vec<plasma.Client> needs { sql.Db } fails { sql.Error } {
+    let pattern = marrow.contains_pattern(text)
+    query(sql"WHERE realm_id = $realm_id AND client_id_lower LIKE $pattern ESCAPE '\\' ORDER BY client_id ${page.clause()}")?
+}
+
+/// Clients that have all these attributes with exactly these values.
+pub fn search_by_attributes(realm_id: str, attributes: [(str, str)], page: marrow.Page) -> Vec<plasma.Client> needs { sql.Db } fails { sql.Error } {
+    let conditions: Vec<sql.Query> = [sql"realm_id = $realm_id"]
+    for i in 0..attributes.len {
+        let name = attributes[i].0
+        let value = attributes[i].1
+        conditions.push(sql"id IN (SELECT client_id FROM client_attribute WHERE name = $name AND value = $value)")
+    }
+    query(sql"${sql.where_all(conditions)} ORDER BY client_id ${page.clause()}")?
+}
+
+/// The clients that `tail`, a `WHERE` clause, selects, each with its attributes, protocol mappers
+/// and scope names. The number of queries does not depend on the number of clients.
+fn query(tail: sql.Query) -> Vec<plasma.Client> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT id, client_id, enabled, settings FROM client $tail".query_as<ClientRow>()?
+    let ids = [row.id.clone() for row in rows]
+    let mappers = marrow.mapper.of_clients(ids)?
+    let attributes = std.BTreeMap.new<str, Vec<AttributeRow>>()
+    let scopes = std.BTreeMap.new<str, Vec<ScopeRow>>()
+    for chunk in marrow.chunks(ids) {
+        for row in move sql"SELECT client_id, name, value FROM client_attribute WHERE client_id IN ${sql.list(chunk)}".query_as<AttributeRow>()? {
+            let owner = row.client_id.clone()
+            marrow.gather(mut attributes, owner, move row)
+        }
+        for row in move sql"""
+            SELECT l.client_id, s.name, l.is_default FROM client_client_scope l JOIN client_scope s ON s.id = l.scope_id
+            WHERE l.client_id IN ${sql.list(chunk)} ORDER BY s.name
+        """.query_as<ScopeRow>()? {
+            let owner = row.client_id.clone()
+            marrow.gather(mut scopes, owner, move row)
+        }
+    }
+    let clients: Vec<plasma.Client> = Vec.with_capacity(rows.len())
+    for row in rows {
+        let client: plasma.Client = marrow.thaw(row.settings)?
+        client.id = .Some(row.id.clone())
+        client.client_id = .Some(row.client_id.clone())
+        client.enabled = .Some(row.enabled)
+        let texts = std.BTreeMap.new<str, Option<str>>()
+        let own = attributes.remove(row.id) ?? []
+        for attribute in move own { texts.insert(attribute.name, .Some(attribute.value)) }
+        client.attributes = .Some(move texts)
+        client.protocol_mappers = mappers.remove(row.id)
+        let linked = scopes.remove(row.id) ?? []
+        client.default_client_scopes = .Some([scope.name.clone() for scope in linked if scope.is_default])
+        client.optional_client_scopes = .Some([scope.name.clone() for scope in linked if !scope.is_default])
+        clients.push(move client)
+    }
+    clients
+}
+
+/// Gives the client a scope, always or when it asks for it.
+pub fn add_scope(realm_id: str, id: str, scope_id: str, is_default: bool) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } { marrow.realm.touch(realm_id)? }
+        marrow.must_change(tx.exec(sql"""
+            INSERT INTO client_client_scope (client_id, scope_id, is_default)
+            SELECT c.id, s.id, $is_default FROM client c JOIN client_scope s ON s.realm_id = c.realm_id
+            WHERE c.id = $id AND s.id = $scope_id AND c.realm_id = $realm_id
+            ON CONFLICT (client_id, scope_id) DO UPDATE SET is_default = excluded.is_default
+        """)?)?
+    })?
+}
+
+pub fn remove_scope(realm_id: str, id: str, scope_id: str) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } { marrow.realm.touch(realm_id)? }
+        let _ = tx.exec(sql"""
+            DELETE FROM client_client_scope WHERE client_id = $id AND scope_id = $scope_id
+            AND client_id IN (SELECT id FROM client WHERE realm_id = $realm_id)
+        """)?
+    })?
+}
+
+/// The client's default scopes, or its optional ones, with their protocol mappers.
+pub fn scopes(realm_id: str, id: str, is_default: bool) -> Vec<plasma.ClientScope> needs { sql.Db } fails { sql.Error } {
+    marrow.scope.query(sql"""
+        WHERE realm_id = $realm_id AND id IN (SELECT scope_id FROM client_client_scope WHERE client_id = $id AND is_default = $is_default) ORDER BY name
+        """)?
+}
+
+/// Lets the client put the role in tokens. It only matters when `full_scope_allowed` is off.
+pub fn add_role(realm_id: str, id: str, role_id: str) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } { marrow.realm.touch(realm_id)? }
+        marrow.must_change(tx.exec(sql"""
+            INSERT INTO client_role_scope (client_id, role_id)
+            SELECT c.id, r.id FROM client c JOIN role r ON r.realm_id = c.realm_id
+            WHERE c.id = $id AND r.id = $role_id AND c.realm_id = $realm_id
+            ON CONFLICT (client_id, role_id) DO UPDATE SET role_id = excluded.role_id
+        """)?)?
+    })?
+}
+
+pub fn remove_role(realm_id: str, id: str, role_id: str) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } { marrow.realm.touch(realm_id)? }
+        let _ = tx.exec(sql"""
+            DELETE FROM client_role_scope WHERE client_id = $id AND role_id = $role_id
+            AND client_id IN (SELECT id FROM client WHERE realm_id = $realm_id)
+        """)?
+    })?
+}
+
+/// The roles that the client may put in tokens, without the ones inside composite roles.
+pub fn roles(realm_id: str, id: str) -> Vec<plasma.Role> needs { sql.Db } fails { sql.Error } {
+    marrow.role.query(sql"WHERE r.realm_id = $realm_id AND r.id IN (SELECT role_id FROM client_role_scope WHERE client_id = $id) ORDER BY r.name, r.id")?
+}

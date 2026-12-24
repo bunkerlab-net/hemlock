@@ -1,0 +1,365 @@
+namespace marrow
+
+/// Sessions of 30 minutes idle and 10 hours in all, longer with remember-me. Offline ones have no end.
+priv fn limits() -> plasma.SessionLimits {
+    plasma.SessionLimits { idle: 1_800, max: 36_000, remember_me_idle: 7_200, remember_me_max: 72_000, offline_idle: 100_000, offline_max: 0, remember_me: true }
+}
+
+priv fn at(now: i64) -> marrow.session.Lifetimes { marrow.session.Lifetimes { limits: limits(), now } }
+
+priv fn seed_session(realm: str, id: str, user: str, now: i64) needs { sql.Db } fails { sql.Error } {
+    marrow.session.create(plasma.UserSession { id: id.clone(), realm_id: realm.clone(), user_id: user.clone(), login_username: user.clone(), started_at: now, last_seen_at: now })?
+}
+
+priv fn client_session(session: str, client: str, now: i64) -> plasma.ClientSession {
+    plasma.ClientSession { id: "$session-$client", user_session_id: session.clone(), client_id: client.clone(), started_at: now, last_seen_at: now, protocol: "openid-connect" }
+}
+
+priv fn session_ids(sessions: Vec<plasma.UserSession>) -> str { std.text.join([session.id.clone() for session in sessions], ",") }
+
+priv fn check_sessions() needs { sql.Db } fails { sql.Error } {
+    let _ = migrate()?
+    for realm in ["r1", "r2"] { seed_realm(realm)? }
+    for client in ["shop", "blog"] { seed_client("r1", client)? }
+    seed_session("r1", "s1", "ann", 0)?
+    seed_session("r1", "s2", "ann", 1_000_000)?
+    seed_session("r1", "s3", "bob", 1_000_000)?
+    for session in ["s1", "s2", "s3"] { marrow.session.enter_client("r1", client_session(session, "shop", 0))? }
+    marrow.session.enter_client("r1", client_session("s1", "blog", 0))?
+    assert (try marrow.session.enter_client("r2", client_session("s1", "shop", 0))) is .Err(.NotFound)
+
+    assert session_ids(marrow.session.of_user("r1", "ann", false, at(1_000_000))?) == "s1,s2"
+    assert session_ids(marrow.session.of_client("r1", "shop", false, at(1_000_000), Page { first: .Some(1), max: .Some(1) })?) == "s2"
+    assert session_ids(marrow.session.of_client("r1", "blog", false, at(1_000_000), Page.all())?) == "s1"
+    let counts = marrow.session.counts("r1", false, at(1_000_000))?
+    assert counts.get_cloned("shop") == .Some(3) && counts.get_cloned("blog") == .Some(1)
+    assert plasma.encode(marrow.session.describe("r1", marrow.session.of_user("r1", "ann", false, at(1_000_000))?)?[0].clients) == r#"{"blog":"blog","shop":"shop"}"#
+
+    // The session ends exactly when 30 minutes have passed, for every reader, before any cleanup.
+    assert marrow.session.find("r1", "s1", false, at(1_799_999))?.is_some() && marrow.session.find("r1", "s1", false, at(1_800_000))?.is_none()
+    assert session_ids(marrow.session.of_user("r1", "ann", false, at(1_800_000))?) == "s2"
+    assert marrow.session.counts("r1", false, at(1_800_000))?.get_cloned("blog") == .None
+    assert marrow.session.find("r2", "s1", false, at(0))?.is_none() && marrow.session.find("r1", "s1", true, at(0))?.is_none()
+
+    // Use keeps it alive, but not beyond the longest life, and an old request does not turn time back.
+    for minute in 29..=583i64 { assert marrow.session.touch("r1", "s1", false, .Some("shop"), at(minute * 60_000))? }
+    assert marrow.session.touch("r1", "s1", false, .None, at(5))?
+    let s1 = marrow.session.find("r1", "s1", false, at(35_999_999))?
+    let .Some(session) = s1 else { fail sql.Error.NotFound }
+    assert session.last_seen_at == 34_980_000
+    let shop = marrow.session.client(session, "shop")?
+    assert shop is .Some(c) && c.last_seen_at == 34_980_000
+    assert marrow.session.find("r1", "s1", false, at(36_000_000))?.is_none()
+    // Before the sweep comes, a request cannot bring back a session that is over.
+    assert !marrow.session.touch("r1", "s1", false, .None, at(36_000_000))? && !marrow.session.touch("r1", "s2", false, .None, at(2_800_000))?
+    assert (try marrow.session.take_offline("r1", "s1", "shop", at(36_000_000))) is .Err(.NotFound)
+
+    // Remember-me sessions live longer, unless the realm no longer offers them.
+    marrow.session.create(plasma.UserSession { id: "sticky", realm_id: "r1", user_id: "eve", remember_me: true, started_at: 0, last_seen_at: 0 })?
+    assert marrow.session.find("r1", "sticky", false, at(7_199_999))?.is_some() && marrow.session.find("r1", "sticky", false, at(7_200_000))?.is_none()
+    let without = limits()
+    without.remember_me = false
+    assert marrow.session.find("r1", "sticky", false, marrow.session.Lifetimes { limits: without, now: 1 })?.is_none()
+
+    // Of two requests that read the same state, one is told to read again.
+    session.notes.insert("k", "1")
+    let stale = session.clone()
+    assert marrow.session.save(mut session)? && !marrow.session.save(mut stale)? && marrow.session.save(mut session)?
+    let .Some(first) = shop else { fail sql.Error.NotFound }
+    let second = first.clone()
+    first.notes.insert("refresh", "2")
+    assert marrow.session.save_client("r1", mut first)? && !marrow.session.save_client("r1", mut second)?
+
+    // An offline session outlives the logout, and ends with its last client.
+    marrow.session.take_offline("r1", "s1", "shop", at(35_100_000))?
+    marrow.session.take_offline("r1", "s1", "blog", at(35_200_000))?
+    assert (try marrow.session.take_offline("r1", "s2", "blog", at(0))) is .Err(.NotFound)
+    assert marrow.session.find("r1", "s2", true, at(41_000_000))?.is_none()
+    assert marrow.session.delete("r1", "s1", false)? && !marrow.session.delete("r1", "s1", false)?
+    assert !marrow.session.touch("r1", "s1", false, .None, at(35_300_000))?
+    let offline = marrow.session.find("r1", "s1", true, at(41_000_000))?
+    let .Some(kept) = offline else { fail sql.Error.NotFound }
+    assert marrow.session.clients(kept)?.len() == 2 && (kept.notes.get_cloned("k") ?? "") == "1"
+    assert marrow.session.delete_client("r1", "s1", true, "shop")? && marrow.session.find("r1", "s1", true, at(41_000_000))?.is_some()
+    assert marrow.session.delete_client("r1", "s1", true, "blog")? && marrow.session.find("r1", "s1", true, at(41_000_000))?.is_none()
+    // One that is over does not live on in a new one, with the clients that it had.
+    let short = at(1_100_000)
+    short.limits.offline_idle = 60
+    marrow.session.enter_client("r1", client_session("s2", "blog", 0))?
+    marrow.session.take_offline("r1", "s2", "blog", at(1_000_000))?
+    marrow.session.take_offline("r1", "s2", "shop", short)?
+    let renewed = marrow.session.find("r1", "s2", true, short)?
+    let .Some(young) = renewed else { fail sql.Error.NotFound }
+    assert young.started_at == 1_100_000 && marrow.session.clients(young)?.len() == 1 && marrow.session.delete("r1", "s2", true)?
+
+    assert marrow.session.delete_of_user("r1", "ann", false)? == 1 && marrow.session.delete_of_realm("r1", false)? == 2
+    // A session needs its realm.
+    assert (try seed_session("nope", "x", "ann", 0)) is .Err(.ForeignKeyViolation)
+}
+
+test "sessions end on time, whoever asks" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } { check_sessions()? }
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { check_sessions()? }
+        }
+    }
+}
+
+priv fn tab(root: str, id: str, now: i64) -> plasma.AuthenticationSession {
+    plasma.AuthenticationSession { root_id: root.clone(), tab_id: id.clone(), realm_id: "r1", client_id: "shop", created_at: now }
+}
+
+priv fn check_logins() needs { sql.Db } fails { sql.Error } {
+    let _ = migrate()?
+    for realm in ["r1", "r2"] { seed_realm(realm)? }
+    seed_client("r1", "shop")?
+    marrow.login.create(tab("root", "t1", 1), 1_000)?
+    marrow.login.create(tab("root", "t2", 2), 2_000)?
+    assert marrow.login.tabs("r1", "root", 1_999)?.len() == 2 && marrow.login.tabs("r1", "root", 2_000)?.is_empty() && marrow.login.tabs("r2", "root", 0)?.is_empty()
+    let found = marrow.login.find("r1", "root", "t1", 0)?
+    let .Some(login) = found else { fail sql.Error.NotFound }
+    login.state.authenticated_user_id = .Some("ann")
+    login.state.execution_status.insert("e1", .SetupRequired)
+    login.state.auth_notes.insert("n", "\u{0} 'quoted'\n")
+    let stale = login.clone()
+    assert marrow.login.save(mut login)? && !marrow.login.save(mut stale)?
+    let again = marrow.login.find("r1", "root", "t1", 0)?
+    let .Some(read) = again else { fail sql.Error.NotFound }
+    assert plasma.encode(read.state) == plasma.encode(login.state) && read.version == 1
+    // Another realm cannot take over the browser's root.
+    assert (try marrow.login.create(plasma.AuthenticationSession { root_id: "root", tab_id: "t3", realm_id: "r2", client_id: "shop", created_at: 0 }, 9_000)) is .Err(.NotFound)
+    assert marrow.login.delete("r1", "root", "t1")? && !marrow.login.delete("r1", "root", "t1")?
+
+    // A browser that opens tabs without end loses the oldest.
+    for i in 0..305i64 { marrow.login.create(tab("root", "many-$i", 10 + i), 9_000)? }
+    let tabs = marrow.login.tabs("r1", "root", 0)?
+    assert tabs.len().to_i64() == marrow.login.MAX_TABS && tabs[0].tab_id == "many-5" && tabs[299].tab_id == "many-304"
+    // Once the browser's root has expired, a new login does not bring the old ones back.
+    marrow.login.create(tab("root", "late", 9_000), 20_000)?
+    let fresh = marrow.login.tabs("r1", "root", 9_000)?
+    assert fresh.len() == 1 && fresh[0].tab_id == "late"
+    assert marrow.login.delete_root("r1", "root")? && sql"SELECT count(*) FROM authentication_session".scalar<i64>()? == 0
+}
+
+test "a login in progress belongs to one browser and never goes backwards" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } { check_logins()? }
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { check_logins()? }
+        }
+    }
+}
+
+priv fn check_once() needs { sql.Db } fails { sql.Error } {
+    let _ = migrate()?
+    let now = database_time()?
+    let code = plasma.SingleUseObject { key: "code", notes: std.BTreeMap.new(), expires_at: now + 60_000 }
+    code.notes.insert("client", "shop")
+    assert marrow.once.put("r1", code)? && !marrow.once.put("r1", code)?
+    // Another realm can neither see the value nor use it up, and may have the same key.
+    assert marrow.once.peek("r2", "code")?.is_none() && marrow.once.consume("r2", "code")?.is_none() && !marrow.once.replace("r2", "code", code.notes)?
+    assert marrow.once.put("r2", code)? && marrow.once.put("r", plasma.SingleUseObject { key: "1code", expires_at: code.expires_at })?
+    assert sql"SELECT count(*) FROM single_use_object WHERE object_key LIKE '%code%'".scalar<i64>()? == 0
+    let changed = code.notes.clone()
+    changed.insert("nonce", "n")
+    assert marrow.once.replace("r1", "code", changed)? && !marrow.once.replace("r1", "other", changed)?
+    assert marrow.once.peek("r1", "code")? is .Some(seen) && seen.notes.len() == 2
+    assert marrow.once.consume("r1", "code")? is .Some(taken) && (taken.notes.get_cloned("client") ?? "") == "shop" && taken.key == "code"
+    assert marrow.once.consume("r1", "code")?.is_none() && marrow.once.peek("r1", "code")?.is_none()
+    // An expired value is gone, and its key is free again.
+    let old = plasma.SingleUseObject { key: "old", expires_at: now - 1 }
+    assert marrow.once.put("r1", old)? && marrow.once.peek("r1", "old")?.is_none() && marrow.once.consume("r1", "old")?.is_none() && !marrow.once.replace("r1", "old", changed)?
+    old.expires_at = now + 60_000
+    assert marrow.once.put("r1", old)? && !marrow.once.put("r1", old)?
+    // Keys come from clients, so they can be anything.
+    for key in ["", "\u{0}", "x".repeat(100_000)] {
+        assert marrow.once.put("r1", plasma.SingleUseObject { key: key.clone(), expires_at: now + 60_000 })? && marrow.once.consume("r1", key)?.is_some()
+    }
+}
+
+test "a single-use value is used once" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } { check_once()? }
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { check_once()? }
+        }
+    }
+}
+
+priv fn check_failures() needs { sql.Db } fails { sql.Error } {
+    let _ = migrate()?
+    seed_realm("r1")?
+    assert marrow.failure.find("r1", "ann")?.is_none()
+    for i in 1..=3i64 {
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            let f = marrow.failure.lock(tx, "r1", "ann")?
+            f.failures += 1
+            f.last_failure_at = i * 1_000
+            f.last_ip = "::1"
+            if f.failures == 3 { f.locked_until = 90_000; f.temporary_lockouts += 1 }
+            marrow.failure.store(tx, f)?
+        })?
+    }
+    assert marrow.failure.find("r1", "ann")? == .Some(plasma.LoginFailure {
+        realm_id: "r1", user_id: "ann", failures: 3, temporary_lockouts: 1, last_failure_at: 3_000, last_ip: "::1", locked_until: 90_000,
+    })
+    marrow.failure.clear("r1", "ann")?
+    assert marrow.failure.find("r1", "ann")?.is_none()
+}
+
+test "failed logins count up until they are cleared" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } { check_failures()? }
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { check_failures()? }
+        }
+    }
+}
+
+/// Whether protected work would go through.
+priv fn holds(lease: marrow.lease.Lease) -> bool needs { sql.Db } fails { sql.Error } {
+    let works = try { sql.tx_write(|mut tx: sql.Tx| -> bool { marrow.lease.guard(tx, lease)?; true })? } catch { marrow.lease.Lost {} => false, _ => ? }
+    let renews = try { marrow.lease.renew(lease, 60_000)?; true } catch { marrow.lease.Lost {} => false, _ => ? }
+    assert works == renews
+    works
+}
+
+priv fn check_leases() needs { sql.Db } fails { sql.Error, marrow.lease.Lost } {
+    let _ = migrate()?
+    let first = marrow.lease.acquire("sweep", "a", 60_000)?
+    let .Some(held) = first else { fail sql.Error.NotFound }
+    assert marrow.lease.acquire("sweep", "b", 60_000)?.is_none() && marrow.lease.acquire("other", "b", 60_000)?.is_some()
+    marrow.lease.renew(held, 60_000)?
+    // The same process after a restart gets it at once, and what it did before is fenced off.
+    let restarted = marrow.lease.acquire("sweep", "a", 60_000)?
+    let .Some(newer) = restarted else { fail sql.Error.NotFound }
+    assert newer.fence > held.fence && !holds(held)?
+    marrow.lease.release(held)?
+    assert marrow.lease.acquire("sweep", "b", 60_000)?.is_none()
+    marrow.lease.release(newer)?
+    // A released lease is lost to its holder, and the fence never goes back.
+    assert !holds(newer)?
+    let taken = marrow.lease.acquire("sweep", "b", 60_000)?
+    assert taken is .Some(b) && b.fence > newer.fence
+    // A lease that ran out is lost, even when nobody wanted it.
+    let brief = marrow.lease.acquire("brief", "a", 0)?
+    let .Some(over) = brief else { fail sql.Error.NotFound }
+    assert !holds(over)?
+}
+
+test "a lease has one holder" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } { check_leases()? }
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { check_leases()? }
+        }
+    }
+}
+
+priv fn check_sweep() needs { sql.Db } fails { sql.Error, marrow.lease.Lost } {
+    let _ = migrate()?
+    marrow.realm.create("r1", from_json<plasma.Realm>(r#"{"realm":"r1","eventsExpiration":10,"attributes":{"adminEventsExpiration":"20"}}"#)?)?
+    seed_realm("r2")?
+    seed_client("r1", "shop")?
+    let now = database_time()?
+    for i in 0..25i64 {
+        seed_session("r1", "old-$i", "ann", now - 1_800_000)?
+        marrow.once.put("r1", plasma.SingleUseObject { key: "k$i", expires_at: now })?
+        marrow.event.record("r1", "e$i", plasma.Event { time: now - 10_001, type: .Some("LOGIN") })?
+        marrow.event.record_admin("r1", "a$i", plasma.AdminEvent { time: now - 20_001, operation_type: .Some("CREATE") })?
+    }
+    seed_session("r1", "live", "ann", now - 1_799_999)?
+    marrow.session.create(plasma.UserSession { id: "offline", realm_id: "r1", user_id: "ann", offline: true, started_at: 0, last_seen_at: now - 1_800_000 })?
+    marrow.once.put("r1", plasma.SingleUseObject { key: "live", expires_at: now + 60_000 })?
+    marrow.event.record("r1", "young", plasma.Event { time: now - 9_000, type: .Some("LOGIN") })?
+    marrow.event.record("r2", "kept", plasma.Event { time: 0, type: .Some("LOGIN") })?
+    marrow.event.record_admin("r1", "young", plasma.AdminEvent { time: now - 19_000, operation_type: .Some("CREATE") })?
+    marrow.login.create(tab("gone", "t", 0), now)?
+    marrow.login.create(tab("open", "t", 0), now + 60_000)?
+    let acquired = marrow.lease.acquire("sweep", "a", 60_000)?
+    let .Some(lease) = acquired else { fail sql.Error.NotFound }
+    assert marrow.sweep.run(lease, 60_000, now, 10)? == 101
+    assert marrow.sweep.run(lease, 60_000, now, 10)? == 0
+    assert session_ids(marrow.session.of_user("r1", "ann", false, marrow.session.Lifetimes { limits: limits(), now })?) == "live"
+    assert marrow.session.find("r1", "offline", true, at(now))?.is_some() && marrow.once.consume("r1", "live")?.is_some()
+    assert marrow.event.search("r1", marrow.event.Filter {}, Page.all())?.len() == 1 && marrow.event.search("r2", marrow.event.Filter {}, Page.all())?.len() == 1
+    assert marrow.event.search_admin("r1", marrow.event.AdminFilter {}, Page.all())?.len() == 1
+    assert marrow.login.find("r1", "open", "t", now)?.is_some() && sql"SELECT count(*) FROM root_authentication_session".scalar<i64>()? == 1
+    // Without the lease nothing is removed.
+    marrow.once.put("r1", plasma.SingleUseObject { key: "late", expires_at: now })?
+    marrow.lease.release(lease)?
+    let went = try { marrow.sweep.run(lease, 60_000, now, 10)? } catch { marrow.lease.Lost {} => -1, _ => ? }
+    assert went == -1
+    assert sql"SELECT count(*) FROM single_use_object".scalar<i64>()? == 1
+    // A replica whose clock is ahead does not remove what is still valid.
+    marrow.once.put("r1", plasma.SingleUseObject { key: "token-id", expires_at: now + 60_000 })?
+    let again = marrow.lease.acquire("sweep", "a", 60_000)?
+    let .Some(hasty) = again else { fail sql.Error.NotFound }
+    let _ = marrow.sweep.run(hasty, 60_000, now + 3_600_000, 10)?
+    assert marrow.once.peek("r1", "token-id")?.is_some() && marrow.once.peek("r1", "late")?.is_none()
+}
+
+test "the sweep removes what expired and nothing else" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } { check_sweep()? }
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { check_sweep()? }
+        }
+    }
+}
+
+priv fn check_events() needs { sql.Db } fails { sql.Error } {
+    let _ = migrate()?
+    for realm in ["r1", "r2"] { seed_realm(realm)? }
+    marrow.event.record("r1", "1", from_json<plasma.Event>(r#"{"time":100,"type":"LOGIN","clientId":"shop","userId":"ann","sessionId":"s","ipAddress":"::1","details":{"username":"ann","none":null}}"#)?)?
+    marrow.event.record("r1", "2", from_json<plasma.Event>(r#"{"time":200,"type":"LOGIN_ERROR","clientId":"shop","error":"invalid_user_credentials"}"#)?)?
+    marrow.event.record("r1", "3", from_json<plasma.Event>(r#"{"time":300,"type":"LOGOUT","userId":"ann"}"#)?)?
+    assert event_ids(marrow.event.Filter {}, Page.all())? == "3,2,1" && event_ids(marrow.event.Filter { ascending: true }, Page { first: .Some(1), max: .Some(1) })? == "2"
+    assert event_ids(marrow.event.Filter { types: ["LOGIN", "LOGOUT"], user_id: .Some("ann") }, Page.all())? == "3,1"
+    assert event_ids(marrow.event.Filter { from: .Some(200), to: .Some(200) }, Page.all())? == "2" && event_ids(marrow.event.Filter { ip_address: .Some("%") }, Page.all())? == ""
+    let first = marrow.event.search("r1", marrow.event.Filter { types: ["LOGIN"] }, Page.all())?
+    assert plasma.encode(first[0]) == r#"{"id":"1","time":100,"type":"LOGIN","realmId":"r1","clientId":"shop","userId":"ann","sessionId":"s","ipAddress":"::1","details":{"username":"ann"}}"#
+
+    marrow.event.record_admin("r1", "1", from_json<plasma.AdminEvent>(r#"{"time":100,"authDetails":{"realmId":"m","userId":"root"},"operationType":"CREATE","resourceType":"USER","resourcePath":"users/1_a","representation":"{}"}"#)?)?
+    marrow.event.record_admin("r1", "2", from_json<plasma.AdminEvent>(r#"{"time":200,"operationType":"DELETE","resourceType":"USER","resourcePath":"users/1xa/role-mappings"}"#)?)?
+    marrow.event.record_admin("r1", "3", from_json<plasma.AdminEvent>(r#"{"time":300,"operationType":"DELETE","resourceType":"CLIENT","resourcePath":"clients/[a]?\\b"}"#)?)?
+    for pair in [("users/*", "2,1"), ("users/1_a", "1"), ("*/role-mappings", "2"), ("users", ""), ("Users/*", ""), ("clients/[a]?\\b", "3"), ("clients/???\\*", "")] {
+        assert admin_ids(marrow.event.AdminFilter { resource_path: .Some(pair.0.clone()) })? == pair.1
+    }
+    assert admin_ids(marrow.event.AdminFilter { operations: ["CREATE"], resource_types: ["USER"], auth_user_id: .Some("root") })? == "1"
+    marrow.event.clear("r2")?
+    marrow.event.clear_admin("r1")?
+    assert event_ids(marrow.event.Filter {}, Page.all())? == "3,2,1" && admin_ids(marrow.event.AdminFilter {})? == ""
+}
+
+priv fn event_ids(filter: marrow.event.Filter, page: Page) -> str needs { sql.Db } fails { sql.Error } {
+    std.text.join([event.id.clone() ?? "" for event in marrow.event.search("r1", filter, page)?], ",")
+}
+
+priv fn admin_ids(filter: marrow.event.AdminFilter) -> str needs { sql.Db } fails { sql.Error } {
+    std.text.join([event.id.clone() ?? "" for event in marrow.event.search_admin("r1", filter, Page.all())?], ",")
+}
+
+test "events are found by what the admin API filters on" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } { check_events()? }
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { check_events()? }
+        }
+    }
+}

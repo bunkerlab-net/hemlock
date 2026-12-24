@@ -1,0 +1,54 @@
+#!/bin/sh
+# Runs every storage test on SQLite and on PostgreSQL 19, in a container that exists only for this
+# run. It fails if any of the tests did not really use PostgreSQL.
+# Arguments go to `blood test`, for example: scripts/test-marrow.sh -k lease
+set -eu
+cd "$(dirname "$0")/.."
+
+name="hemlock-marrow-test-$$"
+trap 'docker rm --force "$name" > /dev/null 2>&1 || true' EXIT
+trap 'exit 130' INT TERM
+
+# `fsync=off` is safe here because nothing outlives the container. The container's own time limit
+# removes it if this script is killed.
+docker run --detach --rm --name "$name" --publish 127.0.0.1::5432 \
+    --env POSTGRES_PASSWORD=marrow --entrypoint timeout docker.io/postgres:19-alpine \
+    1800 docker-entrypoint.sh postgres -c fsync=off -c max_connections=300 > /dev/null
+
+# The image starts a temporary server first, which only listens on its Unix socket.
+tries=0
+until docker exec "$name" pg_isready --quiet --host 127.0.0.1 --username postgres; do
+    tries=$((tries + 1))
+    if [ "$tries" -gt 120 ]; then
+        echo "PostgreSQL did not start" >&2
+        docker logs "$name" >&2
+        exit 1
+    fi
+    sleep 0.5
+done
+
+port="$(docker port "$name" 5432/tcp | sed 's/.*://')"
+echo "Testing on PostgreSQL 19, port $port"
+
+# Blood would otherwise repeat the verdict of a run without a database.
+BLOOD_NO_VERDICT_CACHE=1 \
+HEMLOCK_TEST_PG_URL="postgres://postgres:marrow@127.0.0.1:$port/postgres?sslmode=disable" \
+    blood test crates/plasma crates/marrow "$@"
+
+# Each test that uses PostgreSQL creates a schema of its own, so the server knows how many did.
+used="$(docker exec "$name" psql --username postgres --tuples-only --no-align \
+    --command "SELECT count(*) FROM pg_namespace WHERE nspname LIKE 't\_%'")"
+expected=1
+if [ "$#" -eq 0 ]; then
+    expected="$(cat crates/marrow/src/*_tests.blood | grep -c 'let pool = postgres_specimen(url)?')"
+    # One test also needs a Keycloak checkout, which CI does not have.
+    if [ ! -d "${HEMLOCK_KEYCLOAK_SRC:-.tmp/ref/keycloak}" ]; then
+        echo "Storing Keycloak's test realms WAS NOT TESTED: set HEMLOCK_KEYCLOAK_SRC"
+        expected=$((expected - 1))
+    fi
+fi
+if [ "$used" -lt "$expected" ]; then
+    echo "PostgreSQL WAS NOT TESTED: $used of $expected tests used it" >&2
+    exit 1
+fi
+echo "$used tests used PostgreSQL"

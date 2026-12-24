@@ -1,0 +1,372 @@
+/// User sessions and the client sessions in them.
+///
+/// Every read takes [[Lifetimes]] and leaves out sessions that are over, so an expired session is
+/// never mistaken for a live one, however late the cleanup runs. An online session and its offline
+/// copy share an id, so most functions ask which one is meant.
+namespace marrow.session
+
+/// When sessions end, and what time it is, in milliseconds since 1970.
+@derive(Copy, Eq, Show)
+pub struct Lifetimes {
+    pub limits: plasma.SessionLimits,
+    pub now: i64,
+}
+
+@derive(sql.Row)
+priv struct SessionRow {
+    id: str,
+    offline: bool,
+    realm_id: str,
+    user_id: str,
+    login_username: str,
+    ip_address: str,
+    auth_method: str,
+    remember_me: bool,
+    started_at: i64,
+    last_seen_at: i64,
+    state: str,
+    broker_session_id: Option<str>,
+    broker_user_id: Option<str>,
+    notes: str,
+    version: i64,
+}
+
+@derive(sql.Row)
+priv struct ClientRow {
+    user_session_id: str,
+    offline: bool,
+    client_id: str,
+    id: str,
+    started_at: i64,
+    last_seen_at: i64,
+    protocol: str,
+    redirect_uri: Option<str>,
+    action: Option<str>,
+    notes: str,
+    version: i64,
+}
+
+@derive(sql.Row)
+priv struct NameRow { user_session_id: str, id: str, client_id: str }
+
+@derive(sql.Row)
+priv struct CountRow { client_id: str, sessions: i64 }
+
+/// The latest moment that is `seconds` in the past.
+priv fn before(life: Lifetimes, seconds: i64) -> i64 { life.now.saturating_sub(seconds.saturating_mul(1_000)) }
+
+/// One way in which sessions end: those with this `remember_me` are over when they were last used,
+/// or started, at `until` or before. An index has these sessions in a row.
+@derive(Copy)
+struct Ending { remember_me: bool, by_use: bool, until: i64 }
+
+/// Every way in which the online or the offline sessions of a realm end.
+fn endings(offline: bool, life: Lifetimes) -> Vec<Ending> {
+    let limits = life.limits
+    let found: Vec<Ending> = []
+    for remember_me in [false, true] {
+        if remember_me && !offline && !limits.remember_me {
+            // The realm no longer offers remember-me, so all of them are over.
+            found.push(Ending { remember_me, by_use: true, until: std.i64.MAX })
+            continue
+        }
+        let (idle, max) = if offline {
+            (limits.offline_idle, limits.offline_max)
+        } else if remember_me {
+            (limits.remember_me_idle, limits.remember_me_max)
+        } else {
+            (limits.idle, limits.max)
+        }
+        found.push(Ending { remember_me, by_use: true, until: before(life, idle) })
+        if !offline || max > 0 { found.push(Ending { remember_me, by_use: false, until: before(life, max) }) }
+    }
+    found
+}
+
+fn Ending.column(e: Ending) -> sql.Query { sql.frag(if e.by_use { "last_seen_at" } else { "started_at" }) }
+
+/// The condition on `user_session` that a session ended this way.
+fn Ending.applies(e: Ending) -> sql.Query { sql"(remember_me = ${e.remember_me} AND ${e.column()} <= ${e.until})" }
+
+/// The condition on `user_session` that a session is over.
+fn is_over(offline: bool, life: Lifetimes) -> sql.Query { sql"(${sql.or_all([ending.applies() for ending in endings(offline, life)])})" }
+
+pub fn create(session: plasma.UserSession) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"""
+        INSERT INTO user_session (id, offline, realm_id, user_id, login_username, ip_address, auth_method, remember_me, started_at,
+            last_seen_at, state, broker_session_id, broker_user_id, notes, version)
+        VALUES (${session.id}, ${session.offline}, ${session.realm_id}, ${session.user_id}, ${session.login_username}, ${session.ip_address},
+            ${session.auth_method}, ${session.remember_me}, ${session.started_at}, ${session.last_seen_at}, ${state_text(session.state)},
+            ${session.broker_session_id}, ${session.broker_user_id}, ${plasma.encode(session.notes)}, 0)
+        """.exec()?
+}
+
+/// Adds the client to a user session. A new login at the same client replaces the earlier one.
+/// Fails with `NotFound` if the realm does not have both.
+pub fn enter_client(realm_id: str, session: plasma.ClientSession) needs { sql.Db } fails { sql.Error } {
+    marrow.must_change(sql"""
+        INSERT INTO client_session (user_session_id, offline, client_id, id, started_at, last_seen_at, protocol, redirect_uri, action, notes, version)
+        SELECT s.id, s.offline, c.id, ${session.id}, ${session.started_at}, ${session.last_seen_at}, ${session.protocol}, ${session.redirect_uri},
+            ${session.action}, ${plasma.encode(session.notes)}, 0
+        FROM user_session s JOIN client c ON c.realm_id = s.realm_id
+        WHERE s.id = ${session.user_session_id} AND s.offline = ${session.offline} AND s.realm_id = $realm_id AND c.id = ${session.client_id}
+        ON CONFLICT (user_session_id, offline, client_id) DO UPDATE SET id = excluded.id, started_at = excluded.started_at,
+        last_seen_at = excluded.last_seen_at, protocol = excluded.protocol, redirect_uri = excluded.redirect_uri, action = excluded.action,
+        notes = excluded.notes, version = client_session.version + 1
+        """.exec()?)?
+}
+
+/// Copies an online session and one client session in it to offline ones, which outlive a logout. An
+/// offline session that is alive already stays, and only the client session is replaced. Fails with
+/// `NotFound` if the online session is over.
+pub fn take_offline(realm_id: str, id: str, client_id: str, life: Lifetimes) needs { sql.Db } fails { sql.Error } {
+    let now = life.now
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        // The sweep may not have come yet. What is over must not live on in the new session.
+        let _ = tx.exec(sql"DELETE FROM user_session WHERE id = $id AND offline = TRUE AND realm_id = $realm_id AND ${is_over(true, life)}")?
+        marrow.must_change(tx.exec(sql"""
+            INSERT INTO user_session (id, offline, realm_id, user_id, login_username, ip_address, auth_method, remember_me, started_at,
+                last_seen_at, state, broker_session_id, broker_user_id, notes, version)
+            SELECT id, TRUE, realm_id, user_id, login_username, ip_address, auth_method, remember_me, $now, $now, state, broker_session_id,
+                broker_user_id, notes, 0
+            FROM user_session WHERE id = $id AND offline = FALSE AND realm_id = $realm_id AND NOT ${is_over(false, life)}
+            ON CONFLICT (id, offline) DO UPDATE SET last_seen_at = excluded.last_seen_at
+            """)?)?
+        marrow.must_change(tx.exec(sql"""
+            INSERT INTO client_session (user_session_id, offline, client_id, id, started_at, last_seen_at, protocol, redirect_uri, action, notes, version)
+            SELECT user_session_id, TRUE, client_id, id, $now, $now, protocol, redirect_uri, action, notes, 0
+            FROM client_session WHERE user_session_id = $id AND offline = FALSE AND client_id = $client_id
+            ON CONFLICT (user_session_id, offline, client_id) DO UPDATE SET id = excluded.id, started_at = excluded.started_at,
+            last_seen_at = excluded.last_seen_at, protocol = excluded.protocol, redirect_uri = excluded.redirect_uri, action = excluded.action,
+            notes = excluded.notes, version = client_session.version + 1
+            """)?)?
+    })?
+}
+
+/// Records that the session was used, and one client session when `client_id` is set. Returns
+/// whether the session still is alive. It never brings back a session that is over.
+pub fn touch(realm_id: str, id: str, offline: bool, client_id: Option<str>, life: Lifetimes) -> bool needs { sql.Db } fails { sql.Error } {
+    let now = life.now
+    sql.tx_write(|mut tx: sql.Tx| -> bool {
+        // Requests can finish in another order than they started, so the time only goes forward.
+        let changed = tx.exec(sql"""
+            UPDATE user_session SET last_seen_at = CASE WHEN last_seen_at < $now THEN $now ELSE last_seen_at END
+            WHERE id = $id AND offline = $offline AND realm_id = $realm_id AND NOT ${is_over(offline, life)}
+            """)?
+        if changed == 0 { return false }
+        if client_id is .Some(client) {
+            let _ = tx.exec(sql"""
+                UPDATE client_session SET last_seen_at = CASE WHEN last_seen_at < $now THEN $now ELSE last_seen_at END
+                WHERE user_session_id = $id AND offline = $offline AND client_id = $client
+                """)?
+        }
+        true
+    })?
+}
+
+/// Stores the state and notes if nobody changed them since `session` was read, and counts up its
+/// version. Returns whether it did. After `false`, read the session again.
+pub fn save(mut session: plasma.UserSession) -> bool needs { sql.Db } fails { sql.Error } {
+    let saved = sql"""
+        UPDATE user_session SET state = ${state_text(session.state)}, broker_session_id = ${session.broker_session_id},
+        broker_user_id = ${session.broker_user_id}, notes = ${plasma.encode(session.notes)}, version = version + 1
+        WHERE id = ${session.id} AND offline = ${session.offline} AND realm_id = ${session.realm_id} AND version = ${session.version}
+        """.exec()? > 0
+    if saved { session.version = session.version.saturating_add(1) }
+    saved
+}
+
+/// [[save]] for a client session. Rotate refresh tokens with it: of two requests with the same
+/// token, only one gets `true`.
+pub fn save_client(realm_id: str, mut session: plasma.ClientSession) -> bool needs { sql.Db } fails { sql.Error } {
+    let saved = sql"""
+        UPDATE client_session SET redirect_uri = ${session.redirect_uri}, action = ${session.action}, notes = ${plasma.encode(session.notes)},
+        version = version + 1
+        WHERE ${owned(realm_id, session.user_session_id)} AND offline = ${session.offline} AND client_id = ${session.client_id}
+        AND id = ${session.id} AND version = ${session.version}
+        """.exec()? > 0
+    if saved { session.version = session.version.saturating_add(1) }
+    saved
+}
+
+/// Limits a query on `user_session_id` to one session of one realm.
+priv fn owned(realm_id: str, id: str) -> sql.Query { sql"user_session_id IN (SELECT id FROM user_session WHERE id = $id AND realm_id = $realm_id)" }
+
+priv fn query(offline: bool, life: Lifetimes, condition: sql.Query, page: marrow.Page) -> Vec<plasma.UserSession> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"""
+        SELECT id, offline, realm_id, user_id, login_username, ip_address, auth_method, remember_me, started_at,
+        last_seen_at, state, broker_session_id, broker_user_id, notes, version FROM user_session
+        WHERE offline = $offline AND $condition AND NOT ${is_over(offline, life)} ORDER BY id ${page.clause()}
+        """.query_as<SessionRow>()?
+    let sessions: Vec<plasma.UserSession> = Vec.with_capacity(rows.len())
+    for row in move rows {
+        sessions.push(plasma.UserSession {
+            id: row.id,
+            realm_id: row.realm_id,
+            user_id: row.user_id,
+            offline: row.offline,
+            login_username: row.login_username,
+            ip_address: row.ip_address,
+            auth_method: row.auth_method,
+            remember_me: row.remember_me,
+            started_at: row.started_at,
+            last_seen_at: row.last_seen_at,
+            state: state_of(row.state)?,
+            broker_session_id: row.broker_session_id,
+            broker_user_id: row.broker_user_id,
+            notes: marrow.thaw(row.notes)?,
+            version: row.version,
+        })
+    }
+    sessions
+}
+
+pub fn find(realm_id: str, id: str, offline: bool, life: Lifetimes) -> Option<plasma.UserSession> needs { sql.Db } fails { sql.Error } {
+    marrow.only(query(offline, life, sql"id = $id AND realm_id = $realm_id", marrow.Page.all())?)
+}
+
+pub fn of_user(realm_id: str, user_id: str, offline: bool, life: Lifetimes) -> Vec<plasma.UserSession> needs { sql.Db } fails { sql.Error } {
+    query(offline, life, sql"realm_id = $realm_id AND user_id = $user_id", marrow.Page.all())?
+}
+
+/// The sessions that visited a client, by the client's internal id.
+pub fn of_client(realm_id: str, client_id: str, offline: bool, life: Lifetimes, page: marrow.Page) -> Vec<plasma.UserSession> needs { sql.Db } fails { sql.Error } {
+    query(offline, life, sql"""
+        realm_id = $realm_id AND id IN (SELECT user_session_id FROM client_session WHERE client_id = $client_id AND offline = $offline)
+        """, page)?
+}
+
+/// The sessions that came from one session at an identity provider, for its logout requests.
+pub fn of_broker(realm_id: str, broker_session_id: str, life: Lifetimes) -> Vec<plasma.UserSession> needs { sql.Db } fails { sql.Error } {
+    query(false, life, sql"realm_id = $realm_id AND broker_session_id = $broker_session_id", marrow.Page.all())?
+}
+
+/// How many sessions visited each client, by the client's internal id. Clients without any are left
+/// out.
+pub fn counts(realm_id: str, offline: bool, life: Lifetimes) -> std.BTreeMap<str, i64> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"""
+        SELECT client_id, count(*) AS sessions FROM client_session WHERE offline = $offline AND user_session_id IN (
+            SELECT id FROM user_session WHERE offline = $offline AND realm_id = $realm_id AND NOT ${is_over(offline, life)})
+        GROUP BY client_id
+        """.query_as<CountRow>()?
+    let found = std.BTreeMap.new<str, i64>()
+    for row in move rows { found.insert(row.client_id, row.sessions) }
+    found
+}
+
+/// The client sessions of a user session.
+pub fn clients(session: plasma.UserSession) -> Vec<plasma.ClientSession> needs { sql.Db } fails { sql.Error } {
+    query_clients(sql"WHERE ${owned(session.realm_id, session.id)} AND offline = ${session.offline} ORDER BY client_id")?
+}
+
+pub fn client(session: plasma.UserSession, client_id: str) -> Option<plasma.ClientSession> needs { sql.Db } fails { sql.Error } {
+    marrow.only(query_clients(sql"WHERE ${owned(session.realm_id, session.id)} AND offline = ${session.offline} AND client_id = $client_id")?)
+}
+
+priv fn query_clients(tail: sql.Query) -> Vec<plasma.ClientSession> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"""
+        SELECT user_session_id, offline, client_id, id, started_at, last_seen_at, protocol, redirect_uri, action, notes, version FROM client_session $tail
+        """.query_as<ClientRow>()?
+    let sessions: Vec<plasma.ClientSession> = Vec.with_capacity(rows.len())
+    for row in move rows {
+        sessions.push(plasma.ClientSession {
+            id: row.id,
+            user_session_id: row.user_session_id,
+            client_id: row.client_id,
+            offline: row.offline,
+            started_at: row.started_at,
+            last_seen_at: row.last_seen_at,
+            protocol: row.protocol,
+            redirect_uri: row.redirect_uri,
+            action: row.action,
+            notes: marrow.thaw(row.notes)?,
+            version: row.version,
+        })
+    }
+    sessions
+}
+
+/// The realm's sessions as the admin API shows them, with the clients that each visited.
+pub fn describe(realm_id: str, sessions: Vec<plasma.UserSession>) -> Vec<plasma.SessionInfo> needs { sql.Db } fails { sql.Error } {
+    let ids = [session.id.clone() for session in sessions]
+    let visited = std.BTreeMap.new<(str, bool), std.BTreeMap<str, Option<str>>>()
+    for offline in [false, true] {
+        for chunk in marrow.chunks(ids) {
+            for row in move sql"""
+                SELECT s.user_session_id, c.id, c.client_id FROM client_session s JOIN client c ON c.id = s.client_id
+                WHERE s.offline = $offline AND c.realm_id = $realm_id AND s.user_session_id IN ${sql.list(chunk)}
+                """.query_as<NameRow>()? {
+                let key = (row.user_session_id, offline)
+                let names = visited.remove(key) ?? std.BTreeMap.new()
+                names.insert(row.id, .Some(row.client_id))
+                visited.insert(move key, move names)
+            }
+        }
+    }
+    let infos: Vec<plasma.SessionInfo> = Vec.with_capacity(sessions.len())
+    for session in sessions {
+        infos.push(plasma.SessionInfo {
+            id: .Some(session.id.clone()),
+            username: .Some(session.login_username.clone()),
+            user_id: .Some(session.user_id.clone()),
+            ip_address: .Some(session.ip_address.clone()),
+            start: session.started_at,
+            last_access: session.last_seen_at,
+            remember_me: session.remember_me,
+            clients: .Some(visited.remove((session.id.clone(), session.offline)) ?? std.BTreeMap.new()),
+        })
+    }
+    infos
+}
+
+/// Returns whether the session existed.
+pub fn delete(realm_id: str, id: str, offline: bool) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"DELETE FROM user_session WHERE id = $id AND offline = $offline AND realm_id = $realm_id".exec()? > 0
+}
+
+/// Ends the client's part of a session. An offline session without clients ends too. Returns
+/// whether the client was in it.
+pub fn delete_client(realm_id: str, id: str, offline: bool, client_id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> bool {
+        // The last two clients must not leave at once and both miss it. A client that is just entering
+        // only holds the session's key, so it takes the strongest lock to wait for that one too.
+        if tx.scalar_opt<str>(sql"SELECT id FROM user_session WHERE id = $id AND offline = $offline AND realm_id = $realm_id ${marrow.locking("FOR UPDATE")}")?.is_none() { return false }
+        let left = tx.exec(sql"DELETE FROM client_session WHERE user_session_id = $id AND offline = $offline AND client_id = $client_id")? > 0
+        if left && offline {
+            let _ = tx.exec(sql"""
+                DELETE FROM user_session WHERE id = $id AND offline = TRUE
+                AND NOT EXISTS (SELECT 1 FROM client_session WHERE user_session_id = $id AND offline = TRUE)
+                """)?
+        }
+        left
+    })?
+}
+
+/// Ends all online or all offline sessions of a user. Returns how many there were.
+pub fn delete_of_user(realm_id: str, user_id: str, offline: bool) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"DELETE FROM user_session WHERE realm_id = $realm_id AND user_id = $user_id AND offline = $offline".exec()?
+}
+
+/// Ends all online or all offline sessions of the realm.
+pub fn delete_of_realm(realm_id: str, offline: bool) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"DELETE FROM user_session WHERE realm_id = $realm_id AND offline = $offline".exec()?
+}
+
+priv fn state_text(state: plasma.SessionState) -> str {
+    match state {
+        .LoggedIn => "LOGGED_IN",
+        .LoggingOut => "LOGGING_OUT",
+        .LoggedOut => "LOGGED_OUT",
+        .LoggedOutUnconfirmed => "LOGGED_OUT_UNCONFIRMED",
+    }
+}
+
+priv fn state_of(text: str) -> plasma.SessionState fails { sql.Error } {
+    match text {
+        "LOGGED_IN" => .LoggedIn,
+        "LOGGING_OUT" => .LoggingOut,
+        "LOGGED_OUT" => .LoggedOut,
+        "LOGGED_OUT_UNCONFIRMED" => .LoggedOutUnconfirmed,
+        _ => fail sql.Error.Decode,
+    }
+}

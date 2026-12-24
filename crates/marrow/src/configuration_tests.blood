@@ -1,0 +1,320 @@
+namespace marrow
+
+/// Reads test input written as Keycloak JSON.
+priv fn from_json<T: plasma.Transfuse>(text: str) -> T fails { sql.Error } { plasma.decode<T>(text) catch { _ => fail sql.Error.Decode } }
+
+priv fn seed_realm(id: str) needs { sql.Db } fails { sql.Error } {
+    marrow.realm.create(id, plasma.Realm { realm: .Some("name-$id"), enabled: .Some(true) })?
+}
+
+priv fn seed_role(realm: str, client: Option<str>, id: str) needs { sql.Db } fails { sql.Error } {
+    marrow.role.create(realm, client, id, plasma.Role { name: .Some(id.clone()) })?
+}
+
+priv fn seed_group(realm: str, parent: Option<str>, id: str) needs { sql.Db } fails { sql.Error } {
+    marrow.group.create(realm, parent, id, plasma.Group { name: .Some(id.clone()) })?
+}
+
+priv fn seed_user(realm: str, name: str) needs { sql.Db } fails { sql.Error } {
+    marrow.user.create(realm, name, plasma.User { username: .Some(name.clone()), enabled: .Some(true) }, 1_000)?
+}
+
+/// `client.create` for input that it supports.
+priv fn put_client(realm: str, id: str, move client: plasma.Client) needs { sql.Db } fails { sql.Error } {
+    try { marrow.client.create(realm, id, move client)? } catch { marrow.client.Unsupported { .. } => fail sql.Error.Usage, _ => ? }
+}
+
+/// `client.update` for input that it supports.
+priv fn change_client(realm: str, id: str, move patch: plasma.Client) needs { sql.Db } fails { sql.Error } {
+    try { marrow.client.update(realm, id, move patch)? } catch { marrow.client.Unsupported { .. } => fail sql.Error.Usage, _ => ? }
+}
+
+priv fn seed_client(realm: str, id: str) needs { sql.Db } fails { sql.Error } { put_client(realm, id, plasma.Client { client_id: .Some(id.clone()) })? }
+
+priv fn role_names(roles: Vec<plasma.Role>) -> str { std.text.join([role.name.clone() ?? "" for role in roles], ",") }
+priv fn group_paths(groups: Vec<plasma.Group>) -> str { std.text.join([group.path.clone() ?? "" for group in groups], ",") }
+priv fn client_ids(clients: Vec<plasma.Client>) -> str { std.text.join([client.client_id.clone() ?? "" for client in clients], ",") }
+priv fn scope_names(scopes: Vec<plasma.ClientScope>) -> str { std.text.join([scope.name.clone() ?? "" for scope in scopes], ",") }
+
+priv fn check_realms() needs { sql.Db } fails { sql.Error } {
+    let _ = migrate()?
+    marrow.realm.create("r1", from_json<plasma.Realm>(r#"{"realm":"Acme","displayName":"Acme Ltd","accessTokenLifespan":60,"attributes":{"a":"1","b":"2"},"users":[{"username":"ignored"}]}"#)?)?
+    seed_realm("r2")?
+    let read = marrow.realm.find("r1")?.unwrap_or(plasma.Realm {})
+    assert read.realm == .Some("Acme") && read.enabled == .Some(false) && read.access_token_lifespan == .Some(60)
+    assert read.sso_session_idle_timeout == .Some(1_800) && read.duplicate_emails_allowed == .Some(false)
+    assert read.users.is_none()
+    // Names are case-sensitive, and unique.
+    assert marrow.realm.find_by_name("Acme")?.is_some() && marrow.realm.find_by_name("acme")?.is_none()
+    assert (try marrow.realm.create("r3", plasma.Realm { realm: .Some("Acme") })) is .Err(.UniqueViolation)
+    assert marrow.realm.find("r3")?.is_none()
+
+    // An update leaves unset fields alone and replaces maps whole.
+    let first = marrow.realm.version("r1")? ?? 0
+    let other = marrow.realm.version("r2")? ?? 0
+    marrow.realm.update("r1", from_json<plasma.Realm>(r#"{"displayName":"New","attributes":{"b":"3","c":null}}"#)?)?
+    let changed = marrow.realm.find("r1")?.unwrap_or(plasma.Realm {})
+    assert changed.realm == .Some("Acme") && changed.display_name == .Some("New") && changed.access_token_lifespan == .Some(60)
+    assert (plasma.entry(changed.attributes, "b") ?? "") == "3" && plasma.entry(changed.attributes, "a").is_none()
+    assert marrow.realm.version("r1")? == .Some(first + 1) && marrow.realm.version("r2")? == .Some(other)
+    assert (try marrow.realm.update("nope", plasma.Realm {})) is .Err(.NotFound)
+    assert marrow.realm.list()?.len() == 2
+    assert marrow.realm.version("nope")? == .None
+    // A realm that comes back under its old id has a version that no replica has seen.
+    assert marrow.realm.delete("r2")?
+    while database_time()? <= other {}
+    seed_realm("r2")?
+    assert (marrow.realm.version("r2")? ?? 0) > other
+}
+
+test "realms keep their settings and merge updates" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } { check_realms()? }
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { check_realms()? }
+        }
+    }
+}
+
+priv fn check_clients() needs { sql.Db } fails { sql.Error } {
+    let _ = migrate()?
+    seed_realm("r1")?
+    seed_realm("r2")?
+    for name in ["email", "phone", "saml_only"] {
+        marrow.scope.create("r1", "s-$name", plasma.ClientScope { name: .Some(name.clone()), protocol: .Some(if name == "saml_only" { "saml" } else { "openid-connect" }) })?
+    }
+    marrow.realm.add_default_scope("r1", "s-email", true)?
+    marrow.realm.add_default_scope("r1", "s-phone", false)?
+    marrow.realm.add_default_scope("r1", "s-saml_only", true)?
+    put_client("r1", "c1", from_json<plasma.Client>(r#"{"clientId":"Shop","secret":"s","redirectUris":["https://shop/*"],
+        "attributes":{"pkce":"S256","blank":" "},"protocolMappers":[{"id":"m1","name":"aud","protocol":"openid-connect","config":{"x":"1"}}]}"#)?)?
+    let shop = marrow.client.find_by_client_id("r1", "Shop")?.unwrap_or(plasma.Client {})
+    assert shop.id == .Some("c1") && shop.secret == .Some("s") && shop.enabled == .Some(true)
+    // Realm scopes of the same protocol are copied to a new client.
+    assert shop.default_client_scopes == .Some(["email"]) && shop.optional_client_scopes == .Some(["phone"])
+    assert plasma.entry(shop.attributes, "blank").is_none()
+    assert plasma.encode(shop.protocol_mappers ?? []) == r#"[{"id":"m1","name":"aud","protocol":"openid-connect","consentRequired":false,"config":{"x":"1"}}]"#
+    put_client("r1", "c2", from_json<plasma.Client>(r#"{"clientId":"back_office","defaultClientScopes":["phone","unknown"],"optionalClientScopes":[]}"#)?)?
+    assert scope_names(marrow.client.scopes("r1", "c2", true)?) == "phone" && marrow.client.scopes("r1", "c2", false)?.is_empty()
+
+    // An attribute that is `null` or blank goes away, and the others stay.
+    change_client("r1", "c1", from_json<plasma.Client>(r#"{"name":"The shop","attributes":{"pkce":null,"logo":"x"}}"#)?)?
+    let updated = marrow.client.find("r1", "c1")?.unwrap_or(plasma.Client {})
+    assert updated.name == .Some("The shop") && updated.secret == .Some("s") && updated.client_id == .Some("Shop")
+    assert plasma.entry(updated.attributes, "pkce").is_none() && (plasma.entry(updated.attributes, "logo") ?? "") == "x"
+    assert updated.default_client_scopes == .Some(["email"])
+
+    // Another realm cannot reach the client by its id.
+    assert marrow.client.find("r2", "c1")?.is_none() && !marrow.client.delete("r2", "c1")?
+    assert (try change_client("r2", "c1", plasma.Client {})) is .Err(.NotFound)
+    assert (try marrow.client.add_scope("r2", "c1", "s-phone", true)) is .Err(.NotFound)
+    assert (try put_client("r1", "c3", plasma.Client { client_id: .Some("Shop") })) is .Err(.UniqueViolation)
+    seed_client("r2", "Shop")?
+
+    assert client_ids(marrow.client.list("r1", Page.all())?) == "Shop,back_office" || client_ids(marrow.client.list("r1", Page.all())?) == "back_office,Shop"
+    assert client_ids(marrow.client.search("r1", "SHO", Page.all())?) == "Shop"
+    assert client_ids(marrow.client.search("r1", "'; DROP TABLE client; --", Page.all())?) == ""
+    assert marrow.client.search("r1", "\\", Page.all())?.is_empty()
+    assert marrow.client.list("r1", Page { first: .Some(1), max: .Some(5) })?.len() == 1
+    assert marrow.client.list("r1", Page { first: .Some(-3), max: .Some(-1) })?.len() == 2
+    assert client_ids(marrow.client.search_by_attributes("r1", [("logo", "x")], Page.all())?) == "Shop"
+    assert marrow.client.search_by_attributes("r1", [("logo", "x"), ("other", "y")], Page.all())?.is_empty()
+
+    marrow.mapper.update("r1", .Client("c1"), from_json<plasma.ProtocolMapper>(r#"{"id":"m1","name":"renamed"}"#)?)?
+    assert (try marrow.mapper.update("r1", .Client("c2"), from_json<plasma.ProtocolMapper>(r#"{"id":"m1","name":"x"}"#)?)) is .Err(.NotFound)
+    assert marrow.mapper.find("r1", .Client("c1"), "m1")?.is_some() && marrow.mapper.find("r2", .Client("c1"), "m1")?.is_none()
+    assert marrow.mapper.delete("r1", .Client("c1"), "m1")? && !marrow.mapper.delete("r1", .Client("c1"), "m1")?
+
+    // Deleting a scope takes it from clients, and deleting a client leaves nothing.
+    assert marrow.scope.delete("r1", "s-phone")?
+    assert marrow.client.scopes("r1", "c2", true)?.is_empty()
+    seed_role("r1", .Some("c1"), "buyer")?
+    marrow.client.add_role("r1", "c2", "buyer")?
+    marrow.scope.add_role("r1", "s-email", "buyer")?
+    assert role_names(marrow.client.roles("r1", "c2")?) == "buyer" && role_names(marrow.scope.roles("r1", "s-email")?) == "buyer"
+    assert (try marrow.client.add_role("r1", "c2", "nope")) is .Err(.NotFound) && (try marrow.scope.add_role("r1", "s-email", "nope")) is .Err(.NotFound)
+    assert marrow.client.delete("r1", "c1")? && !marrow.client.delete("r1", "c1")?
+    assert marrow.role.find("r1", "buyer")?.is_none()
+    assert sql"SELECT count(*) FROM client_attribute".scalar<i64>()? == 0
+}
+
+/// What `client.create` and `client.update` say about a client with authorization settings.
+priv fn refusals(text: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let client = from_json<plasma.Client>(text)?
+    [
+        try { marrow.client.create("r1", "new", client.clone())?; "stored" } catch { marrow.client.Unsupported { client, field } => "$client: $field", _ => ? },
+        try { marrow.client.update("r1", "shop", client.clone())?; "stored" } catch { marrow.client.Unsupported { client, field } => "$client: $field", _ => ? },
+    ]
+}
+
+priv fn check_refusals() needs { sql.Db } fails { sql.Error } {
+    let _ = migrate()?
+    seed_realm("r1")?
+    seed_client("r1", "shop")?
+    let version = marrow.realm.version("r1")?
+    assert refusals(r#"{"clientId":"api","name":"x","authorizationSettings":{"resources":[{"name":"r"}]}}"#)? == ["api: authorizationSettings", "api: authorizationSettings"]
+    // Without a `clientId` the internal id names the client. Settings without content count too.
+    assert refusals(r#"{"name":"x","authorizationSettings":{}}"#)? == ["new: authorizationSettings", "shop: authorizationSettings"]
+    assert marrow.client.find("r1", "new")?.is_none() && marrow.realm.version("r1")? == version
+    assert marrow.client.find("r1", "shop")? is .Some(c) && c.name.is_none() && c.client_id == .Some("shop")
+}
+
+test "a client with authorization settings is refused by name" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } { check_refusals()? }
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { check_refusals()? }
+        }
+    }
+}
+
+test "clients keep their settings, scopes and mappers" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } { check_clients()? }
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { check_clients()? }
+        }
+    }
+}
+
+priv fn check_roles() needs { sql.Db } fails { sql.Error } {
+    let _ = migrate()?
+    seed_realm("r1")?
+    seed_realm("r2")?
+    seed_client("r1", "app")?
+    for id in ["a", "b", "c", "lonely"] { seed_role("r1", .None, id)? }
+    seed_role("r1", .Some("app"), "view")?
+    // Realm and client roles may share a name, but not within one owner.
+    marrow.role.create("r1", .Some("app"), "app-a", from_json<plasma.Role>(r#"{"name":"a","description":"Client's Own","attributes":{"k":["1","2"]}}"#)?)?
+    assert (try marrow.role.create("r1", .None, "x", plasma.Role { name: .Some("a") })) is .Err(.UniqueViolation)
+    assert (try marrow.role.create("r1", .Some("app"), "x", plasma.Role { name: .Some("a") })) is .Err(.UniqueViolation)
+    assert (try marrow.role.create("r2", .Some("app"), "x", plasma.Role { name: .Some("z") })) is .Err(.NotFound)
+    let own = marrow.role.find_by_name("r1", .Some("app"), "a")?.unwrap_or(plasma.Role {})
+    assert plasma.encode(own) == r#"{"id":"app-a","name":"a","description":"Client's Own","composite":false,"clientRole":true,"containerId":"app","attributes":{"k":["1","2"]}}"#
+
+    // `a` contains `b`, `b` contains `c` and `view`, and `c` contains `a` again.
+    marrow.role.add_child("r1", "a", "b")?
+    marrow.role.add_child("r1", "b", "c")?
+    marrow.role.add_child("r1", "b", "view")?
+    marrow.role.add_child("r1", "c", "a")?
+    marrow.role.add_child("r1", "c", "a")?
+    let all = marrow.role.expand("r1", ["a"])?
+    assert all.len() == 4
+    assert role_names(marrow.role.children("r1", "b")?) == "c,view"
+    assert (marrow.role.find("r1", "a")?.unwrap_or(plasma.Role {})).composite
+
+    assert role_names(marrow.role.list("r1", .None, "", Page.all())?) == "a,b,c,lonely"
+    assert role_names(marrow.role.list("r1", .None, "LONE", Page.all())?) == "lonely"
+    assert role_names(marrow.role.list("r1", .Some("app"), "own", Page.all())?) == "a"
+    assert role_names(marrow.role.list("r1", .None, "", Page { first: .Some(1), max: .Some(2) })?) == "b,c"
+
+    // The description is always replaced, and attributes only when they are set.
+    marrow.role.update("r1", "app-a", plasma.Role { name: .Some("renamed") })?
+    let renamed = marrow.role.find("r1", "app-a")?.unwrap_or(plasma.Role {})
+    assert renamed.name == .Some("renamed") && renamed.description.is_none() && plasma.encode(renamed.attributes) == r#"{"k":["1","2"]}"#
+
+    // A user has roles directly, through groups above the ones it is in, and inside other roles.
+    seed_group("r1", .None, "top")?
+    seed_group("r1", .Some("top"), "leaf")?
+    marrow.group.add_role("r1", "top", "b")?
+    seed_user("r1", "ann")?
+    marrow.user.join_group("r1", "ann", "leaf", .Unmanaged)?
+    marrow.user.add_role("r1", "ann", "lonely")?
+    assert role_names(marrow.role.of_user("r1", "ann")?) == "lonely"
+    assert marrow.role.effective("r1", "ann")?.len() == 5
+    // A role of another realm cannot be given.
+    seed_role("r2", .None, "foreign")?
+    assert (try marrow.user.add_role("r1", "ann", "foreign")) is .Err(.NotFound)
+    assert (try marrow.role.add_child("r1", "a", "foreign")) is .Err(.NotFound) && (try marrow.group.add_role("r1", "top", "foreign")) is .Err(.NotFound)
+    assert role_names(marrow.role.of_user("r1", "ann")?) == "lonely" && role_names(marrow.role.children("r1", "a")?) == "b"
+
+    marrow.realm.set_default_role("r1", "a")?
+    assert (try marrow.realm.set_default_role("r1", "foreign")) is .Err(.NotFound)
+    assert (marrow.realm.find("r1")?.unwrap_or(plasma.Realm {})).default_role.is_some()
+    assert marrow.role.delete("r1", "a")? && marrow.role.delete("r1", "lonely")?
+    assert (marrow.realm.find("r1")?.unwrap_or(plasma.Realm {})).default_role.is_none()
+    assert marrow.role.of_user("r1", "ann")?.is_empty()
+}
+
+test "roles nest, expand and disappear with their owner" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } { check_roles()? }
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { check_roles()? }
+        }
+    }
+}
+
+priv fn check_groups() needs { sql.Db } fails { sql.Error } {
+    let _ = migrate()?
+    seed_realm("r1")?
+    seed_realm("r2")?
+    seed_group("r1", .None, "Staff")?
+    marrow.group.create("r1", .Some("Staff"), "ops", from_json<plasma.Group>(r#"{"name":"on/call","description":"d","attributes":{"b":["2","1"],"a":["x"]}}"#)?)?
+    seed_group("r1", .Some("ops"), "night")?
+    seed_group("r1", .None, "Guests")?
+    let ops = marrow.group.find("r1", "ops")?.unwrap_or(plasma.Group {})
+    assert plasma.encode(ops) == r#"{"id":"ops","name":"on/call","description":"d","path":"/Staff/on/call","parentId":"Staff","subGroupCount":1,"subGroups":[],"attributes":{"a":["x"],"b":["2","1"]}}"#
+    assert marrow.group.find("r2", "ops")?.is_none()
+    // Two top groups, or two in one parent, cannot share a name.
+    assert (try marrow.group.create("r1", .None, "x", plasma.Group { name: .Some("Staff") })) is .Err(.UniqueViolation)
+    assert (try marrow.group.create("r1", .Some("Staff"), "x", plasma.Group { name: .Some("on/call") })) is .Err(.UniqueViolation)
+    assert (try marrow.group.create("r2", .Some("Staff"), "x", plasma.Group { name: .Some("x") })) is .Err(.NotFound)
+    seed_group("r1", .Some("Guests"), "x-Staff")?
+
+    for path in ["/Staff/on/call/night", "Staff/on/call/night", "/Staff/on/call/night/"] {
+        assert (marrow.group.find_by_path("r1", path)?.unwrap_or(plasma.Group {})).id == .Some("night")
+    }
+    for path in ["", "/", "//", "/night", "/Staff/night"] { assert marrow.group.find_by_path("r1", path)?.is_none() }
+
+    assert group_paths(marrow.group.list("r1", .None, "", false, Page.all())?) == "/Guests,/Staff"
+    assert group_paths(marrow.group.list("r1", .None, "sTaF", false, Page.all())?) == "/Staff"
+    assert group_paths(marrow.group.list("r1", .None, "staff", true, Page.all())?) == ""
+    assert group_paths(marrow.group.list("r1", .Some("Staff"), "", false, Page.all())?) == "/Staff/on/call"
+    assert group_paths(marrow.group.search("r1", "staff", false, Page.all())?) == "/Staff,/Guests/x-Staff"
+    assert group_paths(marrow.group.search("r1", "o*l", false, Page.all())?) == "/Staff/on/call"
+    assert marrow.group.search("r1", "%", false, Page.all())?.is_empty() && marrow.group.search("r1", "_", false, Page.all())?.is_empty()
+    assert group_paths(marrow.group.search_by_attributes("r1", [("b", "1"), ("a", "x")], Page.all())?) == "/Staff/on/call"
+    assert marrow.group.count("r1", "", false)? == 5 && marrow.group.count("r1", "", true)? == 2 && marrow.group.count("r1", "staff", false)? == 2
+
+    // A search result is a tree that starts at the top.
+    let found = marrow.group.tree("r1", marrow.group.search("r1", "night", true, Page.all())?)?
+    assert found.len() == 1 && found[0].name == .Some("Staff") && found[0].sub_groups[0].sub_groups[0].name == .Some("night")
+
+    // No group can go into itself or below itself.
+    for parent in ["Staff", "ops", "night"] { assert (try marrow.group.move_to("r1", "Staff", .Some(parent.clone()))) is .Err(.Usage) }
+    marrow.group.move_to("r1", "ops", .Some("Guests"))?
+    assert (marrow.group.find("r1", "night")?.unwrap_or(plasma.Group {})).path == .Some("/Guests/on/call/night")
+    marrow.group.move_to("r1", "ops", .None)?
+    assert (marrow.group.find("r1", "ops")?.unwrap_or(plasma.Group {})).path == .Some("/on/call")
+
+    marrow.group.update("r1", "ops", from_json<plasma.Group>(r#"{"name":"calls","attributes":{"a":["y"]}}"#)?)?
+    assert plasma.encode((marrow.group.find("r1", "ops")?.unwrap_or(plasma.Group {})).attributes) == r#"{"a":["y"]}"#
+    marrow.realm.add_default_group("r1", "night")?
+    assert (marrow.realm.find("r1")?.unwrap_or(plasma.Realm {})).default_groups == .Some(["/calls/night"])
+
+    seed_user("r1", "bob")?
+    marrow.user.join_group("r1", "bob", "night", .Unmanaged)?
+    assert group_paths(marrow.group.of_user("r1", "bob", Page.all())?) == "/calls/night" && marrow.group.members("r1", "night", Page.all())?.len() == 1
+    assert marrow.group.delete("r1", "ops")?
+    assert marrow.group.find("r1", "night")?.is_none() && marrow.group.of_user("r1", "bob", Page.all())?.is_empty()
+}
+
+test "groups form a tree that can be searched and moved" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } { check_groups()? }
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { check_groups()? }
+        }
+    }
+}

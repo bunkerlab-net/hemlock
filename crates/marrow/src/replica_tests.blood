@@ -1,0 +1,472 @@
+/// Replicas at work at the same moment, each on a connection of its own. This needs PostgreSQL: a
+/// SQLite file has one writer and one replica.
+namespace marrow
+
+/// How many replicas take part.
+priv const REPLICAS: u64 = 12
+
+/// How many of the replicas got `true`.
+priv fn winners(results: Vec<Option<bool>>) -> u64 {
+    let won: u64 = 0
+    for result in results {
+        // `.None` is a failed query, which no test here expects.
+        assert result.is_some()
+        if result ?? false { won += 1 }
+    }
+    won
+}
+
+priv fn pause(ms: i64) needs { std.tasks.Tasks } { let _ = (try std.tasks.sleep(std.time.millis(ms))).ok() }
+
+priv fn prepare() needs { sql.Db } fails { sql.Error } {
+    let _ = migrate()?
+    seed_realm("r1")?
+    seed_client("r1", "shop")?
+}
+
+/// Takes the migration lock, as a replica with a long migration does, and says when it has it.
+priv fn hold_migration_lock(held: std.sync.Latch) needs { sql.Db, std.tasks.Tasks } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let _ = tx.exec(sql"SELECT pg_advisory_xact_lock($MIGRATION_LOCK)")?
+        held.count_down()
+        pause(1_500)
+        let _ = tx.exec(sql"CREATE TABLE long_migration (id TEXT)")?
+    })?
+}
+
+/// Checks the lease, is paused for longer than the lease lasts, and then does its work.
+priv fn work_through_a_pause(lease: marrow.lease.Lease, checked: std.sync.Latch) needs { sql.Db, std.tasks.Tasks } fails { sql.Error, marrow.lease.Lost } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        marrow.lease.guard(tx, lease)?
+        checked.count_down()
+        pause(1_000)
+        let _ = tx.exec(sql"UPDATE realm SET version = 100 WHERE id = 'r1'")?
+    })?
+}
+
+priv fn touch_slowly(touched: std.sync.Latch, life: marrow.session.Lifetimes) needs { sql.Db, std.tasks.Tasks } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } { assert marrow.session.touch("r1", "s1", false, .None, life)? }
+        touched.count_down()
+        pause(700)
+    })?
+}
+
+/// Adds a client to the offline session `s1`, and commits only after a while.
+priv fn enter_slowly(entered: std.sync.Latch) needs { sql.Db, std.tasks.Tasks } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let blog = client_session("s1", "blog", 0)
+        blog.offline = true
+        provide { sql.InTx(tx.id()) } { marrow.session.enter_client("r1", blog)? }
+        entered.count_down()
+        pause(700)
+    })?
+}
+
+priv fn share_emails(allowed: bool) needs { sql.Db } fails { sql.Error } { marrow.realm.update("r1", plasma.Realm { duplicate_emails_allowed: .Some(allowed) })? }
+
+priv fn sign_up_with_email(id: str) needs { sql.Db } fails { sql.Error } {
+    marrow.user.create("r1", id, plasma.User { username: .Some(id.clone()), email: .Some("$id@x") }, 0)?
+}
+
+/// Forbids shared email addresses, or stores a user, and commits only after a while.
+priv fn act_slowly(is_admin: bool, acted: std.sync.Latch) needs { sql.Db, std.tasks.Tasks } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } { if is_admin { share_emails(false)? } else { sign_up_with_email("slow")? } }
+        acted.count_down()
+        pause(700)
+    })?
+}
+
+priv fn count_failure() needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let f = marrow.failure.lock(tx, "r1", "ann")?
+        f.failures += 1
+        marrow.failure.store(tx, f)?
+    })?
+}
+
+priv fn migrate_as_replica(pool: sql.pg.Pool) -> Option<u64>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    provide { sql.pg.Pooled(pool) } { (try migrate()).ok() }
+}
+
+priv fn acquire(pool: sql.pg.Pool, holder: str, ttl: i64) -> Option<bool>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    provide { sql.pg.Pooled(pool) } {
+        let taken: Option<Option<marrow.lease.Lease>> = (try marrow.lease.acquire("job", holder, ttl)).ok()
+        if taken is .Some(lease) { .Some(lease.is_some()) } else { .None }
+    }
+}
+
+priv fn put(pool: sql.pg.Pool, key: str, expires_at: i64) -> Option<bool>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    provide { sql.pg.Pooled(pool) } {
+        (try marrow.once.put("r1", plasma.SingleUseObject { key: key.clone(), expires_at })).ok()
+    }
+}
+
+priv fn consume(pool: sql.pg.Pool, key: str) -> Option<bool>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    provide { sql.pg.Pooled(pool) } {
+        let taken: Option<Option<plasma.SingleUseObject>> = (try marrow.once.consume("r1", key)).ok()
+        if taken is .Some(found) { .Some(found.is_some()) } else { .None }
+    }
+}
+
+priv fn fail_and_configure(pool: sql.pg.Pool, worker: u64) -> Option<bool>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    provide { sql.pg.Pooled(pool) } {
+        for i in 0..10u64 {
+            if (try count_failure()) is .Err(_) || (try seed_role("r1", .None, "role-$worker-$i")) is .Err(_) { return .None }
+        }
+        .Some(true)
+    }
+}
+
+/// Everyone presents version 0, as with one stolen refresh token.
+priv fn refresh(pool: sql.pg.Pool, worker: u64) -> Option<bool>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    provide { sql.pg.Pooled(pool) } {
+        let copy = client_session("s1", "shop", 0)
+        copy.notes.insert("refresh", "$worker")
+        (try marrow.session.save_client("r1", mut copy)).ok()
+    }
+}
+
+priv fn sign_up(pool: sql.pg.Pool, worker: u64) -> Option<bool>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    provide { sql.pg.Pooled(pool) } {
+        let user = plasma.User { username: .Some("ann"), email: .Some("ann@x") }
+        match try marrow.user.create("r1", "user-$worker", user, 0) { .Ok(_) => .Some(true), .Err(.UniqueViolation) => .Some(false), .Err(_) => .None }
+    }
+}
+
+priv fn work_as_old_holder(pool: sql.pg.Pool, lease: marrow.lease.Lease, checked: std.sync.Latch) -> bool
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
+{
+    provide { sql.pg.Pooled(pool) } {
+        try { work_through_a_pause(lease, checked)?; true } catch { _ => false }
+    }
+}
+
+test "one replica migrates and the others wait for it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            let applied = std.tasks.run_workers(REPLICAS, |_i: u64| -> Option<u64> { migrate_as_replica(pool) })
+            let working: u64 = 0
+            let total: u64 = 0
+            for count in applied {
+                assert count.is_some()
+                if (count ?? 0) > 0 { working += 1 }
+                total += count ?? 0
+            }
+            assert working == 1 && total == migrations().len()
+        }
+    }
+}
+
+test "a long migration of one replica does not fail another" {
+    provide { std.sys.Host, std.tasks.PoolTasks, marrow.SocketOptions } {
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            let schema = provide { sql.pg.Pooled(pool) } { sql"SELECT current_schema()".scalar<str>()? }
+            let own_url = "$url${if url.contains("?") { "&" } else { "?" }}options=-csearch_path%3D$schema"
+            let held = std.sync.Latch.new(1)
+            // A pool with the limit that requests have gives up on the lock, so it must not migrate.
+            let (holder, limited, applied): (bool, Option<u64>, Option<u64>) = scope {
+                let holding = fork { provide { sql.pg.Pooled(pool) } { hold_migration_lock(held)?; true } }
+                held.wait()
+                let hurried = provide { marrow.Tourniquet.Net(300) } { (try migrate_postgres(own_url)).ok() }
+                let patient = (try migrate_postgres(own_url)).ok()
+                (std.tasks.Task.join(move holding) is .Ok(_), hurried, patient)
+            }
+            assert holder && limited.is_none() && applied == .Some(migrations().len())
+            provide { sql.pg.Pooled(pool) } { assert migrate()? == 0 }
+        }
+    }
+}
+
+test "one replica at a time holds a lease" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { prepare()? }
+            let first = std.tasks.run_workers(REPLICAS, |i: u64| -> Option<bool> { acquire(pool, "replica-$i", 400) })
+            assert winners(first) == 1
+            // When the holder dies, one other takes over, and only after the lease has ended.
+            pause(600)
+            let second = std.tasks.run_workers(REPLICAS, |i: u64| -> Option<bool> { acquire(pool, "other-$i", 60_000) })
+            assert winners(second) == 1
+            provide { sql.pg.Pooled(pool) } { assert sql"SELECT fence FROM job_lease WHERE name = 'job'".scalar<i64>()? == 2 }
+        }
+    }
+}
+
+test "a paused holder cannot act after another took over" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } {
+                prepare()?
+                let taken = marrow.lease.acquire("job", "old", 300)?
+                let .Some(old) = taken else { fail sql.Error.NotFound }
+                // Paused inside its protected transaction, the old holder finishes before anyone takes over.
+                let checked = std.sync.Latch.new(1)
+                let (worked, fence, version): (bool, i64, Option<i64>) = scope {
+                    let working = fork { work_as_old_holder(pool, old, checked) }
+                    checked.wait()
+                    pause(400)
+                    let next = (try marrow.lease.acquire("job", "new", 60_000)).ok() ?? .None
+                    let fence: i64 = if next is .Some(lease) { lease.fence } else { 0 }
+                    let seen = (try marrow.realm.version("r1")).ok() ?? .None
+                    (std.tasks.Task.join_ok(move working), fence, seen)
+                }
+                assert worked && fence == 2 && version == .Some(100)
+                // Paused outside it, the old holder is refused.
+                assert !holds(old)?
+            }
+        }
+    }
+}
+
+test "of many replicas one consumes a code" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } {
+                prepare()?
+                let expires_at = database_time()? + 60_000
+                for i in 0..20u64 {
+                    let stored = std.tasks.run_workers(REPLICAS, |_w: u64| -> Option<bool> { put(pool, "code-$i", expires_at) })
+                    assert winners(stored) == 1
+                    let consumed = std.tasks.run_workers(REPLICAS, |_w: u64| -> Option<bool> { consume(pool, "code-$i") })
+                    assert winners(consumed) == 1
+                }
+            }
+        }
+    }
+}
+
+test "no failed login and no configuration change is lost" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            let before = provide { sql.pg.Pooled(pool) } { prepare()?; marrow.realm.version("r1")? ?? 0 }
+            let done = std.tasks.run_workers(REPLICAS, |w: u64| -> Option<bool> { fail_and_configure(pool, w) })
+            assert winners(done) == REPLICAS
+            provide { sql.pg.Pooled(pool) } {
+                let counted = marrow.failure.find("r1", "ann")?
+                assert counted is .Some(f) && f.failures == 120
+                assert marrow.realm.version("r1")? == .Some(before + 120)
+            }
+        }
+    }
+}
+
+test "one of many simultaneous token refreshes and sign-ups wins" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } {
+                prepare()?
+                seed_session("r1", "s1", "ann", 0)?
+                marrow.session.enter_client("r1", client_session("s1", "shop", 0))?
+            }
+            let refreshed = std.tasks.run_workers(REPLICAS, |w: u64| -> Option<bool> { refresh(pool, w) })
+            assert winners(refreshed) == 1
+            let created = std.tasks.run_workers(REPLICAS, |w: u64| -> Option<bool> { sign_up(pool, w) })
+            assert winners(created) == 1
+        }
+    }
+}
+
+test "a user who signs up while the realm forbids shared addresses gets a unique one" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } {
+                prepare()?
+                for is_admin in [true, false] {
+                    share_emails(true)?
+                    if is_admin { sign_up_with_email("old")? }
+                    let acted = std.sync.Latch.new(1)
+                    let (slow_done, quick_done): (bool, bool) = scope {
+                        let acting = fork { provide { sql.pg.Pooled(pool) } { act_slowly(is_admin, acted)? } }
+                        acted.wait()
+                        let quick = if is_admin {
+                            (try sign_up_with_email("new")) is .Ok(_) && (try marrow.user.update("r1", "old", plasma.User { email: .Some("changed@x") })) is .Ok(_)
+                        } else {
+                            (try share_emails(false)) is .Ok(_)
+                        }
+                        (std.tasks.Task.join(move acting) is .Ok(_), quick)
+                    }
+                    assert slow_done && quick_done
+                    assert sql.column<str>(sql"SELECT id FROM user_account WHERE unique_email IS NULL")?.is_empty()
+                }
+            }
+        }
+    }
+}
+
+test "the sweep spares a session that is used at that moment" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } {
+                prepare()?
+                let now = database_time()?
+                seed_session("r1", "s1", "ann", now - 1_800_000)?
+                seed_session("r1", "s2", "ann", now - 1_800_000)?
+                let taken = marrow.lease.acquire("sweep", "a", 60_000)?
+                let .Some(lease) = taken else { fail sql.Error.NotFound }
+                let touched = std.sync.Latch.new(1)
+                let (touch_done, removed): (bool, i64) = scope {
+                    // The request came just in time.
+                    let touching = fork { provide { sql.pg.Pooled(pool) } { touch_slowly(touched, at(now - 1))? } }
+                    touched.wait()
+                    let gone = try { marrow.sweep.run(lease, 60_000, now, 100)? } catch { _ => -1 }
+                    (std.tasks.Task.join(move touching) is .Ok(_), gone)
+                }
+                assert touch_done && removed == 1 && session_ids(marrow.session.of_user("r1", "ann", false, at(now))?) == "s1"
+            }
+        }
+    }
+}
+
+test "a client that enters while the last one leaves keeps the offline session" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } {
+                prepare()?
+                seed_client("r1", "blog")?
+                marrow.session.create(plasma.UserSession { id: "s1", realm_id: "r1", user_id: "ann", offline: true, started_at: 0, last_seen_at: 0 })?
+                let shop = client_session("s1", "shop", 0)
+                shop.offline = true
+                marrow.session.enter_client("r1", shop)?
+                let entered = std.sync.Latch.new(1)
+                let (enter_done, left): (bool, bool) = scope {
+                    let entering = fork { provide { sql.pg.Pooled(pool) } { enter_slowly(entered)? } }
+                    entered.wait()
+                    let left = (try marrow.session.delete_client("r1", "s1", true, "shop")).ok() ?? false
+                    (std.tasks.Task.join(move entering) is .Ok(_), left)
+                }
+                assert enter_done && left
+                assert sql.column<str>(sql"SELECT client_id FROM client_session")? == ["blog"]
+            }
+        }
+    }
+}
+
+/// How PostgreSQL looks for sessions that are over, once for each way in which they end.
+priv fn sweep_plans(offline: bool, limits: plasma.SessionLimits) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let plans: Vec<str> = []
+    for ending in marrow.session.endings(offline, marrow.session.Lifetimes { limits, now: 1_000_000_000 }) {
+        plans.push(std.text.join(sql.column<str>(sql"EXPLAIN ${marrow.sweep.ended("r1", offline, ending, 100)}")?, "\n"))
+    }
+    plans
+}
+
+test "the sweep does not read the sessions that are still alive" {
+    provide { std.sys.Host } {
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } {
+                prepare()?
+                // Half of them are over, and those come last. PostgreSQL likes to read the table here.
+                let _ = sql"""
+                    INSERT INTO user_session (id, offline, realm_id, user_id, login_username, ip_address, auth_method, remember_me, started_at, last_seen_at, state, notes, version)
+                    SELECT 's' || n, n % 2 = 0, 'r1', 'u', '', '', '', n % 4 < 2, 1000000000 - n / 20000 * 900000000, 1000000000 - n / 20000 * 900000000, 'LOGGED_IN', '{}', 0
+                    FROM generate_series(1, 39999) n
+                    """.exec()?
+                let _ = sql"ANALYZE user_session".exec()?
+                let forgetful = limits()
+                forgetful.remember_me = false
+                let bounded = limits()
+                bounded.offline_max = 200_000
+                for case in [(false, limits()), (false, forgetful), (true, limits()), (true, bounded)] {
+                    for plan in sweep_plans(case.0, case.1)? {
+                        // Each condition has to be a range of an index, read in its order.
+                        assert plan.contains("Index") && !plan.contains("Filter") && !plan.contains("Sort")
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn check_failed_migration() needs { sql.Db } fails { sql.Error } {
+    let steps = migrations()
+    steps.push(sql.Migration { version: 9_999, name: "broken", up: "CREATE TABLE half (id TEXT); CREATE TABLE half (id TEXT);" })
+    assert (try migrate_to(steps)) is .Err(_)
+    // Nothing of it stayed, so the next replica starts from the beginning.
+    assert migrate()? == migrations().len()
+}
+
+test "a migration that fails halfway leaves nothing behind" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } { check_failed_migration()? }
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { check_failed_migration()? }
+        }
+    }
+}
+
+/// Adds what a newer version may add: a column, a setting, and a kind of login with a flow.
+priv fn check_older_replica() needs { sql.Db } fails { sql.Error } {
+    let steps = migrations()
+    steps.push(sql.Migration { version: 9_999, name: "newer", up: "ALTER TABLE realm ADD COLUMN later TEXT; ALTER TABLE user_session ADD COLUMN later TEXT" })
+    let _ = migrate_to(steps)?
+    assert migrate()? == 0
+    seed_realm("r1")?
+    seed_client("r1", "shop")?
+    marrow.scope.create("r1", "email", plasma.ClientScope { name: .Some("email"), description: .Some("d") })?
+    seed_session("r1", "s1", "ann", 0)?
+    marrow.flow.create("r1", "f", plasma.AuthenticationFlow { alias: .Some("f") })?
+    let newer = r#"{"laterSetting":{"a":1},"description":"d","displayName":"d"}"#
+    for table in ["realm", "client", "client_scope"] { let _ = sql"UPDATE ${sql.ident(table)} SET settings = $newer".exec()? }
+    let _ = sql"INSERT INTO realm_flow (realm_id, binding, flow_id) VALUES ('r1', 'later', 'f')".exec()?
+    assert marrow.realm.find("r1")? is .Some(r) && r.display_name == .Some("d") && marrow.realm.list()?.len() == 1
+    assert marrow.client.find("r1", "shop")?.is_some() && marrow.scope.find("r1", "email")?.is_some()
+    assert marrow.session.find("r1", "s1", false, at(1))?.is_some()
+    // An update by the older replica keeps the setting that it does not know.
+    marrow.realm.update("r1", plasma.Realm { display_name: .Some("e") })?
+    change_client("r1", "shop", plasma.Client { description: .Some("e") })?
+    marrow.scope.update("r1", "email", from_json<plasma.ClientScope>(r#"{"description":"e","attributes":{"k":"v"}}"#)?)?
+    for table in ["realm", "client", "client_scope"] {
+        assert sql"SELECT settings FROM ${sql.ident(table)}".scalar<str>()?.contains(r#""laterSetting":{"a":1}"#)
+    }
+}
+
+test "an older replica works on what a newer one stored" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } { check_older_replica()? }
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { check_older_replica()? }
+        }
+    }
+}

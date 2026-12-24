@@ -1,0 +1,211 @@
+namespace marrow
+
+priv fn usernames(users: Vec<plasma.User>) -> str { std.text.join([user.username.clone() ?? "" for user in users], ",") }
+
+priv fn found(filter: marrow.user.Filter) -> str needs { sql.Db } fails { sql.Error } {
+    let users = marrow.user.search("r1", filter, true, Page.all())?
+    assert marrow.user.count("r1", filter)? == users.len().to_i64()
+    usernames(users)
+}
+
+/// How many rows the tables that hang on a user still have.
+priv fn leftovers() -> i64 needs { sql.Db } fails { sql.Error } {
+    let total: i64 = 0
+    for table in ["user_account", "user_attribute", "user_role", "user_group_member", "user_required_action", "credential", "federated_identity",
+        "user_consent", "user_consent_scope", "user_session", "client_session", "login_failure"] {
+        total += sql"SELECT count(*) FROM ${sql.ident(table)}".scalar<i64>()?
+    }
+    total
+}
+
+priv fn check_users() needs { sql.Db } fails { sql.Error } {
+    let _ = migrate()?
+    seed_realm("r1")?
+    seed_realm("r2")?
+    marrow.user.create("r1", "ann", from_json<plasma.User>(r#"{"username":"Ann","email":"Ann@Example.com","firstName":"Ann","lastName":"O'Neil",
+        "enabled":true,"attributes":{"team":["red","Blue"],"email":["ignored"]},"requiredActions":["VERIFY_EMAIL"]}"#)?, 5_000)?
+    marrow.user.create("r1", "bert", from_json<plasma.User>(r#"{"username":"bert_1","firstName":"Bert","lastName":"Ann%","createdTimestamp":9000}"#)?, 5_000)?
+    marrow.user.create("r1", "carl", from_json<plasma.User>(r#"{"username":"carl","email":"carl@example.com","enabled":true,"emailVerified":true}"#)?, 7_000)?
+
+    let ann = marrow.user.find_by_username("r1", "ANN")?.unwrap_or(plasma.User {})
+    assert ann.id == .Some("ann") && ann.username == .Some("ann") && ann.email == .Some("ann@example.com")
+    assert ann.created_timestamp == .Some(5_000) && ann.first_name == .Some("Ann") && ann.required_actions == .Some(["VERIFY_EMAIL"])
+    assert plasma.encode(ann.attributes) == r#"{"team":["red","Blue"]}"#
+    assert usernames(marrow.user.find_by_email("r1", "aNN@example.COM")?) == "ann"
+    assert marrow.user.find("r2", "ann")?.is_none() && marrow.user.find_by_username("r2", "ann")?.is_none()
+
+    // Names and addresses are unique without regard to case, and only inside a realm.
+    assert (try marrow.user.create("r1", "x", from_json<plasma.User>(r#"{"username":"aNN"}"#)?, 0)) is .Err(.UniqueViolation)
+    assert (try marrow.user.create("r1", "x", from_json<plasma.User>(r#"{"username":"x","email":"ANN@example.com"}"#)?, 0)) is .Err(.UniqueViolation)
+    marrow.user.create("r2", "ann2", from_json<plasma.User>(r#"{"username":"ann","email":"ann@example.com"}"#)?, 0)?
+    assert (try marrow.user.create("nope", "x", from_json<plasma.User>(r#"{"username":"x"}"#)?, 0)) is .Err(.NotFound)
+    assert (try marrow.user.create("r1", "x", plasma.User {}, 0)) is .Err(.Usage)
+
+    // Words are the start of a field, all of them must match, and SQL patterns mean nothing.
+    for pair in [("an", "ann,bert_1"), ("ann exam", ""), ("ann o'", "ann"), ("nn", ""), ("*nn", "ann,bert_1"), ("%", ""), ("bert_", "bert_1"),
+        ("ber__", ""), ("\"ann\"", "ann"), ("\"an\"", ""), ("\\", ""), ("*", "ann,bert_1,carl"), ("CARL@example.com", "carl"), ("\"", "")] {
+        assert found(marrow.user.Filter { text: .Some(pair.0.clone()) })? == pair.1
+    }
+    // The other fields match in part, or whole on request.
+    assert found(marrow.user.Filter { username: .Some("R") })? == "bert_1,carl"
+    assert found(marrow.user.Filter { username: .Some("car"), exact: .Some(true) })? == ""
+    assert found(marrow.user.Filter { username: .Some("CARL"), exact: .Some(true) })? == "carl"
+    assert found(marrow.user.Filter { email: .Some("example"), email_verified: .Some(true) })? == "carl"
+    assert found(marrow.user.Filter { last_name: .Some("neil"), first_name: .Some("ann") })? == "ann"
+    assert found(marrow.user.Filter { enabled: .Some(false) })? == "bert_1"
+    assert found(marrow.user.Filter { created_after: .Some(7_000), created_before: .Some(9_000) })? == "bert_1,carl"
+    assert found(marrow.user.Filter { attributes: [("team", "blue")] })? == "ann"
+    assert found(marrow.user.Filter { attributes: [("team", "blue"), ("team", "green")] })? == ""
+    assert found(marrow.user.Filter { attributes: [("team", "lu")] })? == "" && found(marrow.user.Filter { attributes: [("team", "lu")], exact: .Some(false) })? == "ann"
+    assert usernames(marrow.user.search("r1", marrow.user.Filter {}, true, Page { first: .Some(1), max: .Some(1) })?) == "bert_1"
+    assert marrow.user.search("r1", marrow.user.Filter {}, true, Page { max: .Some(0) })?.is_empty()
+    let brief = marrow.user.search("r1", marrow.user.Filter { text: .Some("ann") }, true, Page.all())?
+    assert brief[0].attributes.is_none()
+
+    // Very long values can be stored, and found whole.
+    let long = "Ab".repeat(5_000)
+    marrow.user.update("r1", "carl", plasma.User { attributes: .Some(plasma.decode<std.BTreeMap<str, Vec<str>>>("{\"bio\":[\"$long\"]}") catch { _ => fail sql.Error.Decode }) })?
+    assert found(marrow.user.Filter { attributes: [("bio", long.clone())] })? == "carl"
+    let _ = marrow.user.count("r1", marrow.user.Filter { text: .Some("a ".repeat(50_000)) })?
+
+    // An update leaves unset fields alone. The empty text removes.
+    marrow.user.update("r1", "ann", from_json<plasma.User>(r#"{"email":"","lastName":"Smith","requiredActions":[]}"#)?)?
+    let changed = marrow.user.find("r1", "ann")?.unwrap_or(plasma.User {})
+    assert changed.email.is_none() && changed.last_name == .Some("Smith") && changed.first_name == .Some("Ann") && changed.enabled == .Some(true)
+    assert changed.required_actions == .Some([]) && plasma.encode(changed.attributes) == r#"{"team":["red","Blue"]}"#
+    assert (try marrow.user.update("r1", "ann", from_json<plasma.User>(r#"{"username":"carl"}"#)?)) is .Err(.UniqueViolation)
+    assert (try marrow.user.update("r2", "ann", plasma.User {})) is .Err(.NotFound)
+
+    // Where a realm allows it, users share an address.
+    marrow.realm.update("r2", from_json<plasma.Realm>(r#"{"duplicateEmailsAllowed":true,"loginWithEmailAllowed":false}"#)?)?
+    marrow.user.create("r2", "twin1", from_json<plasma.User>(r#"{"username":"twin1","email":"both@x"}"#)?, 0)?
+    marrow.user.create("r2", "twin2", from_json<plasma.User>(r#"{"username":"twin2","email":"BOTH@x"}"#)?, 0)?
+    assert usernames(marrow.user.find_by_email("r2", "both@x")?) == "twin1,twin2"
+    // Two who shared an address before the realm forbade it keep it. Everyone else is unique again.
+    marrow.realm.update("r2", plasma.Realm { duplicate_emails_allowed: .Some(false) })?
+    assert sql.column<str>(sql"SELECT username FROM user_account WHERE realm_id = 'r2' AND unique_email IS NULL ORDER BY username")? == ["twin1", "twin2"]
+
+    // A name may come as an attribute.
+    marrow.user.create("r2", "fay", from_json<plasma.User>(r#"{"username":"fay","attributes":{"firstName":["Fay"],"lastName":["Ng"],"email":["Fay@x"],"a":["1"]}}"#)?, 0)?
+    let fay = marrow.user.find("r2", "fay")?.unwrap_or(plasma.User {})
+    assert fay.first_name == .Some("Fay") && fay.last_name == .Some("Ng") && fay.email == .Some("fay@x") && plasma.encode(fay.attributes) == r#"{"a":["1"]}"#
+    marrow.user.update("r2", "fay", from_json<plasma.User>(r#"{"lastName":"Wu","attributes":{"firstName":["Faye"],"lastName":["No"]}}"#)?)?
+    assert (marrow.user.find("r2", "fay")?.unwrap_or(plasma.User {})).first_name == .Some("Faye") && (marrow.user.find("r2", "fay")?.unwrap_or(plasma.User {})).last_name == .Some("Wu")
+
+    // A user store of another realm would take the users along when it is deleted.
+    marrow.component.create("r2", "store", plasma.Component { provider_id: .Some("ldap"), provider_type: .Some(marrow.component.USER_STORAGE) })?
+    assert (try marrow.user.create("r1", "x", plasma.User { username: .Some("x"), federation_link: .Some("store") }, 0)) is .Err(.NotFound)
+    assert (try marrow.user.update("r1", "ann", plasma.User { federation_link: .Some("store") })) is .Err(.NotFound)
+    marrow.user.update("r2", "fay", plasma.User { federation_link: .Some("store") })?
+    assert (marrow.user.find("r2", "fay")?.unwrap_or(plasma.User {})).federation_link == .Some("store")
+
+    // A service account hides from lists and goes with its client.
+    seed_client("r1", "robot")?
+    seed_user("r1", "service-account-robot")?
+    marrow.user.link_service_account("r1", "service-account-robot", "robot")?
+    assert (marrow.user.find_service_account("r1", "robot")?.unwrap_or(plasma.User {})).service_account_client_id == .Some("robot")
+    assert found(marrow.user.Filter { text: .Some("service") })? == "" && found(marrow.user.Filter { username: .Some("service"), service_accounts: true })? == "service-account-robot"
+    assert marrow.client.delete("r1", "robot")? && marrow.user.find("r1", "service-account-robot")?.is_none()
+}
+
+test "users are found and changed as the admin API does it" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } { check_users()? }
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { check_users()? }
+        }
+    }
+}
+
+priv fn check_belongings() needs { sql.Db } fails { sql.Error } {
+    let _ = migrate()?
+    seed_realm("r1")?
+    for name in ["ann", "bob"] { seed_user("r1", name)? }
+    seed_client("r1", "shop")?
+    for name in ["email", "phone"] { marrow.scope.create("r1", name, plasma.ClientScope { name: .Some(name.clone()) })? }
+    marrow.broker.create("r1", "idp1", from_json<plasma.IdentityProvider>(r#"{"alias":"corp","providerId":"oidc"}"#)?)?
+
+    // Credentials keep the order the user gives them, and never the password itself.
+    for id in ["pw", "otp1", "otp2"] {
+        let kind = if id == "pw" { "password" } else { "otp" }
+        marrow.credential.create("r1", "ann", id, plasma.Credential { type: .Some(kind.clone()), secret_data: .Some("{}"), credential_data: .Some("{\"counter\":0}") }, 1_000)?
+    }
+    assert (try marrow.credential.create("r1", "ann", "x", plasma.Credential { type: .Some("password"), value: .Some("secret"), secret_data: .Some("{}"), credential_data: .Some("{}") }, 0)) is .Err(.Usage)
+    assert (try marrow.credential.create("r2", "ann", "x", plasma.Credential { type: .Some("password"), secret_data: .Some("{}"), credential_data: .Some("{}") }, 0)) is .Err(.NotFound)
+    assert credential_ids("ann", "")? == "pw,otp1,otp2" && credential_ids("ann", "otp")? == "otp1,otp2" && credential_ids("bob", "")? == ""
+    marrow.credential.move_after("r1", "ann", "otp2", .None)?
+    assert credential_ids("ann", "")? == "otp2,pw,otp1"
+    marrow.credential.move_after("r1", "ann", "otp2", .Some("pw"))?
+    assert credential_ids("ann", "")? == "pw,otp2,otp1"
+    assert (try marrow.credential.move_after("r1", "ann", "pw", .Some("nope"))) is .Err(.NotFound)
+    assert (try marrow.credential.move_after("r1", "bob", "pw", .None)) is .Err(.NotFound)
+    // A one-time password counter moves on once.
+    let read = marrow.credential.find("r1", "ann", "otp1")?.unwrap_or(plasma.Credential {})
+    assert marrow.credential.replace_data("r1", "ann", read, "{}", "{\"counter\":1}")? && !marrow.credential.replace_data("r1", "ann", read, "{}", "{\"counter\":1}")?
+    marrow.credential.set_label("r1", "ann", "otp1", "phone")?
+    assert (marrow.credential.find("r1", "ann", "otp1")?.unwrap_or(plasma.Credential {})).user_label == .Some("phone")
+    assert !marrow.credential.delete("r1", "bob", "otp1")? && marrow.credential.delete("r1", "ann", "otp2")?
+    assert (marrow.user.find("r1", "ann")?.unwrap_or(plasma.User {})).totp == .Some(true)
+
+    // One account at a provider belongs to one user.
+    let at_corp = from_json<plasma.FederatedIdentity>(r#"{"identityProvider":"corp","userId":"007","userName":"James"}"#)?
+    marrow.credential.link_identity("r1", "ann", at_corp, .Some("token"))?
+    assert (try marrow.credential.link_identity("r1", "bob", at_corp, .None)) is .Err(.UniqueViolation)
+    assert (try marrow.credential.link_identity("r1", "bob", from_json<plasma.FederatedIdentity>(r#"{"identityProvider":"nope","userId":"1"}"#)?, .None)) is .Err(.NotFound)
+    assert plasma.encode(marrow.credential.identities("r1", "ann")?) == r#"[{"identityProvider":"corp","userId":"007","userName":"James"}]"#
+    assert (marrow.user.find_by_identity("r1", "corp", "007")?.unwrap_or(plasma.User {})).id == .Some("ann")
+    assert marrow.user.find_by_identity("r1", "corp", "7")?.is_none()
+    assert found(marrow.user.Filter { identity_provider: .Some("corp") })? == "ann" && found(marrow.user.Filter { external_id: .Some("8") })? == ""
+    assert marrow.credential.identity_token("r1", "ann", "corp")? == .Some("token")
+    marrow.credential.set_identity_token("r1", "ann", "corp", "newer")?
+    assert marrow.credential.identity_token("r1", "ann", "corp")? == .Some("newer")
+
+    // A second consent replaces the scopes and keeps the first date.
+    marrow.credential.grant_consent("r1", "ann", "shop", ["email", "phone"], 1_000)?
+    marrow.credential.grant_consent("r1", "ann", "shop", ["phone", "unknown"], 2_000)?
+    assert plasma.encode(marrow.credential.consents("r1", "ann")?) == r#"[{"clientId":"shop","grantedClientScopes":["phone"],"createdDate":1000,"lastUpdatedDate":2000}]"#
+    assert marrow.credential.consented_scopes("r1", "ann", "shop")? == .Some(["phone"]) && marrow.credential.consented_scopes("r1", "bob", "shop")? == .None
+    marrow.credential.grant_consent("r1", "bob", "shop", [], 1_000)?
+    assert marrow.credential.consented_scopes("r1", "bob", "shop")? == .Some([]) && marrow.credential.revoke_consent("r1", "bob", "shop")?
+
+    // Deleting a user leaves nothing that could come back to life.
+    seed_group("r1", .None, "g")?
+    seed_role("r1", .None, "role")?
+    marrow.user.join_group("r1", "ann", "g", .Unmanaged)?
+    marrow.user.add_role("r1", "ann", "role")?
+    marrow.user.add_required_action("r1", "ann", "UPDATE_PASSWORD")?
+    marrow.user.add_required_action("r1", "ann", "UPDATE_PASSWORD")?
+    // What does not exist cannot be given, and the caller hears about it.
+    assert (try marrow.user.add_role("r1", "ann", "nope")) is .Err(.NotFound) && (try marrow.user.add_role("r1", "nope", "role")) is .Err(.NotFound)
+    assert (try marrow.user.join_group("r1", "ann", "nope", .Managed)) is .Err(.NotFound) && (try marrow.user.add_required_action("r1", "nope", "x")) is .Err(.NotFound)
+    seed_session("r1", "s1", "ann", 1_000)?
+    marrow.session.enter_client("r1", client_session("s1", "shop", 1_000))?
+    marrow.session.take_offline("r1", "s1", "shop", at(1_000))?
+    sql.tx_write(|mut tx: sql.Tx| -> () { let _ = marrow.failure.lock(tx, "r1", "ann")? })?
+    assert !marrow.user.delete("r2", "ann")? && marrow.user.delete("r1", "ann")? && marrow.user.delete("r1", "bob")?
+    assert leftovers()? == 0
+
+    // Deleting a realm leaves nothing at all.
+    seed_user("r1", "ann")?
+    seed_session("r1", "s1", "ann", 1_000)?
+    assert marrow.realm.delete("r1")? && !marrow.realm.delete("r1")?
+    assert leftovers()? == 0
+    for table in ["client", "client_scope", "role", "user_group", "identity_provider"] { assert sql"SELECT count(*) FROM ${sql.ident(table)}".scalar<i64>()? == 0 }
+}
+
+priv fn credential_ids(user: str, type: str) -> str needs { sql.Db } fails { sql.Error } {
+    std.text.join([credential.id.clone() ?? "" for credential in marrow.credential.list("r1", user, type)?], ",")
+}
+
+test "what belongs to a user is kept apart and goes with the user" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } { check_belongings()? }
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { check_belongings()? }
+        }
+    }
+}

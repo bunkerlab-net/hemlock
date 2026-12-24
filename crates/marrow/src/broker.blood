@@ -1,0 +1,206 @@
+/// Identity providers and their mappers.
+namespace marrow.broker
+
+@derive(sql.Row)
+priv struct ProviderRow {
+    id: str,
+    alias: str,
+    provider_id: str,
+    enabled: bool,
+    first_alias: Option<str>,
+    post_alias: Option<str>,
+    settings: str,
+}
+
+@derive(sql.Row)
+priv struct LinkRow { identity_provider_id: str, organization_id: str, auto_membership: Option<bool>, membership_type: Option<str> }
+
+@derive(sql.Row)
+priv struct MapperRow { id: str, alias: str, name: str, settings: str }
+
+priv fn settings_of(provider: plasma.IdentityProvider) -> str {
+    let settings = provider.clone()
+    settings.internal_id = .None
+    settings.alias = .None
+    settings.provider_id = .None
+    settings.first_broker_login_flow_alias = .None
+    settings.post_broker_login_flow_alias = .None
+    settings.organization_links = .None
+    settings.types = .None
+    plasma.encode(settings)
+}
+
+/// The id of the flow with this alias. The empty text means none.
+priv fn flow_id(realm_id: str, alias: Option<str>) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let name = alias ?? ""
+    if name.is_empty() { return .None }
+    .Some(sql"SELECT id FROM authentication_flow WHERE realm_id = $realm_id AND alias = $name".scalar<str>()?)
+}
+
+/// Adds an identity provider. It fails with `NotFound` if a flow alias is unknown. Organization
+/// links have functions in `marrow.organization`.
+pub fn create(realm_id: str, id: str, provider: plasma.IdentityProvider) needs { sql.Db } fails { sql.Error } {
+    let alias = marrow.required(provider.alias)?
+    let kind = marrow.required(provider.provider_id)?
+    let settings = settings_of(provider)
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            marrow.realm.touch(realm_id)?
+            let first = flow_id(realm_id, provider.first_broker_login_flow_alias)?
+            let post = flow_id(realm_id, provider.post_broker_login_flow_alias)?
+            let _ = sql"""
+                INSERT INTO identity_provider (id, realm_id, alias, alias_lower, display_name_lower, provider_id, enabled, first_login_flow_id, post_login_flow_id, settings)
+                VALUES ($id, $realm_id, $alias, ${std.text.lower(alias)}, ${std.text.lower(provider.display_name ?? "")}, $kind, ${provider.enabled}, $first, $post, $settings)
+                """.exec()?
+        }
+    })?
+}
+
+/// Replaces an identity provider, found by its internal id, as Keycloak does. Users keep their
+/// links to it, also when the alias changes.
+pub fn update(realm_id: str, id: str, provider: plasma.IdentityProvider) needs { sql.Db } fails { sql.Error } {
+    let alias = marrow.required(provider.alias)?
+    let kind = marrow.required(provider.provider_id)?
+    let settings = settings_of(provider)
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            marrow.realm.touch(realm_id)?
+            let first = flow_id(realm_id, provider.first_broker_login_flow_alias)?
+            let post = flow_id(realm_id, provider.post_broker_login_flow_alias)?
+            marrow.must_change(sql"""
+                UPDATE identity_provider SET alias = $alias, alias_lower = ${std.text.lower(alias)},
+                display_name_lower = ${std.text.lower(provider.display_name ?? "")}, provider_id = $kind, enabled = ${provider.enabled},
+                first_login_flow_id = $first, post_login_flow_id = $post, settings = $settings WHERE id = $id AND realm_id = $realm_id
+                """.exec()?)?
+        }
+    })?
+}
+
+/// Deletes the provider with its mappers and every user's link to it. Returns whether it existed.
+pub fn delete(realm_id: str, id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> bool {
+        provide { sql.InTx(tx.id()) } { marrow.realm.touch(realm_id)? }
+        // The database only unsets the provider of a domain. Without one, there is nothing to redirect to.
+        let _ = tx.exec(sql"UPDATE organization_domain SET auto_redirect = FALSE WHERE identity_provider_id = $id AND realm_id = $realm_id")?
+        tx.exec(sql"DELETE FROM identity_provider WHERE id = $id AND realm_id = $realm_id")? > 0
+    })?
+}
+
+pub fn find(realm_id: str, id: str) -> Option<plasma.IdentityProvider> needs { sql.Db } fails { sql.Error } {
+    marrow.only(query(sql"WHERE p.id = $id AND p.realm_id = $realm_id")?)
+}
+
+pub fn find_by_alias(realm_id: str, alias: str) -> Option<plasma.IdentityProvider> needs { sql.Db } fails { sql.Error } {
+    marrow.only(query(sql"WHERE p.alias = $alias AND p.realm_id = $realm_id")?)
+}
+
+/// Identity providers by alias. `search` is the start of the alias or display name, ignoring case.
+/// `*` stands for anything, and quotes ask for the whole name.
+pub fn list(realm_id: str, search: str, page: marrow.Page) -> Vec<plasma.IdentityProvider> needs { sql.Db } fails { sql.Error } {
+    let text = std.text.lower(search.trim())
+    let matching = if text.is_empty() {
+        sql.frag("")
+    } else if text.len() >= 2 && text.starts_with("\"") && text.ends_with("\"") {
+        let whole = text[1..text.len() - 1].clone()
+        sql"(p.alias_lower = $whole OR p.display_name_lower = $whole)"
+    } else {
+        let pattern = "${marrow.wildcards(text)}%"
+        sql"(p.alias_lower LIKE $pattern ESCAPE '\\' OR p.display_name_lower LIKE $pattern ESCAPE '\\')"
+    }
+    query(sql"${sql.where_all([sql"p.realm_id = $realm_id", matching])} ORDER BY p.alias ${page.clause()}")?
+}
+
+/// The providers that `tail` selects from `identity_provider p`, with their organization links.
+fn query(tail: sql.Query) -> Vec<plasma.IdentityProvider> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"""
+        SELECT p.id, p.alias, p.provider_id, p.enabled, first.alias AS first_alias, post.alias AS post_alias, p.settings
+        FROM identity_provider p LEFT JOIN authentication_flow first ON first.id = p.first_login_flow_id
+        LEFT JOIN authentication_flow post ON post.id = p.post_login_flow_id $tail
+        """.query_as<ProviderRow>()?
+    let links = std.BTreeMap.new<str, Vec<plasma.OrganizationLink>>()
+    let ids = [row.id.clone() for row in rows]
+    for chunk in marrow.chunks(ids) {
+        for row in move sql"""
+            SELECT identity_provider_id, organization_id, auto_membership, membership_type FROM organization_identity_provider
+            WHERE identity_provider_id IN ${sql.list(chunk)} ORDER BY organization_id
+            """.query_as<LinkRow>()? {
+            marrow.gather(mut links, row.identity_provider_id, plasma.OrganizationLink {
+                organization_id: .Some(row.organization_id),
+                auto_membership: row.auto_membership,
+                membership_type: row.membership_type,
+            })
+        }
+    }
+    let providers: Vec<plasma.IdentityProvider> = Vec.with_capacity(rows.len())
+    for row in move rows {
+        let provider: plasma.IdentityProvider = marrow.thaw(row.settings)?
+        provider.organization_links = links.remove(row.id)
+        provider.internal_id = .Some(row.id)
+        provider.alias = .Some(row.alias)
+        provider.provider_id = .Some(row.provider_id)
+        provider.enabled = row.enabled
+        provider.first_broker_login_flow_alias = row.first_alias
+        provider.post_broker_login_flow_alias = row.post_alias
+        providers.push(move provider)
+    }
+    providers
+}
+
+priv fn mapper_settings(mapper: plasma.IdentityProviderMapper) -> str {
+    plasma.encode(plasma.IdentityProviderMapper { identity_provider_mapper: mapper.identity_provider_mapper.clone(), config: mapper.config.clone() })
+}
+
+/// Adds a mapper to the provider that `identity_provider_alias` names.
+pub fn create_mapper(realm_id: str, id: str, mapper: plasma.IdentityProviderMapper) needs { sql.Db } fails { sql.Error } {
+    let alias = marrow.required(mapper.identity_provider_alias)?
+    let name = marrow.required(mapper.name)?
+    let settings = mapper_settings(mapper)
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } { marrow.realm.touch(realm_id)? }
+        marrow.must_change(tx.exec(sql"""
+            INSERT INTO identity_provider_mapper (id, identity_provider_id, name, settings)
+            SELECT $id, id, $name, $settings FROM identity_provider WHERE realm_id = $realm_id AND alias = $alias
+            """)?)?
+    })?
+}
+
+/// Replaces a mapper's name and settings.
+pub fn update_mapper(realm_id: str, id: str, mapper: plasma.IdentityProviderMapper) needs { sql.Db } fails { sql.Error } {
+    let name = marrow.required(mapper.name)?
+    let settings = mapper_settings(mapper)
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } { marrow.realm.touch(realm_id)? }
+        marrow.must_change(tx.exec(sql"""
+            UPDATE identity_provider_mapper SET name = $name, settings = $settings WHERE id = $id
+            AND identity_provider_id IN (SELECT id FROM identity_provider WHERE realm_id = $realm_id)
+            """)?)?
+    })?
+}
+
+pub fn delete_mapper(realm_id: str, id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> bool {
+        provide { sql.InTx(tx.id()) } { marrow.realm.touch(realm_id)? }
+        tx.exec(sql"""
+            DELETE FROM identity_provider_mapper WHERE id = $id
+            AND identity_provider_id IN (SELECT id FROM identity_provider WHERE realm_id = $realm_id)
+            """)? > 0
+    })?
+}
+
+/// The mappers of one provider, or of every provider when `alias` is unset, by name.
+pub fn mappers(realm_id: str, alias: Option<str>) -> Vec<plasma.IdentityProviderMapper> needs { sql.Db } fails { sql.Error } {
+    let conditions = sql.where_all([sql"p.realm_id = $realm_id", sql.opt(alias) { a => sql"p.alias = $a" }])
+    let rows = sql"""
+        SELECT m.id, p.alias, m.name, m.settings FROM identity_provider_mapper m JOIN identity_provider p ON p.id = m.identity_provider_id
+        $conditions ORDER BY m.name, m.id
+        """.query_as<MapperRow>()?
+    let found: Vec<plasma.IdentityProviderMapper> = []
+    for row in move rows {
+        let mapper: plasma.IdentityProviderMapper = marrow.thaw(row.settings)?
+        mapper.id = .Some(row.id)
+        mapper.name = .Some(row.name)
+        mapper.identity_provider_alias = .Some(row.alias)
+        found.push(move mapper)
+    }
+    found
+}

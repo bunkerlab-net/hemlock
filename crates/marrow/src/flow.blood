@@ -1,0 +1,295 @@
+/// Authentication flows, their steps, and required actions.
+namespace marrow.flow
+
+@derive(sql.Row)
+priv struct FlowRow { id: str, alias: str, provider_id: str, description: Option<str>, top_level: bool, built_in: bool }
+
+@derive(sql.Row)
+priv struct ExecutionRow {
+    id: str,
+    parent_flow_id: str,
+    flow_id: Option<str>,
+    config_id: Option<str>,
+    authenticator: Option<str>,
+    requirement: str,
+    priority: i64,
+}
+
+@derive(sql.Row)
+priv struct ConfigRow { id: str, alias: str, settings: str }
+
+@derive(sql.Row)
+priv struct ActionRow { alias: str, provider_id: str, name: Option<str>, enabled: bool, default_action: bool, priority: i64, settings: str }
+
+/// Adds a flow without steps.
+pub fn create(realm_id: str, id: str, flow: plasma.AuthenticationFlow) needs { sql.Db } fails { sql.Error } {
+    let alias = marrow.required(flow.alias)?
+    let provider_id = flow.provider_id.clone() ?? "basic-flow"
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } { marrow.realm.touch(realm_id)? }
+        let _ = tx.exec(sql"""
+            INSERT INTO authentication_flow (id, realm_id, alias, provider_id, description, top_level, built_in)
+            VALUES ($id, $realm_id, $alias, $provider_id, ${flow.description}, ${flow.top_level}, ${flow.built_in})
+            """)?
+    })?
+}
+
+/// Replaces the alias, description and kind of a flow. Its steps stay.
+pub fn update(realm_id: str, id: str, flow: plasma.AuthenticationFlow) needs { sql.Db } fails { sql.Error } {
+    let alias = marrow.required(flow.alias)?
+    let provider_id = flow.provider_id.clone() ?? "basic-flow"
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } { marrow.realm.touch(realm_id)? }
+        marrow.must_change(tx.exec(sql"""
+            UPDATE authentication_flow SET alias = $alias, provider_id = $provider_id, description = ${flow.description},
+            top_level = ${flow.top_level}, built_in = ${flow.built_in} WHERE id = $id AND realm_id = $realm_id
+            """)?)?
+    })?
+}
+
+/// Deletes the flow with its steps, the flows that only those steps run, and the step that runs it.
+/// Returns whether it existed.
+///
+/// A realm keeps no link to a deleted flow, so refuse to delete one that a login still uses.
+pub fn delete(realm_id: str, id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> bool {
+        provide { sql.InTx(tx.id()) } {
+            marrow.realm.touch(realm_id)?
+            if find(realm_id, id)?.is_none() { return false }
+            let doomed: Vec<str> = [id.clone()]
+            let level: Vec<str> = [id.clone()]
+            while !level.is_empty() {
+                let next: Vec<str> = []
+                for child in move sql.column<str>(sql"""
+                    SELECT DISTINCT e.flow_id FROM authentication_execution e JOIN authentication_flow f ON f.id = e.flow_id
+                    WHERE e.parent_flow_id IN ${sql.list(level)} AND f.top_level = FALSE
+                    """)? {
+                    if !doomed.contains(child) { doomed.push(child.clone()); next.push(move child) }
+                }
+                level = move next
+            }
+            let configs = sql.column<str>(sql"SELECT config_id FROM authentication_execution WHERE parent_flow_id IN ${sql.list(doomed)} AND config_id IS NOT NULL")?
+            let _ = sql"DELETE FROM authentication_flow WHERE id IN ${sql.list(doomed)}".exec()?
+            if !configs.is_empty() { let _ = sql"DELETE FROM authenticator_config WHERE id IN ${sql.list(configs)}".exec()? }
+            true
+        }
+    })?
+}
+
+priv fn query(tail: sql.Query) -> Vec<plasma.AuthenticationFlow> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT id, alias, provider_id, description, top_level, built_in FROM authentication_flow $tail".query_as<FlowRow>()?
+    [plasma.AuthenticationFlow {
+        id: .Some(row.id.clone()),
+        alias: .Some(row.alias.clone()),
+        description: row.description.clone(),
+        provider_id: .Some(row.provider_id.clone()),
+        top_level: row.top_level,
+        built_in: row.built_in,
+    } for row in rows]
+}
+
+pub fn find(realm_id: str, id: str) -> Option<plasma.AuthenticationFlow> needs { sql.Db } fails { sql.Error } {
+    marrow.only(query(sql"WHERE id = $id AND realm_id = $realm_id")?)
+}
+
+pub fn find_by_alias(realm_id: str, alias: str) -> Option<plasma.AuthenticationFlow> needs { sql.Db } fails { sql.Error } {
+    marrow.only(query(sql"WHERE alias = $alias AND realm_id = $realm_id")?)
+}
+
+/// Every flow of the realm, also the ones inside others, by alias. `authentication_executions` is
+/// unset: see [[executions]].
+pub fn list(realm_id: str) -> Vec<plasma.AuthenticationFlow> needs { sql.Db } fails { sql.Error } { query(sql"WHERE realm_id = $realm_id ORDER BY alias")? }
+
+priv fn requirement_text(r: Option<plasma.Requirement>) -> str {
+    match r ?? .Disabled {
+        .Required => "REQUIRED",
+        .Conditional => "CONDITIONAL",
+        .Alternative => "ALTERNATIVE",
+        .Disabled => "DISABLED",
+    }
+}
+
+priv fn requirement_of(text: str) -> plasma.Requirement fails { sql.Error } {
+    match text {
+        "REQUIRED" => .Required,
+        "CONDITIONAL" => .Conditional,
+        "ALTERNATIVE" => .Alternative,
+        "DISABLED" => .Disabled,
+        _ => fail sql.Error.Decode,
+    }
+}
+
+/// Fails with `NotFound` unless every id that the step names is in the realm.
+priv fn check_links(realm_id: str, step: plasma.Execution) needs { sql.Db } fails { sql.Error } {
+    let parent = marrow.required(step.parent_flow)?
+    if find(realm_id, parent)?.is_none() { fail sql.Error.NotFound }
+    if step.flow_id is .Some(flow) { if find(realm_id, flow)?.is_none() { fail sql.Error.NotFound } }
+    if step.authenticator_config is .Some(config) { if find_config(realm_id, config)?.is_none() { fail sql.Error.NotFound } }
+}
+
+/// Adds a step to `parent_flow`. An unset priority puts it at the end.
+pub fn add_execution(realm_id: str, id: str, step: plasma.Execution) needs { sql.Db } fails { sql.Error } {
+    let parent = marrow.required(step.parent_flow)?
+    let requirement = requirement_text(step.requirement)
+    let priority: Option<i64> = if step.priority is .Some(p) { .Some(p.to_i64()) } else { .None }
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            marrow.realm.touch(realm_id)?
+            check_links(realm_id, step)?
+            let last = sql"SELECT max(priority) FROM authentication_execution WHERE parent_flow_id = $parent".scalar_opt<i64>()?
+            let place: i64 = priority ?? (if last is .Some(p) { p.saturating_add(1) } else { 0 })
+            let _ = sql"""
+                INSERT INTO authentication_execution (id, realm_id, parent_flow_id, flow_id, config_id, authenticator, requirement, priority)
+                VALUES ($id, $realm_id, $parent, ${step.flow_id}, ${step.authenticator_config}, ${step.authenticator}, $requirement, $place)
+                """.exec()?
+        }
+    })?
+}
+
+/// Replaces a step.
+pub fn update_execution(realm_id: str, id: str, step: plasma.Execution) needs { sql.Db } fails { sql.Error } {
+    let parent = marrow.required(step.parent_flow)?
+    let requirement = requirement_text(step.requirement)
+    let priority = (step.priority ?? 0).to_i64()
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            marrow.realm.touch(realm_id)?
+            check_links(realm_id, step)?
+            marrow.must_change(sql"""
+                UPDATE authentication_execution SET parent_flow_id = $parent, flow_id = ${step.flow_id}, config_id = ${step.authenticator_config},
+                authenticator = ${step.authenticator}, requirement = $requirement, priority = $priority WHERE id = $id AND realm_id = $realm_id
+                """.exec()?)?
+        }
+    })?
+}
+
+/// Deletes a step and its configuration. Returns whether it existed. The flow that it runs stays:
+/// [[delete]] that flow instead, which also deletes the step.
+pub fn delete_execution(realm_id: str, id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> bool {
+        provide { sql.InTx(tx.id()) } { marrow.realm.touch(realm_id)? }
+        let _ = tx.exec(sql"DELETE FROM authenticator_config WHERE realm_id = $realm_id AND id IN (SELECT config_id FROM authentication_execution WHERE id = $id)")?
+        tx.exec(sql"DELETE FROM authentication_execution WHERE id = $id AND realm_id = $realm_id")? > 0
+    })?
+}
+
+priv fn query_executions(tail: sql.Query) -> Vec<plasma.Execution> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"""
+        SELECT id, parent_flow_id, flow_id, config_id, authenticator, requirement, priority FROM authentication_execution $tail
+        """.query_as<ExecutionRow>()?
+    let steps: Vec<plasma.Execution> = Vec.with_capacity(rows.len())
+    for row in move rows {
+        steps.push(plasma.Execution {
+            id: .Some(row.id),
+            parent_flow: .Some(row.parent_flow_id),
+            authenticator_flow: row.flow_id.is_some(),
+            flow_id: row.flow_id,
+            authenticator_config: row.config_id,
+            authenticator: row.authenticator,
+            requirement: .Some(requirement_of(row.requirement)?),
+            priority: .Some(std.num.clamp(row.priority, std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32()),
+        })
+    }
+    steps
+}
+
+pub fn find_execution(realm_id: str, id: str) -> Option<plasma.Execution> needs { sql.Db } fails { sql.Error } {
+    marrow.only(query_executions(sql"WHERE id = $id AND realm_id = $realm_id")?)
+}
+
+/// The steps of one flow, in the order they run.
+pub fn executions(realm_id: str, flow_id: str) -> Vec<plasma.Execution> needs { sql.Db } fails { sql.Error } {
+    query_executions(sql"WHERE realm_id = $realm_id AND parent_flow_id = $flow_id ORDER BY priority, id")?
+}
+
+/// The steps of every flow in the realm, so that a whole tree takes one query.
+pub fn all_executions(realm_id: str) -> Vec<plasma.Execution> needs { sql.Db } fails { sql.Error } {
+    query_executions(sql"WHERE realm_id = $realm_id ORDER BY parent_flow_id, priority, id")?
+}
+
+/// Adds the settings that a step can use, or replaces the ones with this id.
+pub fn put_config(realm_id: str, id: str, config: plasma.AuthenticatorConfig) needs { sql.Db } fails { sql.Error } {
+    let alias = marrow.required(config.alias)?
+    let settings = plasma.encode(plasma.AuthenticatorConfig { config: config.config.clone() })
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } { marrow.realm.touch(realm_id)? }
+        marrow.must_change(tx.exec(sql"""
+            INSERT INTO authenticator_config (id, realm_id, alias, settings) VALUES ($id, $realm_id, $alias, $settings)
+            ON CONFLICT (id) DO UPDATE SET alias = excluded.alias, settings = excluded.settings
+            WHERE authenticator_config.realm_id = excluded.realm_id
+            """)?)?
+    })?
+}
+
+pub fn delete_config(realm_id: str, id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> bool {
+        provide { sql.InTx(tx.id()) } { marrow.realm.touch(realm_id)? }
+        tx.exec(sql"DELETE FROM authenticator_config WHERE id = $id AND realm_id = $realm_id")? > 0
+    })?
+}
+
+priv fn query_configs(tail: sql.Query) -> Vec<plasma.AuthenticatorConfig> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT id, alias, settings FROM authenticator_config $tail".query_as<ConfigRow>()?
+    let configs: Vec<plasma.AuthenticatorConfig> = []
+    for row in move rows {
+        let config: plasma.AuthenticatorConfig = marrow.thaw(row.settings)?
+        config.id = .Some(row.id)
+        config.alias = .Some(row.alias)
+        configs.push(move config)
+    }
+    configs
+}
+
+pub fn find_config(realm_id: str, id: str) -> Option<plasma.AuthenticatorConfig> needs { sql.Db } fails { sql.Error } {
+    marrow.only(query_configs(sql"WHERE id = $id AND realm_id = $realm_id")?)
+}
+
+pub fn configs(realm_id: str) -> Vec<plasma.AuthenticatorConfig> needs { sql.Db } fails { sql.Error } {
+    query_configs(sql"WHERE realm_id = $realm_id ORDER BY alias, id")?
+}
+
+/// Adds a required action, or replaces the one with this alias.
+pub fn put_required_action(realm_id: str, action: plasma.RequiredAction) needs { sql.Db } fails { sql.Error } {
+    let alias = marrow.required(action.alias)?
+    let provider_id = action.provider_id.clone() ?? alias.clone()
+    let priority = action.priority.to_i64()
+    let settings = plasma.encode(plasma.AuthenticatorConfig { config: action.config.clone() })
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } { marrow.realm.touch(realm_id)? }
+        let _ = tx.exec(sql"""
+            INSERT INTO required_action (realm_id, alias, provider_id, name, enabled, default_action, priority, settings)
+            VALUES ($realm_id, $alias, $provider_id, ${action.name}, ${action.enabled}, ${action.default_action}, $priority, $settings)
+            ON CONFLICT (realm_id, alias) DO UPDATE SET provider_id = excluded.provider_id, name = excluded.name, enabled = excluded.enabled,
+            default_action = excluded.default_action, priority = excluded.priority, settings = excluded.settings
+            """)?
+    })?
+}
+
+pub fn delete_required_action(realm_id: str, alias: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> bool {
+        provide { sql.InTx(tx.id()) } { marrow.realm.touch(realm_id)? }
+        tx.exec(sql"DELETE FROM required_action WHERE alias = $alias AND realm_id = $realm_id")? > 0
+    })?
+}
+
+/// The realm's required actions, in the order that a login runs them.
+pub fn required_actions(realm_id: str) -> Vec<plasma.RequiredAction> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"""
+        SELECT alias, provider_id, name, enabled, default_action, priority, settings FROM required_action
+        WHERE realm_id = $realm_id ORDER BY priority, alias
+        """.query_as<ActionRow>()?
+    let actions: Vec<plasma.RequiredAction> = []
+    for row in move rows {
+        let stored: plasma.AuthenticatorConfig = marrow.thaw(row.settings)?
+        actions.push(plasma.RequiredAction {
+            alias: .Some(row.alias),
+            name: row.name,
+            provider_id: .Some(row.provider_id),
+            enabled: row.enabled,
+            default_action: row.default_action,
+            priority: std.num.clamp(row.priority, std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32(),
+            config: stored.config,
+        })
+    }
+    actions
+}

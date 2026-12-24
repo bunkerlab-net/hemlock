@@ -1,0 +1,321 @@
+/// Organizations: companies that share a realm.
+///
+/// Each organization has a group of its own that holds its members, as in Keycloak. That group is
+/// hidden from `marrow.group` lists.
+namespace marrow.organization
+
+@derive(sql.Row)
+priv struct OrganizationRow {
+    id: str,
+    group_id: str,
+    name: str,
+    alias: str,
+    enabled: bool,
+    description: Option<str>,
+    redirect_url: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct DomainRow { organization_id: str, name: str, verified: bool, auto_redirect: bool, provider: Option<str> }
+
+@derive(sql.Row)
+priv struct AttributeRow { group_id: str, name: str, value: str }
+
+@derive(sql.Row)
+priv struct InvitationRow {
+    id: str,
+    organization_id: str,
+    email: str,
+    first_name: Option<str>,
+    last_name: Option<str>,
+    sent_at: i64,
+    expires_at: i64,
+    invite_link: Option<str>,
+}
+
+/// Domain names are stored in lower case. A domain belongs to one organization of the realm. Fails
+/// with `NotFound` if a domain names an identity provider that the realm does not have.
+priv fn write_domains(realm_id: str, id: str, domains: Vec<plasma.OrganizationDomain>) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM organization_domain WHERE organization_id = $id".exec()?
+    for domain in domains {
+        let name = std.text.lower(marrow.required(domain.name)?)
+        let provider: Option<str> = if domain.identity_provider_alias is .Some(alias) {
+            .Some(sql"SELECT id FROM identity_provider WHERE realm_id = $realm_id AND alias = $alias".scalar<str>()?)
+        } else {
+            .None
+        }
+        let _ = sql"""
+            INSERT INTO organization_domain (realm_id, name, organization_id, identity_provider_id, verified, auto_redirect)
+            VALUES ($realm_id, $name, $id, $provider, ${domain.verified}, ${domain.auto_redirect})
+            """.exec()?
+    }
+}
+
+/// Adds an organization with its domains and attributes. `group_id` is the id for its group.
+/// Members, identity providers and groups have functions of their own.
+pub fn create(realm_id: str, id: str, group_id: str, organization: plasma.Organization) needs { sql.Db } fails { sql.Error } {
+    let name = marrow.required(organization.name)?
+    let alias = organization.alias.clone() ?? name.clone()
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            marrow.realm.touch(realm_id)?
+            marrow.group.insert(realm_id, .None, group_id, plasma.Group { name: .Some(id.clone()), attributes: organization.attributes.clone() }, true)?
+            let _ = sql"""
+                INSERT INTO organization (id, realm_id, group_id, name, name_lower, alias, enabled, description, redirect_url)
+                VALUES ($id, $realm_id, $group_id, $name, ${std.text.lower(name)}, $alias, ${organization.enabled}, ${organization.description}, ${organization.redirect_url})
+                """.exec()?
+            write_domains(realm_id, id, organization.domains ?? [])?
+        }
+    })?
+}
+
+/// Replaces an organization's fields, and its domains and attributes when they are set. As in
+/// Keycloak, the alias never changes.
+pub fn update(realm_id: str, id: str, organization: plasma.Organization) needs { sql.Db } fails { sql.Error } {
+    let name = marrow.required(organization.name)?
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            marrow.realm.touch(realm_id)?
+            marrow.must_change(sql"""
+                UPDATE organization SET name = $name, name_lower = ${std.text.lower(name)}, enabled = ${organization.enabled},
+                description = ${organization.description}, redirect_url = ${organization.redirect_url} WHERE id = $id AND realm_id = $realm_id
+                """.exec()?)?
+            if organization.domains is .Some(domains) { write_domains(realm_id, id, domains)? }
+            if organization.attributes is .Some(attributes) {
+                let group = sql"SELECT group_id FROM organization WHERE id = $id".scalar<str>()?
+                marrow.group.update(realm_id, group, plasma.Group { attributes: .Some(attributes.clone()) })?
+            }
+        }
+    })?
+}
+
+/// Deletes the organization with its group, its domains and the accounts that it manages. Returns
+/// whether it existed.
+pub fn delete(realm_id: str, id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> bool {
+        provide { sql.InTx(tx.id()) } {
+            marrow.realm.touch(realm_id)?
+            let group = sql"SELECT group_id FROM organization WHERE id = $id AND realm_id = $realm_id".scalar_opt<str>()?
+            let .Some(group_id) = group else { return false }
+            for user in sql.column<str>(sql"SELECT user_id FROM user_group_member WHERE group_id = $group_id AND membership_type = 'MANAGED'")? {
+                let _ = marrow.user.delete(realm_id, user)?
+            }
+            // The organization goes with its group.
+            marrow.group.delete(realm_id, group_id)?
+        }
+    })?
+}
+
+pub fn find(realm_id: str, id: str) -> Option<plasma.Organization> needs { sql.Db } fails { sql.Error } {
+    marrow.only(query(sql"WHERE o.id = $id AND o.realm_id = $realm_id", false)?)
+}
+
+pub fn find_by_alias(realm_id: str, alias: str) -> Option<plasma.Organization> needs { sql.Db } fails { sql.Error } {
+    marrow.only(query(sql"WHERE o.alias = $alias AND o.realm_id = $realm_id", false)?)
+}
+
+/// The organization with exactly this domain. For `a.example.com` also ask for `*.example.com`.
+pub fn find_by_domain(realm_id: str, domain: str) -> Option<plasma.Organization> needs { sql.Db } fails { sql.Error } {
+    marrow.only(query(sql"WHERE o.id IN (SELECT organization_id FROM organization_domain WHERE realm_id = $realm_id AND name = ${std.text.lower(domain)})", false)?)
+}
+
+/// Organizations by name. `search` is part of the name or of a domain, ignoring case, or with
+/// `exact` the whole one. A brief result has no attributes.
+pub fn list(realm_id: str, search: str, exact: bool, brief: bool, page: marrow.Page) -> Vec<plasma.Organization> needs { sql.Db } fails { sql.Error } {
+    query(sql"${matching(realm_id, search, exact)} ORDER BY o.name ${page.clause()}", brief)?
+}
+
+pub fn count(realm_id: str, search: str, exact: bool) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM organization o ${matching(realm_id, search, exact)}".scalar<i64>()?
+}
+
+priv fn matching(realm_id: str, search: str, exact: bool) -> sql.Query {
+    let found = if search.is_empty() {
+        sql.frag("")
+    } else if exact {
+        sql"(o.name = $search OR o.id IN (SELECT organization_id FROM organization_domain WHERE name = $search))"
+    } else {
+        let pattern = marrow.contains_pattern(search)
+        sql"(o.name_lower LIKE $pattern ESCAPE '\\' OR o.id IN (SELECT organization_id FROM organization_domain WHERE name LIKE $pattern ESCAPE '\\'))"
+    }
+    sql.where_all([sql"o.realm_id = $realm_id", found])
+}
+
+/// The organizations that a user belongs to, by name.
+pub fn of_user(realm_id: str, user_id: str) -> Vec<plasma.Organization> needs { sql.Db } fails { sql.Error } {
+    query(sql"WHERE o.realm_id = $realm_id AND o.group_id IN (SELECT group_id FROM user_group_member WHERE user_id = $user_id) ORDER BY o.name", false)?
+}
+
+priv fn query(tail: sql.Query, brief: bool) -> Vec<plasma.Organization> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT o.id, o.group_id, o.name, o.alias, o.enabled, o.description, o.redirect_url FROM organization o $tail".query_as<OrganizationRow>()?
+    let ids = [row.id.clone() for row in rows]
+    let group_ids = [row.group_id.clone() for row in rows]
+    let domains = std.BTreeMap.new<str, Vec<plasma.OrganizationDomain>>()
+    for chunk in marrow.chunks(ids) {
+        for row in move sql"""
+            SELECT d.organization_id, d.name, d.verified, d.auto_redirect, p.alias AS provider FROM organization_domain d
+            LEFT JOIN identity_provider p ON p.id = d.identity_provider_id WHERE d.organization_id IN ${sql.list(chunk)} ORDER BY d.name
+            """.query_as<DomainRow>()? {
+            marrow.gather(mut domains, row.organization_id, plasma.OrganizationDomain {
+                name: .Some(row.name),
+                verified: row.verified,
+                auto_redirect: row.auto_redirect,
+                identity_provider_alias: row.provider,
+            })
+        }
+    }
+    let attributes = std.BTreeMap.new<str, std.BTreeMap<str, Vec<str>>>()
+    if !brief {
+        for chunk in marrow.chunks(group_ids) {
+            for row in move sql"SELECT group_id, name, value FROM group_attribute WHERE group_id IN ${sql.list(chunk)} ORDER BY group_id, name, position".query_as<AttributeRow>()? {
+                let own = attributes.remove(row.group_id) ?? std.BTreeMap.new()
+                marrow.gather(mut own, row.name, row.value)
+                attributes.insert(row.group_id, move own)
+            }
+        }
+    }
+    let found: Vec<plasma.Organization> = Vec.with_capacity(rows.len())
+    for row in move rows {
+        found.push(plasma.Organization {
+            attributes: if brief { .None } else { .Some(attributes.remove(row.group_id) ?? std.BTreeMap.new()) },
+            domains: .Some(domains.remove(row.id) ?? []),
+            id: .Some(row.id),
+            name: .Some(row.name),
+            alias: .Some(row.alias),
+            enabled: row.enabled,
+            description: row.description,
+            redirect_url: row.redirect_url,
+        })
+    }
+    found
+}
+
+/// Adds a member. `Managed` means that deleting the organization deletes the account too.
+pub fn add_member(realm_id: str, id: str, user_id: str, membership: plasma.MembershipType) needs { sql.Db } fails { sql.Error } {
+    marrow.user.join_group(realm_id, user_id, group_of(realm_id, id)?, membership)?
+}
+
+/// Removes a member, and deletes the account if the organization manages it.
+pub fn remove_member(realm_id: str, id: str, user_id: str) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            let group = group_of(realm_id, id)?
+            let kind = sql"SELECT membership_type FROM user_group_member WHERE group_id = $group AND user_id = $user_id".scalar<str>()?
+            if kind == "MANAGED" { let _ = marrow.user.delete(realm_id, user_id)? } else { marrow.user.leave_group(realm_id, user_id, group)? }
+        }
+    })?
+}
+
+/// The members by username, each with `membership_type`. `search` is part of the username, email
+/// address, first name or last name, where `*` stands for anything, or with `exact` a whole one.
+pub fn members(realm_id: str, id: str, search: str, exact: bool, membership: Option<plasma.MembershipType>, page: marrow.Page) -> Vec<plasma.User> needs { sql.Db } fails { sql.Error } {
+    let group = group_of(realm_id, id)?
+    let kind = if membership is .Some(m) { sql"m.membership_type = ${marrow.user.membership_text(m)}" } else { sql.frag("") }
+    let text = std.text.lower(search)
+    let found = if text.is_empty() {
+        sql.frag("")
+    } else if exact {
+        sql"(u.username = $text OR u.email = $text OR u.first_name_lower = $text OR u.last_name_lower = $text)"
+    } else {
+        let pattern = "%${marrow.wildcards(text)}%"
+        sql"""
+            (u.username LIKE $pattern ESCAPE '\\' OR u.email LIKE $pattern ESCAPE '\\'
+            OR u.first_name_lower LIKE $pattern ESCAPE '\\' OR u.last_name_lower LIKE $pattern ESCAPE '\\')
+            """
+    }
+    let users = marrow.user.query(sql"""
+        JOIN user_group_member m ON m.user_id = u.id ${sql.where_all([sql"m.group_id = $group", kind, found])} ORDER BY u.username ${page.clause()}
+        """, false)?
+    let managed = std.BTreeSet.new<str>()
+    let ids = [user.id.clone() ?? "" for user in users]
+    for chunk in marrow.chunks(ids) {
+        for user in sql.column<str>(sql"SELECT user_id FROM user_group_member WHERE group_id = $group AND membership_type = 'MANAGED' AND user_id IN ${sql.list(chunk)}")? {
+            let _ = managed.insert(user.clone())
+        }
+    }
+    for user in mut users { user.membership_type = .Some(if managed.contains(user.id ?? "") { .Managed } else { .Unmanaged }) }
+    users
+}
+
+pub fn count_members(realm_id: str, id: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM user_group_member WHERE group_id = ${group_of(realm_id, id)?}".scalar<i64>()?
+}
+
+/// The group that holds the organization's members. Groups of the organization go inside it.
+pub fn group_of(realm_id: str, id: str) -> str needs { sql.Db } fails { sql.Error } {
+    sql"SELECT group_id FROM organization WHERE id = $id AND realm_id = $realm_id".scalar<str>()?
+}
+
+/// Links an identity provider, or changes the link.
+pub fn link_provider(realm_id: str, id: str, alias: str, auto_membership: Option<bool>, membership_type: Option<str>) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } { marrow.realm.touch(realm_id)? }
+        marrow.must_change(tx.exec(sql"""
+            INSERT INTO organization_identity_provider (organization_id, identity_provider_id, auto_membership, membership_type)
+            SELECT o.id, p.id, $auto_membership, $membership_type FROM organization o JOIN identity_provider p ON p.realm_id = o.realm_id
+            WHERE o.id = $id AND p.alias = $alias AND o.realm_id = $realm_id
+            ON CONFLICT (organization_id, identity_provider_id) DO UPDATE SET auto_membership = excluded.auto_membership, membership_type = excluded.membership_type
+            """)?)?
+    })?
+}
+
+/// Unlinks an identity provider. As in Keycloak, the organization's domains no longer lead to it.
+/// Returns whether the link existed.
+pub fn unlink_provider(realm_id: str, id: str, alias: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> bool {
+        provide { sql.InTx(tx.id()) } { marrow.realm.touch(realm_id)? }
+        let link = sql"organization_id = $id AND identity_provider_id IN (SELECT id FROM identity_provider WHERE realm_id = $realm_id AND alias = $alias)"
+        if tx.exec(sql"DELETE FROM organization_identity_provider WHERE $link")? == 0 { return false }
+        let _ = tx.exec(sql"UPDATE organization_domain SET identity_provider_id = NULL, auto_redirect = FALSE WHERE $link")?
+        true
+    })?
+}
+
+/// The organization's identity providers, by alias.
+pub fn providers(realm_id: str, id: str) -> Vec<plasma.IdentityProvider> needs { sql.Db } fails { sql.Error } {
+    marrow.broker.query(sql"""
+        WHERE p.realm_id = $realm_id AND p.id IN (SELECT identity_provider_id FROM organization_identity_provider WHERE organization_id = $id) ORDER BY p.alias
+        """)?
+}
+
+/// Limits a query on `organization_id` to one organization of one realm.
+priv fn owned(realm_id: str, id: str) -> sql.Query { sql"organization_id IN (SELECT id FROM organization WHERE id = $id AND realm_id = $realm_id)" }
+
+/// Records an invitation, and replaces an earlier one to the same address. Times are milliseconds.
+pub fn invite(realm_id: str, id: str, invitation_id: str, invitation: plasma.OrganizationInvitation, sent_at: i64, expires_at: i64) needs { sql.Db } fails { sql.Error } {
+    let email = std.text.lower(marrow.required(invitation.email)?)
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let _ = tx.exec(sql"DELETE FROM organization_invitation WHERE email = $email AND ${owned(realm_id, id)}")?
+        marrow.must_change(tx.exec(sql"""
+            INSERT INTO organization_invitation (id, organization_id, email, first_name, last_name, sent_at, expires_at, invite_link)
+            SELECT $invitation_id, id, $email, ${invitation.first_name}, ${invitation.last_name}, $sent_at, $expires_at, ${invitation.invite_link}
+            FROM organization WHERE id = $id AND realm_id = $realm_id
+            """)?)?
+    })?
+}
+
+priv fn seconds(millis: i64) -> i32 { std.num.clamp(millis / 1_000, 0, std.i32.MAX.to_i64()).to_i32() }
+
+/// The invitations of an organization, newest first. `now` decides which have expired.
+pub fn invitations(realm_id: str, id: str, now: i64) -> Vec<plasma.OrganizationInvitation> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"""
+        SELECT id, organization_id, email, first_name, last_name, sent_at, expires_at, invite_link FROM organization_invitation
+        WHERE ${owned(realm_id, id)} ORDER BY sent_at DESC, id
+        """.query_as<InvitationRow>()?
+    [plasma.OrganizationInvitation {
+        id: .Some(row.id.clone()),
+        organization_id: .Some(row.organization_id.clone()),
+        email: .Some(row.email.clone()),
+        first_name: row.first_name.clone(),
+        last_name: row.last_name.clone(),
+        sent_date: seconds(row.sent_at),
+        expires_at: seconds(row.expires_at),
+        status: .Some(if row.expires_at <= now { .Expired } else { .Pending }),
+        invite_link: row.invite_link.clone(),
+    } for row in rows]
+}
+
+/// Returns whether the invitation existed.
+pub fn delete_invitation(realm_id: str, id: str, invitation_id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"DELETE FROM organization_invitation WHERE id = $invitation_id AND ${owned(realm_id, id)}".exec()? > 0
+}

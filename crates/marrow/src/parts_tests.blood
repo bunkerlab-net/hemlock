@@ -1,0 +1,217 @@
+namespace marrow
+
+priv fn aliases(providers: Vec<plasma.IdentityProvider>) -> str { std.text.join([provider.alias.clone() ?? "" for provider in providers], ",") }
+priv fn names(found: Vec<plasma.Organization>) -> str { std.text.join([organization.name.clone() ?? "" for organization in found], ",") }
+
+priv fn seed_flow(id: str, top: bool) needs { sql.Db } fails { sql.Error } {
+    marrow.flow.create("r1", id, plasma.AuthenticationFlow { alias: .Some(id.clone()), top_level: top })?
+}
+
+priv fn check_flows() needs { sql.Db } fails { sql.Error } {
+    let _ = migrate()?
+    for realm in ["r1", "r2"] { seed_realm(realm)? }
+    seed_flow("browser", true)?
+    seed_flow("forms", false)?
+    seed_flow("otp", false)?
+    seed_flow("other", true)?
+    assert (try seed_flow("forms", true)) is .Err(.UniqueViolation)
+    marrow.flow.put_config("r1", "cfg", from_json<plasma.AuthenticatorConfig>(r#"{"alias":"conf","config":{"defaultProvider":"corp"}}"#)?)?
+    marrow.flow.add_execution("r1", "cookie", from_json<plasma.Execution>(r#"{"parentFlow":"browser","authenticator":"auth-cookie","requirement":"ALTERNATIVE","authenticatorConfig":"cfg"}"#)?)?
+    marrow.flow.add_execution("r1", "sub", from_json<plasma.Execution>(r#"{"parentFlow":"browser","flowId":"forms","requirement":"ALTERNATIVE"}"#)?)?
+    marrow.flow.add_execution("r1", "subsub", from_json<plasma.Execution>(r#"{"parentFlow":"forms","flowId":"otp","requirement":"CONDITIONAL"}"#)?)?
+    marrow.flow.add_execution("r1", "code", from_json<plasma.Execution>(r#"{"parentFlow":"otp","authenticator":"auth-otp-form","requirement":"REQUIRED","priority":2147483647}"#)?)?
+    marrow.flow.add_execution("r1", "last", from_json<plasma.Execution>(r#"{"parentFlow":"otp","authenticator":"x"}"#)?)?
+    assert (try marrow.flow.add_execution("r1", "x", from_json<plasma.Execution>(r#"{"parentFlow":"nope"}"#)?)) is .Err(.NotFound)
+    assert (try marrow.flow.add_execution("r2", "x", from_json<plasma.Execution>(r#"{"parentFlow":"browser"}"#)?)) is .Err(.NotFound)
+    // A step without a priority goes last, in the order that the login runs them.
+    let steps = marrow.flow.executions("r1", "browser")?
+    assert steps.len() == 2 && steps[0].id == .Some("cookie") && steps[1].id == .Some("sub") && steps[1].authenticator_flow && !steps[0].authenticator_flow
+    let otp = marrow.flow.executions("r1", "otp")?
+    assert otp[1].id == .Some("last") && otp[1].requirement == .Some(.Disabled)
+    assert marrow.flow.all_executions("r1")?.len() == 5 && marrow.flow.all_executions("r2")?.is_empty()
+    let moved = steps[1].clone()
+    moved.priority = .Some(-5)
+    marrow.flow.update_execution("r1", "sub", moved)?
+    assert marrow.flow.executions("r1", "browser")?[0].id == .Some("sub")
+
+    marrow.realm.bind_flow("r1", .Browser, "browser")?
+    assert (marrow.realm.find("r1")?.unwrap_or(plasma.Realm {})).browser_flow == .Some("browser")
+    // A deleted flow takes along what only it used, and nothing else.
+    assert !marrow.flow.delete("r2", "browser")? && marrow.flow.delete("r1", "browser")?
+    assert plasma.encode(marrow.flow.list("r1")?) == r#"[{"id":"other","alias":"other","providerId":"basic-flow","topLevel":true,"builtIn":false}]"#
+    assert marrow.flow.all_executions("r1")?.is_empty() && marrow.flow.find_config("r1", "cfg")?.is_none()
+    assert (marrow.realm.find("r1")?.unwrap_or(plasma.Realm {})).browser_flow.is_none()
+
+    for text in [r#"{"alias":"B","name":"b","providerId":"p","enabled":true,"priority":20,"config":{"k":"v"}}"#, r#"{"alias":"A","priority":30}"#, r#"{"alias":"A","priority":10}"#] {
+        marrow.flow.put_required_action("r1", from_json<plasma.RequiredAction>(text)?)?
+    }
+    let actions = marrow.flow.required_actions("r1")?
+    assert actions.len() == 2 && actions[0].alias == .Some("A") && actions[0].provider_id == .Some("A") && actions[0].priority == 10
+    assert plasma.encode(actions[1]) == r#"{"alias":"B","name":"b","providerId":"p","enabled":true,"defaultAction":false,"priority":20,"config":{"k":"v"}}"#
+    assert marrow.flow.delete_required_action("r1", "A")? && !marrow.flow.delete_required_action("r1", "A")?
+}
+
+test "flows keep their steps and leave together" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } { check_flows()? }
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { check_flows()? }
+        }
+    }
+}
+
+priv fn check_components() needs { sql.Db } fails { sql.Error } {
+    let _ = migrate()?
+    for realm in ["r1", "r2"] { seed_realm(realm)? }
+    let key = from_json<plasma.Component>(r#"{"name":"rsa","providerId":"rsa-generated","providerType":"org.keycloak.keys.KeyProvider","config":{"priority":["100"]}}"#)?
+    marrow.component.create("r1", "rsa", key)?
+    marrow.component.create("r1", "ldap", from_json<plasma.Component>(r#"{"name":"ldap","providerId":"ldap","providerType":"org.keycloak.storage.UserStorageProvider"}"#)?)?
+    marrow.component.create("r1", "map", from_json<plasma.Component>(r#"{"name":"email","parentId":"ldap","providerId":"m","providerType":"mapper"}"#)?)?
+    assert (try marrow.component.create("r2", "x", from_json<plasma.Component>(r#"{"parentId":"ldap","providerId":"m","providerType":"mapper"}"#)?)) is .Err(.NotFound)
+    assert (try marrow.component.create("nope", "x", key)) is .Err(.NotFound)
+    assert plasma.encode(marrow.component.find("r1", "rsa")?) == r#"{"id":"rsa","name":"rsa","providerId":"rsa-generated","providerType":"org.keycloak.keys.KeyProvider","parentId":"r1","config":{"priority":["100"]}}"#
+    assert marrow.component.list("r1", .Some("r1"), .None, .None)?.len() == 2 && marrow.component.list("r1", .Some("ldap"), .None, .Some("email"))?.len() == 1
+
+    // Secrets are bytes, whatever they hold, and a new one is a change that replicas notice.
+    let every = Vec.with_capacity<u8>(256)
+    for i in 0..256u64 { every.push(i.to_u8()) }
+    let before = marrow.realm.version("r1")? ?? 0
+    marrow.component.put_secret("r1", "rsa", "privateKey", every)?
+    assert marrow.realm.version("r1")? == .Some(before + 1)
+    marrow.component.put_secret("r1", "rsa", "empty", [])?
+    assert (try marrow.component.put_secret("r2", "rsa", "privateKey", every)) is .Err(.NotFound)
+    assert marrow.component.secret("r1", "rsa", "privateKey")? == .Some(every.clone()) && marrow.component.secret("r2", "rsa", "privateKey")?.is_none()
+    let keys = marrow.component.realm_keys("r1")?
+    assert keys.len() == 1 && keys[0].component.id == .Some("rsa") && keys[0].secrets.len() == 2 && keys[0].secrets.get_cloned("privateKey") == .Some(every.clone())
+    assert marrow.component.delete_secret("r1", "rsa", "empty")? && !marrow.component.delete_secret("r1", "rsa", "empty")?
+
+    marrow.component.update("r1", "rsa", from_json<plasma.Component>(r#"{"config":{"active":["false"]}}"#)?)?
+    assert (marrow.component.find("r1", "rsa")?.unwrap_or(plasma.Component {})).name == .Some("rsa")
+    // Users of a store go with it.
+    marrow.user.create("r1", "ann", from_json<plasma.User>(r#"{"username":"ann","federationLink":"ldap"}"#)?, 0)?
+    seed_session("r1", "s", "ann", 0)?
+    assert marrow.component.delete("r1", "ldap")? && marrow.component.find("r1", "map")?.is_none() && leftovers()? == 0
+    assert marrow.component.delete("r1", "rsa")? && sql"SELECT count(*) FROM component_secret".scalar<i64>()? == 0
+}
+
+test "components keep settings, children and secret bytes" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } { check_components()? }
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { check_components()? }
+        }
+    }
+}
+
+priv fn check_brokers() needs { sql.Db } fails { sql.Error } {
+    let _ = migrate()?
+    for realm in ["r1", "r2"] { seed_realm(realm)? }
+    seed_flow("first", true)?
+    marrow.broker.create("r1", "p1", from_json<plasma.IdentityProvider>(r#"{"alias":"Corp","displayName":"The Corp","providerId":"oidc","firstBrokerLoginFlowAlias":"first","config":{"clientId":"x"},"storeToken":true}"#)?)?
+    marrow.broker.create("r1", "p2", from_json<plasma.IdentityProvider>(r#"{"alias":"git_hub","providerId":"github"}"#)?)?
+    assert (try marrow.broker.create("r1", "p3", from_json<plasma.IdentityProvider>(r#"{"alias":"Corp","providerId":"oidc"}"#)?)) is .Err(.UniqueViolation)
+    assert (try marrow.broker.create("r1", "p3", from_json<plasma.IdentityProvider>(r#"{"alias":"x","providerId":"oidc","firstBrokerLoginFlowAlias":"nope"}"#)?)) is .Err(.NotFound)
+    let corp = marrow.broker.find_by_alias("r1", "Corp")?.unwrap_or(plasma.IdentityProvider {})
+    assert corp.internal_id == .Some("p1") && corp.first_broker_login_flow_alias == .Some("first") && corp.store_token == .Some(true)
+    for pair in [("", "Corp,git_hub"), ("co", "Corp"), ("the", "Corp"), ("orp", ""), ("*orp", "Corp"), ("\"corp\"", "Corp"), ("git_", "git_hub"), ("gi_", ""), ("%", "")] {
+        assert aliases(marrow.broker.list("r1", pair.0, Page.all())?) == pair.1
+    }
+    marrow.broker.create_mapper("r1", "m1", from_json<plasma.IdentityProviderMapper>(r#"{"name":"email","identityProviderAlias":"Corp","identityProviderMapper":"oidc-user-attribute-idp-mapper","config":{"claim":"mail"}}"#)?)?
+    corp.alias = .Some("Renamed")
+    corp.first_broker_login_flow_alias = .Some("")
+    marrow.broker.update("r1", "p1", corp)?
+    assert plasma.encode(marrow.broker.mappers("r1", .Some("Renamed"))?) == r#"[{"id":"m1","name":"email","identityProviderAlias":"Renamed","identityProviderMapper":"oidc-user-attribute-idp-mapper","config":{"claim":"mail"}}]"#
+    assert (marrow.broker.find("r1", "p1")?.unwrap_or(plasma.IdentityProvider {})).first_broker_login_flow_alias.is_none()
+    assert !marrow.broker.delete_mapper("r2", "m1")? && !marrow.broker.delete("r2", "p1")? && marrow.broker.delete("r1", "p1")?
+    assert marrow.broker.mappers("r1", .None)?.is_empty()
+}
+
+test "identity providers are found by alias and display name" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } { check_brokers()? }
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { check_brokers()? }
+        }
+    }
+}
+
+priv fn check_organizations() needs { sql.Db } fails { sql.Error } {
+    let _ = migrate()?
+    for realm in ["r1", "r2"] { seed_realm(realm)? }
+    marrow.broker.create("r1", "p1", from_json<plasma.IdentityProvider>(r#"{"alias":"corp","providerId":"oidc"}"#)?)?
+    let acme = from_json<plasma.Organization>(r#"{"name":"Acme Corp","alias":"acme","enabled":true,"domains":[{"name":"ACME.org","verified":true},{"name":"acme.com"}],"attributes":{"tier":["gold"]}}"#)?
+    marrow.organization.create("r1", "o1", "g1", acme)?
+    marrow.organization.create("r1", "o2", "g2", from_json<plasma.Organization>(r#"{"name":"Beta"}"#)?)?
+    assert (try marrow.organization.create("r1", "o3", "g3", from_json<plasma.Organization>(r#"{"name":"Gamma","domains":[{"name":"acme.com"}]}"#)?)) is .Err(.UniqueViolation)
+    assert marrow.organization.find("r1", "o3")?.is_none() && marrow.group.find("r1", "g3")?.is_none()
+    let read = marrow.organization.find_by_domain("r1", "acme.ORG")?.unwrap_or(plasma.Organization {})
+    assert read.id == .Some("o1") && plasma.encode(read.attributes) == r#"{"tier":["gold"]}"# && plasma.encode(read.domains) == r#"[{"name":"acme.com","verified":false,"autoRedirect":false},{"name":"acme.org","verified":true,"autoRedirect":false}]"#
+    assert (marrow.organization.find_by_alias("r1", "Beta")?.unwrap_or(plasma.Organization {})).name == .Some("Beta") && marrow.organization.find("r2", "o1")?.is_none()
+    assert names(marrow.organization.list("r1", "CORP", false, true, Page.all())?) == "Acme Corp" && names(marrow.organization.list("r1", ".org", false, true, Page.all())?) == "Acme Corp"
+    assert names(marrow.organization.list("r1", "acme", true, true, Page.all())?) == "" && marrow.organization.count("r1", "", false)? == 2
+    // The groups behind organizations stay hidden.
+    assert marrow.group.list("r1", .None, "", false, Page.all())?.is_empty()
+
+    marrow.organization.link_provider("r1", "o1", "corp", .Some(true), .Some("MANAGED"))?
+    assert plasma.encode(marrow.broker.find("r1", "p1")?.unwrap_or(plasma.IdentityProvider {}).organization_links) == r#"[{"organizationId":"o1","autoMembership":true,"membershipType":"MANAGED"}]"#
+    assert aliases(marrow.organization.providers("r1", "o1")?) == "corp" && marrow.organization.providers("r1", "o2")?.is_empty()
+
+    // A domain can lead to an identity provider for as long as the provider is there and linked.
+    assert (try marrow.organization.update("r1", "o1", from_json<plasma.Organization>(r#"{"name":"Acme Corp","domains":[{"name":"acme.com","identityProviderAlias":"nope"}]}"#)?)) is .Err(.NotFound)
+    let routed = from_json<plasma.Organization>(r#"{"name":"Acme Corp","domains":[{"name":"acme.com","identityProviderAlias":"corp","autoRedirect":true}]}"#)?
+    marrow.organization.update("r1", "o1", routed)?
+    assert plasma.encode((marrow.organization.find("r1", "o1")?.unwrap_or(plasma.Organization {})).domains) == r#"[{"name":"acme.com","verified":false,"identityProviderAlias":"corp","autoRedirect":true}]"#
+    assert marrow.organization.unlink_provider("r1", "o1", "corp")? && !marrow.organization.unlink_provider("r1", "o1", "corp")?
+    let unrouted = r#"[{"name":"acme.com","verified":false,"autoRedirect":false}]"#
+    assert plasma.encode((marrow.organization.find("r1", "o1")?.unwrap_or(plasma.Organization {})).domains) == unrouted
+    marrow.organization.update("r1", "o1", routed)?
+    assert marrow.broker.delete("r1", "p1")?
+    assert plasma.encode((marrow.organization.find("r1", "o1")?.unwrap_or(plasma.Organization {})).domains) == unrouted
+
+    for name in ["ann", "bob", "carl"] { seed_user("r1", name)? }
+    marrow.organization.add_member("r1", "o1", "ann", .Managed)?
+    marrow.organization.add_member("r1", "o1", "bob", .Unmanaged)?
+    marrow.organization.add_member("r1", "o1", "carl", .Managed)?
+    let members = marrow.organization.members("r1", "o1", "", false, .None, Page.all())?
+    assert usernames(members) == "ann,bob,carl" && members[0].membership_type == .Some(.Managed) && members[1].membership_type == .Some(.Unmanaged)
+    assert usernames(marrow.organization.members("r1", "o1", "a", false, .Some(.Managed), Page.all())?) == "ann,carl"
+    assert usernames(marrow.organization.members("r1", "o1", "a", true, .None, Page.all())?) == "" && marrow.organization.count_members("r1", "o1")? == 3
+    assert names(marrow.organization.of_user("r1", "ann")?) == "Acme Corp"
+    marrow.organization.remove_member("r1", "o1", "carl")?
+    assert marrow.user.find("r1", "carl")?.is_none()
+
+    let invitation = from_json<plasma.OrganizationInvitation>(r#"{"email":"New@x.org","firstName":"N"}"#)?
+    marrow.organization.invite("r1", "o1", "i1", invitation, 1_000, 5_000)?
+    marrow.organization.invite("r1", "o1", "i2", invitation, 2_000, 6_000)?
+    let sent = marrow.organization.invitations("r1", "o1", 5_999)?
+    assert sent.len() == 1 && sent[0].id == .Some("i2") && sent[0].email == .Some("new@x.org") && sent[0].status == .Some(.Pending) && sent[0].expires_at == 6
+    assert marrow.organization.invitations("r1", "o1", 6_000)?[0].status == .Some(.Expired)
+
+    // Fields are replaced, except the alias. Unset domains and attributes stay.
+    marrow.organization.update("r1", "o1", from_json<plasma.Organization>(r#"{"name":"Acme","alias":"other","domains":[{"name":"acme.net"}]}"#)?)?
+    let updated = marrow.organization.find("r1", "o1")?.unwrap_or(plasma.Organization {})
+    assert updated.alias == .Some("acme") && updated.name == .Some("Acme") && plasma.encode(updated.attributes) == r#"{"tier":["gold"]}"#
+    assert marrow.organization.find_by_domain("r1", "acme.com")?.is_none()
+
+    // Accounts that the organization manages go with it, and guests stay.
+    assert marrow.organization.delete("r1", "o1")? && !marrow.organization.delete("r1", "o1")?
+    assert marrow.user.find("r1", "ann")?.is_none() && marrow.user.find("r1", "bob")?.is_some()
+    assert sql"SELECT (SELECT count(*) FROM organization_domain) + (SELECT count(*) FROM organization_invitation)".scalar<i64>()? == 0
+}
+
+test "organizations own their domains, members and invitations" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } { check_organizations()? }
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { check_organizations()? }
+        }
+    }
+}

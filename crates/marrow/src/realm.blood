@@ -1,0 +1,292 @@
+/// Realms, and the defaults that a realm points to.
+namespace marrow.realm
+
+/// The logins that a realm assigns a flow to.
+@derive(Copy, Eq, Show)
+pub enum Binding { Browser, Registration, DirectGrant, ResetCredentials, ClientAuthentication, Docker, FirstBrokerLogin }
+
+priv fn Binding.text(b: Binding) -> str {
+    match b {
+        .Browser => "browser",
+        .Registration => "registration",
+        .DirectGrant => "direct_grant",
+        .ResetCredentials => "reset_credentials",
+        .ClientAuthentication => "client_authentication",
+        .Docker => "docker",
+        .FirstBrokerLogin => "first_broker_login",
+    }
+}
+
+@derive(sql.Row)
+priv struct RealmRow { id: str, name: str, enabled: bool, settings: str }
+
+@derive(sql.Row)
+priv struct FlowRow { binding: str, alias: str }
+
+@derive(sql.Row)
+priv struct RoleRow { id: str, name: str, description: Option<str> }
+
+@derive(sql.Row)
+priv struct ClientRow { id: str, client_id: str }
+
+/// Drops what has columns or tables of its own, so that nothing is stored twice.
+priv fn settings_of(move r: plasma.Realm) -> str {
+    r.id = .None
+    r.realm = .None
+    r.enabled = .None
+    r.duplicate_emails_allowed = .None
+    r.roles = .None
+    r.groups = .None
+    r.default_roles = .None
+    r.default_role = .None
+    r.admin_permissions_client = .None
+    r.default_groups = .None
+    r.users = .None
+    r.federated_users = .None
+    r.scope_mappings = .None
+    r.client_scope_mappings = .None
+    r.clients = .None
+    r.client_scopes = .None
+    r.default_default_client_scopes = .None
+    r.default_optional_client_scopes = .None
+    r.user_federation_providers = .None
+    r.user_federation_mappers = .None
+    r.identity_providers = .None
+    r.identity_provider_mappers = .None
+    r.protocol_mappers = .None
+    r.components = .None
+    r.authentication_flows = .None
+    r.authenticator_config = .None
+    r.required_actions = .None
+    r.browser_flow = .None
+    r.registration_flow = .None
+    r.direct_grant_flow = .None
+    r.reset_credentials_flow = .None
+    r.client_authentication_flow = .None
+    r.docker_authentication_flow = .None
+    r.first_broker_login_flow = .None
+    r.keycloak_version = .None
+    r.organizations = .None
+    r.application_scope_mappings = .None
+    r.applications = .None
+    r.oauth_clients = .None
+    r.client_templates = .None
+    // Keys are components.
+    r.private_key = .None
+    r.public_key = .None
+    r.certificate = .None
+    r.code_secret = .None
+    plasma.encode(r)
+}
+
+/// Adds a realm. Unset settings get the values that a new Keycloak realm has.
+///
+/// The fields that hold other entities are not stored. Create those with their own functions.
+pub fn create(id: str, move realm: plasma.Realm) needs { sql.Db } fails { sql.Error } {
+    let name = marrow.required(realm.realm)?
+    realm.fill_defaults()
+    let enabled = realm.enabled ?? false
+    let duplicates = realm.duplicate_emails_allowed ?? false
+    let settings = settings_of(move realm)
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        // The version starts at the time, so that a realm that is deleted and imported again under
+        // its old id never repeats a version that a replica still has a copy of.
+        let _ = tx.exec(sql"INSERT INTO realm (id, name, enabled, duplicate_emails, version, settings) VALUES ($id, $name, $enabled, $duplicates, ${marrow.clock()}, $settings)")?
+        let _ = tx.exec(sql"INSERT INTO realm_anchor (realm_id) VALUES ($id)")?
+    })?
+}
+
+/// Changes the settings that `patch` sets and leaves the others, as Keycloak's admin API does. Maps
+/// and lists are replaced whole. Flows, the default role and other links stay.
+pub fn update(id: str, move patch: plasma.Realm) needs { sql.Db } fails { sql.Error } {
+    let name = patch.realm.clone()
+    let enabled = patch.enabled
+    let duplicates = patch.duplicate_emails_allowed
+    let changes = settings_of(move patch)
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } { touch(id)? }
+        let stored = tx.scalar<str>(sql"SELECT settings FROM realm WHERE id = $id")?
+        let settings = marrow.overlay(stored, changes)?
+        let _ = tx.exec(sql"UPDATE realm SET name = COALESCE($name, name), enabled = COALESCE($enabled, enabled), settings = $settings WHERE id = $id")?
+        if duplicates is .Some(allowed) {
+            if tx.scalar<bool>(sql"SELECT duplicate_emails FROM realm WHERE id = $id")? != allowed {
+                // Waits for the users that are being stored under the old rule: see [[shares_emails]].
+                let _ = tx.scalar<str>(sql"SELECT realm_id FROM realm_anchor WHERE realm_id = $id ${marrow.locking("FOR UPDATE")}")?
+                let _ = tx.exec(sql"UPDATE realm SET duplicate_emails = $allowed WHERE id = $id")?
+                if allowed {
+                    let _ = tx.exec(sql"UPDATE user_account SET unique_email = NULL WHERE realm_id = $id")?
+                } else {
+                    // Users who already share an address keep it, as in Keycloak.
+                    let _ = tx.exec(sql"""
+                        UPDATE user_account SET unique_email = email WHERE realm_id = $id AND email IN
+                        (SELECT email FROM user_account WHERE realm_id = $id AND email IS NOT NULL GROUP BY email HAVING count(*) = 1)
+                    """)?
+                }
+            }
+        }
+    })?
+}
+
+/// Whether users of the realm may share an email address. [[update]] does not change the answer
+/// before the transaction ends, so a user can be stored by it. The lock is not on the `realm` row,
+/// because every new session would have to wait for that one.
+fn shares_emails(id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let _ = sql"SELECT realm_id FROM realm_anchor WHERE realm_id = $id ${marrow.locking("FOR KEY SHARE")}".scalar<str>()?
+    sql"SELECT duplicate_emails FROM realm WHERE id = $id".scalar<bool>()?
+}
+
+/// Deletes a realm with everything in it. Returns whether it existed.
+pub fn delete(id: str) -> bool needs { sql.Db } fails { sql.Error } { sql"DELETE FROM realm WHERE id = $id".exec()? > 0 }
+
+/// The realm's version. Every change to its configuration raises it, so a cached copy is current
+/// exactly while its version equals this one.
+pub fn version(id: str) -> Option<i64> needs { sql.Db } fails { sql.Error } { sql"SELECT version FROM realm WHERE id = $id".scalar_opt<i64>()? }
+
+/// Raises the version. Every function that changes configuration calls this first in its
+/// transaction, which also makes changes to one realm wait for each other.
+pub fn touch(id: str) needs { sql.Db } fails { sql.Error } {
+    marrow.must_change(sql"UPDATE realm SET version = version + 1 WHERE id = $id".exec()?)?
+}
+
+pub fn find(id: str) -> Option<plasma.Realm> needs { sql.Db } fails { sql.Error } {
+    let row = sql"SELECT id, name, enabled, settings FROM realm WHERE id = $id".query_opt<RealmRow>()?
+    if move row is .Some(found) { .Some(complete(move found)?) } else { .None }
+}
+
+/// Realm names are case-sensitive.
+pub fn find_by_name(name: str) -> Option<plasma.Realm> needs { sql.Db } fails { sql.Error } {
+    let row = sql"SELECT id, name, enabled, settings FROM realm WHERE name = $name".query_opt<RealmRow>()?
+    if move row is .Some(found) { .Some(complete(move found)?) } else { .None }
+}
+
+/// Every realm by name, without the links that [[find]] adds.
+pub fn list() -> Vec<plasma.Realm> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT id, name, enabled, settings FROM realm ORDER BY name".query_as<RealmRow>()?
+    [thaw_row(row)? for row in rows]
+}
+
+priv fn thaw_row(row: RealmRow) -> plasma.Realm fails { sql.Error } {
+    let realm: plasma.Realm = marrow.thaw(row.settings)?
+    realm.id = .Some(row.id.clone())
+    realm.realm = .Some(row.name.clone())
+    realm.enabled = .Some(row.enabled)
+    realm
+}
+
+/// Adds what other tables hold: flow aliases, the default role and groups, and the client that
+/// carries admin permissions.
+priv fn complete(move row: RealmRow) -> plasma.Realm needs { sql.Db } fails { sql.Error } {
+    let id = row.id.clone()
+    let realm = thaw_row(row)?
+    realm.duplicate_emails_allowed = .Some(sql"SELECT duplicate_emails FROM realm WHERE id = $id".scalar<bool>()?)
+    let flows = sql"SELECT b.binding, f.alias FROM realm_flow b JOIN authentication_flow f ON f.id = b.flow_id WHERE b.realm_id = $id".query_as<FlowRow>()?
+    for flow in move flows {
+        let alias: Option<str> = .Some(flow.alias)
+        match flow.binding {
+            "browser" => { realm.browser_flow = alias }
+            "registration" => { realm.registration_flow = alias }
+            "direct_grant" => { realm.direct_grant_flow = alias }
+            "reset_credentials" => { realm.reset_credentials_flow = alias }
+            "client_authentication" => { realm.client_authentication_flow = alias }
+            "docker" => { realm.docker_authentication_flow = alias }
+            "first_broker_login" => { realm.first_broker_login_flow = alias }
+            // A newer replica may bind a flow to a login that this version does not have.
+            _ => {}
+        }
+    }
+    let role = sql"SELECT r.id, r.name, r.description FROM realm_anchor a JOIN role r ON r.id = a.default_role_id WHERE a.realm_id = $id".query_opt<RoleRow>()?
+    if role is .Some(r) {
+        realm.default_role = .Some(plasma.Role {
+            id: .Some(r.id.clone()),
+            name: .Some(r.name.clone()),
+            description: r.description.clone(),
+            composite: true,
+            client_role: .Some(false),
+            container_id: .Some(id.clone()),
+        })
+    }
+    let admin = sql"SELECT c.id, c.client_id FROM realm_anchor a JOIN client c ON c.id = a.admin_client_id WHERE a.realm_id = $id".query_opt<ClientRow>()?
+    if admin is .Some(c) { realm.admin_permissions_client = .Some(plasma.Client { id: .Some(c.id.clone()), client_id: .Some(c.client_id.clone()) }) }
+    let groups = default_groups(id)?
+    if !groups.is_empty() { realm.default_groups = .Some([group.path.clone() ?? "" for group in groups]) }
+    realm
+}
+
+/// Chooses the flow for one kind of login.
+pub fn bind_flow(realm_id: str, binding: Binding, flow_id: str) needs { sql.Db } fails { sql.Error } {
+    let name = binding.text()
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } { touch(realm_id)? }
+        marrow.must_change(tx.exec(sql"""
+            INSERT INTO realm_flow (realm_id, binding, flow_id)
+            SELECT realm_id, $name, id FROM authentication_flow WHERE id = $flow_id AND realm_id = $realm_id
+            ON CONFLICT (realm_id, binding) DO UPDATE SET flow_id = excluded.flow_id
+        """)?)?
+    })?
+}
+
+/// Sets the composite role that every new user gets.
+pub fn set_default_role(realm_id: str, role_id: str) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } { touch(realm_id)? }
+        let known = tx.scalar<i64>(sql"SELECT count(*) FROM role WHERE id = $role_id AND realm_id = $realm_id AND client_id IS NULL")?
+        marrow.must_change(known)?
+        let _ = tx.exec(sql"UPDATE realm_anchor SET default_role_id = $role_id WHERE realm_id = $realm_id")?
+    })?
+}
+
+/// Sets the client that carries the realm's admin permissions, or removes the link.
+pub fn set_admin_client(realm_id: str, client_id: Option<str>) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } { touch(realm_id)? }
+        if client_id is .Some(id) {
+            marrow.must_change(tx.scalar<i64>(sql"SELECT count(*) FROM client WHERE id = $id AND realm_id = $realm_id")?)?
+        }
+        let _ = tx.exec(sql"UPDATE realm_anchor SET admin_client_id = $client_id WHERE realm_id = $realm_id")?
+    })?
+}
+
+/// Makes new users members of the group.
+pub fn add_default_group(realm_id: str, group_id: str) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } { touch(realm_id)? }
+        marrow.must_change(tx.scalar<i64>(sql"SELECT count(*) FROM user_group WHERE id = $group_id AND realm_id = $realm_id")?)?
+        let _ = tx.exec(sql"INSERT INTO realm_default_group (realm_id, group_id) VALUES ($realm_id, $group_id) ON CONFLICT DO NOTHING")?
+    })?
+}
+
+pub fn remove_default_group(realm_id: str, group_id: str) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } { touch(realm_id)? }
+        let _ = tx.exec(sql"DELETE FROM realm_default_group WHERE realm_id = $realm_id AND group_id = $group_id")?
+    })?
+}
+
+/// The groups of new users, by name.
+pub fn default_groups(realm_id: str) -> Vec<plasma.Group> needs { sql.Db } fails { sql.Error } {
+    marrow.group.query(sql"WHERE g.id IN (SELECT group_id FROM realm_default_group WHERE realm_id = $realm_id) ORDER BY g.name, g.id")?
+}
+
+/// Gives new clients the scope, always or when they ask for it.
+pub fn add_default_scope(realm_id: str, scope_id: str, is_default: bool) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } { touch(realm_id)? }
+        marrow.must_change(tx.exec(sql"""
+            INSERT INTO realm_client_scope (realm_id, scope_id, is_default)
+            SELECT realm_id, id, $is_default FROM client_scope WHERE id = $scope_id AND realm_id = $realm_id
+            ON CONFLICT (realm_id, scope_id) DO UPDATE SET is_default = excluded.is_default
+        """)?)?
+    })?
+}
+
+pub fn remove_default_scope(realm_id: str, scope_id: str) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } { touch(realm_id)? }
+        let _ = tx.exec(sql"DELETE FROM realm_client_scope WHERE realm_id = $realm_id AND scope_id = $scope_id")?
+    })?
+}
+
+/// The default scopes, or the optional ones, by name.
+pub fn default_scopes(realm_id: str, is_default: bool) -> Vec<plasma.ClientScope> needs { sql.Db } fails { sql.Error } {
+    marrow.scope.query(sql"WHERE id IN (SELECT scope_id FROM realm_client_scope WHERE realm_id = $realm_id AND is_default = $is_default) ORDER BY name")?
+}

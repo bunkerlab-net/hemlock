@@ -1,0 +1,75 @@
+/// Removes what has expired. One replica does it at a time, under a lease, in small transactions, so
+/// that it never blocks logins for long.
+namespace marrow.sweep
+
+/// Removes everything that has expired at `now`, at most `batch` rows in each transaction, and
+/// returns how many rows went.
+///
+/// When this replica's clock is ahead of the database's, the database's counts. Otherwise it would
+/// forget the ids of used tokens that other replicas still accept.
+///
+/// It keeps the lease for `ttl` milliseconds from each batch on. It fails with `Lost` when another
+/// replica may have taken over. What it removed before that stays removed.
+pub fn run(lease: marrow.lease.Lease, ttl: i64, now: i64, batch: i64) -> i64 needs { sql.Db } fails { sql.Error, marrow.lease.Lost } {
+    let now = std.num.min(now, marrow.database_time()?)
+    let size = std.num.max(batch, 1)
+    // Every search is in the order of an index. Without that, PostgreSQL may guess that expired rows
+    // are everywhere, and read the whole table to find that there are none.
+    let removed = drain(lease, ttl, size, sql"""
+        DELETE FROM single_use_object WHERE expires_at <= $now
+        AND object_key IN (SELECT object_key FROM single_use_object WHERE expires_at <= $now ORDER BY expires_at LIMIT $size)
+        """)?
+    removed += drain(lease, ttl, size, sql"""
+        DELETE FROM root_authentication_session WHERE expires_at <= $now
+        AND id IN (SELECT id FROM root_authentication_session WHERE expires_at <= $now ORDER BY expires_at LIMIT $size)
+        """)?
+    for realm in marrow.realm.list()? {
+        let realm_id = realm.id.clone() ?? ""
+        let life = marrow.session.Lifetimes { limits: realm.session_limits(), now }
+        for offline in [false, true] {
+            for ending in marrow.session.endings(offline, life) {
+                // The condition is there twice: a session that was used in the meantime stays.
+                removed += drain(lease, ttl, size, sql"""
+                    DELETE FROM user_session WHERE offline = $offline AND ${ending.applies()} AND id IN (${ended(realm_id, offline, ending, size)})
+                    """)?
+            }
+        }
+        let expiration = realm.events_expiration ?? 0
+        if expiration > 0 {
+            let oldest = now.saturating_sub(expiration.saturating_mul(1_000))
+            removed += drain(lease, ttl, size, sql"DELETE FROM event WHERE id IN (SELECT id FROM event WHERE realm_id = $realm_id AND occurred_at < $oldest ORDER BY occurred_at LIMIT $size)")?
+        }
+        let admin_expiration = admin_events_expiration(realm)
+        if admin_expiration > 0 {
+            let oldest = now.saturating_sub(admin_expiration.saturating_mul(1_000))
+            removed += drain(lease, ttl, size, sql"DELETE FROM admin_event WHERE id IN (SELECT id FROM admin_event WHERE realm_id = $realm_id AND occurred_at < $oldest ORDER BY occurred_at LIMIT $size)")?
+        }
+    }
+    removed
+}
+
+/// The ids of the sessions that ended first in this way.
+fn ended(realm_id: str, offline: bool, ending: marrow.session.Ending, size: i64) -> sql.Query {
+    sql"SELECT id FROM user_session WHERE realm_id = $realm_id AND offline = $offline AND ${ending.applies()} ORDER BY ${ending.column()} LIMIT $size"
+}
+
+/// Keycloak keeps this setting, in seconds, in an attribute.
+priv fn admin_events_expiration(realm: plasma.Realm) -> i64 {
+    let .Some(attributes) = realm.attributes else { return 0 }
+    let .Some(text) = attributes.get_cloned("adminEventsExpiration") else { return 0 }
+    (try std.num.parse_i64(text ?? "0")).ok() ?? 0
+}
+
+/// Repeats a statement that deletes at most `size` rows until it finds fewer.
+priv fn drain(lease: marrow.lease.Lease, ttl: i64, size: i64, statement: sql.Query) -> i64 needs { sql.Db } fails { sql.Error, marrow.lease.Lost } {
+    let total: i64 = 0
+    loop {
+        marrow.lease.renew(lease, ttl)?
+        let gone = sql.tx_write(|mut tx: sql.Tx| -> i64 {
+            marrow.lease.guard(tx, lease)?
+            tx.exec(statement)?
+        })?
+        total += gone
+        if gone < size { return total }
+    }
+}

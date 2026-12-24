@@ -1,0 +1,164 @@
+/// The audit trail: user events and admin events.
+///
+/// Record an admin event in the transaction that makes the change, so that neither exists alone.
+namespace marrow.event
+
+@derive(sql.Row)
+priv struct EventRow {
+    id: str,
+    occurred_at: i64,
+    type: str,
+    client_id: Option<str>,
+    user_id: Option<str>,
+    session_id: Option<str>,
+    ip_address: Option<str>,
+    error: Option<str>,
+    details: str,
+}
+
+@derive(sql.Row)
+priv struct AdminRow {
+    id: str,
+    occurred_at: i64,
+    operation_type: str,
+    resource_type: Option<str>,
+    resource_path: Option<str>,
+    auth_realm_id: Option<str>,
+    auth_client_id: Option<str>,
+    auth_user_id: Option<str>,
+    auth_ip_address: Option<str>,
+    representation: Option<str>,
+    error: Option<str>,
+    details: str,
+}
+
+/// What `GET /admin/realms/{realm}/events` can filter by. Every set field must match.
+pub struct Filter {
+    pub types: Vec<str> = [],
+    pub client_id: Option<str> = .None,
+    pub user_id: Option<str> = .None,
+    pub ip_address: Option<str> = .None,
+    /// Milliseconds since 1970, both inclusive.
+    pub from: Option<i64> = .None,
+    pub to: Option<i64> = .None,
+    /// Oldest first instead of newest first.
+    pub ascending: bool = false,
+}
+
+/// What `GET /admin/realms/{realm}/admin-events` can filter by. In `resource_path` a `*` stands
+/// for anything.
+pub struct AdminFilter {
+    pub operations: Vec<str> = [],
+    pub resource_types: Vec<str> = [],
+    pub resource_path: Option<str> = .None,
+    pub auth_realm_id: Option<str> = .None,
+    pub auth_client_id: Option<str> = .None,
+    pub auth_user_id: Option<str> = .None,
+    pub auth_ip_address: Option<str> = .None,
+    pub from: Option<i64> = .None,
+    pub to: Option<i64> = .None,
+    pub ascending: bool = false,
+}
+
+priv fn equals(column: str, wanted: Option<str>) -> sql.Query { sql.opt(wanted) { text => sql"${sql.ident(column)} = $text" } }
+priv fn one_of(column: str, wanted: Vec<str>) -> sql.Query { if wanted.is_empty() { sql.frag("") } else { sql"${sql.ident(column)} IN ${sql.list(wanted)}" } }
+priv fn since(from: Option<i64>) -> sql.Query { sql.opt(from) { at => sql"occurred_at >= $at" } }
+priv fn until(to: Option<i64>) -> sql.Query { sql.opt(to) { at => sql"occurred_at <= $at" } }
+priv fn by_time(ascending: bool) -> sql.Query { sql.frag(if ascending { "ORDER BY occurred_at, id" } else { "ORDER BY occurred_at DESC, id DESC" }) }
+
+pub fn record(realm_id: str, id: str, event: plasma.Event) needs { sql.Db } fails { sql.Error } {
+    let type = marrow.required(event.type)?
+    let details = plasma.encode(event.details.clone() ?? std.BTreeMap.new())
+    let _ = sql"""
+        INSERT INTO event (id, realm_id, occurred_at, type, client_id, user_id, session_id, ip_address, error, details)
+        VALUES ($id, $realm_id, ${event.time}, $type, ${event.client_id}, ${event.user_id}, ${event.session_id}, ${event.ip_address}, ${event.error}, $details)
+        """.exec()?
+}
+
+pub fn search(realm_id: str, f: Filter, page: marrow.Page) -> Vec<plasma.Event> needs { sql.Db } fails { sql.Error } {
+    let conditions = sql.where_all([
+        sql"realm_id = $realm_id", one_of("type", f.types), equals("client_id", f.client_id), equals("user_id", f.user_id),
+        equals("ip_address", f.ip_address), since(f.from), until(f.to),
+    ])
+    let rows = sql"""
+        SELECT id, occurred_at, type, client_id, user_id, session_id, ip_address, error, details FROM event
+        $conditions ${by_time(f.ascending)} ${page.clause()}
+        """.query_as<EventRow>()?
+    let events: Vec<plasma.Event> = Vec.with_capacity(rows.len())
+    for row in move rows {
+        let details: std.BTreeMap<str, Option<str>> = marrow.thaw(row.details)?
+        events.push(plasma.Event {
+            id: .Some(row.id),
+            time: row.occurred_at,
+            type: .Some(row.type),
+            realm_id: .Some(realm_id.clone()),
+            client_id: row.client_id,
+            user_id: row.user_id,
+            session_id: row.session_id,
+            ip_address: row.ip_address,
+            error: row.error,
+            details: .Some(move details),
+        })
+    }
+    events
+}
+
+pub fn record_admin(realm_id: str, id: str, event: plasma.AdminEvent) needs { sql.Db } fails { sql.Error } {
+    let operation = marrow.required(event.operation_type)?
+    let who = event.auth_details.clone() ?? plasma.AuthDetails {}
+    let details = plasma.encode(event.details.clone() ?? std.BTreeMap.new())
+    let _ = sql"""
+        INSERT INTO admin_event (id, realm_id, occurred_at, operation_type, resource_type, resource_path, auth_realm_id, auth_client_id,
+            auth_user_id, auth_ip_address, representation, error, details)
+        VALUES ($id, $realm_id, ${event.time}, $operation, ${event.resource_type}, ${event.resource_path}, ${who.realm_id}, ${who.client_id},
+            ${who.user_id}, ${who.ip_address}, ${event.representation}, ${event.error}, $details)
+        """.exec()?
+}
+
+/// The condition on `resource_path` for a pattern in which `*` stands for anything. Case counts.
+priv fn on_path(pattern: str) -> sql.Query needs { sql.Db } {
+    if sql.Db.dialect() is .Postgres { return sql"resource_path LIKE ${marrow.wildcards(pattern)} ESCAPE '\\'" }
+    // The `LIKE` of SQLite ignores case, and its `GLOB` does not.
+    sql"resource_path GLOB ${pattern.replace("[", "[[]").replace("?", "[?]")}"
+}
+
+pub fn search_admin(realm_id: str, f: AdminFilter, page: marrow.Page) -> Vec<plasma.AdminEvent> needs { sql.Db } fails { sql.Error } {
+    let path = if f.resource_path is .Some(text) { on_path(text) } else { sql.frag("") }
+    let conditions = sql.where_all([
+        sql"realm_id = $realm_id", one_of("operation_type", f.operations), one_of("resource_type", f.resource_types), path,
+        equals("auth_realm_id", f.auth_realm_id), equals("auth_client_id", f.auth_client_id), equals("auth_user_id", f.auth_user_id),
+        equals("auth_ip_address", f.auth_ip_address), since(f.from), until(f.to),
+    ])
+    let rows = sql"""
+        SELECT id, occurred_at, operation_type, resource_type, resource_path, auth_realm_id, auth_client_id, auth_user_id, auth_ip_address,
+        representation, error, details FROM admin_event $conditions ${by_time(f.ascending)} ${page.clause()}
+        """.query_as<AdminRow>()?
+    let events: Vec<plasma.AdminEvent> = Vec.with_capacity(rows.len())
+    for row in move rows {
+        let details: std.BTreeMap<str, Option<str>> = marrow.thaw(row.details)?
+        events.push(plasma.AdminEvent {
+            id: .Some(row.id),
+            time: row.occurred_at,
+            realm_id: .Some(realm_id.clone()),
+            auth_details: .Some(plasma.AuthDetails {
+                realm_id: row.auth_realm_id,
+                client_id: row.auth_client_id,
+                user_id: row.auth_user_id,
+                ip_address: row.auth_ip_address,
+            }),
+            operation_type: .Some(row.operation_type),
+            resource_type: row.resource_type,
+            resource_path: row.resource_path,
+            representation: row.representation,
+            error: row.error,
+            details: .Some(move details),
+        })
+    }
+    events
+}
+
+/// Deletes every user event of the realm.
+pub fn clear(realm_id: str) needs { sql.Db } fails { sql.Error } { let _ = sql"DELETE FROM event WHERE realm_id = $realm_id".exec()? }
+
+/// Deletes every admin event of the realm.
+pub fn clear_admin(realm_id: str) needs { sql.Db } fails { sql.Error } { let _ = sql"DELETE FROM admin_event WHERE realm_id = $realm_id".exec()? }

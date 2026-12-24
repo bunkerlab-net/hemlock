@@ -1,0 +1,214 @@
+/// Stores what Keycloak's own test realms hold and reads it back.
+///
+/// The files are not copied into this repository: see `plasma`'s test of the same files.
+namespace marrow
+
+/// The value as text. Lists are sorted, because Keycloak's are sets.
+priv fn in_order(value: std.json.Value) -> str {
+    if !value.is_array() { return std.json.encode(value) }
+    let items = std.BTreeSet.new<str>()
+    for i in 0..value.len() { if value.at_view(i) is .Some(item) { let _ = items.insert(std.json.encode(item)) } }
+    std.text.join(items.to_vec_cloned(), ",")
+}
+
+/// Adds the fields of `before` that `after` does not have, or has with another value.
+priv fn note_losses<T: plasma.Transfuse>(kind: str, before: T, after: Option<T>, mut into: std.BTreeSet<str>) fails { sql.Error } {
+    let .Some(found) = after else { let _ = into.insert("$kind"); return }
+    let input = std.json.Value.parse(plasma.encode(before)) catch { _ => fail sql.Error.Decode }
+    let output = std.json.Value.parse(plasma.encode(found)) catch { _ => fail sql.Error.Decode }
+    if input is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let same = if output.get_view(keys[i]) is .Some(value) { in_order(value) == in_order(values[i]) } else { in_order(values[i]) == "{}" }
+            if !same { let _ = into.insert("$kind.${keys[i]}") }
+        }
+    }
+}
+
+priv fn note_failure(kind: str, result: std.Result<(), sql.Error>, mut into: std.BTreeSet<str>) {
+    if result is .Err(e) { let _ = into.insert("$kind was refused: $e") }
+}
+
+/// The id that an entity brings, or a new one.
+priv fn id_of(given: Option<str>, kind: str, mut next: i64) -> str {
+    next += 1
+    given.clone() ?? "$kind-$next"
+}
+
+priv fn store_groups(realm: str, parent: Option<str>, groups: Vec<plasma.Group>, mut next: i64, mut lost: std.BTreeSet<str>) needs { sql.Db } fails { sql.Error } {
+    for group in groups {
+        let id = id_of(group.id, "group", mut next)
+        note_failure("group", try marrow.group.create(realm, parent, id, group), mut lost)
+        note_losses("groups", group, marrow.group.find(realm, id)?, mut lost)?
+        store_groups(realm, .Some(id.clone()), group.sub_groups, mut next, mut lost)?
+    }
+}
+
+priv fn store_roles(client: Option<str>, roles: Vec<plasma.Role>, mut next: i64, mut lost: std.BTreeSet<str>) needs { sql.Db } fails { sql.Error } {
+    for role in roles {
+        let id = id_of(role.id, "role", mut next)
+        note_failure("role", try marrow.role.create("r", client, id, role), mut lost)
+        note_losses("roles", role, marrow.role.find("r", id)?, mut lost)?
+    }
+}
+
+priv fn seed_scope(name: str) needs { sql.Db } fails { sql.Error } {
+    if marrow.scope.find_by_name("r", name)?.is_some() { return }
+    marrow.scope.create("r", "built-in-$name", plasma.ClientScope { name: .Some(name.clone()) })?
+}
+
+/// Stores each part of a realm, notes what did not come back, and deletes the realm again.
+priv fn store(realm: plasma.Realm, mut lost: std.BTreeSet<str>) needs { sql.Db } fails { sql.Error } {
+    let next: i64 = 0
+    note_failure("realm", try marrow.realm.create("r", realm.clone()), mut lost)
+    note_losses("realm", realm, marrow.realm.find("r")?, mut lost)?
+    for scope in realm.client_scopes ?? [] {
+        let id = id_of(scope.id, "scope", mut next)
+        note_failure("scope", try marrow.scope.create("r", id, scope.clone()), mut lost)
+        note_losses("clientScopes", scope, marrow.scope.find("r", id)?, mut lost)?
+    }
+    for client in realm.clients ?? [] {
+        // Partial exports leave out the scopes that every realm has.
+        for name in client.default_client_scopes ?? [] { seed_scope(name)? }
+        for name in client.optional_client_scopes ?? [] { seed_scope(name)? }
+        let id = id_of(client.id, "client", mut next)
+        // Nothing stores authorization settings yet, so the client only goes in without them.
+        let kept = client.clone()
+        if kept.authorization_settings.is_some() {
+            assert (try put_client("r", id, kept.clone())) is .Err(.Usage)
+            kept.authorization_settings = .None
+        }
+        note_failure("client", try put_client("r", id, kept.clone()), mut lost)
+        note_losses("clients", kept, marrow.client.find("r", id)?, mut lost)?
+    }
+    if realm.roles is .Some(roles) {
+        store_roles(.None, roles.realm ?? [], mut next, mut lost)?
+        for name in (roles.client ?? std.BTreeMap.new()).keys_cloned() {
+            let owner = marrow.client.find_by_client_id("r", name)?
+            if owner is .Some(client) { store_roles(client.id, (roles.client ?? std.BTreeMap.new()).get_cloned(name) ?? [], mut next, mut lost)? }
+        }
+    }
+    store_groups("r", .None, realm.groups ?? [], mut next, mut lost)?
+    for user in realm.users ?? [] {
+        let id = id_of(user.id, "user", mut next)
+        note_failure("user", try marrow.user.create("r", id, user, 0), mut lost)
+        note_losses("users", user, marrow.user.find("r", id)?, mut lost)?
+    }
+    for config in realm.authenticator_config ?? [] {
+        let id = id_of(config.id, "config", mut next)
+        note_failure("flow", try marrow.flow.put_config("r", id, config), mut lost)
+        note_losses("authenticatorConfig", config, marrow.flow.find_config("r", id)?, mut lost)?
+    }
+    for flow in realm.authentication_flows ?? [] {
+        let id = id_of(flow.id, "flow", mut next)
+        note_failure("flow", try marrow.flow.create("r", id, flow), mut lost)
+        note_losses("authenticationFlows", flow, marrow.flow.find("r", id)?, mut lost)?
+    }
+    for action in realm.required_actions ?? [] { note_failure("required action", try marrow.flow.put_required_action("r", action), mut lost) }
+    let actions = marrow.flow.required_actions("r")?
+    for action in realm.required_actions ?? [] {
+        let same = [found.clone() for found in actions if found.alias == action.alias]
+        note_losses("requiredActions", action, only(same), mut lost)?
+    }
+    // Old exports leave out the flows that every realm had.
+    if marrow.flow.find_by_alias("r", "first broker login")?.is_none() {
+        marrow.flow.create("r", "first", plasma.AuthenticationFlow { alias: .Some("first broker login") })?
+    }
+    for provider in realm.identity_providers ?? [] {
+        let id = id_of(provider.internal_id, "provider", mut next)
+        note_failure("broker", try marrow.broker.create("r", id, provider), mut lost)
+        note_losses("identityProviders", provider, marrow.broker.find("r", id)?, mut lost)?
+    }
+    for mapper in realm.identity_provider_mappers ?? [] {
+        let id = id_of(mapper.id, "mapper", mut next)
+        note_failure("broker", try marrow.broker.create_mapper("r", id, mapper), mut lost)
+        let same = [found.clone() for found in marrow.broker.mappers("r", mapper.identity_provider_alias)? if found.id == .Some(id.clone())]
+        note_losses("identityProviderMappers", mapper, only(same), mut lost)?
+    }
+    for organization in realm.organizations ?? [] {
+        let id = id_of(organization.id, "organization", mut next)
+        note_failure("organization", try marrow.organization.create("r", id, "group-of-$id", organization), mut lost)
+        note_losses("organizations", organization, marrow.organization.find("r", id)?, mut lost)?
+    }
+    let _ = marrow.realm.delete("r")?
+}
+
+/// What an entity's own row does not give back.
+priv fn expected_losses() -> Vec<str> {
+    [
+        // Entities and links that have functions of their own.
+        "realm.clients", "realm.clientScopes", "realm.roles", "realm.groups", "realm.users", "realm.components", "realm.identityProviders",
+        "realm.identityProviderMappers", "realm.authenticationFlows", "realm.authenticatorConfig", "realm.requiredActions", "realm.scopeMappings",
+        "realm.clientScopeMappings", "realm.defaultRole", "realm.defaultDefaultClientScopes", "realm.defaultOptionalClientScopes",
+        "realm.adminPermissionsClient", "realm.browserFlow", "realm.registrationFlow", "realm.directGrantFlow", "realm.resetCredentialsFlow",
+        "realm.clientAuthenticationFlow", "realm.dockerAuthenticationFlow", "realm.firstBrokerLoginFlow", "authenticationFlows.authenticationExecutions",
+        "roles.composites", "roles.composite", "groups.subGroups", "groups.realmRoles", "groups.clientRoles", "users.realmRoles", "users.clientRoles",
+        "users.groups", "users.credentials", "users.federatedIdentities", "users.clientConsents", "users.serviceAccountClientId",
+        // An importer turns these old fields into other entities, as Keycloak's does.
+        "realm.applicationScopeMappings", "realm.oauthClients", "realm.clientTemplates", "realm.defaultRoles", "realm.userFederationProviders",
+        "realm.userFederationMappers", "realm.privateKey", "realm.publicKey", "clients.defaultRoles", "users.applicationRoles",
+        // Keycloak ignores or computes these, stores usernames in lower case, and skips attributes without a value.
+        "realm.keycloakVersion", "roles.scopeParamRequired", "users.disableableCredentialTypes", "users.username", "users.attributes",
+        // The test chooses these ids.
+        "realm.id", "roles.containerId",
+    ]
+}
+
+/// Exports of several Keycloak versions, with every kind of entity among them.
+priv fn realm_files() -> Vec<str> {
+    [
+        "testsuite/integration-arquillian/tests/base/src/test/resources/testrealm.json",
+        "testsuite/integration-arquillian/tests/base/src/test/resources/testrealm-duplicate-emails.json",
+        "testsuite/integration-arquillian/tests/base/src/test/resources/webauthn/testrealm-webauthn.json",
+        "testsuite/integration-arquillian/tests/base/src/test/resources/token-exchange/testrealm-token-exchange-v2.json",
+        "testsuite/integration-arquillian/tests/base/src/test/resources/org/keycloak/testsuite/broker/kc3731-broker-realm.json",
+        "tests/base/src/test/resources/org/keycloak/tests/migration/migration-realm-13.0.1-client-policies-test.json",
+        "tests/base/src/test/resources/org/keycloak/tests/migration/migration-realm-19.0.3-Migration.json",
+        "tests/base/src/test/resources/org/keycloak/tests/admin/partialexport/partialexport-testrealm.json",
+        "tests/base/src/test/resources/org/keycloak/tests/exportimport/testrealm.json",
+        "tests/base/src/test/resources/org/keycloak/tests/admin/user/testrealm-user-null-attr.json",
+        "quarkus/tests/integration/src/test/resources/fgap-realm.json",
+        "js/apps/account-ui/test/realms/groups-realm.json",
+    ]
+}
+
+priv fn read_realms(root: str) -> Vec<plasma.Realm> needs { std.sys.Fs, std.sys.Random } fails { sql.Error, std.sys.IoError, std.os.Errno, std.Malformed } {
+    let realms: Vec<plasma.Realm> = []
+    for name in realm_files() {
+        let realm: plasma.Realm = from_json(std.sys.Fs.read_text("$root/$name")?)?
+        let clients = realm.clients.take() ?? []
+        for client in mut clients { plasma.assign_ids(mut client.protocol_mappers)? }
+        realm.clients = .Some(move clients)
+        let scopes = realm.client_scopes.take() ?? []
+        for scope in mut scopes { plasma.assign_ids(mut scope.protocol_mappers)? }
+        realm.client_scopes = .Some(move scopes)
+        realms.push(move realm)
+    }
+    realms
+}
+
+priv fn check_keycloak_realms(realms: Vec<plasma.Realm>) needs { sql.Db } fails { sql.Error } {
+    let _ = migrate()?
+    let lost = std.BTreeSet.new<str>()
+    for realm in realms { store(realm, mut lost)? }
+    let expected = expected_losses()
+    let surprises = [path.clone() for path in lost.to_vec_cloned() if !expected.contains(path)]
+    assert std.text.join(surprises, ", ") == ""
+    assert leftovers()? == 0
+}
+
+test "what Keycloak's test realms hold comes back from the database" {
+    provide { std.sys.Host } {
+        let root = std.sys.Env.var("HEMLOCK_KEYCLOAK_SRC") ?? ".tmp/ref/keycloak"
+        if !std.sys.Fs.exists(root)? {
+            std.sys.Stdio.eprintln("NOT TESTED: no Keycloak checkout at $root, set HEMLOCK_KEYCLOAK_SRC")
+            return
+        }
+        let realms = read_realms(root)?
+        provide { sql.sqlite.Memory } { check_keycloak_realms(realms)? }
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { check_keycloak_realms(realms)? }
+        }
+    }
+}

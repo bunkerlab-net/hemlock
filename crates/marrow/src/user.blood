@@ -1,0 +1,388 @@
+/// Users and what belongs to them.
+///
+/// Usernames and email addresses are stored in lower case, as in Keycloak, so lookups ignore case.
+/// Changing a user does not raise the realm's version: cache configuration by that version, but
+/// read users from the database.
+namespace marrow.user
+
+@derive(sql.Row)
+priv struct UserRow {
+    id: str,
+    username: str,
+    email: Option<str>,
+    first_name: Option<str>,
+    last_name: Option<str>,
+    enabled: bool,
+    email_verified: bool,
+    created_at: i64,
+    not_before: i64,
+    federation_id: Option<str>,
+    service_client_id: Option<str>,
+    otp_count: i64,
+}
+
+@derive(sql.Row)
+priv struct AttributeRow { user_id: str, name: str, value: str }
+
+@derive(sql.Row)
+priv struct ActionRow { user_id: str, action: str }
+
+@derive(sql.Row)
+priv struct ClientNameRow { id: str, client_id: str }
+
+/// What a value is found by: its lower case, or a digest when it is too long for an index. Long
+/// values can only be found whole, as in Keycloak.
+priv fn value_key(value: str) -> str {
+    let lower = std.text.lower(value)
+    if lower.len() <= 1_000 { lower } else { "sha256:${std.enc.hex_32(std.crypto.sha256(lower))}" }
+}
+
+priv fn lowered(text: Option<str>) -> Option<str> { if text is .Some(t) { .Some(std.text.lower(t)) } else { .None } }
+
+/// The empty text removes an email address.
+priv fn email_of(text: Option<str>) -> Option<str> {
+    let .Some(address) = lowered(text) else { return .None }
+    if address.trim().is_empty() { .None } else { .Some(move address) }
+}
+
+/// Fields that Keycloak also accepts as attributes, and stores as fields.
+priv fn is_field(name: str) -> bool { name == "username" || name == "email" || name == "firstName" || name == "lastName" }
+
+/// A field, or the attribute with its name when the field is unset.
+priv fn field_of(field: Option<str>, attributes: Option<std.BTreeMap<str, Vec<str>>>, name: str) -> Option<str> {
+    if field is .Some(text) { return .Some(text.clone()) }
+    let .Some(all) = attributes else { return .None }
+    let .Some(values) = all.get_view(name) else { return .None }
+    (try values.get(0)).ok()
+}
+
+/// Limits a query on `realm_id` to the realm that has the user store. The database only checks that
+/// some realm has it.
+priv fn in_realm_of(store: Option<str>) -> sql.Query {
+    sql.opt(store) { id => sql"AND realm_id IN (SELECT realm_id FROM component WHERE id = $id)" }
+}
+
+priv fn write_attributes(id: str, attributes: std.BTreeMap<str, Vec<str>>) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM user_attribute WHERE user_id = $id".exec()?
+    let rows: Vec<(str, i64, str)> = []
+    attributes.for_each { name, values =>
+        if !is_field(name) { for i in 0..values.len() { rows.push((name.clone(), i.to_i64(), values[i].clone())) } }
+    }
+    let _ = sql.insert_many_chunked("user_attribute", ["user_id", "name", "position", "value", "value_key"], rows, marrow.MAX_BINDS, |row: (str, i64, str), mut out: Vec<sql.Val>| -> () {
+        out.push(sql.text(id))
+        out.push(sql.text(row.0))
+        out.push(sql.int(row.1))
+        out.push(sql.text(row.2))
+        out.push(sql.text(value_key(row.2)))
+    })?
+}
+
+/// Adds a user with attributes and required actions.
+///
+/// It fails with `UniqueViolation` if the username is taken, or the email address where the realm
+/// does not allow duplicates. Roles, groups, credentials and other links have functions of their
+/// own. A name or email address may also be an attribute, as in a Keycloak import. It fails with
+/// `NotFound` if the realm does not have the user store in `federation_link`.
+pub fn create(realm_id: str, id: str, user: plasma.User, now: i64) needs { sql.Db } fails { sql.Error } {
+    let username = std.text.lower(marrow.required(user.username)?)
+    let email = email_of(field_of(user.email, user.attributes, "email"))
+    let first_name = field_of(user.first_name, user.attributes, "firstName")
+    let last_name = field_of(user.last_name, user.attributes, "lastName")
+    let created_at = user.created_timestamp ?? now
+    let enabled = user.enabled ?? false
+    let email_verified = user.email_verified ?? false
+    let not_before = (user.not_before ?? 0).to_i64()
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            let unique_email: Option<str> = if marrow.realm.shares_emails(realm_id)? { .None } else { email.clone() }
+            marrow.must_change(sql"""
+                INSERT INTO user_account (id, realm_id, username, email, unique_email, first_name, first_name_lower, last_name,
+                    last_name_lower, enabled, email_verified, created_at, not_before, federation_id)
+                SELECT $id, realm_id, $username, $email, $unique_email, $first_name, ${lowered(first_name)}, $last_name, ${lowered(last_name)},
+                    $enabled, $email_verified, $created_at, $not_before, ${user.federation_link}
+                FROM realm_anchor WHERE realm_id = $realm_id ${in_realm_of(user.federation_link)}
+            """.exec()?)?
+            if user.attributes is .Some(attributes) { write_attributes(id, attributes)? }
+            for action in user.required_actions ?? [] { add_required_action(realm_id, id, action)? }
+        }
+    })?
+}
+
+/// Changes what `patch` sets. The empty text removes a name or the email address. Attributes and
+/// required actions are replaced whole when they are set. A first or last name may also be an
+/// attribute, as in Keycloak's admin API.
+pub fn update(realm_id: str, id: str, patch: plasma.User) needs { sql.Db } fails { sql.Error } {
+    let username = lowered(patch.username)
+    let not_before: Option<i64> = if patch.not_before is .Some(n) { .Some(n.to_i64()) } else { .None }
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            // Before the user's row is locked, because a change of this rule locks them the other way round.
+            let shared = patch.email.is_some() && marrow.realm.shares_emails(realm_id)?
+            marrow.must_change(sql"""
+                UPDATE user_account SET username = COALESCE($username, username), enabled = COALESCE(${patch.enabled}, enabled),
+                email_verified = COALESCE(${patch.email_verified}, email_verified), not_before = COALESCE($not_before, not_before),
+                created_at = COALESCE(${patch.created_timestamp}, created_at), federation_id = COALESCE(${patch.federation_link}, federation_id)
+                WHERE id = $id AND realm_id = $realm_id ${in_realm_of(patch.federation_link)}
+            """.exec()?)?
+            if field_of(patch.first_name, patch.attributes, "firstName") is .Some(name) {
+                let _ = sql"UPDATE user_account SET first_name = $name, first_name_lower = ${std.text.lower(name)} WHERE id = $id".exec()?
+            }
+            if field_of(patch.last_name, patch.attributes, "lastName") is .Some(name) {
+                let _ = sql"UPDATE user_account SET last_name = $name, last_name_lower = ${std.text.lower(name)} WHERE id = $id".exec()?
+            }
+            if patch.email.is_some() {
+                let email = email_of(patch.email)
+                let unique_email: Option<str> = if shared { .None } else { email.clone() }
+                let _ = sql"UPDATE user_account SET email = $email, unique_email = $unique_email WHERE id = $id".exec()?
+            }
+            if patch.attributes is .Some(attributes) { write_attributes(id, attributes)? }
+            if patch.required_actions is .Some(actions) {
+                let _ = sql"DELETE FROM user_required_action WHERE user_id = $id".exec()?
+                for action in actions { add_required_action(realm_id, id, action)? }
+            }
+        }
+    })?
+}
+
+/// Deletes the user with everything that belongs to it, including sessions. Events stay, because
+/// they are the audit trail. Returns whether the user existed.
+///
+/// It also works for a user of an external store, who has sessions but no account here.
+pub fn delete(realm_id: str, id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> bool {
+        let _ = tx.exec(sql"DELETE FROM user_session WHERE realm_id = $realm_id AND user_id = $id")?
+        let _ = tx.exec(sql"DELETE FROM login_failure WHERE realm_id = $realm_id AND user_id = $id")?
+        tx.exec(sql"DELETE FROM user_account WHERE id = $id AND realm_id = $realm_id")? > 0
+    })?
+}
+
+pub fn find(realm_id: str, id: str) -> Option<plasma.User> needs { sql.Db } fails { sql.Error } {
+    marrow.only(query(sql"WHERE u.id = $id AND u.realm_id = $realm_id", false)?)
+}
+
+pub fn find_by_username(realm_id: str, username: str) -> Option<plasma.User> needs { sql.Db } fails { sql.Error } {
+    marrow.only(query(sql"WHERE u.realm_id = $realm_id AND u.username = ${std.text.lower(username)}", false)?)
+}
+
+/// Everyone with this email address. There is more than one only where the realm allows duplicates,
+/// or did when they registered. Never pick one of several: refuse, as Keycloak does.
+pub fn find_by_email(realm_id: str, email: str) -> Vec<plasma.User> needs { sql.Db } fails { sql.Error } {
+    query(sql"WHERE u.realm_id = $realm_id AND u.email = ${std.text.lower(email)} ORDER BY u.username", false)?
+}
+
+/// The user who has this account at an identity provider.
+pub fn find_by_identity(realm_id: str, provider_alias: str, external_id: str) -> Option<plasma.User> needs { sql.Db } fails { sql.Error } {
+    marrow.only(query(sql"""
+        WHERE u.id IN (SELECT f.user_id FROM federated_identity f JOIN identity_provider p ON p.id = f.identity_provider_id
+            WHERE p.realm_id = $realm_id AND p.alias = $provider_alias AND f.external_id = $external_id)
+    """, false)?)
+}
+
+/// The service account of a client, by the client's internal id.
+pub fn find_service_account(realm_id: str, client_id: str) -> Option<plasma.User> needs { sql.Db } fails { sql.Error } {
+    marrow.only(query(sql"WHERE u.service_client_id = $client_id AND u.realm_id = $realm_id", false)?)
+}
+
+/// Makes the user the service account of a client. Deleting the client deletes the user.
+pub fn link_service_account(realm_id: str, id: str, client_id: str) needs { sql.Db } fails { sql.Error } {
+    marrow.must_change(sql"""
+        UPDATE user_account SET service_client_id = $client_id WHERE id = $id AND realm_id = $realm_id
+        AND realm_id IN (SELECT realm_id FROM client WHERE id = $client_id)
+    """.exec()?)?
+}
+
+/// What `GET /admin/realms/{realm}/users` can filter by. Every set field must match.
+pub struct Filter {
+    /// Words that must each start the username, email address, first name or last name. `*` stands
+    /// for anything, and quotes ask for the whole field.
+    pub text: Option<str> = .None,
+    pub username: Option<str> = .None,
+    pub email: Option<str> = .None,
+    pub first_name: Option<str> = .None,
+    pub last_name: Option<str> = .None,
+    /// Whether the four fields above must match whole instead of in part, and attributes too.
+    /// Attributes match whole unless this is `false`.
+    pub exact: Option<bool> = .None,
+    pub enabled: Option<bool> = .None,
+    pub email_verified: Option<bool> = .None,
+    pub identity_provider: Option<str> = .None,
+    pub external_id: Option<str> = .None,
+    /// Milliseconds since 1970, both inclusive.
+    pub created_after: Option<i64> = .None,
+    pub created_before: Option<i64> = .None,
+    pub attributes: Vec<(str, str)> = [],
+    /// Keycloak includes service accounts when a request filters by a field, and leaves them out of
+    /// a plain list and of a text search.
+    pub service_accounts: bool = false,
+}
+
+priv fn field_matches(column: str, wanted: Option<str>, exact: bool) -> sql.Query {
+    let .Some(text) = wanted else { return sql.frag("") }
+    if exact { sql"${sql.ident(column)} = ${std.text.lower(text)}" } else { sql"${sql.ident(column)} LIKE ${marrow.contains_pattern(text)} ESCAPE '\\'" }
+}
+
+priv fn word_matches(word: str) -> sql.Query {
+    let text = std.text.lower(word)
+    if text.len() >= 2 && text.starts_with("\"") && text.ends_with("\"") {
+        let whole = text[1..text.len() - 1].clone()
+        return sql"(u.username = $whole OR u.email = $whole OR u.first_name_lower = $whole OR u.last_name_lower = $whole)"
+    }
+    let pattern = marrow.wildcards(text)
+    if !text.ends_with("*") { pattern.push("%") }
+    sql"""
+        (u.username LIKE $pattern ESCAPE '\\' OR u.email LIKE $pattern ESCAPE '\\'
+        OR u.first_name_lower LIKE $pattern ESCAPE '\\' OR u.last_name_lower LIKE $pattern ESCAPE '\\')
+    """
+}
+
+/// The most words that a text search looks at, because each one adds four comparisons.
+priv const MAX_WORDS: u64 = 32
+
+priv fn where_clause(realm_id: str, f: Filter) -> sql.Query {
+    let whole = f.exact ?? false
+    let parts: Vec<sql.Query> = [
+        sql"u.realm_id = $realm_id",
+        field_matches("username", f.username, whole),
+        field_matches("email", f.email, whole),
+        field_matches("first_name_lower", f.first_name, whole),
+        field_matches("last_name_lower", f.last_name, whole),
+        sql.opt(f.enabled) { on => sql"u.enabled = $on" },
+        sql.opt(f.email_verified) { on => sql"u.email_verified = $on" },
+        sql.opt(f.created_after) { at => sql"u.created_at >= $at" },
+        sql.opt(f.created_before) { at => sql"u.created_at <= $at" },
+    ]
+    if !f.service_accounts { parts.push(sql"u.service_client_id IS NULL") }
+    if f.text is .Some(text) {
+        let words = std.text.split_whitespace(text)
+        for i in 0..std.num.min(words.len(), MAX_WORDS) { parts.push(word_matches(words[i])) }
+    }
+    if f.identity_provider.is_some() || f.external_id.is_some() {
+        let provider = sql.opt(f.identity_provider) { alias => sql"p.alias = $alias" }
+        let external = sql.opt(f.external_id) { id => sql"f.external_id = $id" }
+        parts.push(sql"""
+            u.id IN (SELECT f.user_id FROM federated_identity f JOIN identity_provider p ON p.id = f.identity_provider_id
+            ${sql.where_all([provider, external])})
+        """)
+    }
+    for pair in f.attributes {
+        let name = pair.0
+        let value = pair.1
+        let matching = if f.exact ?? true { sql"value_key = ${value_key(value)}" } else { sql"value_key LIKE ${marrow.contains_pattern(value)} ESCAPE '\\'" }
+        parts.push(sql"u.id IN (SELECT user_id FROM user_attribute WHERE name = $name AND $matching)")
+    }
+    sql.where_all(parts)
+}
+
+/// Users that match, by username. A brief result has no attributes.
+pub fn search(realm_id: str, filter: Filter, brief: bool, page: marrow.Page) -> Vec<plasma.User> needs { sql.Db } fails { sql.Error } {
+    query(sql"${where_clause(realm_id, filter)} ORDER BY u.username ${page.clause()}", brief)?
+}
+
+/// How many users [[search]] finds without a page.
+pub fn count(realm_id: str, filter: Filter) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM user_account u ${where_clause(realm_id, filter)}".scalar<i64>()?
+}
+
+/// The users that `tail` selects from `user_account u`, each with required actions and, unless
+/// `brief`, attributes. The number of queries does not depend on the number of users.
+fn query(tail: sql.Query, brief: bool) -> Vec<plasma.User> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"""
+        SELECT u.id, u.username, u.email, u.first_name, u.last_name, u.enabled, u.email_verified, u.created_at, u.not_before,
+        u.federation_id, u.service_client_id,
+        (SELECT count(*) FROM credential c WHERE c.user_id = u.id AND c.type = 'otp') AS otp_count
+        FROM user_account u $tail
+    """.query_as<UserRow>()?
+    let ids = [row.id.clone() for row in rows]
+    let attributes = std.BTreeMap.new<str, std.BTreeMap<str, Vec<str>>>()
+    let actions = std.BTreeMap.new<str, Vec<str>>()
+    for chunk in marrow.chunks(ids) {
+        for row in move sql"SELECT user_id, action FROM user_required_action WHERE user_id IN ${sql.list(chunk)} ORDER BY action".query_as<ActionRow>()? {
+            marrow.gather(mut actions, row.user_id, row.action)
+        }
+        if brief { continue }
+        for row in move sql"SELECT user_id, name, value FROM user_attribute WHERE user_id IN ${sql.list(chunk)} ORDER BY user_id, name, position".query_as<AttributeRow>()? {
+            let own = attributes.remove(row.user_id) ?? std.BTreeMap.new()
+            marrow.gather(mut own, row.name, row.value)
+            attributes.insert(row.user_id, move own)
+        }
+    }
+    let clients = std.BTreeMap.new<str, str>()
+    let service_ids: Vec<str> = []
+    for row in rows { if row.service_client_id is .Some(client) { service_ids.push(client.clone()) } }
+    for chunk in marrow.chunks(service_ids) {
+        for row in move sql"SELECT id, client_id FROM client WHERE id IN ${sql.list(chunk)}".query_as<ClientNameRow>()? { clients.insert(row.id, row.client_id) }
+    }
+    let users: Vec<plasma.User> = Vec.with_capacity(rows.len())
+    for row in move rows {
+        let service: Option<str> = if row.service_client_id is .Some(client) { clients.get_cloned(client) } else { .None }
+        users.push(plasma.User {
+            attributes: attributes.remove(row.id),
+            required_actions: .Some(actions.remove(row.id) ?? []),
+            service_account_client_id: service,
+            origin: row.federation_id.clone(),
+            federation_link: row.federation_id,
+            id: .Some(row.id),
+            username: .Some(row.username),
+            email: row.email,
+            first_name: row.first_name,
+            last_name: row.last_name,
+            enabled: .Some(row.enabled),
+            email_verified: .Some(row.email_verified),
+            created_timestamp: .Some(row.created_at),
+            not_before: .Some(std.num.clamp(row.not_before, 0, std.i32.MAX.to_i64()).to_i32()),
+            totp: .Some(row.otp_count > 0),
+        })
+    }
+    users
+}
+
+/// The user must do this before the next login ends.
+pub fn add_required_action(realm_id: str, id: str, action: str) needs { sql.Db } fails { sql.Error } {
+    marrow.must_change(sql"""
+        INSERT INTO user_required_action (user_id, action)
+        SELECT id, $action FROM user_account WHERE id = $id AND realm_id = $realm_id
+        ON CONFLICT (user_id, action) DO UPDATE SET action = excluded.action
+    """.exec()?)?
+}
+
+pub fn remove_required_action(realm_id: str, id: str, action: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"""
+        DELETE FROM user_required_action WHERE user_id = $id AND action = $action
+        AND user_id IN (SELECT id FROM user_account WHERE id = $id AND realm_id = $realm_id)
+    """.exec()?
+}
+
+pub fn add_role(realm_id: str, id: str, role_id: str) needs { sql.Db } fails { sql.Error } {
+    marrow.must_change(sql"""
+        INSERT INTO user_role (user_id, role_id)
+        SELECT u.id, r.id FROM user_account u JOIN role r ON r.realm_id = u.realm_id
+        WHERE u.id = $id AND r.id = $role_id AND u.realm_id = $realm_id
+        ON CONFLICT (user_id, role_id) DO UPDATE SET role_id = excluded.role_id
+    """.exec()?)?
+}
+
+pub fn remove_role(realm_id: str, id: str, role_id: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"""
+        DELETE FROM user_role WHERE user_id = $id AND role_id = $role_id
+        AND user_id IN (SELECT id FROM user_account WHERE id = $id AND realm_id = $realm_id)
+    """.exec()?
+}
+
+fn membership_text(membership: plasma.MembershipType) -> str { if membership is .Managed { "MANAGED" } else { "UNMANAGED" } }
+
+/// A user who is in the group already keeps the kind of membership.
+pub fn join_group(realm_id: str, id: str, group_id: str, membership: plasma.MembershipType) needs { sql.Db } fails { sql.Error } {
+    marrow.must_change(sql"""
+        INSERT INTO user_group_member (user_id, group_id, membership_type)
+        SELECT u.id, g.id, ${membership_text(membership)} FROM user_account u JOIN user_group g ON g.realm_id = u.realm_id
+        WHERE u.id = $id AND g.id = $group_id AND u.realm_id = $realm_id
+        ON CONFLICT (user_id, group_id) DO UPDATE SET group_id = excluded.group_id
+    """.exec()?)?
+}
+
+pub fn leave_group(realm_id: str, id: str, group_id: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"""
+        DELETE FROM user_group_member WHERE user_id = $id AND group_id = $group_id
+        AND user_id IN (SELECT id FROM user_account WHERE id = $id AND realm_id = $realm_id)
+    """.exec()?
+}
