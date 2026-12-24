@@ -1,0 +1,242 @@
+/// Which client scopes a request gets, and with them the mappers and roles.
+namespace vein.scope
+
+/// Which organizations a scope such as `organization:acme` means.
+@derive(Eq)
+enum Reach {
+    /// The scope alone: the user's only organization, or the one chosen at login.
+    Any,
+    Named(str),
+    /// `organization:*`.
+    All,
+}
+
+/// The scopes of one token.
+pub struct Granted {
+    /// Places in [[vein.plan.Plan.scopes]].
+    places: Vec<u64>,
+    /// How the request named each of them. Only organization scopes differ from their own name.
+    names: Vec<str>,
+    /// The `scope` of the answer and the access token.
+    pub text: str,
+    /// Every scope, for the refresh token.
+    pub all: str,
+    pub is_oidc: bool,
+    /// Whether the refresh token may outlive the login.
+    pub is_offline: bool,
+}
+
+/// What the scopes need to know about a user's organizations.
+pub struct Circle {
+    /// The organizations of the user that are enabled.
+    pub own: Vec<plasma.Organization>,
+    /// The id of the one that the user chose at login, or empty.
+    pub chosen: str,
+    /// Whether a scope of the request is about organizations, and the realm has them.
+    is_wanted: bool = false,
+    /// The names of the scopes of the client that asks about a token, or `.None` for the token's own
+    /// client. As in Keycloak, a client sees only the organizations behind scopes that it has too.
+    known: Option<Vec<str>> = .None,
+}
+
+fn organizations_on(plan: vein.plan.Plan) -> bool { plan.realm.organizations_enabled ?? false }
+
+/// Reads the user's organizations, unless nothing asks for them. `chosen` is as in [[Circle]], and
+/// `asker` is the client that asks about a token.
+fn circle(plan: vein.plan.Plan, user_id: str, chosen: str, asked: str, asker: Option<view plasma.Client>) -> Circle needs { sql.Db } fails { sql.Error } {
+    let is_wanted = organizations_on(plan) && vein.words(asked).any(|name: str| -> bool { reach_of(plan, name).is_some() })
+    let own: Vec<plasma.Organization> = []
+    if is_wanted { for organization in move marrow.organization.of_user(plan.realm_id, user_id)? { if organization.enabled { own.push(move organization) } } }
+    let known: Option<Vec<str>> = .None
+    if asker is .Some(client) {
+        let names = (client.default_client_scopes ?? []).clone()
+        std.Vec.append_move(mut names, (client.optional_client_scopes ?? []).clone())
+        known = .Some(move names)
+    }
+    Circle { own, chosen: chosen.clone(), is_wanted, known }
+}
+
+/// Whether the client that asks has the organization scope behind this name.
+priv fn Circle.shows(c: Circle, plan: vein.plan.Plan, name: str) -> bool {
+    let .Some(known) = c.known else { return true }
+    let .Some((i, _)) = reach_of(plan, name) else { return false }
+    known.contains(plan.scopes[i].scope.name ?? "")
+}
+
+/// The client scope with this name. An optional one comes first.
+priv fn place_of(plan: vein.plan.Plan, name: str) -> Option<u64> {
+    for is_default in [false, true] {
+        for i in 0..plan.scopes.len() { if plan.scopes[i].is_default == is_default && (plan.scopes[i].scope.name ?? "") == name { return .Some(i) } }
+    }
+    .None
+}
+
+/// The scope and the organizations behind a name, if it is about organizations.
+priv fn reach_of(plan: vein.plan.Plan, name: str) -> Option<(u64, Reach)> {
+    if place_of(plan, name) is .Some(i) { if plan.scopes[i].is_about_organizations { return .Some((i, .Any)) } }
+    let colon = (try name.rfind(":")).ok()?
+    let i = place_of(plan, name[..colon].clone())?
+    if !plan.scopes[i].is_about_organizations { return .None }
+    let value = name[colon + 1..].clone()
+    match value { "" => .Some((i, .Any)), "*" => .Some((i, .All)), own => .Some((i, .Named(own.clone()))) }
+}
+
+/// The kind of organization scope in a parameter. A valid one has only one kind.
+priv fn first_reach(plan: vein.plan.Plan, names: Vec<str>) -> Option<Reach> {
+    for name in names { if reach_of(plan, name) is .Some(found) { return .Some(found.1.clone()) } }
+    .None
+}
+
+/// The user's organizations that these scopes stand for.
+fn organizations(plan: vein.plan.Plan, all: Vec<str>, circle: Circle) -> Vec<plasma.Organization> {
+    let names = [name.clone() for name in all if circle.shows(plan, name)]
+    let .Some(reach) = first_reach(plan, names) else { return [] }
+    match reach {
+        .All => circle.own.clone(),
+        .Any => {
+            if circle.own.len() == 1 { return circle.own.clone() }
+            [own.clone() for own in circle.own if (own.id ?? "") == circle.chosen]
+        }
+        .Named(_) => {
+            let found: Vec<plasma.Organization> = []
+            for name in names {
+                let .Some((_, .Named(alias))) = reach_of(plan, name) else { continue }
+                for own in circle.own { if (own.alias ?? "") == alias { found.push(own.clone()) } }
+            }
+            found
+        }
+    }
+}
+
+/// Checks a `scope` parameter before anything else happens. Every name must be a scope of the
+/// client.
+pub fn check(plan: vein.plan.Plan, asked: Option<str>) needs { sql.Db } fails { vein.Refusal, sql.Error } {
+    let .Some(text) = asked else { return }
+    if !is_valid(plan, text)? { fail vein.refuse("invalid_scope", "Invalid scopes: $text", "invalid_request") }
+}
+
+priv fn is_valid(plan: vein.plan.Plan, text: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let names = vein.words(text)
+    let kind: Option<Reach> = .None
+    for name in names {
+        let found = reach_of(plan, name)
+        if found is .Some(own) {
+            // With organizations off, the scope is left out without a word, so that clients that
+            // always ask for it keep working.
+            if !organizations_on(plan) { continue }
+            // One request asks for one kind.
+            if kind is .Some(before) { if !is_same_kind(before, own.1) { return false } }
+            kind = .Some(own.1.clone())
+            if own.1 is .Named(alias) {
+                let organization = marrow.organization.find_by_alias(plan.realm_id, alias)?
+                if !(organization is .Some(o) && o.enabled) { return false }
+            }
+            continue
+        }
+        if name != "openid" && place_of(plan, name).is_none() { return false }
+    }
+    true
+}
+
+priv fn is_same_kind(a: Reach, b: Reach) -> bool {
+    match a { .Any => b is .Any, .All => b is .All, .Named(_) => b is .Named(_) }
+}
+
+/// Every default scope and the optional ones in `asked`, each with the name that the request gave it.
+priv fn requested(plan: vein.plan.Plan, circle: Circle, asked: str) -> Vec<(u64, str)> {
+    let names = vein.words(asked)
+    let on = organizations_on(plan)
+    let found: Vec<(u64, str)> = []
+    for i in 0..plan.scopes.len() {
+        let own = plan.scopes[i]
+        let name = own.scope.name.clone() ?? ""
+        // `organization:acme` takes the place of the plain scope.
+        if own.is_default && !(own.is_about_organizations && asked.contains("$name:")) { found.push((i, name)) }
+    }
+    let has_organizations = on && !organizations(plan, names, circle).is_empty()
+    for name in names {
+        if place_of(plan, name) is .Some(i) {
+            if !plan.scopes[i].is_default && (on || !plan.scopes[i].is_about_organizations) { found.push((i, name.clone())) }
+            continue
+        }
+        let .Some((i, reach)) = reach_of(plan, name) else { continue }
+        if !has_organizations || !circle.shows(plan, name) || (reach is .Named(_) && organizations(plan, [name.clone()], circle).is_empty()) { continue }
+        found.push((i, name.clone()))
+    }
+    found
+}
+
+/// The scopes that a user gets: the requested ones for which the user has a role. `was_oidc` says
+/// that the login before a refresh was an OpenID Connect one.
+fn grant(plan: vein.plan.Plan, bearer: marrow.bearer.Bearer, circle: Circle, asked: str, was_oidc: bool) -> Granted {
+    let held = std.BTreeSet.new<str>()
+    for role in bearer.roles { held.insert(role.id.clone()) }
+    let granted = Granted { places: [], names: [], text: "", all: "", is_oidc: was_oidc || vein.is_oidc(asked), is_offline: false }
+    let shown: Vec<str> = if granted.is_oidc { ["openid"] } else { [] }
+    let all: Vec<str> = shown.clone()
+    for own in requested(plan, circle, asked) {
+        let scope = plan.scopes[own.0]
+        // A user who may not have offline access gets a refusal, and no other kind of token.
+        if (scope.scope.name ?? "") == "offline_access" { granted.is_offline = true }
+        if !scope.role_ids.is_empty() && !scope.role_ids.any(|id: str| -> bool { held.contains(id) }) { continue }
+        granted.places.push(own.0)
+        granted.names.push(own.1.clone())
+        all.push(own.1.clone())
+        let visible = if plasma.entry(scope.scope.attributes, "include.in.token.scope") is .Some(text) { vein.is_true(text.to_owned()) } else { true }
+        if visible { shown.push(own.1.clone()) }
+    }
+    granted.text = std.text.join(shown, " ")
+    granted.all = std.text.join(all, " ")
+    granted
+}
+
+/// Whether the user may have offline tokens of this client.
+fn may_be_offline(plan: vein.plan.Plan, bearer: marrow.bearer.Bearer) -> bool { grant(plan, bearer, Circle { own: [], chosen: "" }, "offline_access", false).names.contains("offline_access") }
+
+/// The scope of a refreshed token: of what the old token had, what the client still wants. It can
+/// only get smaller.
+fn narrow(plan: vein.plan.Plan, old: str, asked: Option<str>) -> str fails { vein.Refusal } {
+    let wanted = vein.words(asked ?? "")
+    if (asked ?? "").is_empty() { return old.clone() }
+    let kept: Vec<str> = []
+    for name in vein.words(old) {
+        if wanted.contains(name) { kept.push(name.clone()); continue }
+        let .Some(found) = reach_of(plan, name) else { continue }
+        for other in wanted {
+            let .Some(next) = reach_of(plan, other) else { continue }
+            // Refreshing asks nobody to choose an organization.
+            if found.1 is .All && next.1 is .Any { fail vein.refuse("invalid_request", "ANY organization scope is not allowed in this context", "invalid_request") }
+            if found.1 is .All { kept.push(other.clone()); break }
+            if next.1 is .All || (found.1 is .Named(_) && next.1 is .Any) { kept.push(name.clone()); break }
+        }
+    }
+    std.text.join(kept, " ")
+}
+
+/// The scopes that need the user's consent and do not have it, for the consent page. A client that
+/// does not ask for consent has none. A client can ask for consent to itself, and then it is in the
+/// list like a scope until the user has agreed to anything. `chosen` is as in [[Circle]].
+pub fn to_consent(plan: vein.plan.Plan, user_id: str, chosen: str, asked: str) -> Vec<plasma.ClientScope> needs { sql.Db } fails { sql.Error } {
+    if !(plan.client.consent_required ?? false) { return [] }
+    let known = marrow.credential.consented_scopes(plan.realm_id, user_id, plan.key())?
+    let missing: Vec<plasma.ClientScope> = []
+    if known.is_none() && vein.has_flag(plan.client, "display.on.consent.screen") {
+        missing.push(plasma.ClientScope { id: .Some(plan.key()), name: .Some(plan.client_id()), attributes: plan.client.attributes.clone() })
+    }
+    let agreed = known ?? []
+    for own in requested(plan, circle(plan, user_id, chosen, asked, .None)?, asked) {
+        let scope = plan.scopes[own.0].scope
+        if shows_consent(scope) && !agreed.contains(scope.id ?? "") { missing.push(scope.clone()) }
+    }
+    missing
+}
+
+/// Whether the user still agrees to every scope of a token. `event` is as in [[vein.Refusal]].
+fn check_consent(plan: vein.plan.Plan, user_id: str, chosen: str, asked: str, event: str) needs { sql.Db } fails { vein.Refusal, sql.Error } {
+    if to_consent(plan, user_id, chosen, asked)?.is_empty() { return }
+    fail vein.refuse("invalid_scope", "Client no longer has requested consent from user", event)
+}
+
+priv fn shows_consent(scope: plasma.ClientScope) -> bool {
+    if plasma.entry(scope.attributes, "display.on.consent.screen") is .Some(text) { vein.is_true(text.to_owned()) } else { true }
+}

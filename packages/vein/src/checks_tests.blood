@@ -1,0 +1,354 @@
+/// Tokens that must not count, sessions that end, and the parts of a token that no recording shows.
+namespace vein
+
+/// UserInfo for a token that a client sent.
+priv fn user_info(niche: stem.key.Niche, plan: vein.plan.Plan, token: str, now: i64) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, clot.Error, stem.Refused } {
+    let found = vein.check.read(niche, garden_address(), GARDEN, plan.version, token)?
+    let .Some(claims) = found else { return "unread" }
+    try { let _ = vein.check.user_info(niche, garden_address(), plan, claims, now)?; "fine" } catch { Refusal { description, .. } => description.clone(), e => fail e }
+}
+
+priv fn introspect(niche: stem.key.Niche, plan: vein.plan.Plan, token: str, now: i64) -> bool needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, clot.Error, stem.Refused } {
+    let found = vein.check.read(niche, garden_address(), GARDEN, plan.version, token)?
+    let .Some(claims) = found else { return false }
+    let body = vein.check.introspect(niche, garden_address(), plan, claims, plan_of("inspector")?.client, .None, false, now) catch { Refusal { .. } => return false, e => fail e }
+    body != vein.check.inactive()
+}
+
+priv fn refresh(niche: stem.key.Niche, plan: vein.plan.Plan, token: str, now: i64) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, clot.Error, stem.Refused } {
+    try { let _ = vein.grant.refresh(niche, garden_address(), plan, .Some(token.clone()), .None, now)?; "fine" } catch { Refusal { description, .. } => description.clone(), e => fail e }
+}
+
+priv fn exchange(niche: stem.key.Niche, plan: vein.plan.Plan, code: str, now: i64) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, clot.Error, stem.Refused } {
+    try { vein.grant.exchange(niche, garden_address(), plan, .Some(code.clone()), .Some("http://app.example/cb"), .None, now)?.body.clone() } catch { Refusal { description, .. } => description.clone(), e => fail e }
+}
+
+/// A code for the login.
+priv fn code_for(niche: stem.key.Niche, plan: vein.plan.Plan, login: vein.mapper.Login, scope: str, now: i64) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { Refusal, sql.Error, clot.Error, stem.Refused } {
+    let request = vein.grant.Request { shape: vein.answer.Shape { kind: vein.answer.Kind { code: true }, mode: .Query }, redirect_uri: "http://app.example/cb", sent_redirect_uri: .Some("http://app.example/cb"), scope: scope.clone() }
+    value_of(vein.grant.authorize(niche, garden_address(), plan, login, request, now)?, "code")
+}
+
+/// A parameter of an answer that went to the redirect URI.
+priv fn value_of(answer: vein.answer.Answer, name: str) -> str {
+    let .Redirect { to } = answer else { return "" }
+    let start = (try to.find("$name=")).ok() ?? 0
+    let rest = to[start + name.len() + 1..].clone()
+    vein.answer.decode(std.text.split(rest, "&")[0])
+}
+
+priv fn encoded(text: str) -> str { std.enc.base64_str(text, .UrlNoPad) }
+
+priv fn check_forgeries() needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.test.Asserts }
+    fails { Refusal, sql.Error, clot.Error, stem.Refused, plasma.Rejected, marrow.client.Unsupported, std.sys.IoError, std.Malformed, std.os.Errno }
+{
+    plant_garden()?
+    let niche = stem.key.Niche.new()
+    defer niche.close()
+    let address = garden_address()
+    let plan = plan_of("plain")?
+    let now = stem.key.wall_ms()
+    let login = log_in(plan, "u-ann", "openid", now)?
+    let answer = vein.grant.issue(niche, address, plan, login, .Password, "openid", now)?
+    let access = in_body(answer.body, "access_token")
+    let identity = in_body(answer.body, "id_token")
+    let renewal = in_body(answer.body, "refresh_token")
+    assert user_info(niche, plan, access, now)? == "fine"
+    assert introspect(niche, plan, access, now)?
+    assert refresh(niche, plan, renewal, now)? == "fine"
+
+    // Tokens that Keycloak signed with the same keys.
+    let theirs = recorded("tokens")?.items()[0].field("raw")
+    for name in ["access_token", "id_token", "refresh_token"] {
+        let found = vein.check.read(niche, address, GARDEN, plan.version, theirs.field(name).word())?
+        assert found is .Some(claims) && claims.client_id == .Some("plain") && claims.issuer == .Some(address.issuer.clone())
+    }
+
+    // Another address of the server, and another realm that claims to be this one.
+    let elsewhere = Address { issuer: "http://other.example/realms/garden", base: "http://other.example", admin: "http://other.example" }
+    assert vein.check.read(niche, elsewhere, GARDEN, plan.version, access)?.is_none()
+    let .Some(master) = marrow.realm.find_by_name("master")? else { fail sql.Error.NotFound }
+    let .Some(foreign) = vein.plan.find(master.id ?? "", "admin-cli")? else { fail sql.Error.NotFound }
+    let impostor = vein.token.sign(niche, foreign, "RS256", "JWT", answer.access, vein.token.Bound {})?
+    assert vein.check.read(niche, address, GARDEN, plan.version, impostor)?.is_none()
+    assert vein.check.read(niche, address, foreign.realm_id, foreign.version, impostor)?.is_some()
+
+    // Without a signature, with a changed payload, and with the public key as a shared secret.
+    let parts = std.text.split(access, ".")
+    assert user_info(niche, plan, "${encoded("{\"alg\":\"none\"}")}.${parts[1]}.", now)? == "unread"
+    let more = answer.access.clone()
+    more.add_role(.None, "boss")
+    assert user_info(niche, plan, "${parts[0]}.${encoded(more.encode())}.${parts[2]}", now)? == "unread"
+    let ring = niche.ring_at(GARDEN, plan.version)?
+    let public = ring.with { keys => public_key(keys) }
+    ring.release()
+    let as_text: [u8] = std.enc.base64_str(public.0, .Standard)
+    for secret in [public.0.clone(), std.slice.to_vec(as_text)] {
+        let factor = clot.Factor.new(secret)?
+        let forged = try clot.JwsHeader { seal: .HS256, kid: .Some(public.1.clone()) }.sign_shared(answer.access.encode(), factor)
+        factor.wipe()
+        assert user_info(niche, plan, forged?, now)? == "unread"
+    }
+
+    // One kind of token in the place of another.
+    assert user_info(niche, plan, renewal, now)? == "Token verification failed"
+    assert user_info(niche, plan, identity, now)? == "Token verification failed"
+    assert !introspect(niche, plan, identity, now)?
+    assert refresh(niche, plan, access, now)? == "Invalid refresh token"
+    assert refresh(niche, plan, identity, now)? == "Invalid refresh token"
+    assert refresh(niche, plan_of("shed")?, renewal, now)? == "Invalid refresh token. Token client and authorized client don't match"
+    assert user_info(niche, plan_of("shed")?, access, now)? == "Client not found"
+
+    // Too late.
+    assert user_info(niche, plan, access, now + 302_000)? == "Token verification failed" && !introspect(niche, plan, access, now + 302_000)?
+    assert refresh(niche, plan, renewal, now + 1_802_000)? == "Token is not active"
+
+    // Taken back.
+    let claims = vein.check.read(niche, address, GARDEN, plan.version, access)?
+    vein.check.revoke(address, plan, .Some(access.clone()), claims, now)?
+    assert user_info(niche, plan, access, now)? == "Token verification failed" && !introspect(niche, plan, access, now)?
+    let own = vein.check.read(niche, address, GARDEN, plan.version, renewal)?
+    vein.check.revoke(address, plan, .Some(renewal.clone()), own, now)?
+    assert refresh(niche, plan, renewal, now)? == "Session not active"
+}
+
+/// The public key that signs access tokens, and its id.
+priv fn public_key(ring: stem.key.Keyring) -> (Vec<u8>, str) needs { std.sys.Clock } {
+    let .Some(key) = ring.active(.Sig, "RS256", stem.key.wall_ms()) else { return ([], "") }
+    let .Some(public) = key.public() else { return ([], "") }
+    (public.to_spki(), key.kid.clone())
+}
+
+test "only tokens that this realm signed for this use count" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } { check_forgeries()? }
+    }
+}
+
+/// Writes an access token to the file in `HEMLOCK_TOKEN_FILE`, so that
+/// `scripts/record-tokens.sh accept` can show it to Keycloak. The token begins in ten minutes and has
+/// no session, because Keycloak could not find one of ours.
+test "a token for Keycloak to check" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("HEMLOCK_TOKEN_FILE") is .Some(path) {
+            provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } {
+                plant_garden()?
+                let niche = stem.key.Niche.new()
+                defer niche.close()
+                let plan = plan_of("robot")?
+                let now = stem.key.wall_ms() + 600_000
+                let login = log_in(plan, "u-ann", "openid", now)?
+                login.is_transient = true
+                let answer = vein.grant.issue(niche, garden_address(), plan, login, .ClientCredentials, "openid", now)?
+                let text: [u8] = in_body(answer.body, "access_token")
+                std.sys.Fs.write(path, std.slice.to_vec(text))?
+            }
+        }
+    }
+}
+
+/// The hash of `text` for a token that is signed with this kind of key.
+priv fn half(kind: str, text: str) -> str {
+    if kind == "Ed25519" { return std.enc.base64_str(std.crypto.sha512(text)[..32], .UrlNoPad) }
+    let digest: [u8; 64] = [0; 64]
+    std.crypto.shake256_into(text, mut digest)
+    std.enc.base64_str(digest[..32], .UrlNoPad)
+}
+
+priv fn add_signing_key(provider: str, config: [(str, str)]) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, clot.Error, stem.Refused } {
+    let settings = std.BTreeMap.new<str, Vec<str>>()
+    for own in config { settings.insert(own.0.clone(), [own.1.clone()]) }
+    stem.key.create(GARDEN, clot.random_uuid()?, plasma.Component { name: .Some(provider.clone()), provider_id: .Some(provider.clone()), config: .Some(settings) })?
+}
+
+priv fn use_algorithm(name: str) needs { sql.Db } fails { sql.Error, marrow.client.Unsupported } {
+    let attributes = std.BTreeMap.new<str, Option<str>>()
+    for own in ["id.token.signed.response.alg", "access.token.signed.response.alg"] { attributes.insert(own.clone(), .Some(name.clone())) }
+    marrow.client.update(GARDEN, "plain", plasma.Client { attributes: .Some(attributes) })?
+}
+
+priv fn check_hashes() needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.test.Asserts }
+    fails { Refusal, sql.Error, clot.Error, stem.Refused, plasma.Rejected, marrow.client.Unsupported, std.sys.IoError, std.Malformed, std.os.Errno }
+{
+    plant_garden()?
+    let niche = stem.key.Niche.new()
+    defer niche.close()
+    let now = stem.key.wall_ms()
+    let request = vein.grant.Request { shape: vein.answer.Shape { kind: vein.answer.Kind { code: true, token: true, id_token: true }, mode: .Fragment }, redirect_uri: "http://app.example/cb", scope: "openid", state: .Some("a state"), nonce: .Some("n") }
+
+    // Nobody added such a key, so the realm does not get one either.
+    use_algorithm("ML-DSA-65")?
+    let bare = plan_of("plain")?
+    let keys = marrow.component.realm_keys(GARDEN)?.len()
+    let outcome = try { let _ = vein.grant.authorize(niche, garden_address(), bare, log_in(bare, "u-ann", "openid", now)?, request, now)?; "signed" } catch { stem.Refused { message } => message.clone(), e => fail e }
+    assert outcome == "No active key for the algorithm ML-DSA-65"
+    assert marrow.component.realm_keys(GARDEN)?.len() == keys
+
+    let round: u64 = 0
+    for kind in ["Ed25519", "Ed448", "ML-DSA-44", "ML-DSA-87"] {
+        round += 1
+        let is_edwards = kind.starts_with("Ed")
+        // A higher priority puts Ed448 before Ed25519, because both are called EdDSA.
+        if is_edwards { add_signing_key("eddsa-generated", [("eddsaEllipticCurveKey", kind.clone()), ("priority", "${100 * round}")])? } else { add_signing_key("mldsa-generated", [("algorithm", kind.clone())])? }
+        use_algorithm(if is_edwards { "EdDSA" } else { kind.clone() })?
+        let plan = plan_of("plain")?
+        let answer = vein.grant.authorize(niche, garden_address(), plan, log_in(plan, "u-ann", "openid", now)?, request, now)?
+        let token = value_of(answer, "access_token")
+        let found = vein.check.read(niche, garden_address(), GARDEN, plan.version, value_of(answer, "id_token"))?
+        let .Some(claims) = found else { fail sql.Error.NotFound }
+        assert claims.other.get_cloned("at_hash") == .Some(.Text(half(kind, token)))
+        assert claims.other.get_cloned("c_hash") == .Some(.Text(half(kind, value_of(answer, "code"))))
+        assert claims.other.get_cloned("s_hash") == .Some(.Text(half(kind, "a state")))
+        // The longest tokens have some 7,000 characters.
+        assert user_info(niche, plan, token, now)? == "fine" && introspect(niche, plan, token, now)?
+        assert kind != "ML-DSA-87" || token.len() > 7_000
+    }
+}
+
+test "hashes in an ID token fit the key that signs it" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } { check_hashes()? }
+    }
+}
+
+priv fn check_sessions() needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.test.Asserts }
+    fails { Refusal, sql.Error, clot.Error, stem.Refused, plasma.Rejected, marrow.client.Unsupported, std.sys.IoError, std.Malformed, std.os.Errno }
+{
+    plant_garden()?
+    let niche = stem.key.Niche.new()
+    defer niche.close()
+    let address = garden_address()
+    let plan = plan_of("plain")?
+    let now = stem.key.wall_ms()
+    let life = vein.lifespan.lifetimes(plan, now)
+
+    // A login only for offline access leaves nothing but the offline session behind. Using its code
+    // again ends that one too.
+    let far = log_in(plan, "u-ann", "openid offline_access", now)?
+    let code = code_for(niche, plan, far, "openid offline_access", now)?
+    let body = exchange(niche, plan, code, now)?
+    assert marrow.session.find(GARDEN, far.session.id, false, life)?.is_none() && marrow.session.find(GARDEN, far.session.id, true, life)?.is_some()
+    assert refresh(niche, plan, in_body(body, "refresh_token"), now)? == "fine"
+    assert exchange(niche, plan, code, now)? == "Code not valid"
+    assert refresh(niche, plan, in_body(body, "refresh_token"), now)? == "Offline user session not found"
+
+    // With an online code it is the online session of this client. Other clients stay.
+    let near = log_in(plan, "u-ann", "openid", now)?
+    let _ = visit(plan_of("shed")?, near.session, "openid", now)?
+    let first = code_for(niche, plan, near, "openid", now)?
+    let given = exchange(niche, plan, first, now)?
+    assert user_info(niche, plan, in_body(given, "access_token"), now)? == "fine"
+    assert exchange(niche, plan, first, now)? == "Code not valid"
+    assert user_info(niche, plan, in_body(given, "access_token"), now)? == "user_session_not_found"
+    assert marrow.session.clients(near.session)?.len() == 1
+
+    // A second login in the same session does not end the tokens of the first one.
+    let again = visit(plan, near.session, "openid", now + 5_000)?
+    let one = vein.grant.issue(niche, address, plan, again, .Password, "openid", now + 5_000)?
+    let _ = visit(plan, near.session, "openid email", now + 10_000)?
+    assert refresh(niche, plan, in_body(one.body, "refresh_token"), now + 10_000)? == "fine"
+
+    // Somebody is logging out.
+    let last = visit(plan, near.session, "openid", now + 10_000)?
+    let late = code_for(niche, plan, last, "openid", now + 10_000)?
+    let .Some(leaving) = marrow.session.find(GARDEN, near.session.id, false, life)? else { fail sql.Error.NotFound }
+    leaving.state = .LoggingOut
+    assert marrow.session.save(mut leaving)?
+    assert exchange(niche, plan, late, now + 10_000)? == "Session not active"
+    assert refresh(niche, plan, in_body(one.body, "refresh_token"), now + 10_000)? == "Session not active"
+
+    // An account without the role for offline access.
+    let without = log_in(plan, "u-dan", "openid offline_access", now)?
+    assert exchange(niche, plan, code_for(niche, plan, without, "openid offline_access", now)?, now)? == "Offline tokens not allowed for the user or client"
+}
+
+test "a session ends for a client when its code comes twice" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } { check_sessions()? }
+    }
+}
+
+/// Asks for tokens with one code, or one refresh token, as one of several replicas.
+priv fn redeem(client: str, secret: str, is_code: bool, now: i64) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    let niche = stem.key.Niche.new()
+    defer niche.close()
+    try {
+        let plan = plan_of(client)?
+        if is_code { let body = exchange(niche, plan, secret, now)?; if body.starts_with("{") { "fine" } else { body } } else { refresh(niche, plan, secret, now)? }
+    } catch { _ => "failed" }
+}
+
+priv fn redeem_on_file(path: str, secret: str, is_code: bool, now: i64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    try { provide { sql.sqlite.Open(path, trusted: true) } { redeem("plain", secret, is_code, now) } } catch { _ => "failed" }
+}
+
+priv fn redeem_on_postgres(pool: sql.pg.Pool, secret: str, is_code: bool, now: i64) -> str
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    provide { sql.pg.Pooled(pool) } { redeem("plain", secret, is_code, now) }
+}
+
+priv const REPLICAS: u64 = 6
+
+/// The codes and refresh tokens that the replicas race for.
+priv struct Race { now: i64, codes: Vec<str>, renewals: Vec<str> }
+
+/// Makes codes and refresh tokens for the races. The realm then lets each refresh token work once.
+priv fn prepare_race(max_reuse: i32) -> Race needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Refusal, sql.Error, clot.Error, stem.Refused, plasma.Rejected, marrow.client.Unsupported, std.sys.IoError, std.Malformed, std.os.Errno }
+{
+    let now = stem.key.wall_ms()
+    marrow.realm.update(GARDEN, plasma.Realm { revoke_refresh_token: .Some(true), refresh_token_max_reuse: .Some(max_reuse) })?
+    let niche = stem.key.Niche.new()
+    defer niche.close()
+    let plan = plan_of("plain")?
+    let race = Race { now, codes: [], renewals: [] }
+    for _ in 0..5u64 {
+        let login = log_in(plan, "u-ann", "openid", now)?
+        race.codes.push(code_for(niche, plan, login, "openid", now)?)
+        let other = log_in(plan, "u-ann", "openid", now)?
+        race.renewals.push(in_body(vein.grant.issue(niche, garden_address(), plan, other, .Password, "openid", now)?.body, "refresh_token"))
+    }
+    race
+}
+
+priv fn count(outcomes: Vec<str>, word: str) -> u64 { [own.clone() for own in outcomes if own == word].len() }
+
+/// One request gets the code. The others end the session, which can hit the first one too.
+priv fn check_codes(outcomes: Vec<str>) needs { std.test.Asserts } {
+    assert count(outcomes, "Code not valid") == REPLICAS - 1
+    assert count(outcomes, "fine") + count(outcomes, "Session not active") == 1
+}
+
+priv fn check_renewals(outcomes: Vec<str>, uses: u64) needs { std.test.Asserts } {
+    assert count(outcomes, "fine") == uses && count(outcomes, "failed") == 0
+}
+
+test "of several replicas one redeems a code or a refresh token" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let path = vial.sqlite(marrow.migrations())?
+        provide { sql.sqlite.Open(path, trusted: true) } { plant_garden()? }
+        for max_reuse in [0i32, 2] {
+            let race = provide { sql.sqlite.Open(path, trusted: true) } { prepare_race(max_reuse)? }
+            let now = race.now
+            for code in race.codes { check_codes(std.tasks.run_workers(REPLICAS, |_i: u64| -> str { redeem_on_file(path, code, true, now) })) }
+            for token in race.renewals { check_renewals(std.tasks.run_workers(REPLICAS, |_i: u64| -> str { redeem_on_file(path, token, false, now) }), max_reuse.to_u64() + 1) }
+        }
+    }
+}
+
+test "of several replicas on PostgreSQL one redeems a code or a refresh token" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { plant_garden()? }
+            for max_reuse in [0i32, 2] {
+                let race = provide { sql.pg.Pooled(pool) } { prepare_race(max_reuse)? }
+                let now = race.now
+                for code in race.codes { check_codes(std.tasks.run_workers(REPLICAS, |_i: u64| -> str { redeem_on_postgres(pool, code, true, now) })) }
+                for token in race.renewals { check_renewals(std.tasks.run_workers(REPLICAS, |_i: u64| -> str { redeem_on_postgres(pool, token, false, now) }), max_reuse.to_u64() + 1) }
+            }
+        }
+    }
+}

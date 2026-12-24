@@ -146,22 +146,25 @@ pub fn take_offline(realm_id: str, id: str, client_id: str, life: Lifetimes) nee
 /// Records that the session was used, and one client session when `client_id` is set. Returns
 /// whether the session still is alive. It never brings back a session that is over.
 pub fn touch(realm_id: str, id: str, offline: bool, client_id: Option<str>, life: Lifetimes) -> bool needs { sql.Db } fails { sql.Error } {
-    let now = life.now
-    sql.tx_write(|mut tx: sql.Tx| -> bool {
-        // Requests can finish in another order than they started, so the time only goes forward.
-        let changed = tx.exec(sql"""
-            UPDATE user_session SET last_seen_at = CASE WHEN last_seen_at < $now THEN $now ELSE last_seen_at END
-            WHERE id = $id AND offline = $offline AND realm_id = $realm_id AND NOT ${is_over(offline, life)}
-            """)?
-        if changed == 0 { return false }
-        if client_id is .Some(client) {
-            let _ = tx.exec(sql"""
-                UPDATE client_session SET last_seen_at = CASE WHEN last_seen_at < $now THEN $now ELSE last_seen_at END
-                WHERE user_session_id = $id AND offline = $offline AND client_id = $client
-                """)?
-        }
-        true
-    })?
+    let changes: Vec<sql.Query> = [touching(realm_id, id, offline, life)]
+    if client_id is .Some(client) { changes.push(touching_client(realm_id, id, offline, client, life)) }
+    marrow.run_all(changes)?[0] > 0
+}
+
+/// Requests can finish in another order than they started, so the time only goes forward.
+priv fn touching(realm_id: str, id: str, offline: bool, life: Lifetimes) -> sql.Query {
+    sql"""
+        UPDATE user_session SET last_seen_at = CASE WHEN last_seen_at < ${life.now} THEN ${life.now} ELSE last_seen_at END
+        WHERE id = $id AND offline = $offline AND realm_id = $realm_id AND NOT ${is_over(offline, life)}
+    """
+}
+
+priv fn touching_client(realm_id: str, id: str, offline: bool, client_id: str, life: Lifetimes) -> sql.Query {
+    sql"""
+        UPDATE client_session SET last_seen_at = CASE WHEN last_seen_at < ${life.now} THEN ${life.now} ELSE last_seen_at END
+        WHERE user_session_id IN (SELECT id FROM user_session WHERE id = $id AND offline = $offline AND realm_id = $realm_id AND NOT ${is_over(offline, life)})
+        AND offline = $offline AND client_id = $client_id
+    """
 }
 
 /// Stores the state and notes if nobody changed them since `session` was read, and counts up its
@@ -176,28 +179,49 @@ pub fn save(mut session: plasma.UserSession) -> bool needs { sql.Db } fails { sq
     saved
 }
 
-/// [[save]] for a client session. Rotate refresh tokens with it: of two requests with the same
-/// token, only one gets `true`.
+/// [[save]] for a client session. Of two requests that read the same version, only one gets `true`.
 pub fn save_client(realm_id: str, mut session: plasma.ClientSession) -> bool needs { sql.Db } fails { sql.Error } {
-    let saved = sql"""
+    let saved = saving_client(realm_id, session).exec()? > 0
+    if saved { session.version = session.version.saturating_add(1) }
+    saved
+}
+
+/// [[save_client]] and [[touch]] in one round trip. Rotate refresh tokens with it. Returns whether
+/// the client session was saved and the user session is alive. After `false`, read both again.
+pub fn use_client(realm_id: str, session: plasma.ClientSession, life: Lifetimes) -> bool needs { sql.Db } fails { sql.Error } {
+    let id = session.user_session_id
+    // The user session comes first, as in `delete_client`. Otherwise the two can wait for each other.
+    let done = marrow.run_all([
+        touching(realm_id, id, session.offline, life), saving_client(realm_id, session), touching_client(realm_id, id, session.offline, session.client_id, life),
+    ])?
+    done[0] > 0 && done[1] > 0
+}
+
+priv fn saving_client(realm_id: str, session: plasma.ClientSession) -> sql.Query {
+    sql"""
         UPDATE client_session SET redirect_uri = ${session.redirect_uri}, action = ${session.action}, notes = ${plasma.encode(session.notes)},
         version = version + 1
         WHERE ${owned(realm_id, session.user_session_id)} AND offline = ${session.offline} AND client_id = ${session.client_id}
         AND id = ${session.id} AND version = ${session.version}
-        """.exec()? > 0
-    if saved { session.version = session.version.saturating_add(1) }
-    saved
+    """
 }
 
 /// Limits a query on `user_session_id` to one session of one realm.
 priv fn owned(realm_id: str, id: str) -> sql.Query { sql"user_session_id IN (SELECT id FROM user_session WHERE id = $id AND realm_id = $realm_id)" }
 
-priv fn query(offline: bool, life: Lifetimes, condition: sql.Query, page: marrow.Page) -> Vec<plasma.UserSession> needs { sql.Db } fails { sql.Error } {
-    let rows = sql"""
+priv fn selection(offline: bool, life: Lifetimes, condition: sql.Query, page: marrow.Page) -> sql.Query {
+    sql"""
         SELECT id, offline, realm_id, user_id, login_username, ip_address, auth_method, remember_me, started_at,
         last_seen_at, state, broker_session_id, broker_user_id, notes, version FROM user_session
         WHERE offline = $offline AND $condition AND NOT ${is_over(offline, life)} ORDER BY id ${page.clause()}
-        """.query_as<SessionRow>()?
+    """
+}
+
+priv fn query(offline: bool, life: Lifetimes, condition: sql.Query, page: marrow.Page) -> Vec<plasma.UserSession> needs { sql.Db } fails { sql.Error } {
+    thaw_all(selection(offline, life, condition, page).query_as<SessionRow>()?)?
+}
+
+priv fn thaw_all(move rows: Vec<SessionRow>) -> Vec<plasma.UserSession> fails { sql.Error } {
     let sessions: Vec<plasma.UserSession> = Vec.with_capacity(rows.len())
     for row in move rows {
         sessions.push(plasma.UserSession {
@@ -223,6 +247,18 @@ priv fn query(offline: bool, life: Lifetimes, condition: sql.Query, page: marrow
 
 pub fn find(realm_id: str, id: str, offline: bool, life: Lifetimes) -> Option<plasma.UserSession> needs { sql.Db } fails { sql.Error } {
     marrow.only(query(offline, life, sql"id = $id AND realm_id = $realm_id", marrow.Page.all())?)
+}
+
+/// [[find]] and [[client]] in one round trip.
+pub fn find_with_client(realm_id: str, id: str, offline: bool, client_id: str, life: Lifetimes) -> Option<(plasma.UserSession, Option<plasma.ClientSession>)>
+    needs { sql.Db } fails { sql.Error }
+{
+    let batch = sql.Batch.with_capacity(2)
+    let whole = batch.query_all<SessionRow>(selection(offline, life, sql"id = $id AND realm_id = $realm_id", marrow.Page.all()))
+    let part = batch.query_all<ClientRow>(client_selection(of_one(realm_id, id, offline, client_id)))
+    let done = batch.run()?
+    let .Some(session) = marrow.only(thaw_all(done.rows(whole)?)?) else { return .None }
+    .Some((session, marrow.only(thaw_clients(done.rows(part)?)?)))
 }
 
 pub fn of_user(realm_id: str, user_id: str, offline: bool, life: Lifetimes) -> Vec<plasma.UserSession> needs { sql.Db } fails { sql.Error } {
@@ -260,13 +296,18 @@ pub fn clients(session: plasma.UserSession) -> Vec<plasma.ClientSession> needs {
 }
 
 pub fn client(session: plasma.UserSession, client_id: str) -> Option<plasma.ClientSession> needs { sql.Db } fails { sql.Error } {
-    marrow.only(query_clients(sql"WHERE ${owned(session.realm_id, session.id)} AND offline = ${session.offline} AND client_id = $client_id")?)
+    marrow.only(query_clients(of_one(session.realm_id, session.id, session.offline, client_id))?)
 }
 
-priv fn query_clients(tail: sql.Query) -> Vec<plasma.ClientSession> needs { sql.Db } fails { sql.Error } {
-    let rows = sql"""
-        SELECT user_session_id, offline, client_id, id, started_at, last_seen_at, protocol, redirect_uri, action, notes, version FROM client_session $tail
-        """.query_as<ClientRow>()?
+priv fn of_one(realm_id: str, id: str, offline: bool, client_id: str) -> sql.Query { sql"WHERE ${owned(realm_id, id)} AND offline = $offline AND client_id = $client_id" }
+
+priv fn client_selection(tail: sql.Query) -> sql.Query {
+    sql"SELECT user_session_id, offline, client_id, id, started_at, last_seen_at, protocol, redirect_uri, action, notes, version FROM client_session $tail"
+}
+
+priv fn query_clients(tail: sql.Query) -> Vec<plasma.ClientSession> needs { sql.Db } fails { sql.Error } { thaw_clients(client_selection(tail).query_as<ClientRow>()?)? }
+
+priv fn thaw_clients(move rows: Vec<ClientRow>) -> Vec<plasma.ClientSession> fails { sql.Error } {
     let sessions: Vec<plasma.ClientSession> = Vec.with_capacity(rows.len())
     for row in move rows {
         sessions.push(plasma.ClientSession {

@@ -1,0 +1,296 @@
+/// Sessions that end in the middle of a request, and rights that go away between two of them.
+namespace vein
+
+/// Runs statements for somebody else right before the first statement that starts with `cue`.
+priv layer Meddler(cue: str, script: Vec<str>): sql.Db needs { sql.Db } {
+    let waiting: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(true)
+
+    fn dialect() -> sql.Dialect { sql.Db.dialect() }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        if s.trim().starts_with(cue) && waiting.swap(false, .SeqCst) { for own in script { let _ = sql.Db.run(tx, .Exec, own, [], 0)? } }
+        sql.Db.run(tx, kind, s, params, stmt_id)?
+    }
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } { sql.Db.run_batch(tx, ops)? }
+    fn exec_script(s: str) fails { sql.Error } { sql.Db.exec_script(s)? }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { sql.Db.begin(mode)? }
+    fn commit(tx_id: u64) fails { sql.Error } { sql.Db.commit(tx_id)? }
+    fn rollback(tx_id: u64) fails { sql.Error } { sql.Db.rollback(tx_id)? }
+}
+
+priv struct Stage { niche: stem.key.Niche, now: i64 }
+
+priv fn set_stage() -> Stage needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { sql.Error, clot.Error, stem.Refused, plasma.Rejected, marrow.client.Unsupported, std.sys.IoError, std.Malformed, std.os.Errno }
+{
+    plant_garden()?
+    Stage { niche: stem.key.Niche.new(), now: stem.key.wall_ms() }
+}
+
+/// The body of the answer, or why there is none.
+priv fn exchange_code(niche: stem.key.Niche, plan: vein.plan.Plan, code: str, now: i64) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    try { vein.grant.exchange(niche, garden_address(), plan, .Some(code.clone()), .None, .None, now)?.body.clone() } catch { Refusal { description, .. } => description.clone(), _ => "failed" }
+}
+
+priv fn refresh_token(niche: stem.key.Niche, plan: vein.plan.Plan, token: str, scope: Option<str>, now: i64) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    try { vein.grant.refresh(niche, garden_address(), plan, .Some(token.clone()), scope, now)?.body.clone() } catch { Refusal { description, .. } => description.clone(), _ => "failed" }
+}
+
+priv fn sign_in(niche: stem.key.Niche, plan: vein.plan.Plan, user: str, scope: str, now: i64) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    try { vein.grant.issue(niche, garden_address(), plan, log_in(plan, user, scope, now)?, .Password, scope, now)?.body.clone() } catch { Refusal { description, .. } => description.clone(), _ => "failed" }
+}
+
+priv fn code_of(niche: stem.key.Niche, plan: vein.plan.Plan, scope: str, now: i64) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { Refusal, sql.Error, clot.Error, stem.Refused } {
+    let request = vein.grant.Request { shape: vein.answer.Shape { kind: vein.answer.Kind { code: true }, mode: .Query }, redirect_uri: "http://app.example/cb", scope: scope.clone() }
+    let .Redirect { to } = vein.grant.authorize(niche, garden_address(), plan, log_in(plan, "u-ann", scope, now)?, request, now)? else { return "" }
+    to[(to.find("code=") ?? 0) + 5..].clone()
+}
+
+priv fn count_offline() -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT count(*) FROM client_session WHERE offline = TRUE".scalar<i64>()? }
+
+test "a code for offline access gives nothing once the session has ended" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } {
+            let Stage { niche, now } = set_stage()?
+            defer niche.close()
+            let plan = plan_of("plain")?
+            // The user logs out while the client redeems the code.
+            let code = code_of(niche, plan, "openid offline_access", now)?
+            provide { Meddler("INSERT INTO user_session", ["DELETE FROM user_session"]) } { assert exchange_code(niche, plan, code, now) == "Session not active" }
+            assert count_offline()? == 0
+            // Somebody else redeems the same code when the offline session is there and does not know the
+            // code yet. That ends the online session.
+            code = code_of(niche, plan, "openid offline_access", now)?
+            provide { Meddler("UPDATE client_session SET redirect_uri", ["DELETE FROM client_session WHERE offline = FALSE"]) } { assert exchange_code(niche, plan, code, now) == "Session not active" }
+            assert count_offline()? == 0
+        }
+    }
+}
+
+test "a mapper gives nobody offline access" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } {
+            let Stage { niche, now } = set_stage()?
+            defer niche.close()
+            add_mapper("plain", "oidc-hardcoded-role-mapper", [("role", "offline_access")])?
+            assert sign_in(niche, plan_of("plain")?, "u-dan", "openid offline_access", now) == "Offline tokens not allowed for the user or client"
+        }
+    }
+}
+
+test "a refresh works after the realm has switched organizations off" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } {
+            let Stage { niche, now } = set_stage()?
+            defer niche.close()
+            let token = in_body(sign_in(niche, plan_of("org")?, "u-bob", "openid organization", now), "refresh_token")
+            marrow.realm.update(GARDEN, plasma.Realm { organizations_enabled: .Some(false) })?
+            assert !in_body(refresh_token(niche, plan_of("org")?, token, .None, now), "access_token").is_empty()
+        }
+    }
+}
+
+test "a refresh needs consent only for the scopes that it asks for" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } {
+            let Stage { niche, now } = set_stage()?
+            defer niche.close()
+            let plan = plan_of("asker")?
+            let all = [own.id.clone() ?? "" for own in vein.scope.to_consent(plan, "u-ann", "", "openid address")?]
+            marrow.credential.grant_consent(GARDEN, "u-ann", plan.key(), all, now)?
+            let code = code_of(niche, plan, "openid address", now)?
+            let token = in_body(exchange_code(niche, plan, code, now), "refresh_token")
+            // The user takes back the address and keeps the rest.
+            let rest = [own.id.clone() ?? "" for own in vein.scope.to_consent(plan, "u-ann", "", "openid")?]
+            assert rest.is_empty()
+            marrow.credential.grant_consent(GARDEN, "u-ann", plan.key(), [own.scope.id.clone() ?? "" for own in plan.scopes if own.scope.name != .Some("address")], now)?
+            assert refresh_token(niche, plan, token, .None, now) == "Client no longer has requested consent from user"
+            assert !in_body(refresh_token(niche, plan, token, .Some("openid email"), now), "access_token").is_empty()
+        }
+    }
+}
+
+test "a client keeps what an earlier login in the session asked for" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } {
+            let Stage { niche, now } = set_stage()?
+            defer niche.close()
+            let plan = plan_of("claimant")?
+            let session = plasma.UserSession { id: "s", realm_id: GARDEN, user_id: "u-ann", started_at: now, last_seen_at: now }
+            marrow.session.create(session)?
+            let _ = vein.session.enter(plan, session, notes_of([("acr_values", "1"), ("level-of-authentication", "1"), ("SSO_AUTH", "true")]), .None, now)?
+            let again = vein.session.enter(plan, session, notes_of([("level-of-authentication", "1")]), .None, now)?
+            assert vein.acr.reached(plan, again) == "1" && !again.notes.contains("SSO_AUTH")
+        }
+    }
+}
+
+priv fn notes_of(entries: [(str, str)]) -> std.BTreeMap<str, str> {
+    let notes = std.BTreeMap.new<str, str>()
+    for own in entries { notes.insert(own.0.clone(), own.1.clone()) }
+    notes
+}
+
+/// A token of this realm that is bound to a certificate, as Keycloak makes them.
+priv fn bound(niche: stem.key.Niche, plan: vein.plan.Plan, claims: vein.claim.Claims, algorithm: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, clot.Error, stem.Refused } {
+    let own = claims.clone()
+    own.other.insert("cnf", vein.claim.Claim.parse("{\"x5t#S256\":\"abc\"}") ?? .Null)
+    vein.token.sign(niche, plan, algorithm, "JWT", own, vein.token.Bound {})?
+}
+
+test "a token that is bound to a certificate does not count without one" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } {
+            let Stage { niche, now } = set_stage()?
+            defer niche.close()
+            let plan = plan_of("plain")?
+            let answer = vein.grant.issue(niche, garden_address(), plan, log_in(plan, "u-ann", "openid", now)?, .Password, "openid", now)?
+            let access = bound(niche, plan, answer.access, "RS256")?
+            let .Some(claims) = vein.check.read(niche, garden_address(), GARDEN, plan.version, access)? else { fail sql.Error.NotFound }
+            let is_refused = try { let _ = vein.check.accept(garden_address(), plan, claims, now)?; false } catch { Refusal { .. } => true, e => fail e }
+            assert is_refused
+            let .Some(renewal) = answer.refresh else { fail sql.Error.NotFound }
+            assert refresh_token(niche, plan, bound(niche, plan, renewal, "HS512")?, .None, now) == "Client certificate missing, or its thumbprint and one in the token did NOT match"
+        }
+    }
+}
+
+test "a code counts only with the session and the client that it names" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } {
+            let Stage { niche, now } = set_stage()?
+            defer niche.close()
+            let plan = plan_of("plain")?
+            for tail in ["", ".other.plain"] {
+                let id = std.text.split(code_of(niche, plan, "openid", now)?, ".")[0].clone()
+                assert exchange_code(niche, plan, "$id$tail", now) == "Code not valid"
+            }
+        }
+    }
+}
+
+test "an answer with only a token names its scopes in the signed response" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } {
+            let Stage { niche, now } = set_stage()?
+            defer niche.close()
+            let plan = plan_of("plain")?
+            let request = vein.grant.Request { shape: vein.answer.Shape { kind: vein.answer.Kind { token: true }, mode: .FragmentJwt }, redirect_uri: "http://app.example/cb", scope: "openid email" }
+            let .Redirect { to } = vein.grant.authorize(niche, garden_address(), plan, log_in(plan, "u-ann", "openid email", now)?, request, now)? else { fail sql.Error.NotFound }
+            let token = to[(to.find("response=") ?? 0) + 9..].clone()
+            let .Some(claims) = vein.check.read(niche, garden_address(), GARDEN, plan.version, token)? else { fail sql.Error.NotFound }
+            assert claims.scope == .Some("openid email")
+        }
+    }
+}
+
+/// The event of a refused exchange, or empty.
+priv fn event_of(niche: stem.key.Niche, plan: vein.plan.Plan, code: str, redirect_uri: Option<str>, now: i64) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    try { let _ = vein.grant.exchange(niche, garden_address(), plan, .Some(code.clone()), redirect_uri, .None, now)?; "" } catch { Refusal { event, .. } => event.clone(), _ => "failed" }
+}
+
+/// Changes a client and reads its plan again.
+priv fn changed(client_id: str, patch: plasma.Client) -> vein.plan.Plan needs { sql.Db } fails { sql.Error, marrow.client.Unsupported } {
+    marrow.client.update(GARDEN, plan_of(client_id)?.key(), patch.clone())?
+    plan_of(client_id)?
+}
+
+test "a client that was changed after the login gets no tokens for its code" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } {
+            let Stage { niche, now } = set_stage()?
+            defer niche.close()
+            let plan = plan_of("plain")?
+            let codes: Vec<str> = []
+            for _ in 0..5 { codes.push(code_of(niche, plan, "openid", now)?) }
+            let other = plan_of("org")?
+            assert event_of(niche, other, codes[0], .None, now) == "invalid_client"
+            assert exchange_code(niche, changed("plain", plasma.Client { bearer_only: .Some(true) })?, codes[1], now) == "Bearer-only not allowed"
+            assert exchange_code(niche, changed("plain", plasma.Client { bearer_only: .Some(false), enabled: .Some(false) })?, codes[1], now) == "Invalid client or Invalid client credentials"
+            let _ = changed("plain", plasma.Client { enabled: .Some(true) })?
+            let demands = std.BTreeMap.new<str, Option<str>>()
+            demands.insert("pkce.code.challenge.method", .Some("S256"))
+            assert event_of(niche, changed("plain", plasma.Client { attributes: .Some(demands) })?, codes[2], .None, now) == "pkce_verification_failed"
+            assert event_of(niche, changed("plain", plasma.Client { standard_flow_enabled: .Some(false) })?, codes[3], .None, now) == "not_allowed"
+        }
+    }
+}
+
+test "a client that leaves the session gets no new tokens" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } {
+            let Stage { niche, now } = set_stage()?
+            defer niche.close()
+            let plan = plan_of("plain")?
+            let answer = vein.grant.issue(niche, garden_address(), plan, log_in(plan, "u-ann", "openid", now)?, .Password, "openid", now)?
+            let own = answer.login.client_session.clone()
+            let .Some(there) = marrow.session.client(answer.login.session, plan.key())? else { fail sql.Error.NotFound }
+            own = there.clone()
+            own.action = .Some("LOGGING_OUT")
+            assert marrow.session.save_client(GARDEN, mut own)?
+            assert refresh_token(niche, plan, in_body(answer.body, "refresh_token"), .None, now) == "Client session not active"
+        }
+    }
+}
+
+test "a client can ask for consent to itself" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } {
+            let Stage { niche, now } = set_stage()?
+            defer niche.close()
+            let shows = std.BTreeMap.new<str, Option<str>>()
+            shows.insert("display.on.consent.screen", .Some("true"))
+            let plan = changed("asker", plasma.Client { attributes: .Some(shows) })?
+            let names = [own.name.clone() ?? "" for own in vein.scope.to_consent(plan, "u-ann", "", "openid")?]
+            assert names.contains("asker")
+            marrow.credential.grant_consent(GARDEN, "u-ann", plan.key(), [own.scope.id.clone() ?? "" for own in plan.scopes], now)?
+            assert vein.scope.to_consent(plan, "u-ann", "", "openid")?.is_empty()
+        }
+    }
+}
+
+priv fn why(outcome: Result<(), Refusal>) -> str { if outcome is .Err(refusal) { "${refusal.status} ${refusal.error} ${refusal.event}" } else { "" } }
+
+test "only a client with direct access grants and without consent may send passwords" {
+    let open = plasma.Client { direct_access_grants_enabled: .Some(true) }
+    assert why(try vein.grant.check_password(open)) == ""
+    assert why(try vein.grant.check_password(plasma.Client {})) == "400 unauthorized_client not_allowed"
+    let asking = open.clone()
+    asking.consent_required = .Some(true)
+    assert why(try vein.grant.check_password(asking)) == "400 invalid_client consent_denied"
+    let other = open.clone()
+    other.protocol = .Some("saml")
+    assert why(try vein.grant.check_password(other)) == "400 invalid_client invalid_client"
+}
+
+test "the admin API takes only tokens that are made for it" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } {
+            let Stage { niche, now } = set_stage()?
+            defer niche.close()
+            let plan = plan_of("plain")?
+            let claims = vein.grant.issue(niche, garden_address(), plan, log_in(plan, "u-ann", "openid", now)?, .Password, "openid", now)?.access.clone()
+            let here = "http://vein.example/admin/realms/garden"
+            for own in [("openid", here.clone(), false), ("openid kc-admin-api", "http://vein.example/admin/realms/other", false), ("openid kc-admin-api", here, true)] {
+                claims.scope = .Some(own.0.clone())
+                claims.audience = [own.1.clone()]
+                let is_taken = try { let _ = vein.check.accept_admin(garden_address(), plan, claims, now)?; true } catch { Refusal { .. } => false, e => fail e }
+                assert is_taken == own.2
+            }
+        }
+    }
+}
+
+test "a request without a code needs no challenge" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } {
+            plant_garden()?
+            let settings = std.BTreeMap.new<str, Option<str>>()
+            settings.insert("pkce.code.challenge.method", .Some("S256"))
+            let plan = changed("plain", plasma.Client { implicit_flow_enabled: .Some(true), attributes: .Some(settings) })?
+            for own in [("token", true), ("code", false), ("code token", false)] {
+                let is_taken = try { let _ = vein.answer.check(plan, vein.answer.Asked { response_type: .Some(own.0.clone()) })?; true } catch { Refusal { .. } => false, e => fail e }
+                assert is_taken == own.1
+            }
+        }
+    }
+}

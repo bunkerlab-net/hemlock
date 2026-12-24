@@ -1,0 +1,552 @@
+/// Protocol mappers: what puts claims into tokens. Each has a type, settings, and the kinds of token
+/// that it writes to.
+///
+/// The parameterized scope mappers and the ones from JAR files belong to features that are off, so
+/// they are skipped like a mapper of an unknown type.
+namespace vein.mapper
+
+/// What is being filled.
+@derive(Copy, Eq, Show)
+pub enum Target { Access, Id, UserInfo, Introspection }
+
+/// One login of a user at a client.
+pub struct Login {
+    pub bearer: marrow.bearer.Bearer,
+    pub session: plasma.UserSession,
+    pub client_session: plasma.ClientSession,
+    /// Whether the session is not stored. Such a login has no refresh token and ends with its token.
+    pub is_transient: bool = false,
+}
+
+/// The groups that the user has inside an organization, and the roles that they give.
+struct Division { groups: Vec<plasma.Group>, roles: Vec<marrow.bearer.Held> }
+
+/// Everything that mappers read. One draft serves all tokens of an answer, because a mapper can
+/// change the roles for those after it.
+pub struct Draft {
+    pub granted: vein.scope.Granted,
+    circle: vein.scope.Circle,
+    /// The organizations that the scopes stand for.
+    organizations: Vec<plasma.Organization>,
+    divisions: std.BTreeMap<str, Division>,
+    /// The organization that this login is about, if it is about a single one.
+    organization: Option<plasma.Organization> = .None,
+    pub nonce: Option<str> = .None,
+    /// Whether the user may have offline tokens of this client. Mappers cannot change that.
+    can_be_offline: bool = false,
+    /// The roles that the client may see.
+    realm_roles: Vec<str>,
+    /// By `clientId`.
+    client_roles: std.BTreeMap<str, Vec<str>>,
+}
+
+/// Prepares a login for a set of scopes. `asker` is the client that asks about a token, if it is
+/// another one.
+fn draft(plan: vein.plan.Plan, login: Login, asked: str, was_oidc: bool, asker: Option<view plasma.Client>) -> Draft needs { sql.Db } fails { sql.Error } {
+    let user_id = login.session.user_id
+    let circle = vein.scope.circle(plan, user_id, vein.note(login.client_session.notes, "kc.org"), asked, asker)?
+    let granted = vein.scope.grant(plan, login.bearer, circle, asked, was_oidc)
+    let organizations = vein.scope.organizations(plan, vein.words(granted.all), circle)
+    let divisions = std.BTreeMap.new<str, Division>()
+    let wants_divisions = plan.steps.any(|step: vein.plan.Step| -> bool { (step.mapper.protocol_mapper ?? "") == "oidc-organization-group-membership-mapper" })
+    if wants_divisions {
+        for own in organizations {
+            let id = own.id ?? ""
+            let groups = marrow.bearer.organization_groups(plan.realm_id, id, user_id)?
+            let role_ids: Vec<str> = []
+            for group in groups { for role in marrow.group.roles(plan.realm_id, group.id ?? "")? { role_ids.push(role.id.clone() ?? "") } }
+            divisions.insert(id.clone(), Division { groups, roles: marrow.bearer.hold(plan.realm_id, role_ids)? })
+        }
+    }
+    let made = Draft { granted, circle, organizations, divisions, realm_roles: [], client_roles: std.BTreeMap.new() }
+    made.gather_roles(plan, login.bearer)
+    made.can_be_offline = made.realm_roles.contains("offline_access")
+    made
+}
+
+/// The roles that the client may see: all of them with full scope, else those that the client or
+/// one of the scopes lets through.
+priv fn Draft.gather_roles(mut d: Draft, plan: vein.plan.Plan, bearer: marrow.bearer.Bearer) {
+    let is_full = plan.client.full_scope_allowed ?? true
+    let open = std.BTreeSet.new<str>()
+    if !is_full {
+        for id in plan.own_role_ids { open.insert(id.clone()) }
+        for i in d.granted.places { for id in plan.scopes[i].role_ids { open.insert(id.clone()) } }
+    }
+    for role in bearer.roles {
+        if !role.enabled || !(is_full || open.contains(role.id)) { continue }
+        d.add_role(role.client_id, role.name)
+    }
+}
+
+/// Makes the login about the organization that a token names, if it names a single one. Returns
+/// false when the user has left it since.
+fn Draft.choose(mut d: Draft, claims: vein.claim.Claims) -> bool {
+    let named = claims.other.get_cloned("organization")
+    let names = if named is .Some(.Map(all)) { all.keys_cloned() } else { vein.claim.texts_of(named) }
+    if !d.circle.is_wanted || names.len() != 1 { return true }
+    for own in d.circle.own { if (own.alias ?? "") == names[0] { d.organization = .Some(own.clone()); return true } }
+    false
+}
+
+priv fn Draft.add_role(mut d: Draft, client: Option<str>, name: str) {
+    let .Some(owner) = client else {
+        if !d.realm_roles.contains(name) { d.realm_roles.push(name.clone()) }
+        return
+    }
+    let roles = d.client_roles.remove(owner) ?? []
+    if !roles.contains(name) { roles.push(name.clone()) }
+    d.client_roles.insert(owner.clone(), move roles)
+}
+
+/// The alias of the one organization that the login is about, or empty.
+fn Draft.organization_alias(d: Draft) -> str { if d.organization is .Some(own) { own.alias.clone() ?? "" } else { "" } }
+
+/// Splits `client.role` at the last dot. The client is empty for a realm role.
+fn split_role(name: str) -> (str, str) {
+    let dot = (try name.rfind(".")).ok()
+    if dot is .Some(i) { (name[..i].clone(), name[i + 1..].clone()) } else { ("", name.clone()) }
+}
+
+/// Whether the mapper belongs to the client or to a granted scope.
+priv fn Draft.has(d: Draft, plan: vein.plan.Plan, step: vein.plan.Step) -> bool { step.place == plan.scopes.len() || d.granted.places.contains(step.place) }
+
+priv fn setting(m: plasma.ProtocolMapper, name: str) -> str { vein.plan.setting(m, name) }
+
+/// Whether the mapper writes to this kind of token.
+priv fn writes_to(m: plasma.ProtocolMapper, target: Target, is_light: bool) -> bool {
+    let type = m.protocol_mapper ?? ""
+    let fits = match type {
+        "oidc-sha256-pairwise-sub-mapper" => return true,
+        "oidc-nonce-backwards-compatible-mapper" => return target is .Access,
+        // The role mappers after these decide where the roles go.
+        "oidc-hardcoded-role-mapper" | "oidc-role-name-mapper" => return !(target is .Id),
+        "oidc-sub-mapper" | "oidc-allowed-origins-mapper" | "oidc-audience-resolve-mapper" | "oidc-admin-api-audience-mapper" => target is .Access | .Introspection,
+        "oidc-audience-mapper" | "oidc-acr-mapper" => !(target is .UserInfo),
+        "oidc-amr-mapper" => target is .Access | .Id,
+        "oidc-claims-param-token-mapper" => target is .Id | .UserInfo,
+        "oidc-claims-param-value-idtoken-mapper" => target is .Id,
+        _ => true,
+    }
+    if !fits { return false }
+    // Mappers from before these settings existed.
+    let assumed = type == "oidc-allowed-origins-mapper" || type == "oidc-audience-resolve-mapper"
+    match target {
+        .Access => if is_light { setting(m, "lightweight.claim") == "true" } else { is_on(m, "access.token.claim", assumed) },
+        .Id => is_on(m, "id.token.claim", false),
+        .UserInfo => is_on(m, "userinfo.token.claim", is_on(m, "id.token.claim", false)),
+        .Introspection => is_on(m, "introspection.token.claim", assumed || is_on(m, "access.token.claim", false)),
+    }
+}
+
+priv fn is_on(m: plasma.ProtocolMapper, name: str, default: bool) -> bool {
+    if plasma.entry(m.config, name) is .Some(text) { text == "true" } else { default }
+}
+
+/// Lets every mapper write its claims.
+fn Draft.fill(mut d: Draft, address: vein.Address, plan: vein.plan.Plan, login: Login, target: Target, now: i64, mut claims: vein.claim.Claims) fails { vein.Refusal } {
+    let is_light = target is .Access && vein.has_flag(plan.client, "client.use.lightweight.access.token.enabled")
+    for step in plan.steps {
+        if d.has(plan, step) && writes_to(step.mapper, target, is_light) { d.apply(address, plan, login, step.mapper, target, now, mut claims)? }
+    }
+    if !claims.has_roles { return }
+    claims.gather_roles()
+    drop_false_admins(plan, login.bearer, mut claims)
+}
+
+/// The mappers that add to the answer of the token endpoint, beside the tokens.
+fn Draft.fill_answer(d: Draft, plan: vein.plan.Plan, login: Login, mut answer: std.BTreeMap<str, vein.claim.Claim>) {
+    for step in plan.steps {
+        let mapper = step.mapper
+        if !d.has(plan, step) || setting(mapper, "access.tokenResponse.claim") != "true" { continue }
+        let found: Option<vein.claim.Found> = match mapper.protocol_mapper ?? "" {
+            "oidc-hardcoded-claim-mapper" => fixed(mapper),
+            "oidc-usersessionmodel-note-mapper" => session_note(mapper, login),
+            _ => .None,
+        }
+        let .Some(own) = found else { continue }
+        let is_list = setting(mapper, "multivalued") == "true"
+        let .Some(value) = vein.claim.typed(own, setting(mapper, "jsonType.label"), is_list) else { continue }
+        let path = vein.claim.split_path(setting(mapper, "claim.name"))
+        if path.is_empty() { continue }
+        match path[0] {
+            "access_token" | "token_type" | "session_state" | "expires_in" | "id_token" | "refresh_token" | "refresh_expires_in" | "not-before-policy" | "scope" => continue,
+            _ => vein.claim.put(mut answer, path, 0, value, is_list),
+        }
+    }
+}
+
+priv fn Draft.apply(mut d: Draft, address: vein.Address, plan: vein.plan.Plan, login: Login, m: plasma.ProtocolMapper, target: Target, now: i64, mut claims: vein.claim.Claims) fails { vein.Refusal } {
+    let user = login.bearer.user
+    match m.protocol_mapper ?? "" {
+        "oidc-sub-mapper" => { claims.subject = user.id.clone() }
+        "oidc-sha256-pairwise-sub-mapper" => { claims.subject = .Some(pairwise(plan.client, m, user.id ?? "")?) }
+        "oidc-usermodel-attribute-mapper" => write(mut claims, m, .Many(attribute(login.bearer, setting(m, "user.attribute"), vein.is_true(setting(m, "aggregate.attrs"))))),
+        "oidc-usermodel-property-mapper" => { if property(login.bearer, setting(m, "user.attribute")) is .Some(text) { write(mut claims, m, .One(text.clone())) } }
+        "oidc-full-name-mapper" => { if full_name(user) is .Some(name) { claims.other.insert("name", .Text(name.clone())) } }
+        "oidc-address-mapper" => write_address(mut claims, m, user),
+        "oidc-usersessionmodel-note-mapper" => { if session_note(m, login) is .Some(found) { write(mut claims, m, found) } }
+        "oidc-hardcoded-claim-mapper" => { if fixed(m) is .Some(found) { write(mut claims, m, found) } }
+        "oidc-group-membership-mapper" => {
+            let is_full = setting(m, "full.path") == "true"
+            write_list(mut claims, m, [(if is_full { group.path.clone() } else { group.name.clone() }) ?? "" for group in login.bearer.groups])
+        }
+        "oidc-usermodel-realm-role-mapper" => {
+            let prefix = setting(m, "usermodel.realmRoleMapping.rolePrefix")
+            write_roles(mut claims, m, "", d.realm_roles, prefix)
+        }
+        "oidc-usermodel-client-role-mapper" => {
+            let prefix = setting(m, "usermodel.clientRoleMapping.rolePrefix")
+            let only = setting(m, "usermodel.clientRoleMapping.clientId")
+            for client in d.client_roles.keys_cloned() {
+                let roles = d.client_roles.get_cloned(client) ?? []
+                if only.is_empty() { write_roles(mut claims, m, client, roles, prefix.replace("$${client_id}", client)) } else if only == client { write_roles(mut claims, m, client, roles, prefix) }
+            }
+        }
+        "oidc-hardcoded-role-mapper" => d.add_named_role(plan, setting(m, "role")),
+        "oidc-role-name-mapper" => {
+            let (client, name) = split_role(setting(m, "role"))
+            let had = if client.is_empty() { d.realm_roles.contains(name) } else { (d.client_roles.get_cloned(client) ?? []).contains(name) }
+            if !had { return }
+            if client.is_empty() { d.realm_roles = [own.clone() for own in d.realm_roles if own != name] } else {
+                let kept = [own.clone() for own in d.client_roles.get_cloned(client) ?? [] if own != name]
+                d.client_roles.insert(client, move kept)
+            }
+            d.add_named_role(plan, setting(m, "new.role.name"))
+        }
+        "oidc-audience-mapper" => {
+            let client = setting(m, "included.client.audience")
+            let text = setting(m, "included.custom.audience")
+            if plasma.entry(m.config, "included.client.audience").is_some() { if plan.named_clients.contains(client) { claims.add_audience(client) } } else if !text.is_empty() { claims.add_audience(text) }
+        }
+        "oidc-audience-resolve-mapper" => {
+            for client in d.client_roles.keys_cloned() { if client != plan.client_id() && !(d.client_roles.get_cloned(client) ?? []).is_empty() { claims.add_audience(client) } }
+        }
+        "oidc-admin-api-audience-mapper" => claims.add_audience(vein.admin_audience(address, plan.realm)),
+        "oidc-allowed-origins-mapper" => { claims.origins = vein.redirect.origins(address, plan.client) }
+        "oidc-acr-mapper" => { claims.acr = .Some(vein.acr.reached(plan, login.client_session)) }
+        "oidc-amr-mapper" => { claims.other.insert("amr", vein.claim.Claim.texts(vein.acr.methods(plan, login.session, now))) }
+        "oidc-session-state-mapper" => { claims.other.insert("session_state", .Text(login.session.id.clone())) }
+        "oidc-nonce-backwards-compatible-mapper" => { claims.nonce = d.nonce.clone() }
+        "oidc-claims-param-token-mapper" => write_requested(mut claims, login, target),
+        "oidc-claims-param-value-idtoken-mapper" => write_requested_value(mut claims, login, setting(m, "claim.name")),
+        "oidc-organization-membership-mapper" => d.write_organizations(mut claims, m, user),
+        "oidc-organization-group-membership-mapper" => d.write_divisions(mut claims, plan, m),
+        _ => {}
+    }
+}
+
+priv fn Draft.add_named_role(mut d: Draft, plan: vein.plan.Plan, named: str) {
+    let (client, name) = split_role(named)
+    if client.is_empty() { d.add_role(.None, name) } else if d.client_roles.contains(client) || plan.named_clients.contains(client) { d.add_role(.Some(client), name) }
+}
+
+/// Writes a value as `claim.name`, `jsonType.label` and `multivalued` say.
+priv fn write(mut claims: vein.claim.Claims, m: plasma.ProtocolMapper, found: vein.claim.Found) {
+    let is_list = setting(m, "multivalued") == "true"
+    if vein.claim.typed(found, setting(m, "jsonType.label"), is_list) is .Some(value) { claims.write(setting(m, "claim.name"), value, is_list) }
+}
+
+/// [[write]] for a mapper that always writes a list.
+priv fn write_list(mut claims: vein.claim.Claims, m: plasma.ProtocolMapper, move texts: Vec<str>) {
+    if vein.claim.typed(.Many(move texts), setting(m, "jsonType.label"), true) is .Some(value) { claims.write(setting(m, "claim.name"), value, true) }
+}
+
+/// Writes roles, which join a list that is at the claim already and replace anything else.
+priv fn write_roles(mut claims: vein.claim.Claims, m: plasma.ProtocolMapper, client: str, roles: Vec<str>, prefix: str) {
+    let is_list = setting(m, "multivalued") == "true"
+    let names = if is_list { ["$prefix$role" for role in roles] } else { plasma.java.set_order(["$prefix$role" for role in roles]) }
+    let .Some(value) = vein.claim.typed(.Many(move names), setting(m, "jsonType.label"), is_list) else { return }
+    let name = setting(m, "claim.name")
+    if !client.is_empty() { name = name.replace("$${client_id}", client.replace("\\", "\\\\").replace(".", "\\.")) }
+    let path = vein.claim.split_path(name)
+    if path.is_empty() { return }
+    if claims.has_roles && value is .List(_) {
+        let texts = vein.claim.texts_of(.Some(value.clone()))
+        if path.len() == 2 && path[0] == "realm_access" && path[1] == "roles" { for role in texts { claims.add_role(.None, role.clone()) }; return }
+        if path.len() == 3 && path[0] == "resource_access" && path[2] == "roles" { for role in texts { claims.add_role(.Some(path[1].clone()), role.clone()) }; return }
+    }
+    claims.write(name, value, is_list && claims.at(path) is .Some(.List(_)))
+}
+
+priv fn field(user: plasma.User, name: str) -> Option<Option<str>> {
+    match name {
+        "username" => .Some(user.username.clone()),
+        "email" => .Some(user.email.clone()),
+        "firstName" => .Some(user.first_name.clone()),
+        "lastName" => .Some(user.last_name.clone()),
+        _ => .None,
+    }
+}
+
+/// The values of a user attribute. The names and the email address count as attributes.
+priv fn own_values(user: plasma.User, name: str) -> Vec<str> {
+    if field(user, name) is .Some(value) { return if value is .Some(text) { [text.clone()] } else { [] } }
+    let .Some(all) = user.attributes else { return [] }
+    all.get_cloned(name) ?? []
+}
+
+/// The values of an attribute: the user's own, else those of the first group that has it. A group
+/// takes what it lacks from the group above. `join` collects the values of the user and all groups.
+priv fn attribute(bearer: marrow.bearer.Bearer, name: str, join: bool) -> Vec<str> {
+    let found = own_values(bearer.user, name)
+    if !join && !found.is_empty() { return found }
+    for group in bearer.groups {
+        let here: Option<view plasma.Group> = .Some(group)
+        let steps: u64 = 0
+        while here is .Some(own) {
+            let values = (own.attributes ?? std.BTreeMap.new()).get_cloned(name) ?? []
+            if !join && !values.is_empty() { return plasma.java.set_order(values) }
+            std.Vec.append_move(mut found, values)
+            steps += 1
+            // The tree has no loops, but a token must not depend on that.
+            if steps > bearer.ancestors.len() { break }
+            here = above(bearer, own.parent_id)
+        }
+    }
+    if join { plasma.java.set_order(found) } else { found }
+}
+
+priv fn above(bearer: marrow.bearer.Bearer, id: Option<str>) -> Option<view plasma.Group> {
+    let .Some(parent) = id else { return .None }
+    for group in bearer.ancestors { if (group.id ?? "") == parent { return .Some(group) } }
+    for group in bearer.groups { if (group.id ?? "") == parent { return .Some(group) } }
+    .None
+}
+
+/// A property of the user, by the name that Java gives it. The first letter can be a capital.
+priv fn property(bearer: marrow.bearer.Bearer, name: str) -> Option<str> {
+    let user = bearer.user
+    if name.trim().is_empty() || !name.is_char_boundary(1) { return .None }
+    match "${std.text.ascii_lower_str(name[..1].clone())}${name[1..]}" {
+        "id" => user.id.clone(),
+        "username" => user.username.clone(),
+        "email" => user.email.clone(),
+        "firstName" => user.first_name.clone(),
+        "lastName" => user.last_name.clone(),
+        "emailVerified" => .Some("${user.email_verified ?? false}"),
+        "enabled" => .Some("${user.enabled ?? false}"),
+        "createdTimestamp" => if user.created_timestamp is .Some(n) { .Some("$n") } else { .None },
+        "federationLink" => user.federation_link.clone(),
+        "federated" => .Some("${user.federation_link.is_some()}"),
+        "serviceAccount" => .Some("${user.service_account_client_id.is_some()}"),
+        "groupsCount" => .Some("${bearer.groups.len()}"),
+        _ => .None,
+    }
+}
+
+priv fn full_name(user: plasma.User) -> Option<str> {
+    let first = user.first_name ?? ""
+    let last = user.last_name ?? ""
+    let name = if first.is_empty() || last.is_empty() { "$first$last" } else { "$first $last" }
+    if name.is_empty() { .None } else { .Some(name) }
+}
+
+priv fn write_address(mut claims: vein.claim.Claims, m: plasma.ProtocolMapper, user: plasma.User) {
+    let parts: [(str, str); 6] = [("street", "street_address"), ("locality", "locality"), ("region", "region"), ("postal_code", "postal_code"), ("country", "country"), ("formatted", "formatted")]
+    for own in parts {
+        let key = "user.attribute.${own.0}"
+        let name = if plasma.entry(m.config, key) is .Some(text) { text.to_owned() } else { own.0.clone() }
+        let values = own_values(user, name)
+        if !values.is_empty() { vein.claim.put(mut claims.other, ["address", own.1.clone()], 0, .Text(values[0].clone()), false) }
+    }
+}
+
+/// A note of the user session, such as the time of the login. Tokens of identity providers are in
+/// notes too, and they never leave.
+priv fn session_note(m: plasma.ProtocolMapper, login: Login) -> Option<vein.claim.Found> {
+    let name = setting(m, "user.session.note")
+    let upper = plasma.java.lower(name)
+    for secret in ["federated_access_token", "federated_refresh_token", "federated_token_expiration", "federated_id_token"] {
+        if upper == secret || upper.starts_with("$secret:") { return .None }
+    }
+    if name == "keycloak.userModel" { return .None }
+    if login.session.notes.get_cloned(name) is .Some(text) { .Some(.One(text.clone())) } else { .None }
+}
+
+priv fn fixed(m: plasma.ProtocolMapper) -> Option<vein.claim.Found> {
+    if plasma.entry(m.config, "claim.value") is .Some(text) { .Some(.One(text.to_owned())) } else { .None }
+}
+
+/// The part of the `claims` parameter for a token.
+priv fn requested(login: Login, part: str) -> Option<std.BTreeMap<str, vein.claim.Claim>> {
+    let .Some(.Map(all)) = vein.claim.Claim.parse(vein.note(login.client_session.notes, "claims")) else { return .None }
+    let .Some(.Map(own)) = all.get_cloned(part) else { return .None }
+    .Some(own.clone())
+}
+
+priv fn is_essential(wish: vein.claim.Claim) -> bool {
+    let .Map(parts) = wish else { return false }
+    parts.get_cloned("essential") is .Some(.Bool(true))
+}
+
+/// Writes the profile claims that the request marked as essential.
+priv fn write_requested(mut claims: vein.claim.Claims, login: Login, target: Target) {
+    let .Some(wishes) = requested(login, if target is .Id { "id_token" } else { "userinfo" }) else { return }
+    let user = login.bearer.user
+    let known: [(str, Option<str>); 5] = [
+        ("name", full_name(user)), ("given_name", user.first_name.clone()), ("family_name", user.last_name.clone()), ("preferred_username", user.username.clone()), ("email", user.email.clone()),
+    ]
+    for own in known {
+        if !is_essential(wishes.get_cloned(own.0) ?? .Null) { continue }
+        if own.1 is .Some(text) { claims.other.insert(own.0.clone(), .Text(text.clone())) }
+    }
+}
+
+/// Writes one claim with the value that the request wants for it.
+priv fn write_requested_value(mut claims: vein.claim.Claims, login: Login, name: str) {
+    let .Some(wishes) = requested(login, "id_token") else { return }
+    let wish = wishes.get_cloned(name) ?? .Null
+    if !is_essential(wish) { return }
+    let .Map(parts) = wish else { return }
+    if parts.get_cloned("value") is .Some(.Text(text)) { claims.write(name, .Text(text.clone()), false) }
+}
+
+/// The organizations as aliases, or as an object with more about each.
+priv fn Draft.write_organizations(mut d: Draft, mut claims: vein.claim.Claims, m: plasma.ProtocolMapper, user: plasma.User) {
+    let all: Vec<plasma.Organization> = if d.organization is .Some(own) { [own.clone()] } else { d.organizations.clone() }
+    if all.len() == 1 { d.organization = .Some(all[0].clone()) }
+    if all.is_empty() { return }
+    let name = if plasma.entry(m.config, "claim.name") is .Some(text) { text.to_owned() } else { "organization" }
+    let type = if plasma.entry(m.config, "jsonType.label") is .Some(text) { text.to_owned() } else { "String" }
+    if !is_on(m, "multivalued", true) {
+        if vein.claim.typed(.One(all[0].alias.clone() ?? ""), type, false) is .Some(value) { claims.write(name, value, false) }
+        return
+    }
+    let with_attributes = vein.is_true(setting(m, "addOrganizationAttributes"))
+    let with_id = vein.is_true(setting(m, "addOrganizationId"))
+    let with_domain = vein.is_true(setting(m, "addOrganizationDomain"))
+    if !with_attributes && !with_id && type != "JSON" {
+        if vein.claim.typed(.Many([own.alias.clone() ?? "" for own in all]), type, true) is .Some(value) { claims.write(name, value, true) }
+        return
+    }
+    let about = std.BTreeMap.new<str, vein.claim.Claim>()
+    for own in all {
+        let parts = std.BTreeMap.new<str, vein.claim.Claim>()
+        if with_attributes { (own.attributes ?? std.BTreeMap.new()).for_each { key, values => parts.insert(key.clone(), vein.claim.Claim.texts(values)) } }
+        if with_id { parts.insert("id", .Text(own.id.clone() ?? "")) }
+        if with_domain { if domain_of(own, user.email ?? "") is .Some(domain) { parts.insert("domain", .Text(domain.clone())) } }
+        about.insert(own.alias.clone() ?? "", .Map(move parts))
+    }
+    claims.write(name, .Map(move about), true)
+}
+
+/// The domain of the organization that fits an email address best. `*.example.org` stands for
+/// `example.org` and the names below it.
+fn domain_of(organization: plasma.Organization, email: str) -> Option<str> {
+    let at = (try email.find("@")).ok()?
+    let host = plasma.java.lower(email[at + 1..].clone())
+    let best: Option<str> = .None
+    let depth: u64 = 0
+    for domain in organization.domains ?? [] {
+        let name = plasma.java.lower(domain.name ?? "")
+        let is_wide = name.starts_with("*.")
+        let bare = if is_wide { name[2..].clone() } else { name.clone() }
+        if host != bare && !(is_wide && host.ends_with(".$bare")) { continue }
+        // Of two domains with as many parts, the exact one fits better.
+        let own = std.text.split(bare, ".").len() * 2 + if is_wide { 0 } else { 1 }
+        if own > depth { depth = own; best = domain.name.clone() }
+    }
+    best
+}
+
+/// Adds the groups inside each organization to the claim of the organization mapper.
+priv fn Draft.write_divisions(mut d: Draft, mut claims: vein.claim.Claims, plan: vein.plan.Plan, m: plasma.ProtocolMapper) {
+    if !(plan.realm.organizations_enabled ?? false) { return }
+    let name: Option<str> = .None
+    for step in plan.steps {
+        if !d.has(plan, step) || (step.mapper.protocol_mapper ?? "") != "oidc-organization-membership-mapper" { continue }
+        name = .Some(if plasma.entry(step.mapper.config, "claim.name") is .Some(text) { text.to_owned() } else { "organization" })
+        break
+    }
+    let .Some(claim) = name else { return }
+    let path = vein.claim.split_path(claim)
+    if path.is_empty() { return }
+    let about: std.BTreeMap<str, vein.claim.Claim> = match claims.at(path) {
+        .Some(.Map(entries)) => entries.clone(),
+        .Some(other) => {
+            // The mapper before this one wrote only aliases.
+            let entries = std.BTreeMap.new<str, vein.claim.Claim>()
+            for alias in vein.claim.texts_of(.Some(other.clone())) { entries.insert(alias.clone(), .Map(std.BTreeMap.new())) }
+            entries
+        }
+        .None => std.BTreeMap.new(),
+    }
+    let with_roles = vein.is_true(setting(m, "addGroupRoleMappings"))
+    for own in d.organizations {
+        let .Some(division) = d.divisions.get_view(own.id ?? "") else { continue }
+        let alias = own.alias.clone() ?? ""
+        let parts: std.BTreeMap<str, vein.claim.Claim> = if about.remove(alias) is .Some(.Map(entries)) { entries.clone() } else { std.BTreeMap.new() }
+        parts.insert("groups", vein.claim.Claim.texts([group.path.clone() ?? "" for group in division.groups]))
+        if with_roles {
+            let roles = vein.claim.Claims { has_roles: true }
+            for role in division.roles { roles.add_role(role.client_id, role.name) }
+            let entries = roles.entries()
+            for key in entries.keys_cloned() { parts.insert(key.clone(), entries.get_cloned(key) ?? .Null) }
+        }
+        about.insert(alias, .Map(move parts))
+    }
+    claims.write(claim, .Map(move about), false)
+}
+
+/// A subject that differs for each group of clients on one host, so that two sites cannot compare
+/// their users. The value is a hash of the host, the user and a secret salt.
+fn pairwise(client: plasma.Client, m: plasma.ProtocolMapper, user_id: str) -> str fails { vein.Refusal } {
+    let salt = plasma.entry(m.config, "pairwiseSubAlgorithmSalt")
+    let sector = sector_of(client, setting(m, "sectorIdentifierUri"))
+    if salt is .Some(own) && sector is .Some(host) { return java_uuid(std.crypto.sha256("$host$user_id$own")) }
+    // The user's real id must not take its place.
+    fail vein.Refusal { status: 500, error: "server_error", description: "The pairwise subject mapper is not set up", event: "invalid_client" }
+}
+
+/// The pairwise subject of a user for this client, if the client uses them.
+fn pairwise_subject(plan: vein.plan.Plan, user_id: str) -> Option<str> fails { vein.Refusal } {
+    for step in plan.steps { if (step.mapper.protocol_mapper ?? "") == "oidc-sha256-pairwise-sub-mapper" { return .Some(pairwise(plan.client, step.mapper, user_id)?) } }
+    .None
+}
+
+/// `UUID.nameUUIDFromBytes`: MD5 with the marks of a version 3 UUID.
+priv fn java_uuid(bytes: [u8]) -> str {
+    let hash = std.crypto.md5(bytes)
+    hash[6] = (hash[6] & 0x0f) | 0x30
+    hash[8] = (hash[8] & 0x3f) | 0x80
+    let hex = std.enc.hex_str(hash)
+    "${hex[..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..]}"
+}
+
+/// The host of the sector URI, or the one host that all redirect URIs share. A relative one counts
+/// only if the client has a root URL.
+priv fn sector_of(client: plasma.Client, uri: str) -> Option<str> {
+    if !uri.is_empty() {
+        let parsed = phenotype.uri.parse(uri) catch { _ => return .None }
+        return if parsed.scheme.is_some() { parsed.host.clone() } else { .None }
+    }
+    let root = client.root_url ?? ""
+    let host: Option<str> = .None
+    for own in client.redirect_uris ?? [] {
+        if own.trim().is_empty() || (own.starts_with("/") && root.is_empty()) { continue }
+        let parsed = phenotype.uri.parse(if own.starts_with("/") { "$root$own" } else { own.clone() }) catch { _ => continue }
+        if parsed.host.is_none() || (host.is_some() && host != parsed.host) { return .None }
+        host = parsed.host.clone()
+    }
+    host
+}
+
+/// Takes out roles of administrators that a mapper invented. The admin API believes a token, so it
+/// may only say what the user has.
+priv fn drop_false_admins(plan: vein.plan.Plan, bearer: marrow.bearer.Bearer, mut claims: vein.claim.Claims) {
+    let is_master = (plan.realm.realm ?? "") == "master"
+    if is_master && claims.realm_roles is .Some(roles) {
+        claims.realm_roles = .Some([role.clone() for role in roles if !(role == "admin" || role == "create-realm") || holds(bearer, "", role)])
+    }
+    for client in claims.client_roles.keys_cloned() {
+        if !(client == "realm-management" || (is_master && client.ends_with("-realm"))) { continue }
+        let kept = [role.clone() for role in claims.client_roles.get_cloned(client) ?? [] if holds(bearer, client, role)]
+        claims.client_roles.insert(client.clone(), move kept)
+    }
+}
+
+priv fn holds(bearer: marrow.bearer.Bearer, client: str, name: str) -> bool {
+    for role in bearer.roles { if role.name == name && (role.client_id ?? "") == client { return true } }
+    false
+}

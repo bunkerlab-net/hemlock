@@ -1,0 +1,202 @@
+/// Makes tokens: their claims, their signatures, and the encryption that a client asks for.
+namespace vein.token
+
+/// How a client came to its tokens. The id of an access token tells it.
+@derive(Copy, Eq, Show)
+pub enum Grant { Code, Password, ClientCredentials, Refresh, Direct }
+
+priv fn Grant.shortcut(g: Grant) -> str {
+    match g { .Code => "ac", .Password => "ro", .ClientCredentials => "cc", .Refresh => "rt", .Direct => "na" }
+}
+
+/// The kind of session behind an access token.
+@derive(Copy, Eq, Show)
+enum Origin { Online, Offline, Transient, Unknown }
+
+/// Reads the start of a token id, such as `onrtac:`: the kind of session, whether the token is a
+/// lightweight one, and the grant. An id without it has an unknown origin.
+fn read_id(id: str) -> (Origin, bool) {
+    let colon = (try id.find(":")).ok() ?? 0
+    if colon < 4 || !id.is_char_boundary(2) || !id.is_char_boundary(4) { return (.Unknown, false) }
+    let origin: Origin = match id[..2] { "on" => .Online, "of" => .Offline, "tr" => .Transient, _ => .Unknown }
+    (origin, id[2..4] == "lt")
+}
+
+priv fn uuid() -> str needs { std.sys.Random } fails { clot.Error } { clot.random_uuid()? }
+
+/// The type of an access token and of the answer around it.
+fn bearer_type(plan: vein.plan.Plan) -> str { if vein.has_flag(plan.client, "token.response.type.bearer.lower-case") { "bearer" } else { "Bearer" } }
+
+/// Who acts as the user, if an administrator does.
+fn actor(session: plasma.UserSession) -> Option<vein.claim.Claim> {
+    let id = vein.note(session.notes, "IMPERSONATOR_ID")
+    if id.trim().is_empty() { return .None }
+    let act = std.BTreeMap.new<str, vein.claim.Claim>()
+    act.insert("sub", .Text(id))
+    let name = vein.note(session.notes, "IMPERSONATOR_USERNAME")
+    if !name.trim().is_empty() { act.insert("preferred_username", .Text(name)) }
+    .Some(.Map(move act))
+}
+
+/// The claims of an access token.
+fn access(address: vein.Address, plan: vein.plan.Plan, login: vein.mapper.Login, mut draft: vein.mapper.Draft, grant: Grant, now: i64) -> vein.claim.Claims
+    needs { std.sys.Random } fails { vein.Refusal, clot.Error }
+{
+    // Until tokens can be bound to a certificate or a key, a client that wants this gets none.
+    if vein.has_flag(plan.client, "tls.client.certificate.bound.access.tokens") { fail vein.refuse("invalid_request", "Client Certification missing for MTLS HoK Token Binding", "invalid_request") }
+    if vein.has_flag(plan.client, "dpop.bound.access.tokens") { fail vein.refuse("invalid_request", "DPoP proof is missing", "invalid_request") }
+    let is_offline = login.session.offline || draft.granted.is_offline
+    let origin = if login.is_transient { "tr" } else if is_offline { "of" } else { "on" }
+    let weight = if vein.has_flag(plan.client, "client.use.lightweight.access.token.enabled") { "lt" } else { "rt" }
+    let issuer = vein.note(login.client_session.notes, "iss")
+    let claims = vein.claim.Claims {
+        has_roles: true,
+        id: .Some("$origin$weight${grant.shortcut()}:${uuid()?}"),
+        type: .Some(bearer_type(plan)),
+        issuer: .Some(if issuer.is_empty() { address.issuer.clone() } else { issuer }),
+        // Otherwise a mapper decides whether the token names the user.
+        subject: if login.is_transient { login.bearer.user.id.clone() } else { .None },
+        client_id: .Some(plan.client_id()),
+        issued_at: .Some(vein.to_seconds(now)),
+        expires_at: .Some(vein.lifespan.access(plan, login, is_offline, now)),
+        // Nobody can look up a session that is not stored.
+        session_id: if login.is_transient { .None } else { .Some(login.session.id.clone()) },
+        scope: .Some(draft.granted.text.clone()),
+    }
+    draft.fill(address, plan, login, .Access, now, mut claims)?
+    if actor(login.session) is .Some(act) { claims.other.insert("act", act.clone()) }
+    claims
+}
+
+/// The claims of an ID token that goes with an access token. A detached signature only proves the
+/// answer and says nothing about the user.
+fn identity(address: vein.Address, plan: vein.plan.Plan, login: vein.mapper.Login, mut draft: vein.mapper.Draft, access: vein.claim.Claims, is_detached: bool, now: i64) -> vein.claim.Claims
+    needs { std.sys.Random } fails { vein.Refusal, clot.Error }
+{
+    let claims = vein.claim.Claims {
+        id: .Some(uuid()?),
+        type: .Some("ID"),
+        issuer: access.issuer.clone(),
+        subject: login.bearer.user.id.clone(),
+        audience: [plan.client_id()],
+        client_id: access.client_id.clone(),
+        issued_at: access.issued_at,
+        expires_at: access.expires_at,
+        nonce: draft.nonce.clone(),
+        session_id: access.session_id.clone(),
+    }
+    if !is_detached { draft.fill(address, plan, login, .Id, now, mut claims)? }
+    if actor(login.session) is .Some(act) { claims.other.insert("act", act.clone()) }
+    claims
+}
+
+/// The claims of a refresh token. `family` ties it to the tokens that come from it, so that a stolen
+/// one shows itself. It is empty when the realm does not rotate tokens.
+fn refresh(address: vein.Address, plan: vein.plan.Plan, login: vein.mapper.Login, access: vein.claim.Claims, scope: str, is_offline: bool, organization: str, family: str, now: i64) -> vein.claim.Claims
+    needs { std.sys.Random } fails { clot.Error }
+{
+    let claims = vein.claim.Claims {
+        id: .Some(uuid()?),
+        type: .Some(if is_offline { "Offline" } else { "Refresh" }),
+        issuer: access.issuer.clone(),
+        subject: access.subject.clone(),
+        // Only this server reads it.
+        audience: [access.issuer.clone() ?? address.issuer.clone()],
+        client_id: access.client_id.clone(),
+        issued_at: .Some(vein.to_seconds(now)),
+        expires_at: .Some(vein.lifespan.refresh(plan, login, is_offline, now)),
+        nonce: access.nonce.clone(),
+        session_id: access.session_id.clone(),
+        scope: .Some(scope.clone()),
+    }
+    if !access.audience.is_empty() { claims.other.insert("aud_x", if access.audience.len() == 1 { .Text(access.audience[0].clone()) } else { vein.claim.Claim.texts(access.audience) }) }
+    claims.other.insert("prov", .Text("default"))
+    if !organization.is_empty() { claims.other.insert("organization", .Text(organization.clone())) }
+    if !family.is_empty() { claims.other.insert("reuse_id", .Text(family.clone())) }
+    claims
+}
+
+/// The algorithm for a kind of token: the client's choice, else the realm's.
+fn algorithm(plan: vein.plan.Plan, attribute: str) -> str {
+    let own = vein.attribute(plan.client, attribute)
+    if !own.is_empty() { return own }
+    let default = plan.realm.default_signature_algorithm.clone() ?? ""
+    if default.is_empty() { "RS256" } else { default }
+}
+
+/// What travels beside an ID token. Its hashes in the ID token show that nobody exchanged it on the
+/// way. An empty text gets no hash.
+struct Bound { access: str = "", code: str = "", state: str = "" }
+
+/// Signs with the realm's active key for an algorithm. A missing key is made, as long as it is not
+/// an ML-DSA one: those only exist where an administrator added them.
+fn sign(niche: stem.key.Niche, plan: vein.plan.Plan, algorithm: str, type: str, claims: vein.claim.Claims, bound: Bound) -> str
+    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, clot.Error, stem.Refused }
+{
+    // The plan was current at the start of this request, so its version saves a query.
+    let known = niche.ring_at(plan.realm_id, plan.version)?
+    let signed = known.with { ring => try sign_with(ring, algorithm, type, claims, bound) }
+    known.release()
+    if signed? is .Some(token) { return token.clone() }
+    let missing = stem.Refused { message: "No active key for the algorithm $algorithm" }
+    if clot.MlDsa.from_name(algorithm).is_some() { fail missing }
+    let fresh = niche.ring_for(plan.realm_id, .Sig, algorithm)?
+    let made = fresh.with { ring => try sign_with(ring, algorithm, type, claims, bound) }
+    fresh.release()
+    let .Some(token) = made? else { fail missing }
+    token.clone()
+}
+
+priv fn sign_with(ring: stem.key.Keyring, algorithm: str, type: str, claims: vein.claim.Claims, bound: Bound) -> Option<str> needs { std.sys.Clock, std.sys.Random } fails { clot.Error } {
+    let .Some(key) = ring.active(.Sig, algorithm, stem.key.wall_ms()) else { return .None }
+    let .Some(seal) = key.seal() else { return .None }
+    let all = claims.entries()
+    // The hash belongs to the key: EdDSA alone does not tell which one.
+    for own in [("at_hash", bound.access.clone()), ("c_hash", bound.code.clone()), ("s_hash", bound.state.clone())] {
+        if own.1.is_empty() { continue }
+        if key.half_hash(own.1) is .Some(hash) { all.insert(own.0.clone(), .Text(hash.clone())) }
+    }
+    .Some(key.sign(clot.JwsHeader { seal, typ: .Some(type.clone()) }, vein.claim.encode(all))?)
+}
+
+/// Encrypts a token for the client if its attributes name an algorithm. `default` is the content
+/// encryption for clients that name none, and empty means that both are needed.
+fn seal(plan: vein.plan.Plan, wrapping: str, cipher: str, default: str, type: str, text: str) -> str needs { std.sys.Random } fails { vein.Refusal, clot.Error } {
+    let alg = vein.attribute(plan.client, wrapping)
+    let enc = vein.attribute(plan.client, cipher)
+    if enc.is_empty() { enc = default.clone() }
+    if alg.is_empty() || enc.is_empty() { return text.clone() }
+    let missing = vein.refuse("invalid_request", "can not get encryption KEK", "invalid_request")
+    let (.Some(how), .Some(with)) = (clot.Wrapping.from_name(alg), clot.Cipher.from_name(enc)) else { fail missing }
+    let keys = clot.jwks_from_json(plan.client_keys) catch { _ => fail missing }
+    let chosen: Option<u64> = .None
+    for i in 0..keys.len() {
+        if (keys[i].usage ?? "") != "enc" || !fits(keys[i], alg) { continue }
+        let own = keys[i].alg ?? ""
+        // A key that names the algorithm goes before one that names none.
+        if own == alg { chosen = .Some(i); break }
+        if chosen.is_none() && own.is_empty() { chosen = .Some(i) }
+    }
+    let .Some(i) = chosen else { fail missing }
+    let header = clot.JweHeader { wrapping: how, cipher: with, kid: keys[i].kid.clone(), cty: if type.is_empty() { .None } else { .Some(type.clone()) } }
+    header.encrypt(text, keys[i].key)?
+}
+
+priv fn fits(key: clot.Jwk, alg: str) -> bool {
+    if alg.starts_with("RSA") { key.key.key_type() == "RSA" } else { key.key.key_type() != "RSA" }
+}
+
+fn sign_access(niche: stem.key.Niche, plan: vein.plan.Plan, claims: vein.claim.Claims) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, clot.Error, stem.Refused } {
+    let type = if vein.has_flag(plan.client, "access.token.header.type.rfc9068") { "at+jwt" } else { "JWT" }
+    sign(niche, plan, algorithm(plan, "access.token.signed.response.alg"), type, claims, Bound {})?
+}
+
+fn sign_identity(niche: stem.key.Niche, plan: vein.plan.Plan, claims: vein.claim.Claims, bound: Bound) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { vein.Refusal, sql.Error, clot.Error, stem.Refused } {
+    let signed = sign(niche, plan, algorithm(plan, "id.token.signed.response.alg"), "JWT", claims, bound)?
+    seal(plan, "id.token.encrypted.response.alg", "id.token.encrypted.response.enc", "A128CBC-HS256", "JWT", signed)?
+}
+
+/// Refresh tokens come back to this server alone, so they are signed with a secret of the realm.
+fn sign_refresh(niche: stem.key.Niche, plan: vein.plan.Plan, claims: vein.claim.Claims) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, clot.Error, stem.Refused } {
+    sign(niche, plan, "HS512", "JWT", claims, Bound {})?
+}

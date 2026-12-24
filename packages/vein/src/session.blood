@@ -1,0 +1,204 @@
+/// The sessions behind tokens: a client enters one at a login, and every token leads back to one.
+namespace vein.session
+
+/// In the client session of a login that asked for offline access before anything else happened in
+/// the user session. The online session ends once the client has its offline token.
+const FIRST_OFFLINE: str = "first.offline.access"
+
+/// In an offline client session: the id of the code that led to it.
+const CODE: str = "code.id"
+
+/// Puts the client into the user session after a login. `notes` holds what the request asked for;
+/// the package's `README.md` lists the names. A client that is in the session already keeps its
+/// refresh tokens, and the notes that this login does not set.
+pub fn enter(plan: vein.plan.Plan, session: plasma.UserSession, notes: std.BTreeMap<str, str>, redirect_uri: Option<str>, now: i64) -> plasma.ClientSession
+    needs { sql.Db, std.sys.Random } fails { sql.Error, clot.Error }
+{
+    let life = vein.lifespan.lifetimes(plan, now)
+    loop {
+        let old = marrow.session.client(session, plan.key())?
+        let .Some(known) = old else { break }
+        if !vein.lifespan.is_alive(plan, session, known, now) { break }
+        let next = known.clone()
+        let kept = known.notes.clone()
+        for name in [FIRST_OFFLINE, "SSO_AUTH"] { let _ = kept.remove(name) }
+        notes.for_each { name, value => kept.insert(name.clone(), value.clone()) }
+        next.notes = move kept
+        next.redirect_uri = redirect_uri.clone()
+        // A refresh may have changed the notes in the meantime.
+        if !marrow.session.save_client(plan.realm_id, mut next)? { continue }
+        let _ = marrow.session.touch(plan.realm_id, session.id, session.offline, .Some(plan.key()), life)?
+        next.last_seen_at = now
+        return next
+    }
+    let fresh = plasma.ClientSession {
+        id: clot.random_uuid()?, user_session_id: session.id.clone(), client_id: plan.key(), offline: session.offline, started_at: now, last_seen_at: now,
+        protocol: vein.PROTOCOL, redirect_uri: redirect_uri.clone(), notes: notes.clone(),
+    }
+    if vein.words(vein.note(notes, "scope")).contains("offline_access") && session.started_at == session.last_seen_at && marrow.session.clients(session)?.is_empty() {
+        fresh.notes.insert(FIRST_OFFLINE.clone(), "true")
+    }
+    marrow.session.enter_client(plan.realm_id, fresh)?
+    fresh
+}
+
+/// A login of the client itself, through its service account. Give the result to
+/// [[vein.grant.issue]].
+pub fn service(address: vein.Address, plan: vein.plan.Plan, scope: str, host: str, now: i64) -> vein.mapper.Login
+    needs { sql.Db, std.sys.Random } fails { vein.Refusal, sql.Error, clot.Error }
+{
+    let client = plan.client
+    if client.bearer_only ?? false { fail no_service("Bearer-only client not allowed to retrieve service account") }
+    if client.public_client ?? false { fail no_service("Public client not allowed to retrieve service account") }
+    if !(client.service_accounts_enabled ?? false) { fail no_service("Client not enabled to retrieve service account") }
+    let found = marrow.user.find_service_account(plan.realm_id, plan.key())?
+    let account: Option<marrow.bearer.Bearer> = if found is .Some(user) { marrow.bearer.find(plan.realm_id, user.id ?? "")? } else { .None }
+    let .Some(bearer) = account else {
+        fail vein.Refusal { status: 401, error: "invalid_request", description: "The associated service account for the client does not exist", event: "user_not_found" }
+    }
+    let name = bearer.user.username.clone() ?? ""
+    if !(bearer.user.enabled ?? false) { fail vein.Refusal { status: 401, error: "invalid_request", description: "User '$name' disabled", event: "user_disabled" } }
+    let session = plasma.UserSession {
+        id: clot.random_uuid()?, realm_id: plan.realm_id.clone(), user_id: bearer.user.id.clone() ?? "", login_username: name, ip_address: host.clone(),
+        auth_method: "client_auth", started_at: now, last_seen_at: now,
+    }
+    for own in [("clientId", plan.client_id()), ("client_id", plan.client_id()), ("clientHost", host.clone()), ("clientAddress", host.clone())] { session.notes.insert(own.0.clone(), own.1.clone()) }
+    let notes = std.BTreeMap.new<str, str>()
+    notes.insert("iss", address.issuer.clone())
+    notes.insert("scope", scope.clone())
+    if vein.has_flag(client, "client_credentials.use_refresh_token") {
+        marrow.session.create(session)?
+        let client_session = enter(plan, session, notes, .None, now)?
+        return vein.mapper.Login { bearer: move bearer, session: move session, client_session: move client_session }
+    }
+    let client_session = plasma.ClientSession { id: clot.random_uuid()?, user_session_id: session.id.clone(), client_id: plan.key(), started_at: now, last_seen_at: now, protocol: vein.PROTOCOL, notes: move notes }
+    vein.mapper.Login { bearer: move bearer, session: move session, client_session: move client_session, is_transient: true }
+}
+
+priv fn no_service(description: str) -> vein.Refusal { vein.Refusal { status: 401, error: "unauthorized_client", description: description.clone(), event: "invalid_client" } }
+
+/// Why a token leads to no login. The word goes into the event, and UserInfo shows it.
+priv fn lost(why: str) -> vein.Refusal { vein.Refusal { status: 401, error: "invalid_token", description: why.clone(), event: why.clone() } }
+
+/// Whether a token from `issued_at` (in seconds) is older than something that started at `started_at`.
+/// A second of doubt goes to the token.
+fn is_before(issued_at: Option<i64>, started_at: i64) -> bool { (issued_at ?? 0) + 1 < vein.to_seconds(started_at) }
+
+/// Whether the identity provider that vouched for the login still exists.
+fn is_sound(plan: vein.plan.Plan, session: plasma.UserSession) -> bool needs { sql.Db } fails { sql.Error } {
+    let alias = vein.note(session.notes, "identity_provider")
+    alias.is_empty() || marrow.broker.find_by_alias(plan.realm_id, alias)?.is_some()
+}
+
+/// The login behind an access token. The refusal's `event` is `user_session_not_found`,
+/// `session_expired`, `invalid_token`, `user_not_found` or `user_disabled`.
+fn of_access(address: vein.Address, plan: vein.plan.Plan, claims: vein.claim.Claims, now: i64) -> vein.mapper.Login
+    needs { sql.Db, std.sys.Random } fails { vein.Refusal, sql.Error, clot.Error }
+{
+    let (origin, _) = vein.token.read_id(claims.id ?? "")
+    let .Some(id) = claims.session_id else {
+        if origin is .Online | .Offline { fail lost("user_session_not_found") }
+        return of_transient(address, plan, claims, now)?
+    }
+    let kinds: Vec<bool> = match origin { .Online => [false], .Offline => [true], .Unknown => [false, true], .Transient => [] }
+    let is_over = false
+    for offline in kinds {
+        let found = of_session(plan, id, offline, claims, now)?
+        match found {
+            .Alive(login) => return login.clone(),
+            .Stale => fail lost("invalid_token"),
+            .Over => { is_over = true }
+            .Missing => {}
+        }
+    }
+    fail lost(if is_over { "session_expired" } else { "user_session_not_found" })
+}
+
+/// What an online or offline session says about a token.
+enum Trace { Alive(vein.mapper.Login), Stale, Over, Missing }
+
+fn of_session(plan: vein.plan.Plan, id: str, offline: bool, claims: vein.claim.Claims, now: i64) -> Trace needs { sql.Db } fails { sql.Error } {
+    let life = vein.lifespan.lifetimes(plan, now)
+    let found = marrow.session.find_with_client(plan.realm_id, id, offline, plan.key(), life)?
+    let .Some((session, own)) = found else {
+        // Time 0 finds a session that is over and not swept away yet.
+        let early = marrow.session.Lifetimes { limits: life.limits, now: 0 }
+        return if marrow.session.find(plan.realm_id, id, offline, early)?.is_some() { .Over } else { .Missing }
+    }
+    let .Some(client_session) = own else { return .Missing }
+    if is_before(claims.issued_at, client_session.started_at) || is_before(claims.issued_at, session.started_at) { return .Stale }
+    if !is_sound(plan, session)? { return .Over }
+    let .Some(bearer) = marrow.bearer.find(plan.realm_id, session.user_id)? else { return .Missing }
+    .Alive(vein.mapper.Login { bearer: bearer.clone(), session: session.clone(), client_session: client_session.clone() })
+}
+
+/// The login behind a token without a session, made up again from the token.
+priv fn of_transient(address: vein.Address, plan: vein.plan.Plan, claims: vein.claim.Claims, now: i64) -> vein.mapper.Login
+    needs { sql.Db, std.sys.Random } fails { vein.Refusal, sql.Error, clot.Error }
+{
+    let found: Option<marrow.bearer.Bearer> = if claims.subject is .Some(id) { marrow.bearer.find(plan.realm_id, id)? } else { .None }
+    if found.is_none() { found = by_name(plan, claims)? }
+    let .Some(bearer) = found else { fail lost("user_not_found") }
+    if !(bearer.user.enabled ?? false) { fail lost("user_disabled") }
+    let session = plasma.UserSession {
+        id: clot.random_uuid()?, realm_id: plan.realm_id.clone(), user_id: bearer.user.id.clone() ?? "", login_username: bearer.user.username.clone() ?? "",
+        auth_method: "client_auth", started_at: now, last_seen_at: now,
+    }
+    let notes = std.BTreeMap.new<str, str>()
+    notes.insert("iss", address.issuer.clone())
+    let client_session = plasma.ClientSession { id: session.id.clone(), user_session_id: session.id.clone(), client_id: plan.key(), started_at: now, last_seen_at: now, protocol: vein.PROTOCOL, notes: move notes }
+    vein.mapper.Login { bearer: bearer.clone(), session: move session, client_session: move client_session, is_transient: true }
+}
+
+/// The user of a token whose `sub` is a pairwise one. The name leads to the user, and the `sub` must
+/// be the one that the user has for this client.
+priv fn by_name(plan: vein.plan.Plan, claims: vein.claim.Claims) -> Option<marrow.bearer.Bearer> needs { sql.Db } fails { vein.Refusal, sql.Error } {
+    let .Some(.Text(name)) = claims.other.get_cloned("preferred_username") else { return .None }
+    let .Some(user) = marrow.user.find_by_username(plan.realm_id, name)? else { return .None }
+    let id = user.id.clone() ?? ""
+    let own = vein.mapper.pairwise_subject(plan, id)?
+    if own.is_none() || own != claims.subject { return .None }
+    marrow.bearer.find(plan.realm_id, id)?
+}
+
+/// Whether the user of a token still may use it.
+fn check_user(login: vein.mapper.Login, claims: vein.claim.Claims) -> Option<str> {
+    if !(login.bearer.user.enabled ?? false) { return .Some("user_disabled") }
+    if (claims.issued_at ?? 0) < (login.bearer.user.not_before ?? 0).to_i64() { return .Some("invalid_user") }
+    .None
+}
+
+/// Moves a login to an offline session, which is what an offline token needs. A client that has a
+/// living offline session keeps it, and with it the tokens that it handed out. `code` is the id of
+/// the code that led here, or empty. Returns false when the login ended in the meantime.
+fn keep_offline(plan: vein.plan.Plan, login: vein.mapper.Login, code: str, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let id = login.session.id
+    let client = plan.key()
+    let life = vein.lifespan.lifetimes(plan, now)
+    let old = marrow.session.find_with_client(plan.realm_id, id, true, client, life)?
+    let is_known = if old is .Some((session, .Some(own))) { vein.lifespan.is_alive(plan, session, own, now) } else { false }
+    if is_known {
+        let _ = marrow.session.touch(plan.realm_id, id, true, .Some(client.clone()), life)?
+    } else {
+        marrow.session.take_offline(plan.realm_id, id, client, life) catch { sql.Error.NotFound => return false, e => fail e }
+    }
+    loop {
+        let .Some((_, .Some(own))) = marrow.session.find_with_client(plan.realm_id, id, true, client, life)? else { return false }
+        let next = own.clone()
+        let _ = next.notes.remove(FIRST_OFFLINE)
+        if !code.is_empty() { next.notes.insert(CODE.clone(), code.clone()) }
+        if marrow.session.save_client(plan.realm_id, mut next)? { break }
+    }
+    if code.is_empty() || marrow.session.client(login.session, client)?.is_some() { return true }
+    // Somebody used the code again before the offline session knew the code.
+    if !is_known { let _ = marrow.session.delete_client(plan.realm_id, id, true, client)? }
+    false
+}
+
+/// Ends what a code led to, because somebody used it a second time. [[keep_offline]] looks for the
+/// online session last, so one of the two always notices the other.
+fn end_code(plan: vein.plan.Plan, id: str, code: str, now: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = marrow.session.delete_client(plan.realm_id, id, false, plan.key())?
+    let .Some((_, .Some(own))) = marrow.session.find_with_client(plan.realm_id, id, true, plan.key(), vein.lifespan.lifetimes(plan, now))? else { return }
+    if vein.note(own.notes, CODE) == code { let _ = marrow.session.delete_client(plan.realm_id, id, true, plan.key())? }
+}

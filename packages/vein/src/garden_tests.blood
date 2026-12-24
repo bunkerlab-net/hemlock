@@ -1,0 +1,185 @@
+/// The realm `garden` in which `scripts/record-tokens.sh` asked Keycloak, rebuilt from its export.
+namespace vein
+
+const GARDEN: str = "garden"
+
+fn garden_address() -> Address { Address { issuer: "http://vein.example/realms/garden", base: "http://vein.example", admin: "http://vein.example" } }
+
+/// The PostgreSQL server to test on, when the environment names one.
+fn postgres_url() -> Option<str> needs { std.sys.Env } { std.sys.Env.var("HEMLOCK_TEST_PG_URL") }
+
+/// An empty schema of its own for one test, as in `marrow`.
+fn postgres_specimen(url: str) -> sql.pg.Pool
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { sql.Error, pg.Error, std.os.Errno }
+{
+    let schema = "t_${plasma.new_id()?.replace("-", "")}"
+    let maker = sql.pg.Pool.open_url(url)?
+    defer maker.close()
+    provide { sql.pg.Pooled(maker) } { sql.exec_script("CREATE SCHEMA $schema")? }
+    let config = pg.Config.from_url(url)?
+    config.options = "-c search_path=$schema"
+    sql.pg.Pool.open(sql.pg.PoolConfig { pg: config, max_size: 24 })?
+}
+
+fn recorded(name: str) -> vein.claim.Claim needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    vein.claim.Claim.parse(std.sys.Fs.read_text("packages/vein/testdata/$name.json")?) ?? .Null
+}
+
+/// A field of a recorded object, or null.
+fn vein.claim.Claim.field(c: vein.claim.Claim, name: str) -> vein.claim.Claim { if c is .Map(entries) { entries.get_cloned(name) ?? .Null } else { .Null } }
+
+fn vein.claim.Claim.items(c: vein.claim.Claim) -> Vec<vein.claim.Claim> { if c is .List(items) { items.clone() } else { [] } }
+
+fn vein.claim.Claim.names(c: vein.claim.Claim) -> Vec<str> { if c is .Map(entries) { entries.keys_cloned() } else { [] } }
+
+fn vein.claim.Claim.word(c: vein.claim.Claim) -> str { vein.claim.text_of(.Some(c.clone())) }
+
+/// One of the server's types, from the fields that it knows.
+priv fn read<T: plasma.Transfuse>(c: vein.claim.Claim) -> T fails { plasma.Rejected } { plasma.decode_stored<T>(c.json())? }
+
+/// The recording lists members by id, which the server's type does not know.
+priv fn read_organization(c: vein.claim.Claim) -> plasma.Organization fails { plasma.Rejected } {
+    let .Map(entries) = c.clone() else { fail plasma.Rejected { path: "", reason: "expected an object" } }
+    for name in ["members", "groups"] { let _ = entries.remove(name) }
+    read<plasma.Organization>(.Map(entries))?
+}
+
+priv fn role_id(client: Option<str>, name: str) -> str needs { sql.Db } fails { sql.Error } {
+    let .Some(role) = marrow.role.find_by_name(GARDEN, client, name)? else { fail sql.Error.NotFound }
+    role.id.clone() ?? ""
+}
+
+/// The internal id of a client. Only `cellar.x` differs from its name, and the built-in clients.
+priv fn client_key(client_id: str) -> str needs { sql.Db } fails { sql.Error } {
+    let .Some(client) = marrow.client.find_by_client_id(GARDEN, client_id)? else { fail sql.Error.NotFound }
+    client.id.clone() ?? ""
+}
+
+/// The ids of the roles in `{"realm": [...], "client": {...}}` or the like.
+priv fn role_ids(realm: vein.claim.Claim, clients: vein.claim.Claim) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let found: Vec<str> = []
+    for name in vein.claim.texts_of(.Some(realm.clone())) { found.push(role_id(.None, name)?) }
+    for client in clients.names() {
+        let key = client_key(client)?
+        for name in vein.claim.texts_of(.Some(clients.field(client))) { found.push(role_id(.Some(key.clone()), name)?) }
+    }
+    found
+}
+
+priv fn plant_roles(client: Option<str>, roles: Vec<vein.claim.Claim>) needs { sql.Db, std.sys.Random } fails { sql.Error, clot.Error } {
+    for role in roles { marrow.role.create(GARDEN, client, clot.random_uuid()?, plasma.Role { name: .Some(role.field("name").word()) })? }
+}
+
+priv fn link_roles(client: Option<str>, roles: Vec<vein.claim.Claim>) needs { sql.Db } fails { sql.Error } {
+    for role in roles {
+        let inner = role.field("composites")
+        let parent = role_id(client, role.field("name").word())?
+        for id in role_ids(inner.field("realm"), inner.field("client"))? { marrow.role.add_child(GARDEN, parent, id)? }
+    }
+}
+
+priv fn plant_group(parent: Option<str>, group: vein.claim.Claim) needs { sql.Db } fails { sql.Error, plasma.Rejected } {
+    let id = group.field("id").word()
+    marrow.group.create(GARDEN, parent, id, read<plasma.Group>(group)?)?
+    for role in role_ids(group.field("realmRoles"), group.field("clientRoles"))? { marrow.group.add_role(GARDEN, id, role)? }
+    for inner in group.field("subGroups").items() { plant_group(.Some(id.clone()), inner)? }
+}
+
+/// The plan of a client in the garden.
+fn plan_of(client_id: str) -> vein.plan.Plan needs { sql.Db } fails { sql.Error } {
+    let .Some(plan) = vein.plan.find(GARDEN, client_id)? else { fail sql.Error.NotFound }
+    plan
+}
+
+/// Gives a client one more mapper, which writes to every token.
+fn add_mapper(client: str, type: str, settings: [(str, str)]) needs { sql.Db, std.sys.Random } fails { sql.Error, clot.Error } {
+    let config = std.BTreeMap.new<str, Option<str>>()
+    for name in ["access.token.claim", "id.token.claim"] { config.insert(name.clone(), .Some("true")) }
+    for own in settings { config.insert(own.0.clone(), .Some(own.1.clone())) }
+    let id = clot.random_uuid()?
+    marrow.mapper.create(GARDEN, .Client(client.clone()), plasma.ProtocolMapper { id: .Some(id.clone()), name: .Some(id), protocol: .Some(PROTOCOL), protocol_mapper: .Some(type.clone()), config: .Some(move config) })?
+}
+
+/// A login with a session of its own, as a caller makes it after it checked a password.
+fn log_in(plan: vein.plan.Plan, user_id: str, scope: str, now: i64) -> vein.mapper.Login needs { sql.Db, std.sys.Random } fails { sql.Error, clot.Error } {
+    let session = plasma.UserSession { id: clot.random_uuid()?, realm_id: GARDEN, user_id: user_id.clone(), started_at: now, last_seen_at: now }
+    marrow.session.create(session)?
+    visit(plan, session, scope, now)?
+}
+
+/// The same user goes to a client within a session.
+fn visit(plan: vein.plan.Plan, session: plasma.UserSession, scope: str, now: i64) -> vein.mapper.Login needs { sql.Db, std.sys.Random } fails { sql.Error, clot.Error } {
+    let notes = std.BTreeMap.new<str, str>()
+    notes.insert("iss", garden_address().issuer.clone())
+    notes.insert("scope", scope.clone())
+    let client_session = vein.session.enter(plan, session, notes, .None, now)?
+    let .Some(bearer) = marrow.bearer.find(GARDEN, session.user_id)? else { fail sql.Error.NotFound }
+    vein.mapper.Login { bearer: bearer.clone(), session: session.clone(), client_session }
+}
+
+/// A text in the JSON body of an answer.
+fn in_body(body: str, name: str) -> str { (vein.claim.Claim.parse(body) ?? .Null).field(name).word() }
+
+/// Makes the realm, with the recorded keys.
+fn plant_garden() needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { sql.Error, clot.Error, stem.Refused, plasma.Rejected, marrow.client.Unsupported, std.sys.IoError, std.Malformed, std.os.Errno }
+{
+    let _ = marrow.migrate()?
+    let all = recorded("garden")?
+    let _ = stem.start(stem.Bootstrap {}, stem.Features {})?
+    stem.sprout(GARDEN, read<plasma.Realm>(all.field("realm"))?, stem.Features {}, .None)?
+    for own in all.field("keys").items() { stem.key.create(GARDEN, clot.random_uuid()?, read<plasma.Component>(own)?)? }
+    for scope in all.field("scopes").items() {
+        let own = read<plasma.ClientScope>(scope)?
+        plasma.assign_ids(mut own.protocol_mappers)?
+        marrow.scope.create(GARDEN, scope.field("id").word(), move own)?
+    }
+    for client in all.field("clients").items() {
+        let own = read<plasma.Client>(client)?
+        plasma.assign_ids(mut own.protocol_mappers)?
+        let id = client.field("id").word()
+        marrow.client.create(GARDEN, id, move own)?
+        if client.field("serviceAccountsEnabled") != .Bool(true) { continue }
+        let user = clot.random_uuid()?
+        marrow.user.create(GARDEN, user, plasma.User { username: .Some("service-account-$id"), enabled: .Some(true) }, 0)?
+        marrow.user.link_service_account(GARDEN, user, id)?
+        // Whoever switches the service account on also gives the client this scope.
+        let .Some(scope) = marrow.scope.find_by_name(GARDEN, "service_account")? else { fail sql.Error.NotFound }
+        marrow.client.add_scope(GARDEN, id, scope.id ?? "", true)?
+        marrow.user.add_role(GARDEN, user, role_id(.None, "default-roles-garden")?)?
+    }
+    plant_roles(.None, all.field("roles").items())?
+    let owned = all.field("clientRoles")
+    for client in owned.names() { plant_roles(.Some(client_key(client)?), owned.field(client).items())? }
+    link_roles(.None, all.field("roles").items())?
+    for client in owned.names() { link_roles(.Some(client_key(client)?), owned.field(client).items())? }
+    for scope in all.field("scopes").items() {
+        for role in role_ids(scope.field("roles").field("realm"), scope.field("roles").field("client"))? { marrow.scope.add_role(GARDEN, scope.field("id").word(), role)? }
+    }
+    for own in all.field("givenScopes").items() { marrow.client.add_scope(GARDEN, own.field("client").word(), own.field("scope").word(), own.field("default") == .Bool(true))? }
+    for own in all.field("scopeMappings").items() {
+        for role in role_ids(own.field("roles").field("realm"), own.field("roles").field("client"))? { marrow.client.add_role(GARDEN, own.field("id").word(), role)? }
+    }
+    for group in all.field("groups").items() { plant_group(.None, group)? }
+    for own in all.field("users").items() {
+        let id = own.field("id").word()
+        marrow.user.create(GARDEN, id, read<plasma.User>(own)?, 0)?
+        for role in role_ids(own.field("realmRoles"), own.field("clientRoles"))? { marrow.user.add_role(GARDEN, id, role)? }
+        for path in vein.claim.texts_of(.Some(own.field("groups"))) {
+            let .Some(group) = marrow.group.find_by_path(GARDEN, path)? else { fail sql.Error.NotFound }
+            marrow.user.join_group(GARDEN, id, group.id ?? "", .Unmanaged)?
+        }
+    }
+    for own in all.field("organizations").items() {
+        let id = clot.random_uuid()?
+        let root = clot.random_uuid()?
+        marrow.organization.create(GARDEN, id, root, read_organization(own)?)?
+        for user in vein.claim.texts_of(.Some(own.field("members"))) { marrow.organization.add_member(GARDEN, id, user, .Unmanaged)? }
+        for group in own.field("groups").items() {
+            let inner = clot.random_uuid()?
+            marrow.group.create(GARDEN, .Some(root.clone()), inner, plasma.Group { name: .Some(group.field("name").word()) })?
+            for user in vein.claim.texts_of(.Some(group.field("members"))) { marrow.user.join_group(GARDEN, user, inner, .Unmanaged)? }
+        }
+    }
+}

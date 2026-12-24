@@ -1,0 +1,183 @@
+/// What the configuration says about one client: its scopes with their mappers, the roles that these
+/// let through, and the clients and login steps that the mappers name.
+///
+/// Reading it takes many queries and none of it changes often, so keep a plan for each client and
+/// ask [[Plan.is_current]] before each use.
+namespace vein.plan
+
+/// A client scope of the client.
+pub struct Scope {
+    /// Without its mappers.
+    pub scope: plasma.ClientScope,
+    /// Whether every token has it. An optional scope must be asked for.
+    pub is_default: bool,
+    /// The roles that it lets into tokens, with the roles inside them. A user needs one of them to
+    /// get the scope, unless there are none.
+    pub role_ids: Vec<str>,
+    /// Whether it stands for organizations of the user, as `organization` does.
+    is_about_organizations: bool,
+}
+
+/// The `amr` value of a login step and how long it stays, in seconds.
+struct Reference { value: str, max_age: i64 }
+
+/// A protocol mapper and the scope that brings it.
+struct Step {
+    /// The place of the scope. The client itself comes after the last scope.
+    place: u64,
+    mapper: plasma.ProtocolMapper,
+}
+
+pub struct Plan {
+    pub realm_id: str,
+    pub version: i64,
+    pub realm: plasma.Realm,
+    /// Without its mappers, which are in the steps.
+    pub client: plasma.Client,
+    pub scopes: Vec<Scope>,
+    /// The mappers of the client and its scopes, in the order in which they run.
+    steps: Vec<Step>,
+    /// The roles that the client itself lets into tokens. Its full scope lets every role through.
+    own_role_ids: Vec<str>,
+    /// Of the clients that mappers name, those that exist and are enabled.
+    named_clients: Vec<str>,
+    /// By execution id.
+    references: std.BTreeMap<str, Reference>,
+    /// The levels of authentication that the browser flow can reach.
+    levels: Vec<i64>,
+    /// The JWKS of the client as JSON, for encryption. A client can keep it at the address in
+    /// `jwks.url` when `use.jwks.url` is on. Then the caller reads it from there and puts it here.
+    pub client_keys: str,
+}
+
+/// Reads the plan of a client, by its `clientId`.
+pub fn find(realm_id: str, client_id: str) -> Option<Plan> needs { sql.Db } fails { sql.Error } {
+    // Before the configuration: see `marrow.realm.version`.
+    let .Some(version) = marrow.realm.version(realm_id)? else { return .None }
+    let .Some(realm) = marrow.realm.find(realm_id)? else { return .None }
+    let .Some(client) = marrow.client.find_by_client_id(realm_id, client_id)? else { return .None }
+    let id = client.id.clone() ?? ""
+    let scopes: Vec<Scope> = []
+    let mappers: Vec<Step> = []
+    for is_default in [false, true] {
+        for scope in move marrow.client.scopes(realm_id, id, is_default)? {
+            let role_ids = [role.id.clone() ?? "" for role in marrow.scope.roles(realm_id, scope.id ?? "")?]
+            let held = marrow.bearer.hold(realm_id, role_ids)?
+            let own = scope.protocol_mappers.take() ?? []
+            let is_about_organizations = own.any(|m: plasma.ProtocolMapper| -> bool { (m.protocol_mapper ?? "") == "oidc-organization-membership-mapper" })
+            for mapper in move own { mappers.push(Step { place: scopes.len(), mapper: move mapper }) }
+            scopes.push(Scope { scope: move scope, is_default, role_ids: [role.id.clone() for role in held], is_about_organizations })
+        }
+    }
+    let own: Vec<str> = []
+    if !(client.full_scope_allowed ?? true) {
+        for role in marrow.role.list(realm_id, .Some(id.clone()), "", marrow.Page.all())? { own.push(role.id.clone() ?? "") }
+        for role in marrow.client.roles(realm_id, id)? { own.push(role.id.clone() ?? "") }
+        own = [role.id.clone() for role in marrow.bearer.hold(realm_id, own)?]
+    }
+    let direct = client.protocol_mappers.take() ?? []
+    for mapper in move direct { mappers.push(Step { place: scopes.len(), mapper: move mapper }) }
+    let protocol = client.protocol.clone() ?? vein.PROTOCOL
+    mappers.retain(|own: Step| -> bool { (own.mapper.protocol ?? "") == protocol })
+    sort(mut mappers)
+    let named: Vec<str> = []
+    let wants_references = false
+    for own in mappers {
+        let mapper = own.mapper
+        match mapper.protocol_mapper ?? "" {
+            "oidc-audience-mapper" => named.push(setting(mapper, "included.client.audience")),
+            "oidc-hardcoded-role-mapper" => { let (client, _) = vein.mapper.split_role(setting(mapper, "role")); named.push(client) }
+            "oidc-role-name-mapper" => { let (client, _) = vein.mapper.split_role(setting(mapper, "new.role.name")); named.push(client) }
+            "oidc-amr-mapper" => { wants_references = true }
+            _ => {}
+        }
+    }
+    let wants_levels = !vein.attribute(client, "minimum.acr.value").is_empty()
+    let references = std.BTreeMap.new<str, Reference>()
+    let levels: Vec<i64> = []
+    if wants_references || wants_levels {
+        let steps = marrow.flow.all_executions(realm_id)?
+        let configs = std.BTreeMap.new<str, plasma.AuthenticatorConfig>()
+        for config in move marrow.flow.configs(realm_id)? { configs.insert(config.id.clone() ?? "", move config) }
+        references = references_of(steps, configs)
+        if wants_levels {
+            let flow = marrow.flow.find_by_alias(realm_id, realm.browser_flow ?? "browser")?
+            if flow is .Some(browser) { levels = levels_of(steps, configs, browser.id ?? "") }
+        }
+    }
+    let client_keys = if vein.has_flag(client, "use.jwks.string") { vein.attribute(client, "jwks.string") } else { "" }
+    .Some(Plan {
+        client_keys,
+        realm_id: realm_id.clone(), version, realm, scopes, steps: mappers, own_role_ids: own, references, levels, client,
+        named_clients: marrow.bearer.enabled_clients(realm_id, named)?,
+    })
+}
+
+/// Whether nothing changed in the realm since the plan was read. It takes one short query.
+pub fn Plan.is_current(p: Plan) -> bool needs { sql.Db } fails { sql.Error } { marrow.realm.version(p.realm_id)? == .Some(p.version) }
+
+/// The client's OAuth `client_id`.
+pub fn Plan.client_id(p: Plan) -> str { p.client.client_id.clone() ?? "" }
+
+/// Its internal id.
+fn Plan.key(p: Plan) -> str { p.client.id.clone() ?? "" }
+
+/// The value of a mapper's setting, empty when it is unset.
+fn setting(mapper: plasma.ProtocolMapper, name: str) -> str { if plasma.entry(mapper.config, name) is .Some(text) { text.to_owned() } else { "" } }
+
+/// Mappers with a lower number run first. The later ones use what the earlier ones wrote.
+priv fn priority(type: str) -> i64 {
+    match type {
+        "oidc-sub-mapper" => -10,
+        "oidc-role-name-mapper" | "oidc-organization-group-membership-mapper" => 10,
+        "oidc-hardcoded-role-mapper" => 20,
+        "oidc-audience-resolve-mapper" => 30,
+        "oidc-usermodel-realm-role-mapper" | "oidc-usermodel-client-role-mapper" => 40,
+        _ => 0,
+    }
+}
+
+/// Puts mappers in the order in which they run. Those with one priority run by name, so that the
+/// tokens of two logins never differ by chance.
+priv fn sort(mut mappers: Vec<Step>) {
+    mappers.sort_by { (a: Step, b: Step) -> std.Ordering =>
+        let first = priority(a.mapper.protocol_mapper ?? "")
+        let second = priority(b.mapper.protocol_mapper ?? "")
+        if first != second { first.cmp(second) } else { (a.mapper.name ?? "").cmp(b.mapper.name ?? "") }
+    }
+}
+
+priv fn references_of(steps: Vec<plasma.Execution>, configs: std.BTreeMap<str, plasma.AuthenticatorConfig>) -> std.BTreeMap<str, Reference> {
+    let found = std.BTreeMap.new<str, Reference>()
+    for step in steps {
+        let .Some(config) = configs.get_view(step.authenticator_config ?? "") else { continue }
+        let value = if plasma.entry(config.config, "default.reference.value") is .Some(text) { text.to_owned() } else { "" }
+        if value.is_empty() { continue }
+        let age: Option<i32> = .Some(0)
+        if plasma.entry(config.config, "default.reference.maxAge") is .Some(text) { age = phenotype.number.parse_int(text) }
+        if age is .Some(max_age) { found.insert(step.id.clone() ?? "", Reference { value, max_age: max_age.to_i64() }) }
+    }
+    found
+}
+
+/// The levels in the conditions of a flow and of the flows inside it.
+priv fn levels_of(steps: Vec<plasma.Execution>, configs: std.BTreeMap<str, plasma.AuthenticatorConfig>, flow: str) -> Vec<i64> {
+    let flows: Vec<str> = [flow.clone()]
+    let levels: Vec<i64> = []
+    let at: u64 = 0
+    while at < flows.len() {
+        for step in steps {
+            if (step.parent_flow ?? "") != flows[at] || step.requirement == .Some(.Disabled) { continue }
+            if step.flow_id is .Some(inner) { if !flows.contains(inner) { flows.push(inner.clone()) } }
+            if (step.authenticator ?? "") != "conditional-level-of-authentication" { continue }
+            let .Some(config) = configs.get_view(step.authenticator_config ?? "") else { continue }
+            let text = if plasma.entry(config.config, "loa-condition-level") is .Some(own) { own.to_owned() } else { "" }
+            if phenotype.number.parse_int(text) is .Some(level) { levels.push(level.to_i64()) }
+        }
+        at += 1
+    }
+    // Without conditions there are two levels: 0 for a login by cookie alone, and 1.
+    if levels.is_empty() { levels.push(1) }
+    levels.push(0)
+    levels
+}

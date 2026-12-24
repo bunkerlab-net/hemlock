@@ -1,0 +1,224 @@
+/// What a token can say about its user, read in few round trips.
+namespace marrow.bearer
+
+/// A role that a user has.
+@derive(sql.Row, Eq, Show)
+pub struct Held {
+    pub id: str,
+    pub name: str,
+    /// The `clientId` of the client that owns the role. A realm role has none.
+    pub client_id: Option<str>,
+    /// Whether that client is enabled. Realm roles always are.
+    pub enabled: bool,
+}
+
+/// A user with groups and roles.
+pub struct Bearer {
+    pub user: plasma.User,
+    /// The groups that the user is directly in, by name, without those of organizations.
+    pub groups: Vec<plasma.Group>,
+    /// The groups above them.
+    pub ancestors: Vec<plasma.Group>,
+    /// Every role that the user has: directly, through groups, and inside other roles.
+    pub roles: Vec<Held>,
+}
+
+@derive(sql.Row)
+priv struct UserRow {
+    username: str,
+    email: Option<str>,
+    first_name: Option<str>,
+    last_name: Option<str>,
+    enabled: bool,
+    email_verified: bool,
+    created_at: i64,
+    not_before: i64,
+    federation_id: Option<str>,
+    service_client: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct AttributeRow { owner: str, name: str, value: str }
+
+@derive(sql.Row)
+priv struct GroupRow { id: str, parent_id: Option<str>, name: str, is_organization: bool }
+
+@derive(sql.Row)
+priv struct IdRow { id: str }
+
+priv fn gather(rows: Vec<AttributeRow>) -> std.BTreeMap<str, std.BTreeMap<str, Vec<str>>> {
+    let all = std.BTreeMap.new<str, std.BTreeMap<str, Vec<str>>>()
+    for row in rows {
+        let own = all.remove(row.owner) ?? std.BTreeMap.new()
+        marrow.gather(mut own, row.name, row.value.clone())
+        all.insert(row.owner.clone(), move own)
+    }
+    all
+}
+
+/// Groups and roles, read level by level: groups lead to the groups above them, and roles to those
+/// inside them. Blood's SQLite has no recursive queries.
+priv struct Walk {
+    groups: Vec<GroupRow> = [],
+    attributes: Vec<AttributeRow> = [],
+    roles: Vec<Held> = [],
+    /// What was asked for, so that those that contain each other do not make it loop.
+    asked_groups: std.BTreeSet<str> = std.BTreeSet.new(),
+    asked_roles: std.BTreeSet<str> = std.BTreeSet.new(),
+    next_groups: Vec<str> = [],
+    next_roles: Vec<str> = [],
+}
+
+/// The answers for one level.
+priv struct Level {
+    groups: sql.RowsSlot<GroupRow>,
+    attributes: sql.RowsSlot<AttributeRow>,
+    given: sql.RowsSlot<IdRow>,
+    roles: sql.RowsSlot<Held>,
+    inside: sql.RowsSlot<IdRow>,
+}
+
+/// Asks for groups and roles, each given as what goes after `IN`.
+priv fn ask(mut batch: sql.Batch, realm_id: str, groups: sql.Query, roles: sql.Query) -> Level {
+    Level {
+        groups: batch.query_all<GroupRow>(sql"SELECT id, parent_id, name, is_organization FROM user_group WHERE realm_id = $realm_id AND id IN $groups"),
+        attributes: batch.query_all<AttributeRow>(sql"SELECT group_id AS owner, name, value FROM group_attribute WHERE group_id IN $groups ORDER BY group_id, name, position"),
+        given: batch.query_all<IdRow>(sql"SELECT DISTINCT role_id AS id FROM group_role WHERE group_id IN $groups"),
+        roles: batch.query_all<Held>(sql"""
+            SELECT r.id, r.name, c.client_id, COALESCE(c.enabled, TRUE) AS enabled FROM role r LEFT JOIN client c ON c.id = r.client_id
+            WHERE r.realm_id = $realm_id AND r.id IN $roles
+        """),
+        inside: batch.query_all<IdRow>(sql"SELECT DISTINCT child_id AS id FROM role_composite WHERE parent_id IN $roles"),
+    }
+}
+
+priv fn Walk.take(mut w: Walk, done: sql.BatchResults, level: Level) fails { sql.Error } {
+    let groups = done.rows(level.groups)?
+    // All of them count as asked before their parents do, because a user can be in both.
+    for group in groups { let _ = w.asked_groups.insert(group.id.clone()) }
+    for group in groups { if group.parent_id is .Some(parent) { if w.asked_groups.insert(parent.clone()) { w.next_groups.push(parent.clone()) } } }
+    std.Vec.append_move(mut w.groups, groups)
+    std.Vec.append_move(mut w.attributes, done.rows(level.attributes)?)
+    for role in move done.rows(level.roles)? {
+        let _ = w.asked_roles.insert(role.id.clone())
+        w.roles.push(move role)
+    }
+    for slot in [level.given, level.inside] {
+        for own in move done.rows(slot)? { if w.asked_roles.insert(own.id.clone()) { w.next_roles.push(own.id) } }
+    }
+}
+
+/// Reads the levels that are left, one round trip for each.
+priv fn Walk.finish(mut w: Walk, realm_id: str) needs { sql.Db } fails { sql.Error } {
+    while !w.next_groups.is_empty() || !w.next_roles.is_empty() {
+        let groups = std.mem.take(mut w.next_groups)
+        let roles = std.mem.take(mut w.next_roles)
+        let group_parts = marrow.chunks(groups)
+        let role_parts = marrow.chunks(roles)
+        let batch = sql.batch()
+        let levels: Vec<Level> = []
+        for i in 0..std.num.max(group_parts.len(), role_parts.len()) {
+            // `NULL` matches nothing.
+            let above = if i < group_parts.len() { sql.list(group_parts[i]) } else { sql.frag("(NULL)") }
+            let inside = if i < role_parts.len() { sql.list(role_parts[i]) } else { sql.frag("(NULL)") }
+            levels.push(ask(mut batch, realm_id, above, inside))
+        }
+        let done = batch.run()?
+        for level in move levels { w.take(done, level)? }
+    }
+}
+
+/// Reads the user in few round trips: one, and one more for each level of groups above the user's
+/// groups or of roles inside the user's roles. The user has what the claims of a token need:
+/// required actions and credentials are left out.
+pub fn find(realm_id: str, user_id: str) -> Option<Bearer> needs { sql.Db } fails { sql.Error } {
+    let batch = sql.Batch.with_capacity(8)
+    let user_slot = batch.query_opt<UserRow>(sql"""
+        SELECT u.username, u.email, u.first_name, u.last_name, u.enabled, u.email_verified, u.created_at, u.not_before, u.federation_id,
+        (SELECT c.client_id FROM client c WHERE c.id = u.service_client_id) AS service_client
+        FROM user_account u WHERE u.id = $user_id AND u.realm_id = $realm_id
+    """)
+    let own_slot = batch.query_all<AttributeRow>(sql"SELECT user_id AS owner, name, value FROM user_attribute WHERE user_id = $user_id ORDER BY name, position")
+    let member_slot = batch.query_all<IdRow>(sql"SELECT group_id AS id FROM user_group_member WHERE user_id = $user_id")
+    let first = ask(mut batch, realm_id, sql"(SELECT group_id FROM user_group_member WHERE user_id = $user_id)", sql"(SELECT role_id FROM user_role WHERE user_id = $user_id)")
+    let done = batch.run()?
+    let .Some(row) = done.opt(user_slot)? else { return .None }
+    let user = plasma.User {
+        id: .Some(user_id.clone()),
+        username: .Some(row.username),
+        email: row.email,
+        first_name: row.first_name,
+        last_name: row.last_name,
+        enabled: .Some(row.enabled),
+        email_verified: .Some(row.email_verified),
+        created_timestamp: .Some(row.created_at),
+        not_before: .Some(std.num.clamp(row.not_before, 0, std.i32.MAX.to_i64()).to_i32()),
+        federation_link: row.federation_id,
+        service_account_client_id: row.service_client,
+        attributes: gather(done.rows(own_slot)?).get_cloned(user_id),
+    }
+    let walk = Walk {}
+    walk.take(done, first)?
+    walk.finish(realm_id)?
+    walk.groups.sort_by { (a: GroupRow, b: GroupRow) -> std.Ordering => if a.name != b.name { a.name.cmp(b.name) } else { a.id.cmp(b.id) } }
+    let direct = done.rows(member_slot)?
+    let (groups, ancestors) = groups_of(walk.groups, [own.id.clone() for own in direct], gather(walk.attributes))
+    .Some(Bearer { user, groups, ancestors, roles: walk.roles })
+}
+
+/// The groups that the user is directly in, and those above them, without those of organizations.
+priv fn groups_of(rows: Vec<GroupRow>, direct: Vec<str>, attributes: std.BTreeMap<str, std.BTreeMap<str, Vec<str>>>) -> (Vec<plasma.Group>, Vec<plasma.Group>) {
+    let places = std.BTreeMap.new<str, u64>()
+    for i in 0..rows.len() { places.insert(rows[i].id.clone(), i) }
+    let groups: Vec<plasma.Group> = []
+    let ancestors: Vec<plasma.Group> = []
+    for row in rows {
+        if row.is_organization { continue }
+        let path = "/${row.name}"
+        let above = row.parent_id.clone()
+        // The number of steps has a limit in case two groups contain each other.
+        for _ in 0..rows.len() {
+            let .Some(id) = above else { break }
+            let .Some(place) = places.get_cloned(id) else { break }
+            path = "/${rows[place].name}$path"
+            above = rows[place].parent_id.clone()
+        }
+        let group = plasma.Group { id: .Some(row.id.clone()), parent_id: row.parent_id.clone(), name: .Some(row.name.clone()), path: .Some(path), attributes: attributes.get_cloned(row.id) }
+        if direct.contains(row.id) { groups.push(move group) } else { ancestors.push(move group) }
+    }
+    (groups, ancestors)
+}
+
+/// These roles with every role inside them.
+pub fn hold(realm_id: str, role_ids: [str]) -> Vec<Held> needs { sql.Db } fails { sql.Error } {
+    let walk = Walk {}
+    for id in role_ids { if walk.asked_roles.insert(id.clone()) { walk.next_roles.push(id.clone()) } }
+    walk.finish(realm_id)?
+    walk.roles
+}
+
+/// The groups inside an organization that a user is directly in, by name. A path starts below the
+/// group that holds the organization's members.
+pub fn organization_groups(realm_id: str, organization_id: str, user_id: str) -> Vec<plasma.Group> needs { sql.Db } fails { sql.Error } {
+    let top = "/$organization_id"
+    let found: Vec<plasma.Group> = []
+    for group in move marrow.group.query(sql"""
+        WHERE g.realm_id = $realm_id AND g.is_organization = TRUE AND g.id IN (SELECT group_id FROM user_group_member WHERE user_id = $user_id)
+        ORDER BY g.name, g.id
+        """)? {
+        let path = group.path.clone() ?? ""
+        if !path.starts_with("$top/") { continue }
+        group.path = .Some(path[top.len()..].clone())
+        found.push(move group)
+    }
+    found
+}
+
+/// Which of these clients exist and are enabled, by `clientId`.
+pub fn enabled_clients(realm_id: str, client_ids: [str]) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let found: Vec<str> = []
+    for chunk in marrow.chunks(client_ids) {
+        std.Vec.append_move(mut found, sql.column<str>(sql"SELECT client_id FROM client WHERE realm_id = $realm_id AND enabled = TRUE AND client_id IN ${sql.list(chunk)}")?)
+    }
+    found
+}

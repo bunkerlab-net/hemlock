@@ -1,0 +1,189 @@
+/// Answers to authorization requests: what a client may ask for, and how the answer gets to its
+/// redirect URI. A page for `form_post` is drawn elsewhere, from the fields that this gives.
+namespace vein.answer
+
+/// The `response_type` of a request.
+@derive(Copy, Eq, Show)
+pub struct Kind { pub code: bool = false, pub token: bool = false, pub id_token: bool = false }
+
+/// Reads `response_type`. `.None` means that there is no such type. `none` asks for a login without
+/// any token.
+pub fn Kind.parse(text: str) -> Option<Kind> {
+    let names = vein.words(text.trim())
+    if names.contains("none") { return if names.len() == 1 { .Some(Kind {}) } else { .None } }
+    let kind = Kind {}
+    for name in names {
+        match name {
+            "code" => { kind.code = true }
+            "token" => { kind.token = true }
+            "id_token" => { kind.id_token = true }
+            _ => return .None,
+        }
+    }
+    .Some(kind)
+}
+
+/// Whether tokens come straight from the authorization endpoint: the implicit and hybrid flows.
+pub fn Kind.is_direct(k: Kind) -> bool { k.token || k.id_token }
+
+/// Whether there is no code to redeem later.
+pub fn Kind.is_implicit(k: Kind) -> bool { k.is_direct() && !k.code }
+
+/// How the parameters travel. With a `Jwt` mode they are inside one signed token (JARM).
+@derive(Copy, Eq, Show)
+pub enum Mode { Query, Fragment, Form, QueryJwt, FragmentJwt, FormJwt }
+
+/// Reads `response_mode`. `.None` means that there is no such mode.
+pub fn Mode.parse(text: Option<str>, kind: Kind) -> Option<Mode> {
+    let .Some(name) = text else { return .Some(if kind.is_direct() { .Fragment } else { .Query }) }
+    match name {
+        "query" => .Some(.Query),
+        "fragment" => .Some(.Fragment),
+        "form_post" => .Some(.Form),
+        "jwt" => .Some(if kind.is_direct() { .FragmentJwt } else { .QueryJwt }),
+        "query.jwt" => .Some(.QueryJwt),
+        "fragment.jwt" => .Some(.FragmentJwt),
+        "form_post.jwt" => .Some(.FormJwt),
+        _ => .None,
+    }
+}
+
+/// The mode for the refusal of a request, which may have no usable type or mode.
+pub fn Mode.for_refusal(text: Option<str>, response_type: Option<str>) -> Mode {
+    let kind = Kind.parse(response_type ?? "") ?? Kind {}
+    Mode.parse(text, kind) ?? .Query
+}
+
+pub fn Mode.is_jwt(m: Mode) -> bool { m is .QueryJwt | .FragmentJwt | .FormJwt }
+
+/// What a client asked for, after [[check]].
+@derive(Copy, Eq, Show)
+pub struct Shape { pub kind: Kind, pub mode: Mode }
+
+/// The parameters of an authorization request that [[check]] looks at, as they came.
+pub struct Asked {
+    pub response_type: Option<str> = .None,
+    pub response_mode: Option<str> = .None,
+    pub scope: Option<str> = .None,
+    pub nonce: Option<str> = .None,
+    pub code_challenge: Option<str> = .None,
+    pub code_challenge_method: Option<str> = .None,
+}
+
+/// Checks a request whose redirect URI is known to be good. The refusal goes to that URI.
+pub fn check(plan: vein.plan.Plan, asked: Asked) -> Shape needs { sql.Db } fails { vein.Refusal, sql.Error } {
+    let shape = shape_of(plan.client, asked.response_type, asked.response_mode)?
+    vein.scope.check(plan, asked.scope)?
+    if shape.kind.id_token && asked.nonce.is_none() { fail wrong("Missing parameter: nonce") }
+    // Without a code there is nothing to prove.
+    if !shape.kind.is_implicit() { vein.pkce.check(plan.client, asked.code_challenge, asked.code_challenge_method)? }
+    shape
+}
+
+priv fn shape_of(client: plasma.Client, response_type: Option<str>, response_mode: Option<str>) -> Shape fails { vein.Refusal } {
+    let .Some(named) = response_type else { fail wrong("Missing parameter: response_type") }
+    let .Some(kind) = Kind.parse(named) else { fail vein.refuse("unsupported_response_type", "", "invalid_request") }
+    let .Some(mode) = Mode.parse(response_mode, kind) else { fail wrong("Invalid parameter: response_mode") }
+    // A token in a query ends up in logs.
+    if kind.is_direct() && mode is .Query { fail wrong("Response_mode 'query' not allowed for implicit or hybrid flow") }
+    if kind.is_direct() && mode is .QueryJwt && (vein.attribute(client, "authorization.encrypted.response.alg").trim().is_empty() || vein.attribute(client, "authorization.encrypted.response.enc").trim().is_empty()) {
+        fail wrong("Response_mode 'query.jwt' is allowed only when the authorization response token is encrypted")
+    }
+    if !kind.is_implicit() && !(client.standard_flow_enabled ?? true) { fail switched_off("Standard") }
+    if kind.is_direct() && vein.has_flag(client, "dpop.bound.access.tokens") {
+        fail vein.Refusal { status: 401, error: "unauthorized_client", description: "DPoP is not supported for implicit nor hybrid flows. Client requires DPoP bound access tokens.", event: "not_allowed" }
+    }
+    if kind.is_direct() && !(client.implicit_flow_enabled ?? false) { fail switched_off("Implicit") }
+    Shape { kind, mode }
+}
+
+priv fn wrong(description: str) -> vein.Refusal { vein.refuse("invalid_request", description, "invalid_request") }
+
+priv fn switched_off(flow: str) -> vein.Refusal {
+    vein.Refusal {
+        status: 401,
+        error: "unauthorized_client",
+        description: "Client is not allowed to initiate browser login with given response_type. $flow flow is disabled for the client.",
+        event: "not_allowed",
+    }
+}
+
+/// An answer on its way through the browser. It holds codes and tokens, so it cannot be printed.
+@derive(Eq)
+pub enum Answer {
+    /// A redirect with status 302.
+    Redirect { to: str },
+    /// A page that posts these fields. Escape them for HTML.
+    Form { to: str, fields: Vec<(str, str)> },
+}
+
+/// Puts the parameters of an answer where `mode` wants them. For a JWT mode, `fields` is the one
+/// field `response`. `uri` must come from [[vein.redirect.resolve]].
+pub fn send(mode: Mode, uri: str, fields: Vec<(str, str)>) -> Answer {
+    let hash = (try uri.find("#")).ok() ?? uri.len()
+    let ask = (try uri[..hash].clone().find("?")).ok() ?? hash
+    let query = if ask < hash { without_reserved(uri[ask + 1..hash].clone()) } else { "" }
+    let fragment = if hash < uri.len() { without_reserved(uri[hash + 1..].clone()) } else { "" }
+    match mode {
+        .Query | .QueryJwt => append(mut query, fields),
+        .Fragment => append(mut fragment, fields),
+        // The token stands alone, as clients expect it.
+        .FragmentJwt => { fragment = ""; append(mut fragment, fields) }
+        .Form | .FormJwt => {},
+    }
+    let base = without_default_port(uri[..ask].clone())
+    let origin = vein.redirect.origin(base)
+    let to = "${to_ascii(origin, true)}${to_ascii(base[origin.len()..].clone(), false)}"
+    if !query.is_empty() { to.push("?${to_ascii(query, false)}") }
+    if !fragment.is_empty() { to.push("#${to_ascii(fragment, false)}") }
+    match mode { .Form | .FormJwt => .Form { to, fields: fields.clone() }, _ => .Redirect { to } }
+}
+
+priv fn append(mut text: str, fields: Vec<(str, str)>) {
+    for field in fields {
+        if !text.is_empty() { text.push("&") }
+        text.push("${field.0}=")
+        std.enc.push_percent(mut text, field.1, .Component)
+    }
+}
+
+/// A query or fragment without the parameters that the server sets.
+priv fn without_reserved(text: str) -> str {
+    let kept: Vec<str> = []
+    for part in std.text.split(text, "&") {
+        let end = (try part.find("=")).ok() ?? part.len()
+        if !vein.redirect.is_reserved(part[..end].clone()) && !part.is_empty() { kept.push(part.clone()) }
+    }
+    std.text.join(kept, "&")
+}
+
+priv fn without_default_port(base: str) -> str {
+    let port = if base.starts_with("http://") { ":80" } else if base.starts_with("https://") { ":443" } else { return base.clone() }
+    let origin = vein.redirect.origin(base)
+    if !origin.ends_with(port) { return base.clone() }
+    "${origin[..origin.len() - port.len()]}${base[origin.len()..]}"
+}
+
+/// A `Location` header is visible ASCII. A redirect URI may also have brackets, which belong only
+/// around the address of a host.
+priv fn to_ascii(text: str, is_host: bool) -> str {
+    let out = ""
+    for c in text.chars() {
+        let own: u32 = c
+        if own > 32 && own < 127 && (is_host || (own != '[' && own != ']')) {
+            out.push_scalar(own)
+        } else {
+            let one = ""
+            one.push_scalar(own)
+            std.enc.push_percent(mut out, one, .Component)
+        }
+    }
+    out
+}
+
+/// The text behind `%41`. What is no such code stays.
+fn decode(text: str) -> str {
+    let out = ""
+    std.enc.push_percent_decode_lossy(mut out, text)
+    out
+}

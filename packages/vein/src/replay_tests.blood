@@ -1,0 +1,546 @@
+/// Takes the steps that `scripts/record-tokens.sh` took with Keycloak, and compares every claim of
+/// every answer. Ids, signatures and times differ, but the time between two moments does not.
+namespace vein
+
+/// A browser that is logged in.
+priv struct Browser { session_id: str, theirs: str }
+
+priv struct Replay {
+    niche: stem.key.Niche,
+    /// Milliseconds between the recording and now.
+    shift: i64,
+    /// Tokens and codes of earlier steps, such as `access:first`.
+    held: std.BTreeMap<str, str> = std.BTreeMap.new(),
+    browsers: std.BTreeMap<str, Browser> = std.BTreeMap.new(),
+    plans: std.BTreeMap<str, vein.plan.Plan> = std.BTreeMap.new(),
+    /// Opens tokens that the client `sealed` gets.
+    client_key: clot.Thrombin,
+}
+
+priv fn Replay.close(move r: Replay) {
+    let Replay { niche, client_key, .. } = move r
+    niche.close()
+    client_key.wipe()
+}
+
+priv struct Outcome { status: i64 = 200, body: str = "" }
+
+priv fn Outcome.refused(r: Refusal) -> Outcome { Outcome { status: r.status, body: r.body() } }
+
+priv fn vein.claim.Claim.words(c: vein.claim.Claim) -> Vec<str> { vein.claim.texts_of(.Some(c.clone())) }
+
+/// A form as the server reads it.
+priv fn Replay.form(r: Replay, step: vein.claim.Claim) -> std.BTreeMap<str, str> {
+    let found = std.BTreeMap.new<str, str>()
+    for pair in step.field("form").items() {
+        let own = pair.words()
+        found.insert(own[0].clone(), r.value(own[1]))
+    }
+    found
+}
+
+/// `@access:first` stands for a token, and other text for itself.
+priv fn Replay.value(r: Replay, text: str) -> str { if text.starts_with("@") { r.held.get_cloned(text[1..].clone()) ?? "gone" } else { text.clone() } }
+
+/// The plan of a client, which stays in memory until the realm changes.
+priv fn Replay.load(mut r: Replay, client_id: str) -> Option<vein.plan.Plan> needs { sql.Db } fails { sql.Error } {
+    if r.plans.get_cloned(client_id) is .Some(known) { if known.is_current()? { return .Some(known.clone()) } }
+    let .Some(fresh) = vein.plan.find(GARDEN, client_id)? else { return .None }
+    r.plans.insert(client_id.clone(), fresh.clone())
+    .Some(fresh)
+}
+
+priv fn Replay.plan(mut r: Replay, client: str) -> vein.plan.Plan needs { sql.Db } fails { sql.Error } {
+    let .Some(plan) = r.load(if client == "cellar" { "cellar.x" } else { client })? else { fail sql.Error.NotFound }
+    plan.clone()
+}
+
+priv fn Replay.read(r: Replay, text: str) -> Option<vein.claim.Claims> needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    vein.check.read(r.niche, garden_address(), GARDEN, marrow.realm.version(GARDEN)? ?? 0, text)?
+}
+
+/// What the caller of `vein` does after a login: a session, and the client in it.
+priv fn start(plan: vein.plan.Plan, user_id: str, name: str, notes: std.BTreeMap<str, str>, now: i64) -> plasma.UserSession needs { sql.Db, std.sys.Random } fails { sql.Error, clot.Error } {
+    let session = plasma.UserSession {
+        id: clot.random_uuid()?, realm_id: GARDEN, user_id: user_id.clone(), login_username: name.clone(), auth_method: PROTOCOL, started_at: now, last_seen_at: now, notes: notes.clone(),
+    }
+    marrow.session.create(session)?
+    session
+}
+
+priv fn enter(plan: vein.plan.Plan, session: plasma.UserSession, notes: std.BTreeMap<str, str>, redirect_uri: Option<str>, now: i64) -> vein.mapper.Login needs { sql.Db, std.sys.Random } fails { sql.Error, clot.Error } {
+    let client_session = vein.session.enter(plan, session, notes, redirect_uri, now)?
+    let .Some(bearer) = marrow.bearer.find(GARDEN, session.user_id)? else { fail sql.Error.NotFound }
+    vein.mapper.Login { bearer: bearer.clone(), session: session.clone(), client_session }
+}
+
+/// The token endpoint.
+priv fn Replay.token(mut r: Replay, step: vein.claim.Claim, now: i64) -> Outcome needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, clot.Error, stem.Refused } {
+    let form = r.form(step)
+    let plan = r.plan(step.field("client").word())?
+    let label = step.field("label").word()
+    let address = garden_address()
+    let scope = form.get_cloned("scope")
+    for kind in ["access", "id", "refresh"] { let _ = r.held.remove("$kind:$label") }
+    let answer = try {
+        match form.get_cloned("grant_type") ?? "" {
+            "password" => {
+                vein.scope.check(plan, scope)?
+                let .Some(user) = marrow.user.find_by_username(GARDEN, form.get_cloned("username") ?? "")? else { fail sql.Error.NotFound }
+                let notes = std.BTreeMap.new<str, str>()
+                notes.insert("iss", address.issuer.clone())
+                if scope is .Some(own) { notes.insert("scope", own.clone()) }
+                let session = start(plan, user.id ?? "", user.username ?? "", std.BTreeMap.new(), now)?
+                let login = enter(plan, session, notes, .None, now)?
+                vein.grant.issue(r.niche, address, plan, login, .Password, scope ?? "", now)?
+            }
+            "client_credentials" => {
+                vein.scope.check(plan, scope)?
+                let login = vein.session.service(address, plan, scope ?? "", "127.0.0.1", now)?
+                vein.grant.issue(r.niche, address, plan, login, .ClientCredentials, scope ?? "", now)?
+            }
+            "authorization_code" => vein.grant.exchange(r.niche, address, plan, form.get_cloned("code"), form.get_cloned("redirect_uri"), form.get_cloned("code_verifier"), now)?,
+            _ => vein.grant.refresh(r.niche, address, plan, form.get_cloned("refresh_token"), scope, now)?,
+        }
+    } catch { Refusal { status, error, description, event } => return Outcome.refused(Refusal { status, error: error.clone(), description: description.clone(), event: event.clone() }), e => fail e }
+    let body = vein.claim.Claim.parse(answer.body) ?? .Null
+    for kind in ["access", "id", "refresh"] { if body.field("${kind}_token") is .Text(text) { r.held.insert("$kind:$label", text.clone()) } }
+    Outcome { body: answer.body.clone() }
+}
+
+priv fn Replay.introspect(mut r: Replay, step: vein.claim.Claim, now: i64) -> Outcome needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, clot.Error, stem.Refused } {
+    let form = r.form(step)
+    let caller = r.plan(step.field("client").word())?
+    let hint = form.get_cloned("token_type_hint")
+    let text = vein.check.introspection_token(caller.client, form.get_cloned("token"), hint) catch { why => return Outcome.refused(why) }
+    let .Some(claims) = r.read(text)? else { return Outcome { body: vein.check.inactive() } }
+    let .Some(plan) = r.load(claims.client_id ?? "")? else { return Outcome { body: vein.check.inactive() } }
+    let body = vein.check.introspect(r.niche, garden_address(), plan, claims, caller.client, hint, step.field("accept").word() == "application/jwt", now) catch { Refusal { status, error, description, event } => return Outcome.refused(Refusal { status, error: error.clone(), description: description.clone(), event: event.clone() }), e => fail e }
+    Outcome { body }
+}
+
+priv fn Replay.user_info(mut r: Replay, step: vein.claim.Claim, now: i64) -> (Outcome, str) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, clot.Error, stem.Refused } {
+    let found = r.read(r.value(step.field("token").word()))?
+    let plan: Option<vein.plan.Plan> = if found is .Some(claims) { r.load(claims.client_id ?? "")? } else { .None }
+    let answer = try {
+        if found is .Some(claims) && plan is .Some(own) { vein.check.user_info(r.niche, garden_address(), own, claims, now)? } else { fail vein.check.stranger(found) }
+    } catch { Refusal { status, error, description, event } => return (Outcome { status }, Refusal { status, error: error.clone(), description: description.clone(), event: event.clone() }.challenge(GARDEN)), e => fail e }
+    (Outcome { body: answer.body.clone() }, answer.content_type.clone())
+}
+
+priv fn Replay.revoke(mut r: Replay, step: vein.claim.Claim, now: i64) -> Outcome needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, clot.Error, stem.Refused } {
+    let token = r.form(step).get_cloned("token")
+    let claims = r.read(token ?? "")?
+    vein.check.revoke(garden_address(), r.plan(step.field("client").word())?, token, claims, now) catch { Refusal { status, error, description, event } => return Outcome.refused(Refusal { status, error: error.clone(), description: description.clone(), event: event.clone() }), e => fail e }
+    Outcome {}
+}
+
+priv fn Replay.change(mut r: Replay, step: vein.claim.Claim, now: i64) needs { sql.Db } fails { sql.Error, plasma.Rejected, marrow.client.Unsupported } {
+    let id = step.field("id").word()
+    let set = step.field("set")
+    let since = if set.field("notBefore") is .Number(text) { phenotype.number.parse_long(text) ?? 0 } else { 0 }
+    let not_before: Option<i32> = if set.field("notBefore") is .Null { .None } else if since == 0 { .Some(0) } else { .Some((since + r.shift / 1_000).to_i32()) }
+    match step.field("kind").word() {
+        "realm" => {
+            let patch = plasma.decode<plasma.Realm>(set.json())?
+            patch.not_before = not_before
+            marrow.realm.update(GARDEN, patch)?
+        }
+        "client" => marrow.client.update(GARDEN, id, plasma.Client { not_before })?,
+        "user" => marrow.user.update(GARDEN, id, plasma.decode<plasma.User>(set.json())?)?,
+        "revoke-consent" => {
+            let _ = marrow.credential.revoke_consent(GARDEN, id, set.word())?
+            let life = marrow.session.Lifetimes { limits: r.plan(set.word())?.realm.session_limits(), now }
+            for offline in [false, true] { for own in marrow.session.of_user(GARDEN, id, offline, life)? { let _ = marrow.session.delete_client(GARDEN, own.id, offline, set.word())? } }
+        }
+        _ => {
+            let _ = marrow.session.delete_of_user(GARDEN, id, false)?
+            marrow.user.update(GARDEN, id, plasma.User { not_before: .Some((now / 1_000).to_i32()) })?
+        }
+    }
+}
+
+/// The authorization endpoint, with the login before it.
+priv fn Replay.login(mut r: Replay, step: vein.claim.Claim, now: i64) -> vein.claim.Claim needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, clot.Error, stem.Refused } {
+    let form = r.form(step)
+    let plan = r.plan(step.field("client").word())?
+    let address = garden_address()
+    let asked = form.get_cloned("redirect_uri")
+    let .Some(redirect_uri) = vein.redirect.resolve(address, plan.client, asked, is_oidc(form.get_cloned("scope") ?? "")) else { return page("Invalid parameter: redirect_uri") }
+    let answer = r.authorize(step, form, plan, redirect_uri, now) catch {
+        Refusal { status, error, description, event } => {
+            let why = Refusal { status, error: error.clone(), description: description.clone(), event: event.clone() }
+            let mode = vein.answer.Mode.for_refusal(form.get_cloned("response_mode"), form.get_cloned("response_type"))
+            vein.grant.deny(r.niche, address, plan, mode, redirect_uri, form.get_cloned("state"), why, now) catch { Refusal { .. } => fail sql.Error.NotFound, e => fail e }
+        }
+        e => fail e,
+    }
+    let shown = shown_answer(answer)
+    let label = step.field("label").word()
+    for own in [("code", "code"), ("access_token", "access"), ("id_token", "id")] {
+        let _ = r.held.remove("${own.1}:$label")
+        for pair in shown.field("with").items() {
+            let words = pair.words()
+            if words[0] == own.0 { r.held.insert("${own.1}:$label", words[1].clone()) }
+        }
+    }
+    shown
+}
+
+priv fn Replay.authorize(mut r: Replay, step: vein.claim.Claim, form: std.BTreeMap<str, str>, plan: vein.plan.Plan, redirect_uri: str, now: i64) -> vein.answer.Answer
+    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { Refusal, sql.Error, clot.Error, stem.Refused }
+{
+    let scope = form.get_cloned("scope") ?? ""
+    let shape = vein.answer.check(plan, vein.answer.Asked {
+        response_type: form.get_cloned("response_type"), response_mode: form.get_cloned("response_mode"), scope: form.get_cloned("scope"), nonce: form.get_cloned("nonce"),
+        code_challenge: form.get_cloned("code_challenge"), code_challenge_method: form.get_cloned("code_challenge_method"),
+    })?
+    let name = step.field("browser").word()
+    let theirs = ""
+    for pair in step.field("answer").field("with").items() { let words = pair.words(); if words[0] == "session_state" { theirs = words[1].clone() } }
+    let is_fresh = step.field("asked") == .Bool(true)
+    let .Some(user) = marrow.user.find_by_username(GARDEN, step.field("user").word())? else { fail sql.Error.NotFound }
+    let user_id = user.id.clone() ?? ""
+    let marks = std.BTreeMap.new<str, str>()
+    marks.insert("AUTH_TIME", "${now / 1_000}")
+    let session: Option<plasma.UserSession> = .None
+    if r.browsers.get_cloned(name) is .Some(own) {
+        if !is_fresh || own.theirs == theirs { session = marrow.session.find(GARDEN, own.session_id, false, vein.lifespan.lifetimes(plan, now))? }
+    }
+    if session is .Some(own) && is_fresh {
+        let again = own.clone()
+        again.notes = marks.clone()
+        let _ = marrow.session.save(mut again)?
+        session = .Some(again)
+    }
+    let here = if session is .Some(own) { own.clone() } else { start(plan, user_id, user.username ?? "", marks, now)? }
+    if !(session.is_some() && theirs.is_empty()) { r.browsers.insert(name.clone(), Browser { session_id: here.id.clone(), theirs }) }
+    let notes = std.BTreeMap.new<str, str>()
+    notes.insert("iss", garden_address().issuer.clone())
+    notes.insert("level-of-authentication", if is_fresh { "1" } else { "0" })
+    if !is_fresh { notes.insert("SSO_AUTH", "true") }
+    for own in ["scope", "response_type", "nonce", "claims", "acr_values"] { if form.get_cloned(own) is .Some(text) { notes.insert(own.clone(), text.clone()) } }
+    if step.field("consented") == .Bool(true) {
+        let ids = [own.id.clone() ?? "" for own in vein.scope.to_consent(plan, user_id, "", scope)?]
+        std.Vec.append_move(mut ids, marrow.credential.consented_scopes(GARDEN, user_id, plan.key())? ?? [])
+        marrow.credential.grant_consent(GARDEN, user_id, plan.key(), ids, now)?
+    }
+    let login = enter(plan, here, notes, .Some(redirect_uri.clone()), now)?
+    let request = vein.grant.Request {
+        shape, redirect_uri: redirect_uri.clone(), sent_redirect_uri: form.get_cloned("redirect_uri"), scope, state: form.get_cloned("state"), nonce: form.get_cloned("nonce"),
+        code_challenge: form.get_cloned("code_challenge"), code_challenge_method: form.get_cloned("code_challenge_method"),
+    }
+    vein.grant.authorize(r.niche, garden_address(), plan, login, request, now)?
+}
+
+priv fn object(entries: Vec<(str, vein.claim.Claim)>) -> vein.claim.Claim {
+    let all = std.BTreeMap.new<str, vein.claim.Claim>()
+    for own in entries { all.insert(own.0.clone(), own.1.clone()) }
+    .Map(all)
+}
+
+priv fn page(text: str) -> vein.claim.Claim { object([("by", .Text("page")), ("text", .Text(text.clone()))]) }
+
+priv fn shown(by: str, to: str, with: Vec<vein.claim.Claim>) -> vein.claim.Claim { object([("by", .Text(by.clone())), ("to", .Text(to.clone())), ("with", .List(with.clone()))]) }
+
+/// An answer as the recording writes it.
+priv fn shown_answer(answer: vein.answer.Answer) -> vein.claim.Claim {
+    match answer {
+        .Form { to, fields } => shown("form", to, [vein.claim.Claim.texts([own.0.clone(), own.1.clone()]) for own in fields]),
+        .Redirect { to } => {
+            let hash = (try to.find("#")).ok()
+            let ask = (try to.find("?")).ok()
+            if hash is .Some(i) { return shown("fragment", to[..i].clone(), pairs(to[i + 1..].clone())) }
+            if ask is .Some(i) { return shown("query", to[..i].clone(), pairs(to[i + 1..].clone())) }
+            shown("none", to, [])
+        }
+    }
+}
+
+priv fn pairs(text: str) -> Vec<vein.claim.Claim> {
+    let found: Vec<vein.claim.Claim> = []
+    for part in std.text.split(text, "&") {
+        let at = (try part.find("=")).ok() ?? part.len()
+        let value = if at < part.len() { part[at + 1..].clone() } else { "" }
+        if !part.is_empty() { found.push(vein.claim.Claim.texts([part[..at].clone(), vein.answer.decode(value.replace("+", " "))])) }
+    }
+    found
+}
+
+/// Shows the tokens inside a value as their header and claims, after opening the sealed ones.
+priv fn Replay.unfold(r: Replay, value: vein.claim.Claim) -> vein.claim.Claim needs { std.sys.Random } {
+    match value {
+        .Text(text) => {
+            if !text.starts_with("eyJ") { return value.clone() }
+            let parts = std.text.split(text, ".").len()
+            if parts == 3 { if (try clot.Jws.parse(text)) is .Ok(token) {
+                let header = vein.claim.Claim.parse(std.text.from_utf8_lossy(token.header_json())) ?? .Null
+                let claims = vein.claim.Claim.parse(std.text.from_utf8_lossy(token.unverified_payload())) ?? .Null
+                return object([("header", header), ("claims", r.unfold(claims))])
+            } }
+            if parts != 5 { return value.clone() }
+            let .Ok(token) = (try clot.Jwe.parse(text)) else { return value.clone() }
+            let bytes = token.decrypt(r.client_key, [token.header.wrapping], [token.header.cipher]) catch { _ => return value.clone() }
+            let plain = std.text.from_utf8_lossy(bytes)
+            let content = if plain.starts_with("{") { vein.claim.Claim.parse(plain) ?? .Null } else { r.unfold(.Text(plain)) }
+            object([("wrapping", .Text(token.header.wrapping.name())), ("cipher", .Text(token.header.cipher.name())), ("cty", .Text(token.header.cty.clone() ?? "")), ("kid", .Text(token.header.kid.clone() ?? "")), ("inside", content)])
+        }
+        .List(items) => .List([r.unfold(item) for item in items]),
+        .Map(entries) => {
+            let all = std.BTreeMap.new<str, vein.claim.Claim>()
+            for name in entries.keys_cloned() { all.insert(name.clone(), r.unfold(entries.get_cloned(name) ?? .Null)) }
+            .Map(all)
+        }
+        _ => value.clone(),
+    }
+}
+
+/// Replaces every UUID in a text, so that two of them compare as equal.
+priv fn without_uuids(text: str) -> str {
+    let bytes: [u8] = text
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < bytes.len {
+        if i + 36 <= bytes.len && is_uuid(bytes[i..i + 36]) { out.push_str("<uuid>"); i += 36; continue }
+        out.push_byte(bytes[i])
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn is_uuid(bytes: [u8]) -> bool {
+    let at: u64 = 0
+    for b in bytes {
+        let is_dash = at == 8 || at == 13 || at == 18 || at == 23
+        if is_dash != (b == '-') { return false }
+        if !is_dash && !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+        at += 1
+    }
+    true
+}
+
+/// Names whose values only have to be there.
+priv fn is_vague(name: str) -> bool {
+    match name { "sid" | "session_state" | "at_hash" | "c_hash" | "s_hash" | "kid" | "code" | "clientHost" | "clientAddress" | "note" => true, _ => false }
+}
+
+priv fn is_time(name: str) -> bool { match name { "exp" | "auth_time" | "expires_in" | "refresh_expires_in" | "not-before-policy" => true, _ => false } }
+
+/// Lists that are sets, and texts that are lists of words.
+priv fn canonical(value: vein.claim.Claim) -> str {
+    match value {
+        .List(items) => {
+            let all = [canonical(item) for item in items]
+            all.sort()
+            "[${std.text.join(all, ",")}]"
+        }
+        .Map(entries) => {
+            let all: Vec<str> = []
+            for name in entries.keys_cloned() { all.push("$name:${canonical(entries.get_cloned(name) ?? .Null)}") }
+            "{${std.text.join(all, ",")}}"
+        }
+        .Text(text) => "\"${without_uuids(text)}\"",
+        _ => value.json(),
+    }
+}
+
+priv fn number_of(value: vein.claim.Claim) -> i64 { match value { .Number(text) | .Text(text) => phenotype.number.parse_long(text) ?? -1, _ => -1 } }
+
+priv fn say(at: str, theirs: str, ours: str) -> Option<str> { .Some("$at: Keycloak has $theirs, we have $ours") }
+
+/// Where two values differ, if they do. `base` is the `iat` around both of them.
+priv fn differ(at: str, theirs: vein.claim.Claim, ours: vein.claim.Claim, base: (i64, i64)) -> Option<str> {
+    let name = if (try at.rfind("/")).ok() is .Some(i) { at[i + 1..].clone() } else { at.clone() }
+    if is_vague(name) && !(theirs is .Null) && !(ours is .Null) { return .None }
+    if name == "iat" { return if ours is .Null { say(at, theirs.json(), "nothing") } else { .None } }
+    if theirs == ours { return .None }
+    // The recording could not read where a form goes.
+    if at == "/to" && theirs == .Text("") { return .None }
+    if is_time(name) && !(theirs is .Null) && !(ours is .Null) {
+        let is_moment = name == "exp" || name == "auth_time" || (name == "not-before-policy" && number_of(theirs) > 0)
+        let a = if is_moment && base.0 > 0 { number_of(theirs) - base.0 } else { number_of(theirs) }
+        let b = if is_moment && base.1 > 0 { number_of(ours) - base.1 } else { number_of(ours) }
+        // The recording took a second here and there.
+        if is_moment && base.0 == 0 { return .None }
+        return if (a - b).abs() <= 3 { .None } else { say(at, "$a", "$b") }
+    }
+    match (theirs, ours) {
+        (.Map(a), .Map(b)) => {
+            let inner = base
+            if a.get_cloned("iat") is .Some(x) && b.get_cloned("iat") is .Some(y) { inner = (number_of(x), number_of(y)) }
+            for own in b.keys_cloned() { if !a.contains(own) { return say(at, "no $own", (b.get_cloned(own) ?? .Null).json()) } }
+            for own in a.keys_cloned() {
+                let .Some(other) = b.get_cloned(own) else { return say(at, "$own ${(a.get_cloned(own) ?? .Null).json()}", "none") }
+                if differ("$at/$own", a.get_cloned(own) ?? .Null, other, inner) is .Some(why) { return .Some(why) }
+            }
+            .None
+        }
+        (.List(a), .List(b)) => {
+            // The parameters of an answer have an order and a name.
+            let is_with = name == "with" && a.len() == b.len()
+            if is_with {
+                for i in 0..a.len() {
+                    let (x, y) = (a[i].items(), b[i].items())
+                    if x.len() != 2 || y.len() != 2 || x[0] != y[0] { return say(at, theirs.json(), ours.json()) }
+                    if differ("$at/${x[0].word()}", x[1], y[1], base) is .Some(why) { return .Some(why) }
+                }
+                return .None
+            }
+            if canonical(theirs) == canonical(ours) { .None } else { say(at, theirs.json(), ours.json()) }
+        }
+        (.Text(a), .Text(b)) => {
+            let x: Vec<str> = if name == "scope" { words(a) } else { [without_uuids(a)] }
+            let y: Vec<str> = if name == "scope" { words(b) } else { [without_uuids(b)] }
+            x.sort()
+            y.sort()
+            if x == y { .None } else { say(at, a, b) }
+        }
+        _ => if theirs == ours { .None } else { say(at, theirs.json(), ours.json()) },
+    }
+}
+
+/// The fields of a form have no order.
+priv fn in_order(answer: vein.claim.Claim) -> vein.claim.Claim {
+    let .Map(entries) = answer.clone() else { return answer.clone() }
+    if answer.field("by").word() != "form" { return answer.clone() }
+    let fields = answer.field("with").items()
+    fields.sort_by { (a: vein.claim.Claim, b: vein.claim.Claim) -> std.Ordering => a.words()[0].cmp(b.words()[0]) }
+    entries.insert("with", .List(move fields))
+    .Map(entries)
+}
+
+/// Our answer to a step, and where it differs from the recorded one.
+priv fn Replay.take(mut r: Replay, step: vein.claim.Claim) -> Option<str>
+    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, clot.Error, stem.Refused, plasma.Rejected, marrow.client.Unsupported }
+{
+    let now = number_of(step.field("at")) * 1_000 + r.shift
+    let theirs = step.field("answer")
+    let action = step.field("do").word()
+    if action == "change" { r.change(step, now)?; return .None }
+    if action == "login" { return differ("", r.unfold(in_order(theirs)), r.unfold(in_order(r.login(step, now)?)), (0, 0)) }
+    let mark = ""
+    let outcome = match action {
+        "token" => r.token(step, now)?,
+        "introspect" => r.introspect(step, now)?,
+        "revoke" => r.revoke(step, now)?,
+        _ => { let (own, header) = r.user_info(step, now)?; mark = header; own }
+    }
+    let status = number_of(step.field("status"))
+    // Nobody may take an ID token for access, so introspection says nothing about one.
+    if action == "introspect" && theirs.field("token_type") == .Text("ID") { return if outcome.body == vein.check.inactive() { .None } else { .Some("an ID token counts as active") } }
+    if outcome.status != status { return .Some("Keycloak answers $status ${theirs.json()}, we answer ${outcome.status} ${outcome.body}") }
+    if action == "userinfo" {
+        let expected = if status == 200 { step.field("type").word() } else { step.field("challenge").word() }
+        if !expected.starts_with(mark) || mark.is_empty() { return .Some("Keycloak has the header $expected, we have $mark") }
+        if status != 200 { return .None }
+    }
+    let ours: vein.claim.Claim = if outcome.body.is_empty() { .Null } else { vein.claim.Claim.parse(outcome.body) ?? .Text(outcome.body.clone()) }
+    if theirs is .Text(text) && text.trim().is_empty() && ours is .Null { return .None }
+    differ("", r.unfold(theirs), r.unfold(ours), (0, 0))
+}
+
+/// The differences that are on purpose.
+priv fn is_meant(difference: str) -> bool {
+    // An offline session without clients is gone at once.
+    difference.ends_with("Keycloak has Session doesn't have required client, we have Offline user session not found")
+        // No mapper changes the `typ` of a token, so the check gets as far as the client.
+        || (difference.contains("Token verification failed") && difference.ends_with("error_description=\"Client not found\""))
+}
+
+/// Half a recording takes half as long. The second half starts at a change of a setting or at a
+/// login with a password, and needs nothing from the first.
+@derive(Copy)
+priv enum Part { First, Second }
+
+/// Takes the steps of a recording and prints every difference. Returns whether there are none but
+/// the `meant` ones that are on purpose.
+priv fn is_faithful(name: str, part: Part, meant: u64) -> bool needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { sql.Error, clot.Error, stem.Refused, plasma.Rejected, marrow.client.Unsupported, std.sys.IoError, std.Malformed, std.os.Errno }
+{
+    plant_garden()?
+    let steps = recorded(name)?.items()
+    let shift = stem.key.wall_ms() / 1_000 * 1_000 - number_of(steps[0].field("at")) * 1_000
+    let secret = std.enc.base64_decode_vec(recorded("garden")?.field("clientKey").word(), .Standard)?
+    let r = Replay { niche: stem.key.Niche.new(), shift, client_key: clot.Thrombin.from_der(secret)? }
+    defer r.close()
+    let wrong: u64 = 0
+    let on_purpose: u64 = 0
+    let half = steps.len() / 2
+    while half < steps.len() && steps[half].field("do").word() != "change" && !steps[half].field("form").json().contains("\"password\"") { half += 1 }
+    let from = if part is .Second { half } else { 0 }
+    let to = if part is .First { half } else { steps.len() }
+    for i in from..to {
+        let why = r.take(steps[i])?
+        if why is .Some(text) {
+            if is_meant(text) { on_purpose += 1; continue }
+            wrong += 1
+            std.sys.Stdio.eprintln("$name ${i + 1} ${steps[i].field("do").word()} ${steps[i].field("client").word()} ${steps[i].field("form").json()}: $text")
+        }
+    }
+    if on_purpose != meant { std.sys.Stdio.eprintln("$name: $on_purpose differences on purpose instead of $meant") }
+    wrong == 0 && on_purpose == meant
+}
+
+test "tokens for passwords are those of Keycloak" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } { assert is_faithful("tokens", .First, 2)? }
+    }
+}
+
+test "tokens for passwords and for clients themselves are those of Keycloak" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } { assert is_faithful("tokens", .Second, 0)? }
+    }
+}
+
+test "answers to logins and tokens for codes are those of Keycloak" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } { assert is_faithful("logins", .First, 0)? }
+    }
+}
+
+test "reuse, revocation and changed settings have the effects of Keycloak" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } { assert is_faithful("logins", .Second, 1)? }
+    }
+}
+
+test "tokens for passwords are those of Keycloak on PostgreSQL" {
+    provide { std.sys.Host } {
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { assert is_faithful("tokens", .First, 2)? }
+        }
+    }
+}
+
+test "tokens for passwords and for clients themselves are those of Keycloak on PostgreSQL" {
+    provide { std.sys.Host } {
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { assert is_faithful("tokens", .Second, 0)? }
+        }
+    }
+}
+
+test "answers to logins and tokens for codes are those of Keycloak on PostgreSQL" {
+    provide { std.sys.Host } {
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { assert is_faithful("logins", .First, 0)? }
+        }
+    }
+}
+
+test "reuse, revocation and changed settings have the effects of Keycloak on PostgreSQL" {
+    provide { std.sys.Host } {
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { assert is_faithful("logins", .Second, 1)? }
+        }
+    }
+}
