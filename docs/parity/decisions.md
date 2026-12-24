@@ -6,8 +6,10 @@ The customer's answers to [conflicts.md](conflicts.md), given on 2026-12-24.
 
 | Conflict | Decision |
 |---|---|
-| CONF-01, CONF-02, CONF-05 | One small hand-written JavaScript file is allowed, only where a browser offers no other way: security keys and passkeys, forms that submit themselves, and the session status iframe. It has no dependencies and no build step. Every page except those for security keys and the iframe must also work without it. |
-| CONF-03, CONF-04 | The admin and account consoles are server-rendered HTML in Blood, with every setting available. |
+| CONF-01, CONF-02, CONF-05 | One small hand-written JavaScript file is allowed, only where a browser offers no other way: security keys and passkeys, forms that submit themselves, and the session status iframe. It has no dependencies and no build step. Every sign-in page except those for security keys must also work without it. |
+| CONF-03, CONF-04 | The admin and account consoles are built with Blood's `ui` library and run in the browser through `ui.web`, with every setting available. The JavaScript loader of `ui.web` ships unchanged from the official package. |
+| Sign-in pages | Login, registration, password reset, one-time codes and consent are real HTML forms from the server, styled to match the consoles. In a browser, `ui` has no password field, turns off autocomplete and has no HTML form, so existing scripts and password managers would fail. |
+| Design | All pages share one blood-themed design. Use the frontend design skill when you build them. |
 | CONF-11 | Write the server side of Kerberos (SPNEGO) in Blood, for AES tickets only. |
 | CONF-20 | Hemlock has its own schema. Realms move by export and import, and a tool also copies a Keycloak PostgreSQL database directly. |
 | CONF-26 | Only `HEMLOCK_*` setting names. |

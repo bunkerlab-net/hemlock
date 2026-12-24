@@ -6,7 +6,7 @@ This page describes the target design. It does not report what works today.
 
 ## Rules
 
-1. **All code is Blood.** Configuration formats such as YAML, HCL, Pkl, SQL and Dockerfiles, and small shell scripts, are the exceptions. So is one small JavaScript file, for what a browser offers no other way to do. [decisions.md](parity/decisions.md) says exactly when.
+1. **All code is Blood.** Configuration formats such as YAML, HCL, Pkl, SQL and Dockerfiles, and small shell scripts, are the exceptions. So are the JavaScript loader of Blood's `ui.web`, shipped unchanged, and one small JavaScript file of our own, for what a browser offers no other way to do. [decisions.md](parity/decisions.md) says exactly when.
 2. **Only official packages.** Dependencies come from `std` and Blood's own packages.
 3. **All state is in the database.** A replica keeps nothing that another replica needs: no files, no volumes, no sticky sessions. This covers user sessions, authentication sessions, authorization codes, action tokens, replay caches, login failures, signing keys and job leases.
 4. **Memory holds only disposable copies.** A cache entry must be safe to lose at any moment, and its version in the database decides whether it is current.
