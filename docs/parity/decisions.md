@@ -10,6 +10,7 @@ The customer's answers to [conflicts.md](conflicts.md), given on 2026-12-24.
 | CONF-03, CONF-04 | The admin and account consoles are built with Blood's `ui` library and run in the browser through `ui.web`, with every setting available. The JavaScript loader of `ui.web` ships unchanged from the official package. |
 | Sign-in pages | Login, registration, password reset, one-time codes and consent are real HTML forms from the server, styled to match the consoles. In a browser, `ui` has no password field, turns off autocomplete and has no HTML form, so existing scripts and password managers would fail. |
 | Design | All pages share one blood-themed design. Use the frontend design skill when you build them. |
+| Features | Every feature that Keycloak 26.8.4 has on by default is on by default in Hemlock too. The unit that finishes one turns it on in `packages/aorta/src/genome.blood`. The first release waits until the start log names no missing feature. |
 | CONF-11 | Write the server side of Kerberos (SPNEGO) in Blood, for AES tickets only. |
 | CONF-20 | Hemlock has its own schema. Realms move by export and import, and a tool also copies a Keycloak PostgreSQL database directly. |
 | CONF-26 | Only `HEMLOCK_*` setting names. |

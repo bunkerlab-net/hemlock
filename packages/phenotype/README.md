@@ -101,4 +101,4 @@ the user, and decides by what it reads after that.
   are, which matters near 63 characters. `local-date` uses the English form for a language that Keycloak has no
   texts for. The last sigma of a word can differ next to digits and quotes.
 - **Users from other stores.** The attributes that LDAP adds to a profile come with that unit.
-- **SCIM.** The context follows the source, but no answers were recorded: the feature is off by default.
+- **SCIM.** The context follows the source, but no answers were recorded. Each realm has SCIM off until an administrator turns it on.
