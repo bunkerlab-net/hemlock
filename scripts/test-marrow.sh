@@ -1,33 +1,38 @@
 #!/bin/sh
-# Runs every storage test on SQLite and on PostgreSQL 19, in a container that exists only for this
-# run. It fails if any of the tests did not really use PostgreSQL.
-# Arguments go to `blood test`, for example: scripts/test-marrow.sh -k lease
+# Runs every storage test on SQLite and on PostgreSQL 19. It fails if any of the tests did not
+# really use PostgreSQL. Needs Docker.
+#
+# POSTGRES_CONTAINER names a running container to use, as CI does. Without it, the script starts
+# one and removes it again. Arguments go to `blood test`, for example: scripts/test-marrow.sh -k lease
 set -eu
 cd "$(dirname "$0")/.."
 
-name="hemlock-marrow-test-$$"
-trap 'docker rm --force "$name" > /dev/null 2>&1 || true' EXIT
-trap 'exit 130' INT TERM
-
-# `fsync=off` is safe here because nothing outlives the container. The container's own time limit
-# removes it if this script is killed.
-docker run --detach --rm --name "$name" --publish 127.0.0.1::5432 \
-    --env POSTGRES_PASSWORD=marrow --entrypoint timeout docker.io/postgres:19-alpine \
-    1800 docker-entrypoint.sh postgres -c fsync=off -c max_connections=300 > /dev/null
+container="${POSTGRES_CONTAINER:-}"
+if [ -z "$container" ]; then
+    container="hemlock-marrow-test-$$"
+    trap 'docker rm --force "$container" > /dev/null 2>&1 || true' EXIT
+    trap 'exit 130' INT TERM
+    # `fsync=off` is safe here because nothing outlives the container. The container's own time limit
+    # removes it if this script is killed.
+    docker run --detach --rm --name "$container" --publish 127.0.0.1::5432 \
+        --env POSTGRES_PASSWORD=marrow --entrypoint timeout docker.io/postgres:19-alpine \
+        1800 docker-entrypoint.sh postgres -c fsync=off -c max_connections=300 > /dev/null
+fi
 
 # The image starts a temporary server first, which only listens on its Unix socket.
 tries=0
-until docker exec "$name" pg_isready --quiet --host 127.0.0.1 --username postgres; do
+until docker exec "$container" pg_isready --quiet --host 127.0.0.1 --username postgres; do
     tries=$((tries + 1))
     if [ "$tries" -gt 120 ]; then
         echo "PostgreSQL did not start" >&2
-        docker logs "$name" >&2
+        docker logs "$container" >&2
         exit 1
     fi
     sleep 0.5
 done
 
-port="$(docker port "$name" 5432/tcp | sed 's/.*://')"
+# A container of CI also listens on IPv6, which is a second line.
+port="$(docker port "$container" 5432/tcp | sed -n '1s/.*://p')"
 echo "Testing on PostgreSQL 19, port $port"
 
 # Blood would otherwise repeat the verdict of a run without a database.
@@ -36,7 +41,7 @@ HEMLOCK_TEST_PG_URL="postgres://postgres:marrow@127.0.0.1:$port/postgres?sslmode
     blood test crates/plasma crates/marrow "$@"
 
 # Each test that uses PostgreSQL creates a schema of its own, so the server knows how many did.
-used="$(docker exec "$name" psql --username postgres --tuples-only --no-align \
+used="$(docker exec "$container" psql --username postgres --tuples-only --no-align \
     --command "SELECT count(*) FROM pg_namespace WHERE nspname LIKE 't\_%'")"
 expected=1
 if [ "$#" -eq 0 ]; then
