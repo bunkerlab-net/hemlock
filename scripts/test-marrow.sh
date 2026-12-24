@@ -38,14 +38,14 @@ echo "Testing on PostgreSQL 19, port $port"
 # Blood would otherwise repeat the verdict of a run without a database.
 BLOOD_NO_VERDICT_CACHE=1 \
 HEMLOCK_TEST_PG_URL="postgres://postgres:marrow@127.0.0.1:$port/postgres?sslmode=disable" \
-    blood test packages/plasma packages/marrow packages/stem "$@"
+    blood test packages/plasma packages/marrow packages/stem packages/phenotype "$@"
 
 # Each test that uses PostgreSQL creates a schema of its own, so the server knows how many did.
 used="$(docker exec "$container" psql --username postgres --tuples-only --no-align \
     --command "SELECT count(*) FROM pg_namespace WHERE nspname LIKE 't\_%'")"
 expected=1
 if [ "$#" -eq 0 ]; then
-    expected="$(cat packages/marrow/src/*_tests.blood packages/stem/src/*_tests.blood | grep -c 'let pool = postgres_specimen(url)?')"
+    expected="$(cat packages/marrow/src/*_tests.blood packages/stem/src/*_tests.blood packages/phenotype/src/*_tests.blood | grep -c 'let pool = postgres_specimen(url)?')"
     # One test also needs a Keycloak checkout, which CI does not have.
     if [ ! -d "${HEMLOCK_KEYCLOAK_SRC:-.tmp/ref/keycloak}" ]; then
         echo "Storing Keycloak's test realms WAS NOT TESTED: set HEMLOCK_KEYCLOAK_SRC"

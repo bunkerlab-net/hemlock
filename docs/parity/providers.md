@@ -75,7 +75,7 @@ All state goes in SQLite or PostgreSQL. Keycloak has 75 JPA entities; run `grep 
 | PRV-STORE-03 | Client scopes | Scopes and their mappers | `model/jpa/src/main/java/org/keycloak/models/jpa/JpaClientScopeProviderFactory.java` | default | marrow | missing |
 | PRV-STORE-04 | Roles | Roles and composites | `model/jpa/src/main/java/org/keycloak/models/jpa/JpaRoleProviderFactory.java` | default | marrow | missing |
 | PRV-STORE-05 | Groups | Group tree and role mappings | `model/jpa/src/main/java/org/keycloak/models/jpa/JpaGroupProviderFactory.java` | default | marrow | missing |
-| PRV-STORE-06 | Users | Users, attributes, credentials, consents, links | `model/jpa/src/main/java/org/keycloak/models/jpa/JpaUserProviderFactory.java` | default | marrow | missing |
+| PRV-STORE-06 | Users | Users, attributes, credentials, consents, links | `model/jpa/src/main/java/org/keycloak/models/jpa/JpaUserProviderFactory.java` | default | marrow | done |
 | PRV-STORE-07 | Federated users | Local data of users from other sources | `model/jpa/src/main/java/org/keycloak/storage/jpa/JpaUserFederatedStorageProviderFactory.java` | default | marrow | missing |
 | PRV-STORE-08 | Identity providers | Providers and mappers | `model/jpa/src/main/java/org/keycloak/models/jpa/JpaIdentityProviderStorageProviderFactory.java` | default | marrow | missing |
 | PRV-STORE-09 | Organizations | Organizations, domains, invitations | `model/jpa/src/main/java/org/keycloak/organization/jpa/JpaOrganizationProviderFactory.java` | default | marrow | missing |

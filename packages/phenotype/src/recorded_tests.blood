@@ -1,0 +1,508 @@
+/// Takes the steps that `scripts/record-profile.sh` took with Keycloak, and compares the answers.
+namespace phenotype
+
+/// The PostgreSQL server to test on, when the environment names one.
+fn postgres_url() -> Option<str> needs { std.sys.Env } { std.sys.Env.var("HEMLOCK_TEST_PG_URL") }
+
+/// An empty schema of its own for one test, as in `marrow`.
+fn postgres_specimen(url: str) -> sql.pg.Pool
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { sql.Error, pg.Error, std.os.Errno }
+{
+    let schema = "t_${plasma.new_id()?.replace("-", "")}"
+    let maker = sql.pg.Pool.open_url(url)?
+    defer maker.close()
+    provide { sql.pg.Pooled(maker) } { sql.exec_script("CREATE SCHEMA $schema")? }
+    let config = pg.Config.from_url(url)?
+    config.options = "-c search_path=$schema"
+    sql.pg.Pool.open(sql.pg.PoolConfig { pg: config, max_size: 24 })?
+}
+
+const REALM: str = "r1"
+
+/// A realm as `stem` makes it, without its keys, clients and flows.
+fn plant(move settings: plasma.Realm) needs { sql.Db } fails { sql.Error } {
+    let _ = marrow.migrate()?
+    let seeded = stem.seed("garden", settings.clone(), stem.Features {})
+    settings.realm = .Some("garden")
+    settings.enabled = .Some(true)
+    marrow.realm.create(REALM, move settings)?
+    marrow.flow.put_required_actions(REALM, seeded.required_actions ?? [])?
+    let place: u64 = 0
+    for scope in seeded.client_scopes ?? [] {
+        marrow.scope.create(REALM, "scope-$place", plasma.ClientScope { name: scope.name.clone() })?
+        place += 1
+    }
+    marrow.scope.create(REALM, "scope-garden", plasma.ClientScope { name: .Some("garden") })?
+    marrow.role.create(REALM, .None, "default-role", plasma.Role { name: .Some("default-roles-garden") })?
+    marrow.realm.set_default_role(REALM, "default-role")?
+}
+
+/// Fields that other packages fill in, and times.
+priv const SKIPPED: [str; 6] = ["access", "createdTimestamp", "disableableCredentialTypes", "federatedIdentities", "origin", "id"]
+
+/// A value with sorted fields, so that two answers can be compared.
+fn canonical(value: std.json.Value) -> str {
+    match value {
+        .Null => "null",
+        .Bool { value: on } => "$on",
+        .Number { .. } => "${std.num.parse_f64(value.encode()) ?? 0.0}",
+        .Str { value: text } => value.encode(),
+        .List { items } => "[${std.text.join([canonical(items.get(i)) for i in 0..items.len()], ",")}]",
+        .Object { keys, values } => {
+            let sorted = std.BTreeMap.new<str, str>()
+            for i in 0..keys.len() {
+                let is_skipped = for own in SKIPPED { if own == keys[i] { break true } } else { false }
+                if is_skipped || values[i].is_null() { continue }
+                // Keycloak reads these from its database in any order.
+                sorted.insert(keys[i].clone(), if keys[i] == "requiredActions" { listed(texts(values[i])) } else { canonical(values[i]) })
+            }
+            let parts: Vec<str> = []
+            sorted.for_each { key, text => parts.push("$key:$text") }
+            "{${std.text.join(parts, ",")}}"
+        },
+    }
+}
+
+priv fn field(value: std.json.Value, name: str) -> std.json.Value { value.get(name) ?? std.json.Value.Null }
+
+/// The state between two steps.
+priv struct Bench {
+    plan: phenotype.plan.Plan,
+    /// The user whose data an identity provider sent.
+    guest: plasma.User,
+    changes: Vec<(str, Vec<phenotype.profile.Change>)>,
+}
+
+priv struct Answer { status: i64, body: str = "" }
+
+priv fn answer(response: ErrorResponse) -> Answer { Answer { status: response.status.to_i64(), body: response.body.clone() } }
+
+/// The id of a user by a name that the recording uses. Two of them were renamed on the way.
+priv fn id_of(who: str) -> str needs { sql.Db } fails { sql.Error } {
+    let id = "id-$who"
+    if marrow.user.find(REALM, id)?.is_some() { return id }
+    if marrow.user.find_by_username(REALM, who)? is .Some(user) { user.id.clone() ?? "" } else { id }
+}
+
+priv fn user_of(who: str) -> plasma.User needs { sql.Db } fails { sql.Error } {
+    let .Some(user) = marrow.user.find(REALM, id_of(who)?)? else { fail sql.Error.NotFound }
+    user
+}
+
+priv fn boolean(text: str) -> Option<bool> { .Some(text == "true") }
+
+fn query_of(text: str) -> phenotype.search.Query {
+    let out = phenotype.search.Query {}
+    for part in text.split("&") {
+        let .Ok(at) = (try part.find("=")) else { continue }
+        let value = std.text.with_capacity(part.len())
+        std.enc.push_percent_decode_form_lossy(mut value, part[at + 1..])
+        match part[..at] {
+            "search" => { out.search = .Some(value) },
+            "username" => { out.username = .Some(value) },
+            "email" => { out.email = .Some(value) },
+            "firstName" => { out.first_name = .Some(value) },
+            "lastName" => { out.last_name = .Some(value) },
+            "enabled" => { out.enabled = boolean(value) },
+            "emailVerified" => { out.email_verified = boolean(value) },
+            "exact" => { out.exact = boolean(value) },
+            "idpAlias" => { out.idp_alias = .Some(value) },
+            "idpUserId" => { out.idp_user_id = .Some(value) },
+            "q" => { out.q = .Some(value) },
+            "createdAfter" => { out.created_after = .Some(value) },
+            "createdBefore" => { out.created_before = .Some(value) },
+            "first" => { out.first = .Some((std.num.parse_i64(value) ?? 0).to_i32()) },
+            "max" => { out.max = .Some((std.num.parse_i64(value) ?? 0).to_i32()) },
+            _ => {},
+        }
+    }
+    out
+}
+
+/// The scopes that every client of a new realm has.
+priv const USUAL: [str; 6] = ["web-origins", "acr", "roles", "profile", "basic", "email"]
+
+priv fn form_context(step: str) -> Context {
+    if step.contains("update-profile") { return .UpdateProfile }
+    if step.contains("update-email") { return .UpdateEmail }
+    if step.contains("registration") { .Registration } else { .IdpReview }
+}
+
+priv fn form_request(step: str) -> Request {
+    let scopes: Vec<str> = [own.clone() for own in USUAL]
+    if step.contains("scoped") { scopes.push("garden") }
+    let context = form_context(step)
+    Request { context, scopes: move scopes, in_login: true, broker_alias: if context == .IdpReview { .Some("far") } else { .None } }
+}
+
+priv fn page_fields(plan: phenotype.plan.Plan, request: Request, user: Option<view plasma.User>) -> Vec<str> {
+    let given = if user is .Some(own) { phenotype.profile.Given.of_user(own) } else { phenotype.profile.Given.new() }
+    let shown = phenotype.profile.make(plan, request, user, given).metadata()
+    let out = ["${own.name.clone() ?? ""}${if own.read_only { "!" } else { "" }}" for own in shown.attributes ?? []]
+    out.sort()
+    out
+}
+
+/// An item of a list, or `null`.
+priv fn element(value: std.json.Value, place: u64) -> std.json.Value {
+    if value is .List { items } && place < items.len() { return items.get(place).clone() }
+    .Null
+}
+
+/// A parameter as Java's `MessageFormat` writes it, which leaves a missing one as it is.
+priv fn label(params: std.json.Value, place: u64) -> str {
+    let own = element(params, place)
+    if own.is_null() { if place < params.len() { "null" } else { "{$place}" } } else { own.as_str() ?? own.encode() }
+}
+
+/// What a page shows about the errors, in the form of the labels that the recording used. Errors of
+/// fields that are not on the page do not show.
+priv fn page_errors(violations: Vec<phenotype.validator.Violation>, fields: Vec<str>, one_each: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Vec<str> = []
+    for own in violations {
+        if !fields.contains(own.attribute) || (one_each && seen.contains(own.attribute)) { continue }
+        seen.push(own.attribute.clone())
+        let params = field(std.json.Value.parse(account_error(.Invalid { violations: [own.clone()] }).body) ?? std.json.Value.Null, "params")
+        let line = "[${own.message}|${own.attribute}|${label(params, 1)}|${label(params, 2)}]"
+        if !out.contains(line) { out.push(line) }
+    }
+    out.sort()
+    out
+}
+
+priv fn texts(value: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if value is .List { items } { for i in 0..items.len() { out.push(items.get(i).as_str() ?? "") } }
+    out.sort()
+    out
+}
+
+priv fn listed(all: Vec<str>) -> str { plasma.encode(all) }
+
+/// Takes one step. The answer has no body when the recording has nothing to compare it with.
+priv fn take(mut bench: Bench, step: std.json.Value, now: i64) -> Answer
+    needs { sql.Db, std.sys.Random } fails { sql.Error, plasma.Rejected, Refused, std.os.Errno, marrow.client.Unsupported, phenotype.document.Rejected, phenotype.search.Malformed }
+{
+    let kind = field(step, "do").as_str() ?? ""
+    let who = field(step, "who").as_str() ?? ""
+    let body = field(step, "body")
+    let admin = Request { context: .UserApi }
+    let account = Request { context: .Account, scopes: [own.clone() for own in USUAL] }
+    match kind {
+        "document" => {
+            let bytes = body.as_str() ?? body.encode()
+            let own = phenotype.document.parse(bytes) catch { plasma.Rejected { .. } => return Answer { status: 400 } }
+            let _ = phenotype.document.save(REALM, .Some(own))?
+            bench.plan = phenotype.plan.load(REALM)?
+            Answer { status: 200, body: plasma.encode(bench.plan.document) }
+        },
+        "show-document" => Answer { status: 200, body: plasma.encode(bench.plan.document) },
+        "metadata" => Answer { status: 200, body: plasma.encode(phenotype.person.metadata(bench.plan)) },
+        "realm" => {
+            marrow.realm.update(REALM, plasma.decode(body.encode())?)?
+            Answer { status: 204 }
+        },
+        "action" => {
+            marrow.flow.put_required_action(REALM, plasma.decode(body.encode())?)?
+            Answer { status: 204 }
+        },
+        "identity" => {
+            marrow.broker.create(REALM, "far", plasma.IdentityProvider { alias: .Some("far"), provider_id: .Some("oidc") })?
+            marrow.credential.link_identity(REALM, id_of(who)?, plasma.decode(body.encode())?, .None)?
+            Answer { status: 204 }
+        },
+        "client" => {
+            marrow.client.create(REALM, "client-$who", plasma.Client { client_id: .Some(who.clone()) })?
+            marrow.user.create(REALM, "id-service-account-$who", plasma.User { username: .Some("service-account-$who"), enabled: .Some(true) }, now)?
+            marrow.user.link_service_account(REALM, "id-service-account-$who", "client-$who")?
+            Answer { status: 201 }
+        },
+        "member" => {
+            marrow.organization.create(REALM, "org", "org-group", plasma.decode(body.encode())?)?
+            marrow.organization.add_member(REALM, "org", id_of(who)?, .Unmanaged)?
+            Answer { status: 201 }
+        },
+        "managed" => {
+            // What the login through the identity provider did.
+            marrow.broker.create(REALM, "far", plasma.IdentityProvider { alias: .Some("far"), provider_id: .Some("oidc") })?
+            marrow.organization.create(REALM, "org", "org-group", plasma.decode(r#"{"name":"org","domains":[{"name":"org.example","identityProviderAlias":"far"}]}"#)?)?
+            marrow.organization.link_provider(REALM, "org", "far", .None, .None)?
+            let user = plasma.User {
+                username: .Some(who.clone()), email: .Some("cat@org.example"), email_verified: .Some(true), first_name: .Some("Cat"), last_name: .Some("C"), enabled: .Some(true),
+            }
+            marrow.user.create(REALM, "id-$who", user, now)?
+            marrow.credential.link_identity(REALM, "id-$who", plasma.FederatedIdentity { identity_provider: .Some("far"), user_id: .Some("7") }, .None)?
+            marrow.organization.add_member(REALM, "org", "id-$who", .Managed)?
+            Answer { status: 200 }
+        },
+        "create" => {
+            let own: plasma.User = plasma.decode(body.encode())?
+            let name = if bench.plan.rules.email_as_username { own.email.clone() } else { own.username.clone() }
+            let _ = phenotype.person.create(bench.plan, admin, "id-${plasma.java.lower(name ?? "")}", phenotype.person.Edit.of_admin(own), now)?
+            Answer { status: 201 }
+        },
+        "update" => {
+            let _ = phenotype.person.update(bench.plan, admin, id_of(who)?, phenotype.person.Edit.of_admin(plasma.decode(body.encode())?))?
+            Answer { status: 204 }
+        },
+        "show" => {
+            let shown = phenotype.person.find(bench.plan, admin, id_of(who)?, .WithMetadata)?
+            Answer { status: 200, body: plasma.encode(shown) }
+        },
+        "unmanaged" => Answer { status: 200, body: plasma.encode(phenotype.person.unmanaged_attributes(bench.plan, user_of(who)?)) },
+        "account" => {
+            let _ = phenotype.person.update(bench.plan, account, id_of(who)?, phenotype.person.Edit.of_account(plasma.decode(body.encode())?))?
+            Answer { status: 204 }
+        },
+        "show-account" => {
+            let shown = phenotype.person.find(bench.plan, account, id_of(who)?, .WithMetadata)?
+            Answer { status: 200, body: plasma.encode(shown) }
+        },
+        "list" => Answer { status: 200, body: plasma.encode(phenotype.search.list(bench.plan, query_of(who), who.contains("briefRepresentation=true"))?) },
+        "count" => Answer { status: 200, body: "${phenotype.search.count(bench.plan, query_of(who))?}" },
+        _ => { fail sql.Error.Usage },
+    }
+}
+
+/// Takes a step on a page. Returns what is different, or nothing.
+priv fn take_page(mut bench: Bench, step: std.json.Value, now: i64) -> Option<str> needs { sql.Db, std.sys.Random } fails { sql.Error, Refused, std.os.Errno } {
+    let kind = field(step, "do").as_str() ?? ""
+    let who = field(step, "who").as_str() ?? ""
+    let theirs = field(step, "answer")
+    let request = form_request(kind)
+    bench.plan = phenotype.plan.load(REALM)?
+    if request.context == .IdpReview && bench.guest.username.is_none() { bench.guest = plasma.User { username: .Some("ann"), email: .Some("Ann@org.example") } }
+    let known: Option<plasma.User> = if request.context == .Registration { .None } else if request.context == .IdpReview { .Some(bench.guest.clone()) } else { .Some(user_of(who)?) }
+    let fields = if known is .Some(own) { page_fields(bench.plan, request, .Some(own)) } else { page_fields(bench.plan, request, .None) }
+    let wanted = [own.clone() for own in texts(field(theirs, "fields")) if own != "logout-sessions"]
+    if kind.starts_with("show-") { return if listed(fields) == listed(wanted) { .None } else { .Some("fields ${listed(fields)}") } }
+    let pairs: Vec<(str, str)> = []
+    if field(step, "body") is .List { items } {
+        for i in 0..items.len() {
+            let name = element(items.get(i), 0).as_str() ?? ""
+            if !name.starts_with("password") { pairs.push((name, element(items.get(i), 1).as_str() ?? "")) }
+        }
+    }
+    let edit = phenotype.person.Edit.of_form(pairs)
+    let is_done = field(theirs, "done").as_bool() ?? false
+    let changes = submit(bench, request, known, who, edit, now) catch {
+        Refused.Invalid { violations } => {
+            // The registration page shows only the first error of each field.
+            let shown = page_errors(violations, fields, request.context == .Registration)
+            if is_done { return .Some("refused ${listed(shown)}") }
+            return if listed(shown) == listed(texts(field(theirs, "errors"))) { .None } else { .Some("errors ${listed(shown)}") }
+        },
+        _ => ?,
+    }
+    if !is_done { return .Some("accepted") }
+    if request.context == .IdpReview {
+        let expected = r#"["email: Ann@org.example > ann@org.example","firstName:  > Ann","lastName:  > Bell","username: ann > annie"]"#
+        let seen = listed(["${own.name}: ${std.text.join(own.before, "::")} > ${std.text.join(own.after, "::")}" for own in changes])
+        if seen != expected { return .Some("changes $seen") }
+        let user = phenotype.person.apply(bench.guest, changes)
+        user.enabled = .Some(true)
+        marrow.user.create(REALM, "id-${user.username.clone() ?? ""}", user, now)?
+    }
+    // The login takes the action away when its page is done.
+    if request.context == .UpdateProfile { marrow.user.remove_required_action(REALM, id_of(who)?, "UPDATE_PROFILE")? }
+    bench.changes.push((if request.context == .UpdateEmail { "UPDATE_EMAIL" } else { "UPDATE_PROFILE" }, move changes))
+    .None
+}
+
+priv fn submit(bench: Bench, request: Request, known: Option<plasma.User>, who: str, edit: phenotype.person.Edit, now: i64) -> Vec<phenotype.profile.Change>
+    needs { sql.Db } fails { sql.Error, Refused }
+{
+    if request.context == .IdpReview { return if known is .Some(guest) { phenotype.person.review(bench.plan, request, .Some(guest), edit.given)? } else { [] } }
+    if request.context != .Registration { return phenotype.person.update(bench.plan, request, id_of(who)?, edit)?.changes }
+    let own = edit.clone()
+    own.enabled = .Some(true)
+    let given = edit.given.get(if bench.plan.rules.email_as_username { EMAIL } else { USERNAME })
+    let name = if given.len > 0 { plasma.java.lower(given[0]) } else { "" }
+    phenotype.person.create(bench.plan, request, "id-$name", own, now)?.changes
+}
+
+/// The events about the changes since the last time, as the recording shows them.
+priv fn take_events(mut bench: Bench) -> str {
+    let out = std.json.Writer.new()
+    out.array { mut list =>
+        for own in bench.changes {
+            list.object { mut event =>
+                event.field_str("type", own.0)
+                event.field_object("details") { mut details =>
+                    if own.0 == "UPDATE_PROFILE" { details.field_str("context", "UPDATE_PROFILE") }
+                    for pair in phenotype.person.event_details(own.1) { details.field_str(pair.0, pair.1) }
+                }
+            }
+        }
+    }
+    bench.changes = []
+    out.finish()
+}
+
+/// Takes the steps of a scenario and returns those that went differently.
+priv fn replay(name: str) -> Vec<str>
+    needs { sql.Db, std.sys.Fs, std.sys.Random }
+    fails { sql.Error, plasma.Rejected, std.sys.IoError, std.Malformed, std.json.Bad, Refused, std.os.Errno, marrow.client.Unsupported, phenotype.document.Rejected, phenotype.search.Malformed }
+{
+    let scenario = std.json.Value.parse(std.sys.Fs.read_text("packages/phenotype/testdata/$name.json")?)?
+    plant(plasma.decode(field(scenario, "realm").encode())?)?
+    let bench = Bench { plan: phenotype.plan.load(REALM)?, guest: plasma.User {}, changes: [] }
+    let wrong: Vec<str> = []
+    let .List { items } = field(scenario, "steps") else { fail sql.Error.Usage }
+    let now: i64 = 1_800_000_000_000
+    for i in 0..items.len() {
+        let step = items.get(i)
+        let kind = field(step, "do").as_str() ?? ""
+        let theirs = field(step, "answer")
+        // Users get an order of their own only by name.
+        now += 1
+        let label = "$name $i $kind ${field(step, "who").as_str() ?? ""} ${field(step, "body").encode()}"
+        if kind == "events" {
+            // The events of this review also depend on the login that it is part of.
+            let ours = take_events(mut bench)
+            if name != "form-idp-review" && canonical(std.json.Value.parse(ours)?) != canonical(theirs) { wrong.push("$label\n  ours   $ours\n  theirs ${theirs.encode()}") }
+            continue
+        }
+        if kind.contains("registration") || kind.contains("update-profile") || kind.contains("update-email") || kind.contains("idp-review") {
+            if take_page(mut bench, step, now)? is .Some(difference) { wrong.push("$label\n  ours   $difference\n  theirs ${theirs.encode()}") }
+            continue
+        }
+        let ours = take(mut bench, step, now) catch {
+            Refused.Damaged { message } => Answer { status: 500, body: message },
+            Refused.Invalid { violations } => answer(if kind == "account" { account_error(.Invalid { violations }) } else { admin_error(.Invalid { violations }) }),
+            Refused.Duplicate => answer(admin_error(.Duplicate)),
+            Refused.Unstorable { is_new } => answer(admin_error(.Unstorable { is_new })),
+            phenotype.document.Rejected { message } => {
+                let out = std.json.Writer.new()
+                out.object { mut o => o.field_str("errorMessage", message) }
+                Answer { status: 400, body: out.finish() }
+            },
+            phenotype.search.Malformed.Parameter { message } => answer(phenotype.search.Malformed.Parameter { message }.response()),
+            phenotype.search.Malformed.Attributes { message } => answer(phenotype.search.Malformed.Attributes { message }.response()),
+            _ => ?,
+        }
+        let status = field(step, "status").as_i64() ?? 0
+        if ours.status != status {
+            // Keycloak stumbles over these: see `README.md`.
+            let is_known = status == 500 && (kind == "document" || (ours.status == 400 && ours.body.contains("Could not create user")))
+            if !is_known { wrong.push("$label\n  ours   ${ours.status} ${ours.body}\n  theirs $status ${theirs.encode()}") }
+            continue
+        }
+        if ours.body.is_empty() { continue }
+        if first_difference(canonical(std.json.Value.parse(ours.body)?), canonical(theirs)) is .Some(parts) { wrong.push("$label\n  ours   ${parts.0}\n  theirs ${parts.1}") }
+    }
+    wrong
+}
+
+/// The places where two texts begin to differ.
+priv fn first_difference(a: str, b: str) -> Option<(str, str)> {
+    if a == b { return .None }
+    let left: [u8] = a
+    let right: [u8] = b
+    let at: u64 = 0
+    while at < left.len && at < right.len && left[at] == right[at] { at += 1 }
+    let from = if at > 60 { at - 60 } else { 0u64 }
+    .Some((std.text.from_utf8_lossy(left[from..std.num.min(at + 200, left.len)]), std.text.from_utf8_lossy(right[from..std.num.min(at + 200, right.len)])))
+}
+
+/// Whether every step of the scenarios went as in Keycloak. Prints those that did not.
+priv fn are_faithful(names: [str]) -> bool
+    needs { sql.Db, std.sys.Fs, std.sys.Random, std.sys.Stdio }
+    fails { sql.Error, plasma.Rejected, std.sys.IoError, std.Malformed, std.json.Bad, Refused, std.os.Errno, marrow.client.Unsupported, phenotype.document.Rejected, phenotype.search.Malformed }
+{
+    let is_same = true
+    for name in names {
+        for line in move replay(name)? { std.sys.Stdio.eprintln(line); is_same = false }
+        // Everything in the realm goes with it, so that the next scenario starts anew.
+        let _ = marrow.realm.delete(REALM)?
+    }
+    is_same
+}
+
+priv const JUDGEMENTS: [str; 2] = ["validators", "documents"]
+priv const RULES: [str; 7] = ["rules-default", "rules-edit", "rules-email", "rules-email-edit", "rules-duplicates", "rules-names", "rules-mail"]
+priv const RIGHTS: [str; 4] = ["attributes", "attributes-few", "organization", "limits"]
+priv const SEARCH: [str; 1] = ["search"]
+priv const PAGES: [str; 4] = ["form-update-profile", "form-update-profile-email", "form-registration", "form-idp-review"]
+
+test "validators and documents are judged as in Keycloak" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } { assert are_faithful(JUDGEMENTS)? }
+    }
+}
+
+test "users are created and changed as in Keycloak under every rule of the realm" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } { assert are_faithful(RULES)? }
+    }
+}
+
+test "administrators and users see and change the attributes that Keycloak lets them" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } { assert are_faithful(RIGHTS)? }
+    }
+}
+
+test "users are found as in Keycloak" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } { assert are_faithful(SEARCH)? }
+    }
+}
+
+test "login pages show and accept what Keycloak's do" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } { assert are_faithful(PAGES)? }
+    }
+}
+
+test "validators and documents are judged as in Keycloak on PostgreSQL" {
+    provide { std.sys.Host } {
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { assert are_faithful(JUDGEMENTS)? }
+        }
+    }
+}
+
+test "users are created and changed as in Keycloak on PostgreSQL" {
+    provide { std.sys.Host } {
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { assert are_faithful(RULES)? }
+        }
+    }
+}
+
+test "the rights to attributes are those of Keycloak on PostgreSQL" {
+    provide { std.sys.Host } {
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { assert are_faithful(RIGHTS)? }
+        }
+    }
+}
+
+test "users are found as in Keycloak on PostgreSQL" {
+    provide { std.sys.Host } {
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { assert are_faithful(SEARCH)? }
+        }
+    }
+}
+
+test "login pages show and accept what Keycloak's do on PostgreSQL" {
+    provide { std.sys.Host } {
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { assert are_faithful(PAGES)? }
+        }
+    }
+}

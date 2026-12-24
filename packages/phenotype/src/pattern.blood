@@ -1,0 +1,1054 @@
+/// Java's regular expressions on Blood's engines.
+///
+/// Administrators write patterns for `java.util.regex`. The syntax of `regex` looks the same and
+/// means something else in places: `$`, `\s`, `[a-z&&[^b]]` and `\Q...\E` are examples. So this file
+/// reads a pattern exactly as Java does, and then writes it for `regex` in a form that has only one
+/// meaning. What it cannot carry over is refused, with a reason, when the pattern is compiled.
+///
+/// Most patterns run on the engine that never goes back. A pattern that looks around, refers back or
+/// keeps what it took runs on the other one, which gives up after a fixed amount of work. Both can take
+/// long for many values, so [[Pattern.work]] tells how much a text will take.
+namespace phenotype.pattern
+
+/// Why a pattern does not compile. `message` is Java's own text when Java refuses the pattern too.
+@derive(Eq, Show)
+pub struct Refused { pub message: str }
+
+/// The answer of [[Pattern.matches]].
+@derive(Copy, Eq, Show)
+pub enum Verdict {
+    Yes,
+    No,
+    /// The pattern needs too much work for this text.
+    TooHard,
+}
+
+/// A compiled pattern. It says whether a whole text matches, as Java's `Matcher.matches`.
+pub struct Pattern {
+    priv engine: Engine,
+    /// The most characters that a text can have.
+    priv longest: Option<u64>,
+    /// The places of the pattern, which all can take part in the work on one character.
+    priv places: u64,
+}
+
+priv enum Engine {
+    Linear { matcher: regex.Matcher },
+    Bounded { matcher: regex.PcreMatcher, growth: phenotype.cost.Growth },
+}
+
+/// The longest pattern that is read. Java has no limit.
+priv const MAX_PATTERN: u64 = 10_000
+/// How deep groups and classes may nest.
+priv const MAX_DEPTH: u64 = 100
+/// How many ranges of characters the classes may have together. The engines take no more.
+priv const MAX_RANGES: u64 = 75_000
+/// After how many steps the engine that goes back gives up.
+priv const MAX_STEPS: u64 = 10_000_000
+
+@derive(Copy)
+priv struct Flags {
+    fold: bool = false,
+    multiline: bool = false,
+    dot_all: bool = false,
+    unix_lines: bool = false,
+    unicode_case: bool = false,
+    comments: bool = false,
+    unicode_classes: bool = false,
+}
+
+@derive(Copy, Eq)
+enum Greed { Greedy, Lazy, Possessive }
+
+/// A part of a pattern. Numbers point into the parser's lists.
+enum Node {
+    Empty,
+    Class { set: u64 },
+    Sequence { parts: Vec<u64> },
+    Choice { arms: Vec<u64> },
+    Repeat { part: u64, min: u64, max: Option<u64>, greed: Greed },
+    Capture { part: u64, number: u64 },
+    Atomic { part: u64 },
+    Look { part: u64, ahead: bool, negative: bool },
+    Back { number: u64 },
+    Begin,
+    End,
+    Caret { unix: bool },
+    Dollar { multiline: bool, unix: bool },
+    Boundary { negative: bool, unicode: bool },
+    LineBreak,
+}
+
+struct Parser {
+    source: str,
+    /// The characters, with zeros behind them, as Java keeps them.
+    chars: Vec<u32>,
+    len: u64,
+    at: u64 = 0,
+    flags: Flags = Flags {},
+    depth: u64 = 0,
+    nodes: Vec<Node> = [],
+    sets: Vec<phenotype.charset.Charset> = [],
+    /// How many ranges they have together.
+    ranges: u64 = 0,
+    groups: u64 = 0,
+    names: std.BTreeMap<str, u64> = std.BTreeMap.new(),
+    /// What `\p{...}` and `(?U)\w` meant before.
+    known: std.BTreeMap<str, phenotype.charset.Charset> = std.BTreeMap.new(),
+    forms: Vec<phenotype.charset.CaseForm> = [],
+    /// The forms of single characters under `(?iu)`.
+    folds: std.BTreeMap<u32, phenotype.charset.Charset> = std.BTreeMap.new(),
+    /// Whether the text is for the engine that has boundaries between ASCII words of its own.
+    linear_boundaries: bool = false,
+}
+
+/// What an escape stands for.
+priv enum Escape { Char { c: u32 }, Set { set: phenotype.charset.Charset }, Node { node: u64 } }
+
+/// A class while it is read. Java evaluates it only later, and so characters that follow `&&` also
+/// count for what stands before it: `Bits` is such a set that still grows.
+priv enum Expression { Bits, Set { set: phenotype.charset.Charset }, Union { a: u64, b: u64 }, Both { a: u64, b: u64 } }
+
+priv fn Parser.char_at(p: Parser, i: u64) -> u32 { if i < p.chars.len() { p.chars[i] } else { 0 } }
+
+/// Java's message, with the pattern and a mark under the place.
+priv fn Parser.error<T>(p: Parser, reason: str) -> T from {} fails { Refused } {
+    let message = reason.clone()
+    let units = plasma.java.length(p.source)
+    if p.at > 0 {
+        let index = p.at - 1
+        message.push(" near index $index\n${p.source}")
+        if index < units {
+            message.push("\n")
+            let i: u64 = 0
+            for c in p.source.chars() {
+                if i >= index { break }
+                message.push(if c == '\t' { "\t" } else if c >= 0x10000 && i + 1 < index { "  " } else { " " })
+                i += if c >= 0x10000 { 2 } else { 1 }
+            }
+            message.push("^")
+        }
+    } else {
+        message.push("\n${p.source}")
+    }
+    fail Refused { message }
+}
+
+priv fn unsupported<T>(what: str) -> T from {} fails { Refused } { fail Refused { message: "Hemlock does not support $what in a pattern" } }
+
+priv fn is_space(c: u32) -> bool { c == 32 || (c >= 9 && c <= 13) }
+priv fn is_digit(c: u32) -> bool { c >= '0' && c <= '9' }
+priv fn is_octal(c: u32) -> bool { c >= '0' && c <= '7' }
+priv fn is_letter(c: u32) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+priv fn hex_value(c: u32) -> Option<u32> {
+    if is_digit(c) { .Some(c - 48) } else if c >= 'a' && c <= 'f' { .Some(c - 87) } else if c >= 'A' && c <= 'F' { .Some(c - 55) } else { .None }
+}
+
+priv fn Parser.is_line_end(p: Parser, c: u32) -> bool {
+    c == 10 || (!p.flags.unix_lines && (c == 13 || c == 0x85 || c == 0x2028 || c == 0x2029))
+}
+
+/// Skips what the flag `x` makes a comment, and returns the character after it.
+priv fn Parser.skip_comments(mut p: Parser) -> u32 {
+    let c = p.char_at(p.at)
+    if !p.flags.comments { return c }
+    while is_space(c) || c == '#' {
+        while is_space(c) { p.at += 1; c = p.char_at(p.at) }
+        if c == '#' {
+            p.at += 1
+            while p.at < p.len && !p.is_line_end(p.char_at(p.at)) { p.at += 1 }
+            c = p.char_at(p.at)
+        }
+    }
+    c
+}
+
+/// The next character, which stays.
+priv fn Parser.peek(mut p: Parser) -> u32 { p.skip_comments() }
+
+/// Takes a character.
+priv fn Parser.read(mut p: Parser) -> u32 {
+    let c = p.skip_comments()
+    p.at += 1
+    c
+}
+
+/// Moves on by one and returns the character there, which stays.
+priv fn Parser.next(mut p: Parser) -> u32 {
+    p.at += 1
+    p.skip_comments()
+}
+
+/// Takes the character after this one.
+priv fn Parser.skip(mut p: Parser) -> u32 {
+    let c = p.char_at(p.at + 1)
+    p.at += 2
+    c
+}
+
+priv fn Parser.add(mut p: Parser, move node: Node) -> u64 {
+    p.nodes.push(move node)
+    p.nodes.len() - 1
+}
+
+priv fn Parser.class(mut p: Parser, move set: phenotype.charset.Charset) -> u64 {
+    p.ranges += set.ranges.len()
+    p.sets.push(move set)
+    p.add(.Class { set: p.sets.len() - 1 })
+}
+
+/// Replaces `\Q...\E` by escapes, in the way that Java does it, because its messages count places in
+/// the result.
+priv fn unquote(chars: Vec<u32>) -> Vec<u32> {
+    let len = chars.len()
+    let i: u64 = 0
+    while i + 1 < len && !(chars[i] == '\\' && chars[i + 1] == 'Q') { i += if chars[i] == '\\' { 2 } else { 1 } }
+    if i + 1 >= len { return chars.clone() }
+    let out = chars.slice(0, i)
+    i += 2
+    let inside = true
+    let first = true
+    while i < len {
+        let c = chars[i]
+        i += 1
+        if c >= 128 || is_letter(c) {
+            out.push(c)
+        } else if is_digit(c) {
+            // The digit must not become a part of an escape in front of the quote.
+            if first { out.push('\\'); out.push('x'); out.push('3') }
+            out.push(c)
+        } else if c != '\\' {
+            if inside { out.push('\\') }
+            out.push(c)
+        } else if inside {
+            if i < len && chars[i] == 'E' { i += 1; inside = false } else { out.push('\\'); out.push('\\') }
+        } else if i < len && chars[i] == 'Q' {
+            i += 1
+            inside = true
+            first = true
+            continue
+        } else {
+            out.push(c)
+            if i < len { out.push(chars[i]); i += 1 }
+        }
+        first = false
+    }
+    out
+}
+
+priv fn Parser.expression(mut p: Parser) -> u64 fails { Refused } {
+    p.depth += 1
+    if p.depth > MAX_DEPTH { return unsupported<u64>("more than $MAX_DEPTH groups inside each other")? }
+    let arms: Vec<u64> = [p.sequence()?]
+    while p.peek() == '|' {
+        let _ = p.next()
+        arms.push(p.sequence()?)
+    }
+    p.depth -= 1
+    if arms.len() == 1 { arms[0] } else { p.add(.Choice { arms: move arms }) }
+}
+
+priv fn Parser.sequence(mut p: Parser) -> u64 fails { Refused } {
+    let parts: Vec<u64> = []
+    loop {
+        let c = p.peek()
+        if c == '|' || c == ')' || (c == 0 && p.at >= p.len) { break }
+        if c == '(' {
+            if p.group()? is .Some(node) { parts.push(node) }
+            continue
+        }
+        if c == '?' || c == '*' || c == '+' {
+            let _ = p.next()
+            return p.error<u64>("Dangling meta character '${std.text.from_scalar(c)}'")?
+        }
+        let node = p.atom(c)?
+        parts.push(p.closure(node)?)
+    }
+    if parts.len() == 1 { parts[0] } else if parts.is_empty() { p.add(.Empty) } else { p.add(.Sequence { parts: move parts }) }
+}
+
+/// One character, class or anchor that starts with `c`.
+priv fn Parser.atom(mut p: Parser, c: u32) -> u64 fails { Refused } {
+    if c == '[' {
+        let set = p.bracket(true)?
+        return p.class(move set)
+    }
+    if c == '\\' {
+        let after = p.char_at(p.at + 1)
+        if after == 'p' || after == 'P' {
+            p.at += 1
+            let set = p.family()?
+            return p.class(move set)
+        }
+        return match move p.escape(false, false)? {
+            .Char { c: own } => p.single(own),
+            .Set { set } => p.class(move set),
+            .Node { node } => node,
+        }
+    }
+    if c == '^' {
+        let _ = p.next()
+        return p.add(if p.flags.multiline { .Caret { unix: p.flags.unix_lines } } else { .Begin })
+    }
+    if c == '$' {
+        let _ = p.next()
+        return p.add(.Dollar { multiline: p.flags.multiline, unix: p.flags.unix_lines })
+    }
+    if c == '.' {
+        let _ = p.next()
+        let set = if p.flags.dot_all {
+            phenotype.charset.Charset.all()
+        } else if p.flags.unix_lines {
+            phenotype.charset.Charset.range(10, 10).negate()
+        } else {
+            phenotype.charset.terminators().negate()
+        }
+        return p.class(move set)
+    }
+    // A repetition of nothing, such as the second one in `a{2}{3}`.
+    if c == '{' { return p.add(.Empty) }
+    let _ = p.next()
+    p.single(c)
+}
+
+priv fn Parser.folded(mut p: Parser, set: phenotype.charset.Charset) -> phenotype.charset.Charset {
+    if !p.flags.fold { return set.clone() }
+    if !p.flags.unicode_case { return set.folded([]) }
+    if p.forms.is_empty() { p.forms = phenotype.charset.case_forms() }
+    set.folded(p.forms)
+}
+
+/// One character, and its other forms if case does not count.
+priv fn Parser.character(mut p: Parser, c: u32) -> phenotype.charset.Charset {
+    let own = phenotype.charset.Charset.range(c, c)
+    if !p.flags.fold || !p.flags.unicode_case { return p.folded(own) }
+    if p.folds.get_cloned(c) is .Some(known) { return known }
+    if p.forms.is_empty() { p.forms = phenotype.charset.case_forms() }
+    let place = p.forms.find_index { form => form.c == c }
+    // As in Java, a character without two forms stands for itself only, whatever has it as a form.
+    let set = if place is .Some(i) && p.forms[i].upper != p.forms[i].lower {
+        p.folded(phenotype.charset.Charset.range(p.forms[i].lower, p.forms[i].lower)).union(own)
+    } else {
+        own
+    }
+    p.folds.insert(c, set.clone())
+    set
+}
+
+priv fn Parser.single(mut p: Parser, c: u32) -> u64 {
+    let set = p.character(c)
+    p.class(move set)
+}
+
+priv fn Parser.greed(mut p: Parser) -> Greed {
+    let c = p.next()
+    if c == '?' { let _ = p.next(); return .Lazy }
+    if c == '+' { let _ = p.next(); return .Possessive }
+    .Greedy
+}
+
+priv fn Parser.number(mut p: Parser, first: u32) -> (u64, u32) fails { Refused } {
+    let n: u64 = 0
+    let c = first
+    while is_digit(c) {
+        n = n * 10 + (c - 48).to_u64()
+        if n > std.i32.MAX.to_u64() { return p.error<(u64, u32)>("Illegal repetition range")? }
+        c = p.read()
+    }
+    (n, c)
+}
+
+/// Reads how often `part` repeats, if it does.
+priv fn Parser.closure(mut p: Parser, part: u64) -> u64 fails { Refused } {
+    let c = p.peek()
+    let bounds: (u64, Option<u64>) = if c == '?' {
+        (0, .Some(1))
+    } else if c == '*' {
+        (0, .None)
+    } else if c == '+' {
+        (1, .None)
+    } else if c == '{' {
+        let first = p.skip()
+        if !is_digit(first) { return p.error<u64>("Illegal repetition")? }
+        let (min, after) = p.number(first)?
+        let max: Option<u64> = .Some(min)
+        if after == ',' {
+            after = p.read()
+            if after == '}' {
+                max = .None
+            } else {
+                let (most, last) = p.number(after)?
+                max = .Some(most)
+                after = last
+            }
+        }
+        if after != '}' { return p.error<u64>("Unclosed counted closure")? }
+        if max is .Some(most) && most < min { return p.error<u64>("Illegal repetition range")? }
+        p.at -= 1
+        (min, max)
+    } else {
+        return part
+    }
+    let greed = p.greed()
+    p.add(.Repeat { part, min: bounds.0, max: bounds.1, greed })
+}
+
+priv fn Parser.group_name(mut p: Parser, first: u32) -> str fails { Refused } {
+    if !is_letter(first) { return p.error<str>("capturing group name does not start with a Latin letter")? }
+    let name = ""
+    let c = first
+    while is_letter(c) || is_digit(c) {
+        name.push_scalar(c)
+        c = p.read()
+    }
+    if c != '>' { return p.error<str>("named capturing group is missing trailing '>'")? }
+    name
+}
+
+/// A group with its repetition, or nothing if it only sets flags for what follows.
+priv fn Parser.group(mut p: Parser) -> Option<u64> fails { Refused } {
+    let saved = p.flags
+    let c = p.next()
+    let node: u64 = 0
+    if c != '?' {
+        p.groups += 1
+        let number = p.groups
+        node = p.expression()?
+        node = p.add(.Capture { part: node, number })
+    } else {
+        let kind = p.skip()
+        if kind == ':' {
+            node = p.expression()?
+        } else if kind == '=' || kind == '!' {
+            node = p.expression()?
+            node = p.add(.Look { part: node, ahead: true, negative: kind == '!' })
+        } else if kind == '>' {
+            node = p.expression()?
+            node = p.add(.Atomic { part: node })
+        } else if kind == '<' {
+            let after = p.read()
+            if after == '=' || after == '!' {
+                node = p.expression()?
+                if p.width(node).is_none() { return p.error<Option<u64>>("Look-behind group does not have an obvious maximum length")? }
+                node = p.add(.Look { part: node, ahead: false, negative: after == '!' })
+            } else {
+                let name = p.group_name(after)?
+                if p.names.contains(name) { return p.error<Option<u64>>("Named capturing group <$name> is already defined")? }
+                p.groups += 1
+                let number = p.groups
+                p.names.insert(move name, number)
+                node = p.expression()?
+                node = p.add(.Capture { part: node, number })
+            }
+        } else if kind == '$' || kind == '@' {
+            return p.error<Option<u64>>("Unknown group type")?
+        } else {
+            p.at -= 1
+            p.read_flags()?
+            let end = p.read()
+            if end == ')' { return .None }
+            if end != ':' { return p.error<Option<u64>>("Unknown inline modifier")? }
+            node = p.expression()?
+        }
+    }
+    if p.read() != ')' { return p.error<Option<u64>>("Unclosed group")? }
+    p.flags = saved
+    .Some(p.closure(node)?)
+}
+
+priv fn Parser.read_flags(mut p: Parser) fails { Refused } {
+    let on = true
+    let c = p.peek()
+    loop {
+        if c == 'i' {
+            p.flags.fold = on
+        } else if c == 'm' {
+            p.flags.multiline = on
+        } else if c == 's' {
+            p.flags.dot_all = on
+        } else if c == 'd' {
+            p.flags.unix_lines = on
+        } else if c == 'u' {
+            p.flags.unicode_case = on
+        } else if c == 'x' {
+            p.flags.comments = on
+        } else if c == 'U' {
+            p.flags.unicode_classes = on
+            p.flags.unicode_case = on
+        } else if c == 'c' {
+            if on { return unsupported<()>("the flag (?c)")? }
+        } else if c == '-' && on {
+            on = false
+        } else {
+            return
+        }
+        c = p.next()
+    }
+}
+
+/// The most characters that a node can take, or nothing if there is no limit.
+fn Parser.width(p: Parser, node: u64) -> Option<u64> {
+    match p.nodes[node] {
+        .Class { .. } => .Some(1),
+        .LineBreak => .Some(2),
+        .Sequence { parts } => {
+            let total: u64 = 0
+            for part in parts { total = std.num.min(total + p.width(part)?, 1 << 32) }
+            .Some(total)
+        },
+        .Choice { arms } => {
+            let most: u64 = 0
+            for arm in arms { most = std.num.max(most, p.width(arm)?) }
+            .Some(most)
+        },
+        .Repeat { part, max, .. } => {
+            let times = max?
+            .Some(std.num.min(p.width(part)? * std.num.min(times, 1 << 24), 1 << 32))
+        },
+        .Capture { part, .. } | .Atomic { part } => p.width(part),
+        .Back { .. } => .None,
+        _ => .Some(0),
+    }
+}
+
+/// `\p{...}`, `\pL` and their opposites. The parser stands on the letter.
+priv fn Parser.family(mut p: Parser) -> phenotype.charset.Charset fails { Refused } {
+    let negative = p.char_at(p.at) == 'P'
+    let name = ""
+    if p.next() != '{' {
+        let c = p.char_at(p.at)
+        let _ = p.read()
+        name.push_scalar(c)
+    } else {
+        let _ = p.next()
+        let from = p.at
+        while p.at < p.len && p.char_at(p.at) != '}' { p.at += 1 }
+        p.at += 1
+        if p.at > p.len { return p.error<phenotype.charset.Charset>("Unclosed character family")? }
+        if from + 1 >= p.at { return p.error<phenotype.charset.Charset>("Empty character family")? }
+        for i in from..p.at - 1 { name.push_scalar(p.char_at(i)) }
+    }
+    let key = "${p.flags.fold}${p.flags.unicode_classes}$name"
+    if !p.known.contains(key) {
+        let lookup: phenotype.charset.Lookup = if (try std.text.split_once(name, "=")).ok() is .Some(pair) {
+            let kind = std.text.ascii_lower_str(pair.before)
+            let own = phenotype.charset.keyed(kind, pair.after, p.flags.fold)
+            if own is .Unknown { return p.error<phenotype.charset.Charset>("Unknown Unicode property {name=<$kind>, value=<${pair.after}>}")? }
+            move own
+        } else {
+            phenotype.charset.named(name, p.flags.fold, p.flags.unicode_classes)
+        }
+        match move lookup {
+            .Found { set } => p.known.insert(key.clone(), move set),
+            .Missing => { return unsupported<phenotype.charset.Charset>("\\p{$name}")? },
+            .Unknown => { return p.error<phenotype.charset.Charset>("Unknown character property name {$name}")? },
+        }
+    }
+    let set = p.known.get_cloned(key) ?? phenotype.charset.Charset.none()
+    if negative { set.negate() } else { set }
+}
+
+/// What `\d`, `\s` or `\w` means with the flag `(?U)`.
+priv fn Parser.unicode_set(mut p: Parser, letter: str) -> phenotype.charset.Charset {
+    if p.known.get_cloned(letter) is .Some(own) { return own }
+    let own = match letter { "d" => phenotype.charset.unicode_digit(), "s" => phenotype.charset.unicode_space(), _ => phenotype.charset.unicode_word() }
+    p.known.insert(letter.clone(), own.clone())
+    own
+}
+
+/// Reads an escape. `in_range` says that a `-` follows, where `\v` is one character as it was in old
+/// versions of Java.
+priv fn Parser.escape(mut p: Parser, in_class: bool, in_range: bool) -> Escape fails { Refused } {
+    let c = p.skip()
+    let unicode = p.flags.unicode_classes
+    if c == 'd' || c == 'D' { return pick(if unicode { p.unicode_set("d") } else { phenotype.charset.digit() }, c == 'D') }
+    if c == 's' || c == 'S' { return pick(if unicode { p.unicode_set("s") } else { phenotype.charset.space() }, c == 'S') }
+    if c == 'w' || c == 'W' { return pick(if unicode { p.unicode_set("w") } else { phenotype.charset.word() }, c == 'W') }
+    if c == 'h' || c == 'H' { return pick(phenotype.charset.horizontal(), c == 'H') }
+    if c == 'v' && in_range { return .Char { c: 11 } }
+    if c == 'v' || c == 'V' { return pick(phenotype.charset.vertical(), c == 'V') }
+    if c == '0' { return .Char { c: p.octal()? } }
+    if c == 'x' { return .Char { c: p.hex()? } }
+    if c == 'u' { return .Char { c: p.unit()? } }
+    if c == 'a' { return .Char { c: 7 } }
+    if c == 'e' { return .Char { c: 27 } }
+    if c == 'f' { return .Char { c: 12 } }
+    if c == 'n' { return .Char { c: 10 } }
+    if c == 'r' { return .Char { c: 13 } }
+    if c == 't' { return .Char { c: 9 } }
+    if c == 'c' {
+        if p.at >= p.len { return p.error<Escape>("Illegal control escape sequence")? }
+        return .Char { c: p.read() ^ 64 }
+    }
+    if c == 'N' { return unsupported<Escape>("characters by name, \\N{...},")? }
+    if !in_class {
+        if c >= '1' && c <= '9' { return p.back_reference((c - 48).to_u64())? }
+        if c == 'A' { return .Node { node: p.add(.Begin) } }
+        if c == 'z' { return .Node { node: p.add(.End) } }
+        if c == 'Z' { return .Node { node: p.add(.Dollar { multiline: false, unix: p.flags.unix_lines }) } }
+        if c == 'B' || c == 'b' {
+            if c == 'b' && p.peek() == '{' && p.char_at(p.at + 1) == 'g' { return unsupported<Escape>("\\b{g}")? }
+            // It is written with four classes.
+            if unicode { p.ranges += p.unicode_set("w").ranges.len() * 4 }
+            return .Node { node: p.add(.Boundary { negative: c == 'B', unicode }) }
+        }
+        if c == 'R' { return .Node { node: p.add(.LineBreak) } }
+        if c == 'G' || c == 'X' { return unsupported<Escape>("\\${std.text.from_scalar(c)}")? }
+        if c == 'k' {
+            if p.read() != '<' { return p.error<Escape>("\\k is not followed by '<' for named capturing group")? }
+            let name = p.group_name(p.read())?
+            let .Some(number) = p.names.get_cloned(name) else { return p.error<Escape>("named capturing group <$name> does not exist")? }
+            return p.refer(number)?
+        }
+    }
+    if is_letter(c) || (c >= '1' && c <= '9') { return p.error<Escape>("Illegal/unsupported escape sequence")? }
+    .Char { c }
+}
+
+priv fn pick(set: phenotype.charset.Charset, negative: bool) -> Escape { .Set { set: if negative { set.negate() } else { set.clone() } } }
+
+/// Java takes more digits as long as there is a group with that number.
+priv fn Parser.back_reference(mut p: Parser, first: u64) -> Escape fails { Refused } {
+    let number = first
+    loop {
+        let c = p.peek()
+        if !is_digit(c) { break }
+        let longer = number * 10 + (c - 48).to_u64()
+        if p.groups < longer { break }
+        number = longer
+        let _ = p.read()
+    }
+    p.refer(number)?
+}
+
+priv fn Parser.refer(mut p: Parser, number: u64) -> Escape fails { Refused } {
+    if p.flags.fold { return unsupported<Escape>("a reference to a group that ignores case")? }
+    .Node { node: p.add(.Back { number }) }
+}
+
+priv fn Parser.octal(mut p: Parser) -> u32 fails { Refused } {
+    let a = p.read()
+    if !is_octal(a) { return p.error<u32>("Illegal octal escape sequence")? }
+    let b = p.read()
+    if !is_octal(b) { p.at -= 1; return a - 48 }
+    let c = p.read()
+    if !is_octal(c) || a > '3' { p.at -= 1; return (a - 48) * 8 + b - 48 }
+    (a - 48) * 64 + (b - 48) * 8 + c - 48
+}
+
+priv fn Parser.hex(mut p: Parser) -> u32 fails { Refused } {
+    let a = p.read()
+    if hex_value(a) is .Some(high) {
+        if hex_value(p.read()) is .Some(low) { return high * 16 + low }
+    } else if a == '{' && hex_value(p.peek()).is_some() {
+        let n: u32 = 0
+        loop {
+            let c = p.read()
+            let .Some(digit) = hex_value(c) else {
+                if c != '}' { return p.error<u32>("Unclosed hexadecimal escape sequence")? }
+                return n
+            }
+            n = n * 16 + digit
+            if n > phenotype.charset.LAST { return p.error<u32>("Hexadecimal codepoint is too big")? }
+        }
+    }
+    p.error<u32>("Illegal hexadecimal escape sequence")?
+}
+
+priv fn Parser.four_hex(mut p: Parser) -> u32 fails { Refused } {
+    let n: u32 = 0
+    for _ in 0..4 {
+        let .Some(digit) = hex_value(p.read()) else { return p.error<u32>("Illegal Unicode escape sequence")? }
+        n = n * 16 + digit
+    }
+    n
+}
+
+/// `\u` with four digits. Two of them make a character beyond the first plane.
+priv fn Parser.unit(mut p: Parser) -> u32 fails { Refused } {
+    let high = p.four_hex()?
+    if high < 0xd800 || high > 0xdbff { return high }
+    let after = p.at
+    if p.read() == '\\' && p.read() == 'u' {
+        let low = p.four_hex()?
+        if low >= 0xdc00 && low <= 0xdfff { return 0x10000 + (high - 0xd800) * 0x400 + low - 0xdc00 }
+    }
+    p.at = after
+    high
+}
+
+priv fn join(mut all: Vec<Expression>, a: Option<u64>, b: u64) -> u64 {
+    let .Some(before) = a else { return b }
+    if before == b { return b }
+    all.push(.Union { a: before, b })
+    all.len() - 1
+}
+
+priv fn evaluate(all: Vec<Expression>, at: u64, bits: phenotype.charset.Charset) -> phenotype.charset.Charset {
+    // Parts only point to parts before them, so one pass in order has each when it is needed. A long
+    // class is a chain of unions, which must not become as many nested calls.
+    let done: Vec<phenotype.charset.Charset> = []
+    for i in 0..at + 1 {
+        done.push(match all[i] {
+            .Bits => bits.clone(),
+            .Set { set } => set.clone(),
+            .Union { a, b } => done[a].union(done[b]),
+            .Both { a, b } => done[a].intersect(done[b]),
+        })
+    }
+    done[at].clone()
+}
+
+/// A class in brackets, or without `close` the right side of `&&`. This follows Java step by step,
+/// since what `&&` joins is not what one would expect.
+priv fn Parser.bracket(mut p: Parser, close: bool) -> phenotype.charset.Charset fails { Refused } {
+    p.depth += 1
+    if p.depth > MAX_DEPTH { return unsupported<phenotype.charset.Charset>("more than $MAX_DEPTH groups inside each other")? }
+    let all: Vec<Expression> = [.Bits]
+    let before: Option<u64> = .None
+    // Single characters, and whether there is one that `before` does not have yet.
+    let singles: Vec<(u32, u32)> = []
+    let has_bits = false
+    // Ranges and sets since the last `&&`, which are joined at once.
+    let pending: Vec<(u32, u32)> = []
+    let has_pending = false
+    // The last range or set, which an `&&` without a right side joins again.
+    let recent: Option<phenotype.charset.Charset> = .None
+    // Whether that is all single characters instead.
+    let recent_bits = false
+    let c = p.next()
+    let negative = c == '^' && p.char_at(p.at - 1) == '['
+    if negative { c = p.next() }
+    loop {
+        if c == '[' {
+            let own = p.bracket(true)?
+            std.Vec.append_copy(mut pending, own.ranges)
+            has_pending = true
+            recent = .Some(move own)
+            c = p.peek()
+            continue
+        }
+        if c == '&' {
+            if p.next() == '&' {
+                c = p.next()
+                let right: Option<phenotype.charset.Charset> = .None
+                while c != ']' && c != '&' {
+                    let own = if c == '[' { p.bracket(true)? } else { p.at -= 1; p.bracket(false)? }
+                    right = .Some(if right is .Some(old) { old.union(own) } else { own })
+                    c = p.peek()
+                }
+                if has_pending {
+                    all.push(.Set { set: phenotype.charset.Charset.from_ranges(std.mem.take(mut pending)) })
+                    before = .Some(join(mut all, before, all.len() - 1))
+                    has_pending = false
+                }
+                if has_bits && before.is_none() { recent_bits = true }
+                if has_bits {
+                    before = .Some(join(mut all, before, 0))
+                    has_bits = false
+                }
+                let given = right.is_some()
+                if given { recent = move right }
+                if before.is_none() && !given { return p.error<phenotype.charset.Charset>("Bad class syntax")? }
+                let other: u64 = 0
+                if recent is .Some(own) {
+                    all.push(.Set { set: own.clone() })
+                    other = all.len() - 1
+                } else if !recent_bits {
+                    return p.error<phenotype.charset.Charset>("Bad intersection syntax")?
+                }
+                if before is .Some(left) {
+                    all.push(.Both { a: left, b: other })
+                    other = all.len() - 1
+                }
+                before = .Some(other)
+                continue
+            }
+            // One `&` is a character like any other.
+            p.at -= 1
+        } else if c == 0 && p.at >= p.len {
+            return p.error<phenotype.charset.Charset>("Unclosed character class")?
+        } else if c == ']' && (before.is_some() || has_bits || has_pending) {
+            if close { let _ = p.next() }
+            if has_pending {
+                all.push(.Set { set: phenotype.charset.Charset.from_ranges(move pending) })
+                before = .Some(join(mut all, before, all.len() - 1))
+            }
+            if has_bits { before = .Some(join(mut all, before, 0)) }
+            p.depth -= 1
+            let set = evaluate(all, before ?? 0, phenotype.charset.Charset.from_ranges(move singles))
+            return if negative { set.negate() } else { set }
+        }
+        let (own, alone) = p.class_item()?
+        // Java keeps single characters below 256 apart from everything else.
+        if alone {
+            std.Vec.append_copy(mut singles, own.ranges)
+            has_bits = true
+            recent = .None
+            recent_bits = false
+        } else {
+            std.Vec.append_copy(mut pending, own.ranges)
+            has_pending = true
+            recent = .Some(move own)
+        }
+        c = p.peek()
+    }
+}
+
+/// One character, range or set inside brackets, and whether Java keeps it as a single character.
+priv fn Parser.class_item(mut p: Parser) -> (phenotype.charset.Charset, bool) fails { Refused } {
+    let c = p.peek()
+    if c == '\\' {
+        let after = p.char_at(p.at + 1)
+        if after == 'p' || after == 'P' {
+            p.at += 1
+            return (p.family()?, false)
+        }
+        let in_range = p.char_at(p.at + 2) == '-'
+        match move p.escape(true, in_range)? {
+            .Char { c: own } => { c = own },
+            .Set { set } => { return (move set, false) },
+            // An escape inside brackets makes no node.
+            .Node { .. } => { return (phenotype.charset.Charset.none(), false) },
+        }
+    } else {
+        let _ = p.next()
+    }
+    if p.peek() == '-' {
+        let end = p.char_at(p.at + 1)
+        if end != '[' && end != ']' {
+            let _ = p.next()
+            let last = p.peek()
+            if last == '\\' {
+                // Java takes a set at the end of a range for a number below every character.
+                last = match move p.escape(true, true)? { .Char { c: own } => own, _ => { return p.error<(phenotype.charset.Charset, bool)>("Illegal character range")? } }
+            } else {
+                let _ = p.next()
+            }
+            if last < c { return p.error<(phenotype.charset.Charset, bool)>("Illegal character range")? }
+            return (p.folded(phenotype.charset.Charset.range(c, last)), false)
+        }
+    }
+    let alone = p.character(c)
+    (move alone, c < 256)
+}
+
+priv fn push_char(mut out: str, c: u32) {
+    if is_letter(c) || is_digit(c) || (c >= 0xa1 && c < 0x2000) || (c >= 0x3001 && c < 0xd800) || (c >= 0xe000 && c <= 0x10ffff) {
+        out.push_scalar(c)
+    } else {
+        out.push("\\x{")
+        std.text.push_hex_u64(mut out, c.to_u64(), 1)
+        out.push("}")
+    }
+}
+
+/// Nothing matches this.
+priv const NEVER: str = "(?:\\z[\\x{0}-\\x{d7ff}])"
+
+priv fn push_set(mut out: str, set: phenotype.charset.Charset) {
+    // Half characters exist in Java's text and not in UTF-8.
+    let ranges = set.intersect(phenotype.charset.Charset.range(0xd800, 0xdfff).negate()).ranges
+    if ranges.is_empty() { out.push(NEVER); return }
+    if ranges.len() == 1 && ranges[0].0 == ranges[0].1 { push_char(mut out, ranges[0].0); return }
+    out.push("[")
+    for own in ranges {
+        push_char(mut out, own.0)
+        if own.1 > own.0 { out.push("-"); push_char(mut out, own.1) }
+    }
+    out.push("]")
+}
+
+/// The place of a node: whether the text can only start or only end there. `^` and `$` say nothing
+/// new in such a place, because the whole text has to match.
+@derive(Copy)
+priv struct Place { head: bool, tail: bool }
+
+priv fn Parser.is_anchor(p: Parser, node: u64) -> bool {
+    match p.nodes[node] {
+        .Empty | .Begin | .End | .Dollar { .. } | .Caret { .. } | .Boundary { .. } => true,
+        _ => false,
+    }
+}
+
+/// Whether the engine that never goes back can run this.
+priv fn Parser.is_linear(p: Parser, node: u64, place: Place) -> bool {
+    match p.nodes[node] {
+        .Look { .. } | .Back { .. } | .Atomic { .. } | .Caret { .. } => false,
+        .Boundary { unicode, .. } => !unicode,
+        .Dollar { .. } => place.tail,
+        .Repeat { part, max, greed, .. } => greed != .Possessive && p.is_linear(part, inside_repeat(place, max)),
+        .Capture { part, .. } => p.is_linear(part, place),
+        .Choice { arms } => {
+            for arm in arms { if !p.is_linear(arm, place) { return false } }
+            true
+        },
+        .Sequence { parts } => {
+            for i in 0..parts.len() { if !p.is_linear(parts[i], p.place_in(parts, i, place)) { return false } }
+            true
+        },
+        _ => true,
+    }
+}
+
+priv fn inside_repeat(place: Place, max: Option<u64>) -> Place { if max == .Some(1) { place } else { Place { head: false, tail: false } } }
+
+priv fn Parser.place_in(p: Parser, parts: Vec<u64>, i: u64, place: Place) -> Place {
+    let head = place.head
+    let tail = place.tail
+    // One neighbour is enough to look at: a second anchor in a row is rare, and `false` is only slower.
+    if i > 0 { head = head && i == 1 && p.is_anchor(parts[0]) }
+    if i + 1 < parts.len() { tail = tail && i + 2 == parts.len() && p.is_anchor(parts[i + 1]) }
+    Place { head, tail }
+}
+
+priv const BREAKS: str = "[\\x{d}\\x{85}\\x{2028}\\x{2029}]"
+
+priv fn Parser.is_line_break(p: Parser, node: u64) -> bool {
+    match p.nodes[node] {
+        .LineBreak => true,
+        .Capture { part, .. } => p.is_line_break(part),
+        _ => false,
+    }
+}
+
+priv fn Parser.write(p: Parser, node: u64, place: Place, mut out: str) {
+    match p.nodes[node] {
+        .Empty => out.push("(?:)"),
+        .Class { set } => push_set(mut out, p.sets[set]),
+        .Sequence { parts } => { for i in 0..parts.len() { p.write(parts[i], p.place_in(parts, i, place), mut out) } },
+        .Choice { arms } => {
+            out.push("(?:")
+            for i in 0..arms.len() {
+                if i > 0 { out.push("|") }
+                p.write(arms[i], place, mut out)
+            }
+            out.push(")")
+        },
+        .Repeat { part, min, max, greed } => {
+            out.push("(?:")
+            // A repeated line break never gives half of its `\r\n` back.
+            if p.is_line_break(part) {
+                out.push(if p.nodes[part] is .Capture { .. } { "(" } else { "(?:" })
+                out.push("\\x{d}\\x{a}|\\x{d}(?!\\x{a})|[\\x{a}-\\x{c}\\x{85}\\x{2028}\\x{2029}])")
+            } else {
+                p.write(part, inside_repeat(place, max), mut out)
+            }
+            out.push("){$min,")
+            if max is .Some(most) { out.push("$most") }
+            out.push(match greed { .Greedy => "}", .Lazy => "}?", .Possessive => "}+" })
+        },
+        .Capture { part, .. } => {
+            out.push("(")
+            p.write(part, place, mut out)
+            out.push(")")
+        },
+        .Atomic { part } => {
+            out.push("(?>")
+            p.write(part, Place { head: place.head, tail: false }, mut out)
+            out.push(")")
+        },
+        .Look { part, ahead, negative } => {
+            out.push(if ahead { "(?" } else { "(?<" })
+            out.push(if negative { "!" } else { "=" })
+            p.write(part, Place { head: false, tail: false }, mut out)
+            out.push(")")
+        },
+        .Back { number } => out.push(if number > p.groups { NEVER } else { "\\g{$number}" }),
+        .Begin => out.push(if place.head { "(?:)" } else { "\\A" }),
+        .End => out.push(if place.tail { "(?:)" } else { "\\z" }),
+        .Dollar { multiline, unix } => {
+            if place.tail {
+                out.push("(?:)")
+            } else {
+                let end = if multiline { "" } else { "\\z" }
+                if unix {
+                    out.push("(?:\\z|(?=\\x{a}$end))")
+                } else {
+                    let pair = if multiline { "" } else { "|(?=\\x{d}\\x{a}\\z)" }
+                    out.push("(?:\\z|(?=$BREAKS$end)$pair|(?<!\\x{d})(?=\\x{a}$end))")
+                }
+            }
+        },
+        .Caret { unix } => {
+            out.push(if unix {
+                "(?:(?!\\z)(?:\\A|(?<=\\x{a})))"
+            } else {
+                "(?:(?!\\z)(?:\\A|(?<=[\\x{a}\\x{85}\\x{2028}\\x{2029}])|(?<=\\x{d})(?!\\x{a})))"
+            })
+        },
+        .Boundary { negative, unicode } => {
+            if p.linear_boundaries && !unicode {
+                out.push(if negative { "(?-u:\\B)" } else { "(?-u:\\b)" })
+            } else {
+                let word = ""
+                push_set(mut word, if unicode { p.known.get_cloned("w") ?? phenotype.charset.Charset.none() } else { phenotype.charset.word() })
+                out.push(if negative { "(?:(?<=$word)(?=$word)|(?<!$word)(?!$word))" } else { "(?:(?<=$word)(?!$word)|(?<!$word)(?=$word))" })
+            }
+        },
+        .LineBreak => out.push("(?:\\x{d}\\x{a}|[\\x{a}-\\x{d}\\x{85}\\x{2028}\\x{2029}])"),
+    }
+}
+
+/// Reads a pattern. Fails if Java would refuse it, or if no engine here can run it.
+pub fn compile(source: str) -> Pattern fails { Refused } {
+    if source.len() > MAX_PATTERN { return unsupported<Pattern>("more than $MAX_PATTERN bytes")? }
+    let chars: Vec<u32> = []
+    for c in source.chars() { let own: u32 = c; chars.push(own) }
+    chars = unquote(chars)
+    let len = chars.len()
+    chars.push(0)
+    chars.push(0)
+    let p = Parser { source: source.clone(), chars: move chars, len }
+    let root = p.expression()?
+    if p.at != p.len {
+        if p.peek() == ')' { return p.error<Pattern>("Unmatched closing ')'")? }
+        if p.at == p.len + 1 && p.char_at(p.len - 1) == '\\' { return p.error<Pattern>("Unescaped trailing backslash")? }
+        return p.error<Pattern>("Unexpected internal error")?
+    }
+    if p.ranges > MAX_RANGES { return unsupported<Pattern>("classes with so many characters")? }
+    let whole = Place { head: true, tail: true }
+    let longest = p.width(root)
+    let price = phenotype.cost.measure(p, root)
+    let text = ""
+    if p.is_linear(root, whole) {
+        p.linear_boundaries = true
+        p.write(root, whole, mut text)
+        let matcher = regex.Matcher.compile(text, regex.CompileOptions { budget: .Runtime }) catch { bad => fail too_large(bad) }
+        return Pattern { engine: .Linear { matcher: move matcher }, longest, places: price.places }
+    }
+    p.write(root, whole, mut text)
+    let matcher = regex.compile_pcre("\\A(?:$text)\\z") catch { bad => fail too_large(bad) }
+    Pattern { engine: .Bounded { matcher: move matcher, growth: price.steps }, longest, places: p.nodes.len() }
+}
+
+priv fn too_large(bad: regex.Refused) -> Refused { Refused { message: "Hemlock cannot run this pattern: ${bad.why}" } }
+
+priv fn Pattern.is_too_long(p: Pattern, text: str) -> bool {
+    let .Some(most) = p.longest else { return false }
+    if text.len() <= most { return false }
+    // No character has more than four bytes.
+    if text.len() / 4 > most { return true }
+    let count: u64 = 0
+    for _c in text.chars() { count += 1 }
+    count > most
+}
+
+/// About how many steps [[Pattern.matches]] takes for the text. A hundred million take about a second.
+pub fn Pattern.work(p: Pattern, text: str) -> u64 {
+    let length = text.len() + 1
+    if p.is_too_long(text) { return length }
+    match p.engine {
+        .Linear { .. } => length * p.places,
+        .Bounded { growth, .. } => std.num.min(growth.at(length, MAX_STEPS) * p.places, MAX_STEPS),
+    }
+}
+
+pub fn Pattern.matches(p: Pattern, text: str) -> Verdict {
+    if p.is_too_long(text) { return .No }
+    match p.engine {
+        .Linear { matcher } => if matcher.matches(text) { .Yes } else { .No },
+        .Bounded { matcher, .. } => try { if matcher.try_is_match(text)? { .Yes } else { .No } } catch { regex.MatchLimitExceeded {} => .TooHard },
+    }
+}

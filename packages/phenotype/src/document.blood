@@ -1,0 +1,304 @@
+/// The document that administrators edit: reading, checking and storing it.
+namespace phenotype.document
+
+priv const PROVIDER: str = "declarative-user-profile"
+/// Says which attribute SCIM means by a name.
+priv const SCIM_ANNOTATION: str = "kc.scim.schema.attribute"
+
+/// The document of a realm that has none of its own.
+pub fn default() -> plasma.ProfileConfig { plasma.decode_stored<plasma.ProfileConfig>(stem.default_user_profile()) ?? plasma.ProfileConfig {} }
+
+/// Reads a document from a client. This checks its form, and [[check]] its meaning.
+pub fn parse(text: [u8]) -> plasma.ProfileConfig fails { plasma.Rejected } {
+    let document: plasma.ProfileConfig = plasma.decode(text)?
+    check_shape(document)?
+    if document.attributes.take() is .Some(attributes) {
+        for own in mut attributes {
+            drop_nulls(mut own.validations)
+            drop_nulls(mut own.annotations)
+        }
+        document.attributes = .Some(move attributes)
+    }
+    if document.groups.take() is .Some(groups) {
+        for own in mut groups { drop_nulls(mut own.annotations) }
+        document.groups = .Some(move groups)
+    }
+    document
+}
+
+/// Keycloak stores no fields that are `null`, so a validator without settings needs an empty object.
+priv fn drop_nulls(mut entries: Option<plasma.Ordered<std.json.Value>>) {
+    let .Some(own) = entries.take() else { return }
+    entries = .Some(plasma.Ordered { entries: [(own.entries[i].0.clone(), without_nulls(own.entries[i].1)) for i in 0..own.entries.len() if !own.entries[i].1.is_null()] })
+}
+
+priv fn without_nulls(value: std.json.Value) -> std.json.Value {
+    match value {
+        .Object { keys, values } => {
+            let out = std.json.object()
+            for i in 0..keys.len() { if !values[i].is_null() { out.push(keys[i], without_nulls(values[i])) } }
+            out.finish()
+        },
+        .List { items } => std.json.Value.parse("[${std.text.join([without_nulls(items.get(i)).encode() for i in 0..items.len()], ",")}]") ?? value.clone(),
+        _ => value.clone(),
+    }
+}
+
+/// Settings of a validator are an object or nothing at all.
+priv fn check_shape(document: plasma.ProfileConfig) fails { plasma.Rejected } {
+    for attribute in document.attributes ?? [] {
+        let .Some(all) = attribute.validations else { continue }
+        for i in 0..all.entries.len() {
+            if !all.entries[i].1.is_object() && !all.entries[i].1.is_null() {
+                fail plasma.Rejected { path: "attributes.validations.${all.entries[i].0}", reason: "expected an object" }
+            }
+        }
+    }
+}
+
+priv fn is_valid_name(name: str) -> bool {
+    for c in name.chars() {
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-') { return false }
+    }
+    !name.is_empty()
+}
+
+/// How long all patterns together may be. Every replica compiles them again after each change of the
+/// realm.
+priv const MAX_PATTERNS: u64 = 100_000
+
+priv fn pattern_bytes(attributes: Vec<plasma.ProfileAttribute>) -> u64 {
+    let total: u64 = 0
+    for attribute in attributes {
+        let .Some(all) = attribute.validations else { continue }
+        if all.get_view("pattern") is .Some(config) && config.get_view("pattern") is .Some(source) { total += (source.as_str_view() ?? "").len() }
+    }
+    total
+}
+
+/// What is wrong with a document, in Keycloak's words and order. `scopes` are the names of the
+/// realm's client scopes.
+pub fn check(document: plasma.ProfileConfig, rules: phenotype.plan.Rules, scopes: [str]) -> Vec<str> {
+    let errors: Vec<str> = []
+    let known_scopes = std.BTreeMap.new<str, bool>()
+    for i in 0..scopes.len { known_scopes.insert(scopes[i].clone(), true) }
+    let groups = std.BTreeMap.new<str, bool>()
+    let nameless: u64 = 0
+    for group in document.groups ?? [] { if group.name is .Some(name) { groups.insert(name.clone(), true) } else { nameless += 1 } }
+    if document.attributes is .Some(attributes) {
+        if pattern_bytes(attributes) > MAX_PATTERNS { return ["Hemlock does not support more than $MAX_PATTERNS bytes of patterns in one profile"] }
+        let names = std.BTreeMap.new<str, bool>()
+        let effort = phenotype.validator.Effort.new()
+        for attribute in attributes { check_attribute(attribute, rules, known_scopes, groups, mut names, mut effort, mut errors) }
+        for name in [phenotype.USERNAME, phenotype.EMAIL] { if !names.contains(name) { errors.push("The attribute '$name' can not be removed") } }
+        check_scim_names(attributes, mut errors)
+        check_scim_parts(attributes, mut errors)
+    }
+    if nameless > 0 { errors.push("Name is mandatory for groups, found $nameless group(s) without name.") }
+    errors
+}
+
+priv fn check_attribute(
+    attribute: plasma.ProfileAttribute, rules: phenotype.plan.Rules, scopes: std.BTreeMap<str, bool>, groups: std.BTreeMap<str, bool>,
+    mut names: std.BTreeMap<str, bool>, mut effort: phenotype.validator.Effort, mut errors: Vec<str>,
+) {
+    let name = attribute.name.clone() ?? "null"
+    if attribute.name.is_none() || plasma.java.is_blank(name) {
+        errors.push("Attribute configuration without 'name' is not allowed")
+    } else if names.contains(name) {
+        errors.push("Attribute configuration already exists with 'name':'$name'")
+    } else {
+        names.insert(name.clone(), true)
+        if !is_valid_name(name) { errors.push("Invalid attribute name (only letters, numbers and '.' '_' '-' special characters allowed): $name'") }
+    }
+    if attribute.validations is .Some(all) {
+        for i in 0..all.entries.len() {
+            let id = all.entries[i].0
+            if plasma.java.is_blank(id) {
+                errors.push("Validation without validator id is defined for attribute '$name'")
+            } else if !phenotype.validator.is_known(id) {
+                errors.push("Validator '$id' defined for attribute '$name' doesn't exist")
+            } else if phenotype.validator.settings_error(id, all.entries[i].1) is .Some(reason) {
+                errors.push("Validator '$id' defined for attribute '$name' has incorrect configuration: $reason")
+            } else if id == "up-readonly-attribute-unchanged" {
+                errors.push("Validator '$id' defined for attribute '$name' cannot be used here, because its pattern cannot be written in JSON")
+            }
+        }
+        check_default(attribute, name, rules, all, mut effort, mut errors)
+    }
+    if attribute.permissions is .Some(own) {
+        check_roles(own.view, "permissions.view", name, mut errors)
+        check_roles(own.edit, "permissions.edit", name, mut errors)
+    }
+    if attribute.required is .Some(own) {
+        check_roles(own.roles, "required.roles", name, mut errors)
+        check_scopes(own.scopes, "required.scopes", name, scopes, mut errors)
+    }
+    if attribute.selector is .Some(own) { check_scopes(own.scopes, "selector.scopes", name, scopes, mut errors) }
+    if attribute.group is .Some(group) && !groups.contains(group) { errors.push("Attribute '$name' references unknown group '$group'") }
+    if attribute.annotations is .Some(all) {
+        if all.get_view("inputOptions") is .Some(options) && !options.is_array() {
+            errors.push("Annotation 'inputOptions' configured for attribute '$name' must be an array of values!'")
+        }
+        if all.get_view("inputOptionLabels") is .Some(labels) && !labels.is_object() {
+            errors.push("Annotation 'inputOptionLabels' configured for attribute '$name' must be an object!'")
+        }
+    }
+}
+
+priv fn check_roles(roles: Option<Vec<str>>, field: str, name: str, mut errors: Vec<str>) {
+    for role in roles ?? [] {
+        if role != "admin" && role != "user" { errors.push("'$field' configuration for attribute '$name' contains unsupported role '$role'") }
+    }
+}
+
+priv fn check_scopes(wanted: Option<Vec<str>>, field: str, name: str, scopes: std.BTreeMap<str, bool>, mut errors: Vec<str>) {
+    for scope in wanted ?? [] {
+        if !scopes.contains(scope) { errors.push("'$field' configuration for attribute '$name' contains unsupported scope '$scope'") }
+    }
+}
+
+/// A default value has to pass every validator of its attribute.
+priv fn check_default(
+    attribute: plasma.ProfileAttribute, name: str, rules: phenotype.plan.Rules, validations: plasma.Ordered<std.json.Value>,
+    mut effort: phenotype.validator.Effort, mut errors: Vec<str>,
+) {
+    let .Some(value) = attribute.default_value else { return }
+    if phenotype.is_root(name) {
+        errors.push("Default value not supported for attribute '$name'")
+        return
+    }
+    for i in 0..validations.entries.len() {
+        let id = validations.entries[i].0
+        let config = if validations.entries[i].1.is_null() { phenotype.plan.object([]) } else { validations.entries[i].1.clone() }
+        let source = (config.get("pattern") ?? std.json.Value.Null).as_str() ?? ""
+        let compiled: Vec<phenotype.pattern.Pattern> = []
+        if id == "pattern" {
+            // The document is refused for the pattern itself if that fails.
+            if (try phenotype.pattern.compile(source)) is .Ok(own) { compiled.push(own) } else { continue }
+        }
+        let around = phenotype.validator.Surroundings {
+            pattern: compiled.get_view(0), locale: "en", ascii_email: rules.ascii_email, email_as_username: rules.email_as_username,
+        }
+        let is_bad = phenotype.validator.check_value(id, config, name, value, around, mut effort).is_some()
+            || (id == "uri" && phenotype.validator.check_fragment(config, name, value).is_some())
+            || (id == "not-empty" && value.is_empty()) || (id == "not-blank" && plasma.java.trim(value).is_empty())
+        if is_bad { errors.push("Default value for attribute '$name' is invalid") }
+    }
+}
+
+priv fn scim_name(attribute: plasma.ProfileAttribute) -> Option<str> {
+    let .Some(all) = attribute.annotations else { return .None }
+    let .Some(value) = all.get_view(SCIM_ANNOTATION) else { return .None }
+    value.as_str()
+}
+
+priv fn check_scim_names(attributes: Vec<plasma.ProfileAttribute>, mut errors: Vec<str>) {
+    let owners = std.BTreeMap.new<str, str>()
+    for attribute in attributes {
+        let .Some(scim) = scim_name(attribute) else { continue }
+        if plasma.java.is_blank(scim) { continue }
+        let name = attribute.name.clone() ?? "null"
+        if owners.get_view(scim) is .Some(owner) {
+            errors.push("Duplicate SCIM attribute mapping '$scim' configured for attributes '$owner' and '$name'")
+        } else {
+            owners.insert(move scim, move name)
+        }
+    }
+}
+
+priv struct ScimPart { name: str, multivalued: bool }
+
+/// `schema:parent.value` with many values leaves no place for other parts of the same parent.
+priv fn check_scim_parts(attributes: Vec<plasma.ProfileAttribute>, mut errors: Vec<str>) {
+    let parents: Vec<str> = []
+    let parts = std.BTreeMap.new<str, Vec<ScimPart>>()
+    for attribute in attributes {
+        let .Some(scim) = scim_name(attribute) else { continue }
+        let .Some(colon) = (try scim.rfind(":")).ok() else { continue }
+        let simple = scim[colon + 1..].clone()
+        let .Some(dot) = (try simple.find(".")).ok() else { continue }
+        let parent = "${scim[..colon]}:${simple[..dot]}"
+        let own = parts.remove(parent) ?? []
+        if own.is_empty() { parents.push(parent.clone()) }
+        own.push(ScimPart { name: simple[dot + 1..].clone(), multivalued: attribute.multivalued })
+        parts.insert(move parent, move own)
+    }
+    for i in plasma.java.hash_order(parents, plasma.java.grown_buckets(parents.len())) {
+        let own = parts.remove(parents[i]) ?? []
+        let has_values = for part in own { if part.name == "value" && part.multivalued { break true } } else { false }
+        if !has_values { continue }
+        let siblings = [part.name.clone() for part in own if !(part.name == "value" && part.multivalued)]
+        if !siblings.is_empty() {
+            errors.push("Incompatible SCIM extension mappings for complex attribute '${parents[i]}': multivalued '.value' cannot be combined with sibling sub-attributes [${std.text.join(siblings, ", ")}]")
+        }
+    }
+}
+
+priv fn component_of(realm_id: str) -> Option<plasma.Component> needs { sql.Db } fails { sql.Error } {
+    for own in marrow.component.list(realm_id, .None, .Some(stem.USER_PROFILE), .None)? { if own.provider_id == .Some(PROVIDER) { return .Some(own.clone()) } }
+    .None
+}
+
+priv fn text_of(component: plasma.Component) -> str {
+    let .Some(config) = component.config else { return "" }
+    let .Some(values) = config.get_view(stem.USER_PROFILE_CONFIG) else { return "" }
+    if values.is_empty() { "" } else { values[0].clone() }
+}
+
+/// The realm's own document, or nothing if it uses the default one. Fails with `Damaged` if someone
+/// stored a document without [[save]] that cannot be used.
+fn find(realm_id: str, realm_name: str) -> Option<plasma.ProfileConfig> needs { sql.Db } fails { sql.Error, phenotype.Refused } {
+    let .Some(component) = component_of(realm_id)? else { return .None }
+    let text = text_of(component)
+    if plasma.java.is_blank(text) { return .Some(default()) }
+    let document: plasma.ProfileConfig = plasma.decode_stored(text) catch {
+        plasma.Rejected { path, reason } => fail phenotype.Refused.Damaged { message: "UserProfile configuration for realm '$realm_name' is invalid:$path: $reason" },
+    }
+    check_shape(document) catch {
+        plasma.Rejected { path, reason } => fail phenotype.Refused.Damaged { message: "UserProfile configuration for realm '$realm_name' is invalid:$path: $reason" },
+    }
+    let errors = check(document, phenotype.plan.Rules {}, scope_names(realm_id)?)
+    if !errors.is_empty() { fail phenotype.Refused.Damaged { message: "UserProfile configuration for realm '$realm_name' is invalid: [${std.text.join(errors, ", ")}]" } }
+    .Some(move document)
+}
+
+priv fn scope_names(realm_id: str) -> Vec<str> needs { sql.Db } fails { sql.Error } { [scope.name.clone() ?? "" for scope in marrow.scope.list(realm_id)?] }
+
+/// Why a document was not stored. `message` is what the admin API answers with status 400.
+@derive(Eq, Show)
+pub struct Rejected { pub message: str }
+
+/// Stores a document, or without one goes back to the default. Returns whether anything changed. If
+/// not, Keycloak records no admin event.
+pub fn save(realm_id: str, document: Option<plasma.ProfileConfig>) -> bool needs { sql.Db, std.sys.Random } fails { sql.Error, Rejected, std.os.Errno } {
+    let new_id = plasma.new_id()?
+    sql.tx_write(|mut tx: sql.Tx| -> bool {
+        provide { sql.InTx(tx.id()) } {
+            // First, so that two replicas cannot both add a component, and no scope disappears that
+            // the check just saw.
+            marrow.realm.touch(realm_id)?
+            let old = component_of(realm_id)?
+            let .Some(own) = document else {
+                let .Some(component) = old else { return false }
+                return marrow.component.delete(realm_id, component.id ?? "")?
+            }
+            let stored = if old is .Some(component) { text_of(component) } else { "" }
+            // One that cannot be read is always replaced.
+            let before: Option<plasma.ProfileConfig> = if stored.is_empty() { .Some(default()) } else { try plasma.decode_stored<plasma.ProfileConfig>(stored) }
+            if before is .Some(known) && known == own { return false }
+            let .Some(realm) = marrow.realm.find(realm_id)? else { fail sql.Error.NotFound }
+            let errors = check(own, phenotype.plan.rules_of(realm, []), scope_names(realm_id)?)
+            if !errors.is_empty() { fail Rejected { message: "[${std.text.join(errors, ", ")}]" } }
+            let config = std.BTreeMap.new<str, Vec<str>>()
+            config.insert(stem.USER_PROFILE_CONFIG.clone(), [plasma.encode(own)])
+            let component = plasma.Component { provider_id: .Some(PROVIDER), provider_type: .Some(stem.USER_PROFILE), config: .Some(move config) }
+            if old is .Some(existing) {
+                marrow.component.update(realm_id, existing.id ?? "", component)?
+            } else {
+                marrow.component.create(realm_id, new_id, component)?
+            }
+            true
+        }
+    })?
+}

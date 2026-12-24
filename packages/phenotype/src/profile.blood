@@ -1,0 +1,818 @@
+/// The plan of a realm applied to one user in one request.
+///
+/// It takes the steps of Keycloak's `DefaultAttributes` and `DefaultUserProfile` in their order,
+/// because a rule can look at what the steps before it did. It also walks through attributes in the
+/// order of Java's maps, so that errors come in the same order.
+namespace phenotype.profile
+
+/// Attributes in the order of a Java `HashMap`.
+pub struct Given {
+    names: Vec<str>,
+    values: std.BTreeMap<str, Vec<str>>,
+    /// How many buckets the map had from the start.
+    buckets: u64 = 16,
+}
+
+pub fn Given.new() -> Given { Given { names: [], values: std.BTreeMap.new() } }
+
+/// Sets an attribute. An earlier one keeps its place.
+pub fn Given.put(mut g: Given, name: str, move values: Vec<str>) {
+    if !g.values.contains(name) { g.names.push(name.clone()) }
+    g.values.insert(name.clone(), move values)
+}
+
+pub fn Given.contains(g: Given, name: str) -> bool { g.values.contains(name) }
+
+pub fn Given.get(g: Given, name: str) -> [str] from { g } {
+    let .Some(own) = g.values.get_view(name) else { return g.names[0..0] }
+    own[..]
+}
+
+priv fn Given.remove(mut g: Given, name: str) {
+    if g.values.remove(name).is_some() { g.names.retain { own => own != name } }
+}
+
+/// The names in Java's order.
+priv fn Given.ordered(g: Given) -> Vec<str> {
+    let buckets = std.num.max(g.buckets, plasma.java.grown_buckets(g.names.len()))
+    [g.names[i].clone() for i in plasma.java.hash_order(g.names, buckets)]
+}
+
+/// A map made as a copy, which has fewer buckets than one that grew.
+priv fn Given.copied(g: Given) -> Given {
+    let out = Given { names: [], values: std.BTreeMap.new(), buckets: plasma.java.copied_buckets(g.names.len()) }
+    for name in g.ordered() { out.put(name, g.get(name).to_vec()) }
+    out
+}
+
+/// The attributes in a request body, with the fields that Keycloak treats as attributes.
+pub fn Given.of_body(body: plasma.User) -> Given {
+    let out = Given.new()
+    if body.attributes is .Some(all) {
+        all.for_each { name, values => out.put(name, values.clone()) }
+        out.buckets = plasma.java.copied_buckets(out.names.len())
+    }
+    if body.username is .Some(value) { out.put(phenotype.USERNAME, [value.clone()]) } else { out.remove(phenotype.USERNAME) }
+    if body.email is .Some(value) { out.put(phenotype.EMAIL, [value.clone()]) } else { out.remove(phenotype.EMAIL) }
+    if body.last_name is .Some(value) { out.put(phenotype.LAST_NAME, [value.clone()]) }
+    if body.first_name is .Some(value) { out.put(phenotype.FIRST_NAME, [value.clone()]) }
+    out
+}
+
+/// The attributes that a user has now. A stored name with the prefix of forms would stand for another
+/// attribute here, which the user perhaps may not change, so it does not count.
+pub fn Given.of_user(user: plasma.User) -> Given {
+    let out = Given.new()
+    if user.attributes is .Some(all) { all.for_each { name, values => if !name.starts_with(PREFIX) { out.put(name, values.clone()) } } }
+    for name in [phenotype.FIRST_NAME, phenotype.LAST_NAME, phenotype.EMAIL, phenotype.USERNAME] { out.put(name, values_of(user, name)) }
+    out
+}
+
+/// Adds what the user has and the request does not mention. The admin API does this when a request has
+/// no `attributes`.
+pub fn Given.fill_from(mut g: Given, user: plasma.User) {
+    let copy = g.copied()
+    let own = Given.of_user(user)
+    for name in own.ordered() { if !copy.contains(name) { copy.put(name, own.get(name).to_vec()) } }
+    g = move copy
+}
+
+priv fn listed(value: Option<str>) -> Vec<str> { if value is .Some(own) { [own.clone()] } else { [] } }
+
+/// The values that a user has for an attribute, where the four fields count as attributes too.
+pub fn values_of(user: plasma.User, name: str) -> Vec<str> {
+    match name {
+        "username" => listed(user.username),
+        "email" => listed(user.email),
+        "firstName" => listed(user.first_name),
+        "lastName" => listed(user.last_name),
+        _ => {
+            let .Some(all) = user.attributes else { return [] }
+            all.get_cloned(name) ?? []
+        },
+    }
+}
+
+priv fn first_value(user: plasma.User, name: str) -> Option<str> { (try values_of(user, name).get(0)).ok() }
+
+/// What the organization of the user says about the email address.
+pub struct Household {
+    /// Its domain names.
+    pub domains: Vec<str>,
+    /// Those that the identity provider of the user stands for. Without any, every address is good.
+    pub expected: Vec<str>,
+}
+
+/// What the database says about the request.
+pub struct Findings { pub holders: Vec<marrow.user.Namesake> = [], pub household: Option<Household> = .None }
+
+/// A change of one attribute. The old and new values are as Keycloak's events show them.
+@derive(Eq, Show)
+pub struct Change { pub name: str, pub before: Vec<str>, pub after: Vec<str> }
+
+/// One user in one request. `values` are the attributes after the request, in the user's terms:
+/// normalized, with default values, and without those that the context does not know.
+pub struct Profile {
+    priv plan: view phenotype.plan.Plan,
+    priv request: view phenotype.Request,
+    priv user: Option<view plasma.User>,
+    /// The places of the attributes in the plan, by name.
+    priv traits: std.BTreeMap<str, u64>,
+    priv trait_names: Given,
+    priv given: Given,
+    /// Attributes that the document does not name.
+    priv unmanaged: Given,
+}
+
+/// Applies the plan to `given`, which are the attributes in a request, or those of the user to look
+/// at them.
+pub fn make(plan: phenotype.plan.Plan, request: phenotype.Request, user: Option<view plasma.User>, given: Given) -> Profile from { plan, request, user } {
+    let p = Profile { plan, request, user, traits: std.BTreeMap.new(), trait_names: Given.new(), given: Given.new(), unmanaged: Given.new() }
+    let all = plan.traits(request.context)
+    for i in 0..all.len {
+        if !p.is_selected(all[i]) { continue }
+        p.trait_names.put(all[i].name, [])
+        p.traits.insert(all[i].name.clone(), i)
+    }
+    // Until the end `p.given` is empty, and rules that look at values see none. Keycloak has it so.
+    let fresh = p.normalize(given)
+    p.given = fresh.copied()
+    p
+}
+
+priv fn Profile.is_service_account(p: Profile) -> bool { if p.user is .Some(user) { user.service_account_client_id.is_some() } else { false } }
+
+priv fn Profile.is_federated(p: Profile) -> bool { if p.user is .Some(user) { user.federation_link.is_some() } else { false } }
+
+priv fn Profile.rule(p: Profile, name: str) -> Option<view phenotype.plan.Trait> from { p } {
+    if p.traits.get_cloned(name) is .Some(place) { p.plan.trait_at(p.request.context, place) } else { .None }
+}
+
+priv fn Profile.has_scope(p: Profile, scopes: Vec<str>) -> bool {
+    for scope in scopes { if p.request.scopes.contains(scope) { return true } }
+    false
+}
+
+priv fn Profile.is_selected(p: Profile, own: phenotype.plan.Trait) -> bool {
+    p.holds(own.exists, own) && (own.selector.is_empty() || p.has_scope(own.selector))
+}
+
+/// Whether a condition holds for an attribute.
+priv fn Profile.holds(p: Profile, condition: phenotype.plan.Condition, own: phenotype.plan.Trait) -> bool {
+    let rules = p.plan.rules
+    let context = p.request.context
+    match condition {
+        .Always => true,
+        .Never => false,
+        .Internationalized => rules.internationalized,
+        .Terms => rules.terms,
+        .PendingEmail => rules.update_email && p.given.get(own.name).len > 0,
+        .EditUsername => !rules.email_as_username && (rules.edit_username || context == .Registration || context == .IdpReview || p.user.is_none()),
+        .ReadUsername => match context {
+            .Registration | .IdpReview => !rules.email_as_username,
+            .UpdateProfile => !rules.email_as_username && rules.edit_username,
+            .UpdateEmail => false,
+            _ => true,
+        },
+        .EditEmail => {
+            if context == .Registration || context.is_admin() { return true }
+            if !rules.update_email { return p.user.is_none() || !rules.email_as_username || rules.edit_username }
+            // The email address has a page of its own, except for the first one.
+            if context == .UpdateProfile && p.user is .Some(user) && plasma.java.is_blank(user.email ?? "") { return true }
+            context != .UpdateProfile && context != .Account
+        },
+        .ReadEmail => {
+            if context != .UpdateProfile { return true }
+            if rules.update_email { return p.given.get(own.name).len == 0 && p.can_edit(own) }
+            !rules.email_as_username || rules.edit_username
+        },
+    }
+}
+
+priv fn Profile.can_edit(p: Profile, own: phenotype.plan.Trait) -> bool {
+    for condition in own.write { if !p.holds(condition, own) { return false } }
+    true
+}
+
+priv fn Profile.can_view(p: Profile, own: phenotype.plan.Trait) -> bool {
+    for condition in own.read { if !p.holds(condition, own) { return false } }
+    true
+}
+
+priv fn Profile.needs(p: Profile, own: phenotype.plan.Trait) -> bool {
+    if own.name == phenotype.EMAIL && p.plan.rules.email_as_username { return !p.is_service_account() }
+    match own.need {
+        .Always => true,
+        .Never => false,
+        .Person => !p.is_service_account(),
+        .Scopes { scopes } => !p.is_service_account() && p.has_scope(scopes),
+        .Username => !p.plan.rules.email_as_username,
+    }
+}
+
+/// Whether the attribute must have a value.
+pub fn Profile.is_required(p: Profile, name: str) -> bool { if p.rule(name) is .Some(own) { p.needs(own) } else { false } }
+
+/// Whether attributes that the document does not name exist at all.
+priv fn Profile.allows_unmanaged(p: Profile) -> bool {
+    if p.is_service_account() { return p.request.context == .UserApi }
+    match p.plan.document.unmanaged_attribute_policy {
+        .None => false,
+        .Some(.Enabled) => true,
+        .Some(_) => p.request.context.is_admin(),
+    }
+}
+
+/// Whether the caller may change attributes that the document does not name.
+priv fn Profile.edits_unmanaged(p: Profile) -> bool {
+    if p.is_service_account() { return p.request.context == .UserApi }
+    match p.plan.document.unmanaged_attribute_policy {
+        .Some(.Enabled) => true,
+        .Some(.AdminEdit) => p.request.context.is_admin(),
+        _ => false,
+    }
+}
+
+priv const PREFIX: str = "user.attributes."
+
+/// Forms put this before the names of attributes.
+priv fn plain_name(name: str) -> str { if name.starts_with(PREFIX) { name[PREFIX.len()..].clone() } else { name.clone() } }
+
+priv fn Profile.is_managed(p: Profile, name: str) -> bool { p.traits.contains(plain_name(name)) }
+
+priv fn Profile.is_supported(p: Profile, name: str) -> bool { name != phenotype.READ_ONLY && (p.is_managed(name) || p.is_guarded(name)) }
+
+/// Attributes that the server itself keeps on a user. Case does not matter.
+priv const ADMIN_GUARDED: [str; 6] = ["kerberos_principal", "ldap_id", "ldap_entry_dn", "created_timestamp", "createtimestamp", "modifytimestamp"]
+priv const USER_GUARDED: [str; 5] = ["usercertificate", "enabled", "email_verified", "disabledreason", "kc.email.pending"]
+priv const GUARDED_PREFIX: str = "saml.persistent.name.id.for."
+
+priv fn is_line_end(c: u32) -> bool { c == '\n' || c == '\r' || c == 0x85 || c == 0x2028 || c == 0x2029 }
+
+/// Whether the name is one that only the server changes. Java's `$` also matches before a last line
+/// end, so such a name counts too.
+priv fn is_server_name(name: str, for_admin: bool) -> bool {
+    let end = name.len()
+    if name.ends_with("\r\n") {
+        end -= 2
+    } else {
+        for tail in ["\n", "\r", "\u{85}", "\u{2028}", "\u{2029}"] { if name.ends_with(tail) { end -= tail.len(); break } }
+    }
+    let whole = name.ascii_lower_str()
+    let lower = whole[..end]
+    for own in ADMIN_GUARDED { if own == lower { return true } }
+    if for_admin { return false }
+    for own in USER_GUARDED { if own == lower { return true } }
+    if !lower.starts_with(GUARDED_PREFIX) { return false }
+    for c in lower.chars() { if is_line_end(c) { return false } }
+    true
+}
+
+/// Whether the request changes an attribute that only the server changes. All its values count.
+priv fn Profile.is_guarded(p: Profile, name: str) -> bool {
+    if !p.traits.contains(phenotype.READ_ONLY) || !is_server_name(name, p.request.context == .UserApi) { return false }
+    let before: Vec<str> = if p.user is .Some(user) { with_text(values_of(user, name)) } else { [] }
+    !is_same_set(before, with_text(p.given.get(name)))
+}
+
+/// Whether the caller cannot change the attribute.
+pub fn Profile.is_read_only(p: Profile, name: str) -> bool {
+    if p.is_service_account() { return name == phenotype.USERNAME || p.request.context != .UserApi }
+    if p.is_registration_name(name) { return false }
+    let own = p.rule(name)
+    if own is .Some(rule) && !p.can_edit(rule) { return true }
+    if p.is_guarded(name) { return true }
+    if !p.is_managed(name) { return !p.edits_unmanaged() }
+    own.is_none() && !p.unmanaged.contains(name)
+}
+
+/// Nobody could register if the name that they log in with was read-only.
+priv fn Profile.is_registration_name(p: Profile, name: str) -> bool {
+    if p.request.context != .Registration || !p.is_required(name) { return false }
+    name == phenotype.USERNAME || (name == phenotype.EMAIL && p.plan.rules.email_as_username)
+}
+
+/// The values as they are stored, or the default one. A field takes the first text that is not blank,
+/// so nothing may stand in front of it that the checks would look at instead.
+priv fn Profile.clean(p: Profile, name: str, values: [str]) -> Vec<str> {
+    if values.len == 0 && p.rule(name) is .Some(own) && own.default_value is .Some(value) { return [value.clone()] }
+    let lowers = name == phenotype.EMAIL || (name == phenotype.USERNAME && !p.is_federated())
+    let own = if lowers { [plasma.java.lower(value) for value in values] } else { values.to_vec() }
+    if own.len() > 1 && phenotype.is_field(name) {
+        let texts = with_text(own)
+        if !texts.is_empty() { return texts }
+    }
+    own
+}
+
+/// The values that are not blank.
+priv fn with_text(values: [str]) -> Vec<str> { [value.clone() for value in values if !plasma.java.is_blank(value)] }
+
+/// Whether an attribute that the request leaves out keeps the value of the user.
+priv fn Profile.keeps_missing(p: Profile, own: phenotype.plan.Trait) -> bool {
+    !p.can_edit(own) || (p.request.context == .UserApi && p.is_guarded(own.name))
+}
+
+priv fn Profile.normalize(mut p: Profile, given: Given) -> Given {
+    let fresh = Given.new()
+    let rules = p.plan.rules
+    for name in given.ordered() {
+        let normal = plain_name(name)
+        // Stored under such a name, it would become another attribute the next time.
+        if normal.starts_with(PREFIX) { continue }
+        if p.is_supported(name) {
+            fresh.put(normal, p.clean(normal, given.get(name)))
+        } else if !p.is_managed(name) && p.allows_unmanaged() {
+            p.unmanaged.put(normal, p.clean(normal, given.get(name)))
+        }
+    }
+    // A profile has every attribute of the document, also those without a value.
+    for name in p.trait_names.ordered() {
+        if !p.is_supported(name) || fresh.contains(name) { continue }
+        let kept: Vec<str> = if p.user is .Some(user) && p.rule(name) is .Some(own) && p.keeps_missing(own) { values_of(user, name) } else { [] }
+        fresh.put(name, p.clean(name, kept))
+    }
+    let is_service = p.is_service_account()
+    if p.user is .Some(user) && fresh.get(phenotype.USERNAME).len == 0 && p.is_read_only(phenotype.USERNAME) && !is_service {
+        fresh.put(phenotype.USERNAME, values_of(user, phenotype.USERNAME))
+    }
+    if rules.email_as_username && fresh.get(phenotype.EMAIL).len > 0 {
+        if p.user is .Some(user) && p.is_read_only(phenotype.EMAIL) { fresh.put(phenotype.EMAIL, values_of(user, phenotype.EMAIL)) }
+        if !is_service { fresh.put(phenotype.USERNAME, fresh.get(phenotype.EMAIL).to_vec()) }
+    }
+    if p.allows_unmanaged() { for name in p.unmanaged.ordered() { fresh.put(name, p.unmanaged.get(name).to_vec()) } }
+    fresh
+}
+
+/// The values of an attribute after the request.
+pub fn Profile.values(p: Profile, name: str) -> [str] from { p } { p.given.get(name) }
+
+pub fn Profile.first(p: Profile, name: str) -> Option<str> { if p.given.get(name).len > 0 { .Some(p.given.get(name)[0].clone()) } else { .None } }
+
+/// The names of all attributes, in the order that Keycloak checks them.
+pub fn Profile.names(p: Profile) -> Vec<str> { p.given.ordered() }
+
+priv fn is_name_check(id: str) -> bool {
+    id == "up-duplicate-username" || id == "up-duplicate-email" || id == "up-email-exists-as-username" || id == "up-registration-username-exists"
+}
+
+/// The usernames and email addresses that the checks ask about, in lower case. The caller finds who
+/// has them, as either of the two, and passes that to [[Profile.validate]].
+pub fn Profile.wanted_names(p: Profile) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in p.names() {
+        let values = p.given.get(name)
+        let .Some(own) = p.rule(name) else { continue }
+        if values.len == 0 { continue }
+        for step in own.steps {
+            if !is_name_check(step.id) { continue }
+            let value = plasma.java.lower(values[0])
+            if !out.contains(value) { out.push(move value) }
+            break
+        }
+    }
+    out
+}
+
+/// Whether the email address is checked against the domains of an organization.
+pub fn Profile.needs_household(p: Profile) -> bool {
+    if !p.plan.rules.organizations { return false }
+    let .Some(own) = p.rule(phenotype.EMAIL) else { return false }
+    for step in own.steps { if step.id == "organization-member-validator" { return true } }
+    false
+}
+
+priv fn is_blank(value: Option<str>) -> bool { plasma.java.trim(value ?? "").is_empty() }
+
+/// Whether two lists have the same values, in any order.
+priv fn is_same_set(a: [str], b: [str]) -> bool {
+    if a.len != b.len { return false }
+    if a.len == 1 { return a[0] == b[0] }
+    let left = a.to_vec()
+    let right = b.to_vec()
+    left.sort()
+    right.sort()
+    left == right
+}
+
+/// A username or address that several people have. Keycloak gives up then.
+priv struct Ambiguous {}
+
+priv fn Profile.is_other(p: Profile, holder: marrow.user.Namesake) -> bool { if p.user is .Some(user) { user.id != .Some(holder.id.clone()) } else { true } }
+
+priv fn holder_of_username(found: Findings, value: str) -> Option<view marrow.user.Namesake> from { found } {
+    let wanted = plasma.java.lower(value)
+    for i in 0..found.holders.len() { if found.holders[i].username == wanted { return .Some(found.holders[i]) } }
+    .None
+}
+
+priv fn holder_of_email(found: Findings, value: str) -> Option<view marrow.user.Namesake> from { found } fails { Ambiguous } {
+    let wanted = plasma.java.lower(value)
+    let own: Option<u64> = .None
+    for i in 0..found.holders.len() {
+        if found.holders[i].email != .Some(wanted.clone()) { continue }
+        if own.is_some() { fail Ambiguous {} }
+        own = .Some(i)
+    }
+    if own is .Some(i) { .Some(found.holders[i]) } else { .None }
+}
+
+priv fn conflict(id: str, attribute: str, message: str) -> phenotype.validator.Violation {
+    let out = phenotype.validator.violation(id, attribute, message, [])
+    out.conflict = true
+    out
+}
+
+priv fn plain(id: str, attribute: str, message: str) -> Vec<phenotype.validator.Violation> { [phenotype.validator.violation(id, attribute, message, [])] }
+
+/// Checks the attributes. Fails with everything that is wrong, or with `Duplicate` when several
+/// people have the email address.
+pub fn Profile.validate(p: Profile, found: Findings) fails { phenotype.Refused } {
+    let messages: Vec<str> = []
+    let groups = std.BTreeMap.new<str, Vec<phenotype.validator.Violation>>()
+    let effort = phenotype.validator.Effort.new()
+    for name in p.names() {
+        for own in p.check(name, found, mut effort) catch { Ambiguous {} => fail phenotype.Refused.Duplicate } {
+            let list = groups.remove(own.message) ?? []
+            if list.is_empty() { messages.push(own.message.clone()) }
+            let key = own.message.clone()
+            list.push(phenotype.validator.Violation {
+                display_name: if p.rule(own.attribute) is .Some(rule) { rule.shown_name() } else { own.attribute.clone() },
+                validator: own.validator.clone(), attribute: own.attribute.clone(), message: own.message.clone(), params: own.params.clone(), conflict: own.conflict,
+            })
+            groups.insert(move key, move list)
+        }
+    }
+    if messages.is_empty() { return }
+    let violations: Vec<phenotype.validator.Violation> = []
+    for i in plasma.java.computed_order(messages) {
+        let list = groups.remove(messages[i]) ?? []
+        for own in move list { violations.push(own) }
+    }
+    fail phenotype.Refused.Invalid { violations: move violations }
+}
+
+/// What is wrong with one attribute.
+priv fn Profile.check(p: Profile, name: str, found: Findings, mut effort: phenotype.validator.Effort) -> Vec<phenotype.validator.Violation> fails { Ambiguous } {
+    let out: Vec<phenotype.validator.Violation> = []
+    let values = p.given.get(name)
+    let has_length = false
+    if p.rule(name) is .Some(own) {
+        // A value that was wrong before may stay if the caller cannot change it.
+        let was_bad_before = if p.user is .Some(user) && !p.can_edit(own) {
+            is_same_set([value.clone() for value in values_of(user, name) if !plasma.java.is_blank(value)], [value.clone() for value in values if !plasma.java.is_blank(value)])
+        } else {
+            false
+        }
+        for step in own.steps {
+            if step.id == "length" { has_length = true }
+            let errors = p.run(step, own, name, values, found, mut effort)?
+            if was_bad_before { continue }
+            let first = out.len()
+            for error in move errors {
+                let is_known = for i in first..out.len() { if out[i].is_same(error) { break true } } else { false }
+                if !is_known { out.push(error) }
+            }
+        }
+    }
+    if p.is_guarded(name) { out.push(phenotype.validator.violation("up-readonly-attribute-unchanged", name, "updateReadOnlyAttributesRejectedMessage", [])) }
+    if has_length { return out }
+    let config = phenotype.plan.object([("min", .Str { value: "0" }), ("max", .Str { value: "2048" })])
+    for value in values {
+        if value.len() <= 2048 { continue }
+        if phenotype.validator.check_value("length", config, name, value, p.surroundings(.None), mut effort) is .Some(error) { out.push(error); break }
+    }
+    out
+}
+
+priv fn Profile.surroundings(p: Profile, pattern: Option<view phenotype.pattern.Pattern>) -> phenotype.validator.Surroundings from { pattern } {
+    phenotype.validator.Surroundings { pattern, locale: p.request.locale.clone(), ascii_email: p.plan.rules.ascii_email, email_as_username: p.plan.rules.email_as_username }
+}
+
+/// Runs one validator.
+priv fn Profile.run(
+    p: Profile, step: phenotype.plan.Step, own: phenotype.plan.Trait, name: str, values: [str], found: Findings, mut effort: phenotype.validator.Effort,
+) -> Vec<phenotype.validator.Violation> fails { Ambiguous } {
+    let id = step.id
+    let rules = p.plan.rules
+    let first: Option<str> = if values.len > 0 { .Some(values[0].clone()) } else { .None }
+    match id {
+        "up-blank-attribute-value" => {
+            let fails_on_null = phenotype.number.boolean(step.config, "fail-on-null") ?? false
+            if (values.len == 0 && !fails_on_null) || !p.needs(own) || !is_blank(first) { return [] }
+            return plain(id, own.name, phenotype.number.text(step.config, "error-message") ?? "error-user-attribute-required")
+        },
+        "up-attribute-required-by-metadata-value" => {
+            if !p.needs(own) || !p.can_edit(own) { return [] }
+            let is_missing = for value in values { if is_blank(.Some(value.clone())) { break true } } else { values.len == 0 }
+            return if is_missing { plain(id, own.name, "error-user-attribute-required") } else { [] }
+        },
+        "up-username-has-value" => return if is_blank(first) { plain(id, own.name, "missingUsernameMessage") } else { [] },
+        "up-brokering-federated-username-has-value" => return if !rules.email_as_username && is_blank(first) { plain(id, own.name, "missingUsernameMessage") } else { [] },
+        "up-registration-email-as-username-username-value" => return if rules.email_as_username && values.len > 0 && is_blank(first) { plain(id, own.name, "missingUsernameMessage") } else { [] },
+        "up-registration-email-as-username-email-value" => {
+            if !rules.email_as_username || is_blank(first) || phenotype.email.is_valid(first ?? "", phenotype.email.MAX_LOCAL_PART) { return [] }
+            return plain(id, own.name, "invalidEmailMessage")
+        },
+        "up-registration-username-exists" => {
+            if rules.email_as_username || values.len == 0 { return [] }
+            return if holder_of_username(found, first ?? "").is_some() { [conflict(id, own.name, "usernameExistsMessage")] } else { [] }
+        },
+        "up-duplicate-username" => {
+            if is_blank(first) { return [] }
+            let value = first ?? ""
+            let is_taken = if holder_of_username(found, value) is .Some(holder) && p.is_other(holder) {
+                true
+            } else if rules.login_with_email && (value.find("@") ?? 0) > 0 {
+                holder_of_email(found, value)? is .Some(holder) && p.is_other(holder)
+            } else {
+                false
+            }
+            return if is_taken { [conflict(id, own.name, "usernameExistsMessage")] } else { [] }
+        },
+        "up-duplicate-email" => {
+            if is_blank(first) || rules.duplicate_emails { return [] }
+            if p.user is .Some(user) && first_value(user, own.name) == first { return [] }
+            let value = first ?? ""
+            let is_taken = (holder_of_email(found, value)? is .Some(holder) && p.is_other(holder))
+                || (rules.login_with_email && holder_of_username(found, value) is .Some(other) && p.is_other(other))
+            return if is_taken { [conflict(id, own.name, "emailExistsMessage")] } else { [] }
+        },
+        "up-email-exists-as-username" => {
+            if is_blank(first) || rules.duplicate_emails || !rules.email_as_username { return [] }
+            let is_taken = holder_of_email(found, first ?? "")? is .Some(holder) && p.user.is_some() && p.is_other(holder)
+            return if is_taken { [conflict(id, own.name, "usernameExistsMessage")] } else { [] }
+        },
+        "up-username-mutation" => {
+            let .Some(user) = p.user else { return [] }
+            if is_blank(first) || rules.edit_username { return [] }
+            let value: Option<str> = .Some(plasma.java.lower(first ?? ""))
+            if value == user.username || (rules.email_as_username && value == p.first(phenotype.EMAIL)) { return [] }
+            return plain(id, own.name, "readOnlyUsernameMessage")
+        },
+        "up-immutable-attribute" => return if p.is_forbidden_change(own, values) { plain(id, own.name, "error-user-attribute-read-only") } else { [] },
+        "multivalued" => {
+            let is_needed = p.needs(own)
+            let min = phenotype.number.long(step.config, "min") ?? (if is_needed { 1i64 } else { 0i64 })
+            let max = phenotype.number.long(step.config, "max") ?? 0
+            let count: i64 = 0
+            for value in values { if !plasma.java.is_blank(value) { count += 1 } }
+            if (count == 0 && is_needed) || (count >= min && count <= max) { return [] }
+            return [phenotype.validator.violation(id, own.name, "error-invalid-multivalued-size", [.Whole { value: min }, .Whole { value: max }])]
+        },
+        "not-empty" => return if values.len == 0 { [phenotype.validator.violation(id, own.name, "error-empty", [.EmptyList])] } else { [] },
+        "not-blank" => {
+            if values.len == 0 { return [phenotype.validator.violation(id, own.name, "error-invalid-blank", [.EmptyList])] }
+            for value in values {
+                if is_blank(.Some(value.clone())) { return [phenotype.validator.violation(id, own.name, "error-invalid-blank", [.Text { value: value.clone() }])] }
+            }
+            return []
+        },
+        "organization-member-validator" => {
+            let out: Vec<phenotype.validator.Violation> = []
+            if own.name == phenotype.EMAIL && found.household is .Some(home) { for value in values { if p.check_household(home, value) is .Some(error) { out.push(error) } } }
+            return out
+        },
+        _ => {},
+    }
+    let around = p.surroundings(p.plan.pattern(step))
+    let out: Vec<phenotype.validator.Violation> = []
+    for value in values {
+        if phenotype.validator.check_value(id, step.config, own.name, value, around, mut effort) is .Some(error) { out.push(error) }
+        if id == "uri" && phenotype.validator.check_fragment(step.config, own.name, value) is .Some(error) { out.push(error) }
+        // This one looks at the first value only.
+        if id == "up-username-not-idn-homograph" { break }
+        // The rest would be wrong in the same way, and a request can have thousands of values.
+        if out.len() >= MAX_ERRORS { break }
+    }
+    out
+}
+
+/// How many errors one validator reports about one attribute.
+priv const MAX_ERRORS: u64 = 100
+
+/// Whether the request changes an attribute that the caller cannot change.
+priv fn Profile.is_forbidden_change(p: Profile, own: phenotype.plan.Trait, values: [str]) -> bool {
+    let .Some(user) = p.user else { return false }
+    let current = values_of(user, own.name)
+    if own.name == phenotype.EMAIL || (own.name == phenotype.USERNAME && !p.is_federated()) { current = [plasma.java.lower(value) for value in current] }
+    if is_same_set(current, values) || p.can_edit(own) { return false }
+    if current.is_empty() {
+        let has_text = for value in values { if is_blank(.Some(value.clone())) { break false } } else { values.len > 0 }
+        if !has_text || (own.default_value is .Some(value) && is_same_set(values, [value.clone()])) { return false }
+    }
+    if p.plan.rules.email_as_username {
+        if own.name == phenotype.EMAIL { return false }
+        if own.name == phenotype.USERNAME && is_same_set(values, p.given.get(phenotype.EMAIL)) { return false }
+    }
+    true
+}
+
+/// Whether a domain name belongs to one of an organization, where `*.` stands for a domain with
+/// everything below it.
+priv fn is_same_domain(domain: str, own: str) -> bool {
+    if domain == own { return true }
+    if !own.starts_with("*.") { return false }
+    domain == own[2..] || domain.ends_with(own[1..])
+}
+
+/// The most exact of the domains that fit.
+fn matching_domain(domain: str, domains: Vec<str>) -> Option<str> {
+    let wanted = plasma.java.lower(domain)
+    let best: Option<str> = .None
+    let best_rank: u64 = 0
+    for own in domains {
+        let lower = plasma.java.lower(own)
+        if !is_same_domain(wanted, lower) { continue }
+        let rank = domain_rank(lower)
+        if best.is_none() || rank >= best_rank { best = .Some(own.clone()); best_rank = rank }
+    }
+    best
+}
+
+/// More parts make a domain more exact, and then a name without `*`.
+fn domain_rank(domain: str) -> u64 {
+    let is_wild = domain.starts_with("*.")
+    let parts: u64 = 1
+    for c in domain.chars() { if c == '.' { parts += 1 } }
+    if is_wild { (parts - 1) * 2 } else { parts * 2 + 1 }
+}
+
+priv fn Profile.check_household(p: Profile, home: Household, value: str) -> Option<phenotype.validator.Violation> {
+    let id = "organization-member-validator"
+    if plasma.java.is_blank(value) { return .Some(phenotype.validator.violation(id, phenotype.EMAIL, "Email not set", [])) }
+    let effort = phenotype.validator.Effort.new()
+    if phenotype.validator.check_value("email", phenotype.plan.object([]), phenotype.EMAIL, value, p.surroundings(.None), mut effort) is .Some(error) { return .Some(error) }
+    if home.expected.is_empty() { return .None }
+    let domain = value[(value.find("@") ?? 0) + 1..]
+    if matching_domain(domain, home.domains) is .Some(own) && home.expected.contains(own) { return .None }
+    .Some(phenotype.validator.violation(id, phenotype.EMAIL, "Email domain does not match any domain from the organization", []))
+}
+
+/// The attributes that the caller may change, by name.
+pub fn Profile.writable(p: Profile) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in p.names() {
+        if (name == phenotype.USERNAME && p.plan.rules.email_as_username) || !p.is_read_only(name) { out.push(name.clone()) }
+    }
+    out.sort()
+    out
+}
+
+/// The attributes that the caller may see, in Java's order.
+pub fn Profile.readable(p: Profile) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in p.names() { if p.is_readable(name) { out.push(name.clone()) } }
+    out
+}
+
+priv fn Profile.is_readable(p: Profile, name: str) -> bool {
+    if p.unmanaged.contains(name) {
+        if p.is_service_account() { return p.request.context == .UserApi }
+        return p.edits_unmanaged() || (p.plan.document.unmanaged_attribute_policy == .Some(.AdminView) && p.request.context.is_admin())
+    }
+    let .Some(own) = p.rule(name) else { return false }
+    p.is_registration_name(name) || (p.can_view(own) && p.is_selected(own))
+}
+
+/// What the request changes. Without `removes`, attributes that the request leaves out stay, which is
+/// how the admin API treats a body without `attributes`. `user` is the user before the change: for a
+/// new one that is only its username.
+pub fn Profile.changes(p: Profile, user: plasma.User, removes: bool) -> Vec<Change> {
+    let out: Vec<Change> = []
+    let waits_for_email = p.request.in_login && p.request.context != .UpdateEmail && (user.required_actions ?? []).contains("UPDATE_EMAIL")
+    for name in p.writable() {
+        let before = values_of(user, name)
+        let after = p.given.get(name)
+        if is_same_set(before, after) { continue }
+        if !phenotype.is_root(name) && !removes && after.len == 0 { continue }
+        if name == phenotype.EMAIL && waits_for_email { continue }
+        out.push(Change { name: name.clone(), before: move before, after: [value.clone() for value in after if !plasma.java.is_blank(value)] })
+    }
+    if !removes { return out }
+    let own = Given.of_user(user)
+    for name in own.ordered() {
+        if p.given.contains(name) || p.is_read_only(name) { continue }
+        // Keycloak never takes these two away.
+        if name == phenotype.USERNAME || name == phenotype.EMAIL { continue }
+        out.push(Change { name: name.clone(), before: values_of(user, name), after: [] })
+    }
+    out
+}
+
+/// Attributes that Keycloak shows to everyone who sees the user.
+priv const MARKS: [str; 2] = ["disabledReason", "is_temporary_admin"]
+
+/// How much of a user to show.
+@derive(Copy, Eq, Show)
+pub enum Detail {
+    /// What `briefRepresentation` asks for in a list.
+    Brief,
+    Full,
+    /// Also what each attribute is, for forms.
+    WithMetadata,
+}
+
+/// The user as the caller may see it. Administrators get `user` with only the attributes that the
+/// profile shows. The user gets names and attributes and no more.
+pub fn Profile.show(p: Profile, user: plasma.User, detail: Detail) -> plasma.User {
+    let out = if !p.request.context.is_admin() {
+        plasma.User { id: user.id.clone() }
+    } else if detail == .Brief {
+        plasma.User {
+            id: user.id.clone(), created_timestamp: user.created_timestamp, enabled: user.enabled, email_verified: user.email_verified,
+            federation_link: user.federation_link.clone(), origin: user.origin.clone(),
+        }
+    } else {
+        user.clone()
+    }
+    out.username = .None
+    out.email = .None
+    out.first_name = .None
+    out.last_name = .None
+    // Keycloak does not say here that this is the account of a client.
+    out.service_account_client_id = .None
+    let attributes = std.BTreeMap.new<str, Vec<str>>()
+    let all = p.plan.traits(p.request.context)
+    for name in p.readable() {
+        if detail == .Brief && !phenotype.is_root(name) { continue }
+        let values = p.given.get(name)
+        if values.len == 0 { continue }
+        if !phenotype.is_field(name) { attributes.insert(name.clone(), values.to_vec()); continue }
+        let is_defined = for i in 0..all.len { if all[i].name == name { break true } } else { false }
+        let value: Option<str> = if is_defined { .Some(values[0].clone()) } else { .None }
+        match name {
+            "username" => { out.username = move value },
+            "email" => { out.email = move value; out.email_verified = .Some(user.email_verified ?? false) },
+            "firstName" => { out.first_name = move value },
+            _ => { out.last_name = move value },
+        }
+    }
+    for name in MARKS {
+        let own = values_of(user, name)
+        if !own.is_empty() { attributes.insert(name.clone(), move own) }
+    }
+    out.attributes = if attributes.is_empty() { .None } else { .Some(move attributes) }
+    if detail == .WithMetadata { out.user_profile_metadata = .Some(p.metadata()) }
+    out
+}
+
+/// The attributes that the document does not name and that have a value.
+pub fn Profile.unmanaged_attributes(p: Profile) -> std.BTreeMap<str, Vec<str>> {
+    let out = std.BTreeMap.new<str, Vec<str>>()
+    for name in p.unmanaged.names {
+        let has_text = for value in p.unmanaged.get(name) { if !plasma.java.is_blank(value) { break true } } else { false }
+        if has_text { out.insert(name.clone(), p.unmanaged.get(name).to_vec()) }
+    }
+    out
+}
+
+priv fn as_map(entries: plasma.Ordered<std.json.Value>) -> std.BTreeMap<str, std.json.Value> {
+    let out = std.BTreeMap.new<str, std.json.Value>()
+    for i in 0..entries.entries.len() { out.insert(entries.entries[i].0.clone(), entries.entries[i].1.clone()) }
+    out
+}
+
+/// The annotations of an attribute, or nothing if it cannot have any.
+pub fn Profile.annotations(p: Profile, name: str) -> Option<std.BTreeMap<str, std.json.Value>> {
+    let .Some(own) = p.rule(name) else { return .Some(std.BTreeMap.new()) }
+    let out: Option<std.BTreeMap<str, std.json.Value>> = if own.annotations is .Some(all) { .Some(as_map(all)) } else { .None }
+    if !own.marks_email_page { return out }
+    let all = out.take() ?? std.BTreeMap.new()
+    let rules = p.plan.rules
+    if rules.update_email && !(rules.email_as_username && !rules.edit_username) {
+        for attribute in p.plan.document.attributes ?? [] {
+            if attribute.name != .Some(phenotype.EMAIL) { continue }
+            let edit = if attribute.permissions is .Some(roles) { roles.edit.clone() ?? [] } else { [] }
+            if edit.contains("user") { all.insert("kc.required.action.supported", .Bool { value: true }) }
+        }
+    }
+    .Some(move all)
+}
+
+/// What forms need to know: the attributes that the caller may see, in the order of the document.
+pub fn Profile.metadata(p: Profile) -> plasma.UserProfileMetadata {
+    let attributes: Vec<(i64, plasma.UserProfileAttribute)> = []
+    for name in p.readable() {
+        if p.unmanaged.contains(name) { continue }
+        let .Some(own) = p.rule(name) else { continue }
+        let validators = std.BTreeMap.new<str, std.BTreeMap<str, std.json.Value>>()
+        for step in own.steps {
+            if !phenotype.validator.is_public(step.id) { continue }
+            let settings = std.BTreeMap.new<str, std.json.Value>()
+            if step.config is .Object { keys, values } { for i in 0..keys.len() { settings.insert(keys[i].clone(), values[i].clone()) } }
+            validators.insert(step.id.clone(), move settings)
+        }
+        attributes.push((own.order, plasma.UserProfileAttribute {
+            name: .Some(name.clone()), display_name: .Some(own.shown_name()), required: p.is_required(name), read_only: p.is_read_only(name),
+            annotations: p.annotations(name), validators: .Some(move validators), group: own.group.clone(), multivalued: own.multivalued,
+            default_value: own.default_value.clone(),
+        }))
+    }
+    attributes.sort_by { (a: (i64, plasma.UserProfileAttribute), b: (i64, plasma.UserProfileAttribute)) -> Ordering => a.0.cmp(b.0) }
+    let groups: Vec<plasma.UserProfileGroup> = [plasma.UserProfileGroup {
+        name: group.name.clone(), display_header: group.display_header.clone(), display_description: group.display_description.clone(),
+        annotations: if group.annotations is .Some(all) { .Some(as_map(all)) } else { .None },
+    } for group in p.plan.document.groups ?? []]
+    plasma.UserProfileMetadata { attributes: .Some([own.1.clone() for own in attributes]), groups: .Some(move groups) }
+}

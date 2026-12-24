@@ -183,10 +183,10 @@ The first four exist in a new realm, each with priority 100. The others are type
 
 | ID | Attribute | Required for | Validators | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|
-| DEF-PROF-01 | `username` | built in | `length` 3 to 255, `username-prohibited-characters`, `up-username-not-idn-homograph` | `services/src/main/resources/org/keycloak/userprofile/config/keycloak-default-user-profile.json` | default | plasma | missing |
-| DEF-PROF-02 | `email` | `user` | `email`, `length` up to 255 | `services/src/main/resources/org/keycloak/userprofile/config/keycloak-default-user-profile.json` | default | plasma | missing |
-| DEF-PROF-03 | `firstName` | `user` | `length` up to 255, `person-name-prohibited-characters` | `services/src/main/resources/org/keycloak/userprofile/config/keycloak-default-user-profile.json` | default | plasma | missing |
-| DEF-PROF-04 | `lastName` | `user` | `length` up to 255, `person-name-prohibited-characters` | `services/src/main/resources/org/keycloak/userprofile/config/keycloak-default-user-profile.json` | default | plasma | missing |
+| DEF-PROF-01 | `username` | built in | `length` 3 to 255, `username-prohibited-characters`, `up-username-not-idn-homograph` | `services/src/main/resources/org/keycloak/userprofile/config/keycloak-default-user-profile.json` | default | phenotype | done |
+| DEF-PROF-02 | `email` | `user` | `email`, `length` up to 255 | `services/src/main/resources/org/keycloak/userprofile/config/keycloak-default-user-profile.json` | default | phenotype | done |
+| DEF-PROF-03 | `firstName` | `user` | `length` up to 255, `person-name-prohibited-characters` | `services/src/main/resources/org/keycloak/userprofile/config/keycloak-default-user-profile.json` | default | phenotype | done |
+| DEF-PROF-04 | `lastName` | `user` | `length` up to 255, `person-name-prohibited-characters` | `services/src/main/resources/org/keycloak/userprofile/config/keycloak-default-user-profile.json` | default | phenotype | done |
 
 ## Cookies
 

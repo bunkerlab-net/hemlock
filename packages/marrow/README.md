@@ -55,6 +55,8 @@ sql.tx_write(|mut tx: sql.Tx| -> () {
 | Use a value once | `once.consume`, `once.put` |
 | Change state that a request read earlier | `session.save`, `session.save_client`, `login.save`, `credential.replace_data` |
 | Count failed logins | `failure.lock` and `failure.store` in one transaction |
+| Change a user by what the user is now | `user.lock` |
+| Give a user a username or an email address | `user.claim`, which also finds who has it. `user.namesakes` only looks |
 | Do a job on one replica | `lease.acquire`, then `lease.guard` in each transaction of the job |
 
 `once.consume` belongs in a transaction of its own. Inside a larger one, a rollback would make the

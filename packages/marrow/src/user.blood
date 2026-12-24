@@ -33,11 +33,11 @@ priv struct ClientNameRow { id: str, client_id: str }
 /// What a value is found by: its lower case, or a digest when it is too long for an index. Long
 /// values can only be found whole, as in Keycloak.
 priv fn value_key(value: str) -> str {
-    let lower = std.text.lower(value)
+    let lower = plasma.java.lower(value)
     if lower.len() <= 1_000 { lower } else { "sha256:${std.enc.hex_32(std.crypto.sha256(lower))}" }
 }
 
-priv fn lowered(text: Option<str>) -> Option<str> { if text is .Some(t) { .Some(std.text.lower(t)) } else { .None } }
+priv fn lowered(text: Option<str>) -> Option<str> { if text is .Some(t) { .Some(plasma.java.lower(t)) } else { .None } }
 
 /// The empty text removes an email address.
 priv fn email_of(text: Option<str>) -> Option<str> {
@@ -62,8 +62,7 @@ priv fn in_realm_of(store: Option<str>) -> sql.Query {
     sql.opt(store) { id => sql"AND realm_id IN (SELECT realm_id FROM component WHERE id = $id)" }
 }
 
-priv fn write_attributes(id: str, attributes: std.BTreeMap<str, Vec<str>>) needs { sql.Db } fails { sql.Error } {
-    let _ = sql"DELETE FROM user_attribute WHERE user_id = $id".exec()?
+priv fn add_attributes(id: str, attributes: std.BTreeMap<str, Vec<str>>) needs { sql.Db } fails { sql.Error } {
     let rows: Vec<(str, i64, str)> = []
     attributes.for_each { name, values =>
         if !is_field(name) { for i in 0..values.len() { rows.push((name.clone(), i.to_i64(), values[i].clone())) } }
@@ -84,7 +83,7 @@ priv fn write_attributes(id: str, attributes: std.BTreeMap<str, Vec<str>>) needs
 /// own. A name or email address may also be an attribute, as in a Keycloak import. It fails with
 /// `NotFound` if the realm does not have the user store in `federation_link`.
 pub fn create(realm_id: str, id: str, user: plasma.User, now: i64) needs { sql.Db } fails { sql.Error } {
-    let username = std.text.lower(marrow.required(user.username)?)
+    let username = plasma.java.lower(marrow.required(user.username)?)
     let email = email_of(field_of(user.email, user.attributes, "email"))
     let first_name = field_of(user.first_name, user.attributes, "firstName")
     let last_name = field_of(user.last_name, user.attributes, "lastName")
@@ -102,7 +101,7 @@ pub fn create(realm_id: str, id: str, user: plasma.User, now: i64) needs { sql.D
                     $enabled, $email_verified, $created_at, $not_before, ${user.federation_link}
                 FROM realm_anchor WHERE realm_id = $realm_id ${in_realm_of(user.federation_link)}
             """.exec()?)?
-            if user.attributes is .Some(attributes) { write_attributes(id, attributes)? }
+            if user.attributes is .Some(attributes) { add_attributes(id, attributes)? }
             for action in user.required_actions ?? [] { add_required_action(realm_id, id, action)? }
         }
     })?
@@ -125,17 +124,20 @@ pub fn update(realm_id: str, id: str, patch: plasma.User) needs { sql.Db } fails
                 WHERE id = $id AND realm_id = $realm_id ${in_realm_of(patch.federation_link)}
             """.exec()?)?
             if field_of(patch.first_name, patch.attributes, "firstName") is .Some(name) {
-                let _ = sql"UPDATE user_account SET first_name = $name, first_name_lower = ${std.text.lower(name)} WHERE id = $id".exec()?
+                let _ = sql"UPDATE user_account SET first_name = NULLIF($name, ''), first_name_lower = NULLIF(${plasma.java.lower(name)}, '') WHERE id = $id".exec()?
             }
             if field_of(patch.last_name, patch.attributes, "lastName") is .Some(name) {
-                let _ = sql"UPDATE user_account SET last_name = $name, last_name_lower = ${std.text.lower(name)} WHERE id = $id".exec()?
+                let _ = sql"UPDATE user_account SET last_name = NULLIF($name, ''), last_name_lower = NULLIF(${plasma.java.lower(name)}, '') WHERE id = $id".exec()?
             }
             if patch.email.is_some() {
                 let email = email_of(patch.email)
                 let unique_email: Option<str> = if shared { .None } else { email.clone() }
                 let _ = sql"UPDATE user_account SET email = $email, unique_email = $unique_email WHERE id = $id".exec()?
             }
-            if patch.attributes is .Some(attributes) { write_attributes(id, attributes)? }
+            if patch.attributes is .Some(attributes) {
+                let _ = sql"DELETE FROM user_attribute WHERE user_id = $id".exec()?
+                add_attributes(id, attributes)?
+            }
             if patch.required_actions is .Some(actions) {
                 let _ = sql"DELETE FROM user_required_action WHERE user_id = $id".exec()?
                 for action in actions { add_required_action(realm_id, id, action)? }
@@ -161,13 +163,75 @@ pub fn find(realm_id: str, id: str) -> Option<plasma.User> needs { sql.Db } fail
 }
 
 pub fn find_by_username(realm_id: str, username: str) -> Option<plasma.User> needs { sql.Db } fails { sql.Error } {
-    marrow.only(query(sql"WHERE u.realm_id = $realm_id AND u.username = ${std.text.lower(username)}", false)?)
+    marrow.only(query(sql"WHERE u.realm_id = $realm_id AND u.username = ${plasma.java.lower(username)}", false)?)
 }
 
 /// Everyone with this email address. There is more than one only where the realm allows duplicates,
 /// or did when they registered. Never pick one of several: refuse, as Keycloak does.
 pub fn find_by_email(realm_id: str, email: str) -> Vec<plasma.User> needs { sql.Db } fails { sql.Error } {
-    query(sql"WHERE u.realm_id = $realm_id AND u.email = ${std.text.lower(email)} ORDER BY u.username", false)?
+    query(sql"WHERE u.realm_id = $realm_id AND u.email = ${plasma.java.lower(email)} ORDER BY u.username", false)?
+}
+
+/// What [[find_each]] looks for.
+@derive(Copy, Eq, Show)
+pub enum Key { Id, Username, Email }
+
+/// The users with these ids, usernames or email addresses, in the order of `terms`. A term that nobody
+/// has gives nothing, and one that comes twice gives the user twice.
+pub fn find_each(realm_id: str, key: Key, terms: [str]) -> Vec<plasma.User> needs { sql.Db } fails { sql.Error } {
+    let wanted = [if key == .Id { term.clone() } else { plasma.java.lower(term) } for term in terms]
+    let column = sql.frag(match key { .Id => "u.id", .Username => "u.username", .Email => "u.email" })
+    let found = std.BTreeMap.new<str, Vec<plasma.User>>()
+    for chunk in marrow.chunks(wanted) {
+        for user in move query(sql"WHERE u.realm_id = $realm_id AND $column IN ${sql.list(chunk)}", false)? {
+            let own = match key { .Id => user.id.clone(), .Username => user.username.clone(), .Email => user.email.clone() } ?? ""
+            marrow.gather(mut found, own, user)
+        }
+    }
+    let out: Vec<plasma.User> = []
+    for term in wanted { for user in found.get_cloned(term) ?? [] { out.push(user.clone()) } }
+    out
+}
+
+/// Someone whose username or email address a caller asked about.
+@derive(sql.Row)
+pub struct Namesake { pub id: str, pub username: str, pub email: Option<str> }
+
+/// Everyone who has one of `names` as username or email address. `names` are in lower case.
+pub fn namesakes(realm_id: str, names: [str]) -> Vec<Namesake> needs { sql.Db } fails { sql.Error } {
+    let found: Vec<Namesake> = []
+    for chunk in marrow.chunks(names) {
+        for own in move sql"""
+            SELECT id, username, email FROM user_account WHERE realm_id = $realm_id AND username IN ${sql.list(chunk)}
+            UNION SELECT id, username, email FROM user_account WHERE realm_id = $realm_id AND email IN ${sql.list(chunk)}
+            """.query_as<Namesake>()? { found.push(own) }
+    }
+    found
+}
+
+/// [[namesakes]] for someone who is about to give a user one of the names. It makes other callers that
+/// ask for one of them wait until this transaction ends. Without that, two replicas could give one
+/// person the username that the other gives someone as email address, which no index prevents.
+///
+/// Call this after [[lock]], so that everybody takes locks in one order.
+pub fn claim(realm_id: str, names: [str]) -> Vec<Namesake> needs { sql.Db } fails { sql.Error } {
+    if names.len > 0 && sql.Db.dialect() is .Postgres {
+        let keys = [lock_key(realm_id, name) for name in names]
+        keys.sort()
+        let _ = marrow.run_all([sql"SELECT pg_advisory_xact_lock($key)" for key in keys])?
+    }
+    namesakes(realm_id, names)?
+}
+
+/// The number of a name's advisory lock. Two names with the same number only wait for each other.
+priv fn lock_key(realm_id: str, name: str) -> i64 { (std.bytes.load_u64_be(std.crypto.sha256("$realm_id/$name"), 0) >> 1).to_i64() }
+
+/// The user, who cannot change until the transaction ends. Decide a change by what this returns.
+pub fn lock(realm_id: str, id: str) -> Option<plasma.User> needs { sql.Db } fails { sql.Error } {
+    // First the rule about email addresses, as in [[update]].
+    let _ = marrow.realm.shares_emails(realm_id)?
+    let own = sql"SELECT id FROM user_account WHERE id = $id AND realm_id = $realm_id ${marrow.locking("FOR UPDATE")}".scalar_opt<str>()?
+    if own.is_some() { find(realm_id, id)? } else { .None }
 }
 
 /// The user who has this account at an identity provider.
@@ -218,11 +282,11 @@ pub struct Filter {
 
 priv fn field_matches(column: str, wanted: Option<str>, exact: bool) -> sql.Query {
     let .Some(text) = wanted else { return sql.frag("") }
-    if exact { sql"${sql.ident(column)} = ${std.text.lower(text)}" } else { sql"${sql.ident(column)} LIKE ${marrow.contains_pattern(text)} ESCAPE '\\'" }
+    if exact { sql"${sql.ident(column)} = ${plasma.java.lower(text)}" } else { sql"${sql.ident(column)} LIKE ${marrow.contains_pattern(text)} ESCAPE '\\'" }
 }
 
 priv fn word_matches(word: str) -> sql.Query {
-    let text = std.text.lower(word)
+    let text = plasma.java.lower(word)
     if text.len() >= 2 && text.starts_with("\"") && text.ends_with("\"") {
         let whole = text[1..text.len() - 1].clone()
         return sql"(u.username = $whole OR u.email = $whole OR u.first_name_lower = $whole OR u.last_name_lower = $whole)"

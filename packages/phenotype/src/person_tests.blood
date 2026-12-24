@@ -1,0 +1,296 @@
+/// Replicas that write at the same moment, plans that are out of date, and hostile requests.
+namespace phenotype
+
+priv fn admin() -> Request { Request { context: .UserApi } }
+
+priv fn body(json: str) -> phenotype.person.Edit fails { plasma.Rejected } { phenotype.person.Edit.of_admin(plasma.decode(json)?) }
+
+/// How many replicas take part.
+priv const REPLICAS: u64 = 8
+
+/// Creates a user, or changes one, and says how that went.
+priv fn put(plan: phenotype.plan.Plan, id: str, edit: phenotype.person.Edit, is_new: bool) -> str needs { sql.Db } fails { sql.Error, Refused } {
+    let _ = try { if is_new { phenotype.person.create(plan, admin(), id, edit, 1)? } else { phenotype.person.update(plan, admin(), id, edit)? } } catch {
+        Refused.Invalid { .. } => return "invalid",
+        Refused.Duplicate => return "duplicate",
+        Refused.Unstorable { .. } => return "unstorable",
+        _ => ?,
+    }
+    "stored"
+}
+
+priv fn give(plan: phenotype.plan.Plan, id: str, edit: phenotype.person.Edit) -> str needs { sql.Db } fails { sql.Error, Refused } { put(plan, id, edit, true)? }
+
+/// Whether the replica could make the change, or nothing if it failed in a way that no client may see.
+priv fn attempt(pool: sql.pg.Pool, plan: phenotype.plan.Plan, i: u64, name: str) -> Option<bool>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    // A new user and an old one want it as a username, and two others as an email address.
+    let json = match i % 4 { 0 | 2 => "{\"username\":\"$name\"}", 1 => "{\"username\":\"new-$i-$name\",\"email\":\"$name\"}", _ => "{\"email\":\"$name\"}" }
+    provide { sql.pg.Pooled(pool) } {
+        let verdict: Option<str> = try { if i % 4 < 2 { give(plan, "new-$i-$name", body(json)?)? } else { put(plan, "old-$i", body(json)?, false)? } }
+        if verdict is .Some(own) && own != "unstorable" { .Some(own == "stored") } else { .None }
+    }
+}
+
+test "of replicas that give one name to different users one succeeds" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            let plan = provide { sql.pg.Pooled(pool) } { plant(plasma.Realm { edit_username_allowed: .Some(true) })?; phenotype.plan.load(REALM)? }
+            provide { sql.pg.Pooled(pool) } { for i in 0..REPLICAS { assert give(plan, "old-$i", body("{\"username\":\"old-$i\"}")?)? == "stored" } }
+            for round in 0u64..5u64 {
+                let name = "user$round@example.org"
+                let results = std.tasks.run_workers(REPLICAS, |i: u64| -> Option<bool> { attempt(pool, plan, i, name) })
+                let won: u64 = 0
+                for result in results {
+                    assert result.is_some()
+                    if result ?? false { won += 1 }
+                }
+                assert won == 1
+            }
+        }
+    }
+}
+
+priv fn rename(pool: sql.pg.Pool, plan: phenotype.plan.Plan, i: u64) -> bool
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    let json = match i { 0 => r#"{"firstName":"Ann"}"#, 1 => r#"{"lastName":"Bell"}"#, 2 => r#"{"email":"ann@example.org"}"#, _ => r#"{"requiredActions":["VERIFY_EMAIL"]}"# }
+    provide { sql.pg.Pooled(pool) } {
+        let done: Option<phenotype.person.Outcome> = try { phenotype.person.update(plan, admin(), "ann", body(json)?)? }
+        done.is_some()
+    }
+}
+
+test "replicas that change one user do not undo each other's work" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } {
+                plant(plasma.Realm {})?
+                let plan = phenotype.plan.load(REALM)?
+                let _ = phenotype.person.create(plan, admin(), "ann", body(r#"{"username":"ann"}"#)?, 1)?
+                for done in std.tasks.run_workers(4, |i: u64| -> bool { rename(pool, plan, i) }) { assert done }
+                let ann = marrow.user.find(REALM, "ann")?.unwrap_or(plasma.User {})
+                assert ann.first_name == .Some("Ann") && ann.last_name == .Some("Bell") && ann.email == .Some("ann@example.org")
+                assert ann.required_actions == .Some(["VERIFY_EMAIL"])
+            }
+        }
+    }
+}
+
+/// Whether a login can look at the user, in a transaction that waits for no lock longer than this.
+priv fn looks_at(pool: sql.pg.Pool, plan: phenotype.plan.Plan, ann: plasma.User) -> bool
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sql.Error, Refused }
+{
+    provide { sql.pg.Pooled(pool) } {
+        sql.tx_write(|mut tx: sql.Tx| -> bool {
+            provide { sql.InTx(tx.id()) } {
+                let _ = sql"SET LOCAL lock_timeout = '300ms'".exec()?
+                !phenotype.person.needs_correction(plan, Request { context: .UpdateProfile, in_login: true }, ann)?
+            }
+        })?
+    }
+}
+
+test "a login does not wait for someone who changes a user" {
+    provide { std.sys.Host } {
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } {
+                plant(plasma.Realm { edit_username_allowed: .Some(true) })?
+                let plan = phenotype.plan.load(REALM)?
+                let ann = phenotype.person.create(plan, admin(), "ann", body(r#"{"username":"ann","email":"ann@example.org","firstName":"Ann","lastName":"Bell"}"#)?, 1)?.user
+                sql.tx_write(|mut tx: sql.Tx| -> () {
+                    provide { sql.InTx(tx.id()) } { let _ = marrow.user.claim(REALM, ["ann", "ann@example.org"])? }
+                    assert looks_at(pool, plan, ann)?
+                })?
+            }
+        }
+    }
+}
+
+/// A replica that still has the plan of before a change must follow the change.
+priv fn check_stale_plan() needs { sql.Db, std.sys.Random, std.test.Asserts }
+    fails { sql.Error, Refused, plasma.Rejected, std.os.Errno, phenotype.document.Rejected }
+{
+    plant(plasma.Realm {})?
+    let old = phenotype.plan.load(REALM)?
+    let document = phenotype.document.parse(r#"{"attributes":[{"name":"username"},{"name":"email"},{"name":"color","required":{},"permissions":{"view":["admin"],"edit":["admin"]}}]}"#)?
+    assert phenotype.document.save(REALM, .Some(document.clone()))? && !phenotype.document.save(REALM, .Some(document))?
+    assert !old.is_current()?
+    assert give(old, "ann", body(r#"{"username":"ann"}"#)?)? == "invalid"
+    let _ = phenotype.person.create(old, admin(), "ann", body(r#"{"username":"ann","attributes":{"color":["red"]}}"#)?, 1)?
+    let shown = phenotype.person.find(old, admin(), "ann", .Full)?.unwrap_or(plasma.User {})
+    assert plasma.encode(shown.attributes) == r#"{"color":["red"]}"#
+    // Without a document of its own, the realm goes back to the default one.
+    assert phenotype.document.save(REALM, .None)? && !phenotype.document.save(REALM, .None)?
+    let _ = phenotype.person.create(old, admin(), "bob", body(r#"{"username":"bob"}"#)?, 1)?
+}
+
+test "a replica with an old plan follows the new document" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } { check_stale_plan()? }
+    }
+}
+
+test "a replica with an old plan follows the new document on PostgreSQL" {
+    provide { std.sys.Host } {
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { check_stale_plan()? }
+        }
+    }
+}
+
+priv fn check_beginnings() needs { sql.Db, std.test.Asserts } fails { sql.Error, Refused, plasma.Rejected } {
+    plant(plasma.Realm {})?
+    marrow.group.create(REALM, .None, "g", plasma.Group { name: .Some("all") })?
+    marrow.realm.add_default_group(REALM, "g")?
+    marrow.flow.put_required_action(REALM, plasma.RequiredAction { alias: .Some("VERIFY_EMAIL"), provider_id: .Some("VERIFY_EMAIL"), enabled: true, default_action: true })?
+    let plan = phenotype.plan.load(REALM)?
+    let ann = phenotype.person.create(plan, admin(), "ann", body(r#"{"username":"ann","requiredActions":["CONFIGURE_TOTP"]}"#)?, 1)?
+    assert ann.user.required_actions == .Some(["VERIFY_EMAIL", "CONFIGURE_TOTP"])
+    assert [role.name.clone() ?? "" for role in marrow.role.of_user(REALM, "ann")?] == ["default-roles-garden"]
+    assert [group.name.clone() ?? "" for group in marrow.group.of_user(REALM, "ann", .all())?] == ["all"]
+}
+
+test "a new user gets the default role, groups and required actions" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } { check_beginnings()? }
+    }
+}
+
+/// Text that nobody types: long, from every plane, with control characters and halves of patterns.
+priv fn strange(mut rng: std.rand.Rng) -> str {
+    let out = std.text.with_capacity(64)
+    let count = match rng.below(12) { 0 => 5_000u64, 1 => 300, 2 => 0, _ => rng.below(12) }
+    for _i in 0..count {
+        let c: u32 = match rng.below(6) {
+            0 => rng.below(32).to_u32(),
+            1 => rng.below(0x110000).to_u32(),
+            2 => 0x300 + rng.below(0x70).to_u32(),
+            3 => [64u32, 46, 58, 47, 42, 34, 92, 37, 95, 36, 0, 32][rng.below(12)],
+            _ => 97 + rng.below(26).to_u32(),
+        }
+        if std.text.Char.check(c) is .Some(own) { out.push_char(own) }
+    }
+    out
+}
+
+/// Names that the document or the server knows, and others.
+priv const NAMES: [str; 16] = [
+    "username", "email", "firstName", "lastName", "locale", "kc.read.only", "kc.email.pending", "user.attributes.username", "user.attributes.kc.read.only", "LDAP_ID",
+    "terms_and_conditions", "both", "many", "seen", "scoped", "saml.persistent.name.id.for.x",
+]
+
+test "no request can trap or stall the profile" {
+    provide { std.sys.Host } {
+        let recorded = std.json.Value.parse(std.sys.Fs.read_text("packages/phenotype/testdata/attributes.json")?)?
+        let garden = element(recorded.get("steps")?, 0).get("body")?.encode()
+        let rng = std.rand.seeded(7)
+        let started = std.sys.Clock.now()
+        for policy in ["", "ENABLED", "ADMIN_EDIT", "ADMIN_VIEW"] {
+            let document = phenotype.document.parse(garden)?
+            if !policy.is_empty() { document.unmanaged_attribute_policy = plasma.decode("\"$policy\"")? }
+            for flags in 0u64..8u64 {
+                let rules = phenotype.plan.Rules {
+                    email_as_username: flags & 1 != 0, edit_username: flags & 2 != 0, update_email: flags & 4 != 0, internationalized: flags & 1 != 0, terms: true, organizations: true,
+                }
+                let plan = phenotype.plan.make(REALM, 1, rules, .Some(document.clone()))
+                for context in ALL_CONTEXTS {
+                    let given = phenotype.profile.Given.new()
+                    for _i in 0..rng.below(12) {
+                        let name = if rng.below(3) == 0 { strange(mut rng) } else { NAMES[rng.below(16)].clone() }
+                        given.put(name, [strange(mut rng) for _j in 0..rng.below(4)])
+                    }
+                    let user = plasma.User { id: .Some("ann"), username: .Some(strange(mut rng)), email: .Some(strange(mut rng)), attributes: .Some(std.BTreeMap.new()) }
+                    let request = Request { context, in_login: rng.below(2) == 0 }
+                    let p = phenotype.profile.make(plan, request, if rng.below(2) == 0 { .Some(user) } else { .None }, given)
+                    let household = phenotype.profile.Household { domains: ["*.example.org"], expected: ["*.example.org"] }
+                    let found = phenotype.profile.Findings { household: .Some(household) }
+                    if (try p.validate(found)) is .Err(refused) {
+                        assert std.json.Value.parse(admin_error(refused).body)?.is_object() && std.json.Value.parse(account_error(refused).body)?.is_object()
+                    }
+                    let _ = phenotype.person.apply(user, p.changes(user, true))
+                    let _ = plasma.encode(p.show(user, .WithMetadata))
+                }
+            }
+        }
+        // Thousands of attributes, and one with thousands of values.
+        let plan = phenotype.plan.make(REALM, 1, phenotype.plan.Rules {}, .Some(phenotype.document.parse(r#"{"attributes":[{"name":"username"},{"name":"email"}],"unmanagedAttributePolicy":"ENABLED"}"#)?))
+        let crowd = phenotype.profile.Given.new()
+        for i in 0..20_000u64 { crowd.put("a$i", ["$i"]) }
+        crowd.put("username", ["ann"])
+        crowd.put("many", ["$i" for i in 0..20_000u64])
+        let request = admin()
+        let p = phenotype.profile.make(plan, request, .None, crowd)
+        assert (try p.validate(phenotype.profile.Findings {})) is .Ok(_)
+        assert p.changes(plasma.User { username: .Some("ann") }, false).len() == 20_001
+        assert std.sys.Clock.now() - started < 5_000_000_000
+    }
+}
+
+test "patterns that are slow to compare do not keep a request busy" {
+    provide { std.sys.Host } {
+        let document = phenotype.document.parse(r#"{"attributes":[{"name":"username"},{"name":"email"},{"name":"x","multivalued":true,"permissions":{"view":["admin"],"edit":["admin"]},"validations":{"length":{"max":100000},"pattern":{"pattern":"(?=(a+)+$)b|(a|aa)+\\1c"}}}]}"#)?
+        let plan = phenotype.plan.make(REALM, 1, phenotype.plan.Rules {}, .Some(document))
+        let given = phenotype.profile.Given.new()
+        given.put("username", ["ann"])
+        given.put("x", ["a".repeat(20_000) for _i in 0..200])
+        let request = admin()
+        let started = std.sys.Clock.now()
+        let p = phenotype.profile.make(plan, request, .None, given)
+        assert (try p.validate(phenotype.profile.Findings {})) is .Err(Refused.Invalid { .. })
+        assert std.sys.Clock.now() - started < 3_000_000_000
+    }
+}
+
+/// Values and searches that a database could choke on.
+priv fn check_strange_storage() needs { sql.Db, std.sys.Random, std.test.Asserts } fails { sql.Error, Refused, plasma.Rejected, std.os.Errno, phenotype.document.Rejected, phenotype.search.Malformed } {
+    plant(plasma.Realm {})?
+    let _ = phenotype.document.save(REALM, .Some(phenotype.document.parse(r#"{"attributes":[{"name":"username"},{"name":"email"}],"unmanagedAttributePolicy":"ENABLED"}"#)?))?
+    let plan = phenotype.plan.load(REALM)?
+    for json in [r#"{"username":"a\u0000"}"#, r#"{"username":"a","firstName":"\u0000"}"#, r#"{"username":"a","attributes":{"x":["\u0000"]}}"#, r#"{"username":"a","attributes":{"\u0000":["x"]}}"#] {
+        assert give(plan, "a", body(json)?)? == "unstorable"
+    }
+    let rng = std.rand.seeded(11)
+    for i in 0..60u64 {
+        let own = plasma.User { username: .Some("user$i"), first_name: .Some(strange(mut rng)), attributes: .Some(std.BTreeMap.new()) }
+        if own.attributes.take() is .Some(attributes) {
+            for _j in 0..4 { attributes.insert(strange(mut rng), [strange(mut rng), strange(mut rng)]) }
+            own.attributes = .Some(move attributes)
+        }
+        // Anything but a database that gives up.
+        let verdict = give(plan, "user$i", phenotype.person.Edit.of_admin(own))?
+        assert verdict == "stored" || verdict == "invalid" || verdict == "unstorable"
+        let query = phenotype.search.Query { search: .Some(strange(mut rng)) }
+        let _ = phenotype.search.list(plan, query, true)?
+        let fields = phenotype.search.Query { username: .Some(strange(mut rng)), q: .Some("${strange(mut rng)}:x a:${strange(mut rng)}") }
+        let _ = phenotype.search.count(plan, fields) catch {
+            phenotype.search.Malformed.Attributes { .. } => 0,
+            _ => ?,
+        }
+    }
+}
+
+test "strange text does not break the database" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } { check_strange_storage()? }
+    }
+}
+
+test "strange text does not break PostgreSQL" {
+    provide { std.sys.Host } {
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { check_strange_storage()? }
+        }
+    }
+}

@@ -29,7 +29,7 @@ Two rules apply to all units:
 | Unit | Name | Package | Needs | Rows | Items | How to test it alone |
 |---|---|---|---|---|---|---|
 | U11 | Realms, clients, roles and groups | `plasma` | U09 | 40 | ADM-REALM, ADM-MODEL-01, ADM-MODEL-03, ADM-MODEL-05, ADM-MODEL-09 to 10, PRV-STORE-01 to 05, PRV-CACHE-01, PRV-CACHE-04, PRV-SRV-17 to 18 | Round trip of every JSON field; composite roles with cycles |
-| U12 | Users and user profile | `plasma` | U11, U08 | 27 | ADM-MODEL-06 to 08, ADM-MODEL-11, ADM-VAL, DEF-PROF, PRV-STORE-06 | Validators with hostile text; search on both databases |
+| U12 | Users and user profile | `phenotype` | U11, U08 | 27 | ADM-MODEL-06 to 08, ADM-MODEL-11, ADM-VAL, DEF-PROF, PRV-STORE-06 | Validators with hostile text; search on both databases |
 | U13 | Realm keys | `stem` | U11, U06 | 12 | DEF-KEY, HTTP-RLM-40, HTTP-RLM-62 | Rotate keys while tokens are checked |
 | U14 | Realm defaults and first start | `stem` | U12, U13 | 130 | DEF-REALM, DEF-ROLE, DEF-CLI, DEF-SCOPE, DEF-MAP, DEF-REQ, DEF-BOOT, AUTH-FLOW, CFG-ADMIN | Compare a new realm with an export of a new Keycloak 26.8.4 realm |
 | U15 | Events | `plasma` | U11, U03 | 10 | ADM-EVT-01 to 09, ADM-EVT-11 | Each login and admin call gives the same event JSON as Keycloak |

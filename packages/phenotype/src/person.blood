@@ -1,0 +1,310 @@
+/// Creates, changes and shows users as the profile says.
+///
+/// Every function takes a plan that the caller keeps, and loads it again itself when the realm has
+/// changed. Two replicas can write at the same time: one of them waits, and then sees what the other
+/// did.
+namespace phenotype.person
+
+/// What a caller wants a user to become.
+pub struct Edit {
+    pub given: phenotype.profile.Given,
+    /// Whether attributes that `given` leaves out disappear. Forms never do that.
+    pub removes: bool = false,
+    pub enabled: Option<bool> = .None,
+    pub email_verified: Option<bool> = .None,
+    /// Only a new user can get another time of creation.
+    pub created_timestamp: Option<i64> = .None,
+    pub federation_link: Option<str> = .None,
+    /// Replaces the required actions that Keycloak knows. Unknown names have no effect.
+    pub required_actions: Option<Vec<str>> = .None,
+    /// Whether the user has to choose a new password.
+    pub must_change_password: bool = false,
+}
+
+/// A body of the admin API.
+pub fn Edit.of_admin(body: plasma.User) -> Edit {
+    let is_temporary = for own in body.credentials ?? [] { if own.type == .Some("password") && own.temporary == .Some(true) { break true } } else { false }
+    Edit {
+        given: phenotype.profile.Given.of_body(body), removes: body.attributes.is_some(), enabled: body.enabled, email_verified: body.email_verified,
+        created_timestamp: body.created_timestamp, federation_link: body.federation_link.clone(), required_actions: body.required_actions.clone(),
+        must_change_password: is_temporary,
+    }
+}
+
+/// A body of the account API, which always has every attribute.
+pub fn Edit.of_account(body: plasma.User) -> Edit { Edit { given: phenotype.profile.Given.of_body(body), removes: true } }
+
+/// The fields of a form. The caller leaves out what belongs to the form itself, such as passwords.
+pub fn Edit.of_form(fields: Vec<(str, str)>) -> Edit {
+    let names: Vec<str> = []
+    let values = std.BTreeMap.new<str, Vec<str>>()
+    for field in fields {
+        let own = values.remove(field.0) ?? []
+        if own.is_empty() { names.push(field.0.clone()) }
+        own.push(field.1.clone())
+        values.insert(field.0.clone(), move own)
+    }
+    let given = phenotype.profile.Given.new()
+    for name in names { given.put(name, values.remove(name) ?? []) }
+    Edit { given: move given }
+}
+
+/// What happened to a user.
+pub struct Outcome {
+    pub user: plasma.User,
+    /// Whether the user could log in before. A new user counts as one who could.
+    pub was_enabled: bool = true,
+    pub changes: Vec<phenotype.profile.Change> = [],
+}
+
+/// The details that Keycloak puts on an event about these changes: old and new values by name.
+pub fn event_details(changes: Vec<phenotype.profile.Change>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for own in changes {
+        let name = match own.name { "firstName" => "first_name", "lastName" => "last_name", _ => own.name.clone() }
+        if !own.before.is_empty() { out.push(("previous_$name", std.text.join(own.before, "::"))) }
+        if !own.after.is_empty() { out.push(("updated_$name", std.text.join(own.after, "::"))) }
+    }
+    out
+}
+
+/// The user with these changes. It stores nothing: the review of data from an identity provider works
+/// on a user who does not exist yet.
+pub fn apply(user: plasma.User, changes: Vec<phenotype.profile.Change>) -> plasma.User {
+    let out = user.clone()
+    let attributes = out.attributes.take() ?? std.BTreeMap.new()
+    for own in changes {
+        let first = (try own.after.get(0)).ok()
+        match own.name {
+            "username" => if first.is_some() { out.username = move first },
+            "email" => { out.email = move first },
+            "firstName" => { out.first_name = move first },
+            "lastName" => { out.last_name = move first },
+            _ => if own.after.is_empty() { let _ = attributes.remove(own.name) } else { attributes.insert(own.name.clone(), own.after.clone()) },
+        }
+    }
+    out.attributes = .Some(move attributes)
+    out
+}
+
+/// The required actions that Keycloak 26.8.4 has. Others are left alone.
+priv const ACTIONS: [str; 14] = [
+    "CONFIGURE_RECOVERY_AUTHN_CODES", "CONFIGURE_TOTP", "TERMS_AND_CONDITIONS", "UPDATE_EMAIL", "UPDATE_PASSWORD", "UPDATE_PROFILE", "VERIFY_EMAIL",
+    "VERIFY_PROFILE", "delete_account", "delete_credential", "idp_link", "update_user_locale", "webauthn-register", "webauthn-register-passwordless",
+]
+
+/// The required actions after a request. `before` are those that the user has.
+priv fn actions_after(before: Vec<str>, wanted: Option<Vec<str>>, removes: bool, must_change_password: bool) -> Vec<str> {
+    let out = before.clone()
+    if wanted is .Some(names) {
+        for action in ACTIONS {
+            if names.contains(action) {
+                if !out.contains(action) { out.push(action.clone()) }
+            } else if removes {
+                out.retain { own => own != action }
+            }
+        }
+    }
+    if must_change_password && !out.contains("UPDATE_PASSWORD") { out.push("UPDATE_PASSWORD") }
+    out
+}
+
+/// The plan as it is now, or nothing if `plan` is still current.
+priv fn refresh(plan: phenotype.plan.Plan) -> Option<phenotype.plan.Plan> needs { sql.Db } fails { sql.Error, phenotype.Refused } {
+    if plan.is_current()? { .None } else { .Some(phenotype.plan.load(plan.realm_id)?) }
+}
+
+/// How many characters the database columns of Keycloak hold for a name, an email address and the
+/// name of an attribute.
+priv const LONGEST: u64 = 255
+
+/// Whether the databases take the text. PostgreSQL has no text with a zero character.
+priv fn is_storable(text: str, longest: u64) -> bool {
+    if text.contains("\0") { return false }
+    if text.len() <= longest { return true }
+    let count: u64 = 0
+    for _c in text.chars() { count += 1 }
+    count <= longest
+}
+
+/// Whether the new values can be stored. A document can leave out the validators that see to it.
+priv fn fits(changes: Vec<phenotype.profile.Change>) -> bool {
+    for own in changes {
+        let longest = if phenotype.is_field(own.name) { LONGEST } else { std.u64.MAX }
+        for value in own.after { if !is_storable(value, longest) { return false } }
+        if !is_storable(own.name, LONGEST) { return false }
+    }
+    true
+}
+
+/// What the database says about the names and the email address in a request. If the answer decides
+/// about a change, nobody else may take one of the names until that is done.
+priv fn look_up(p: phenotype.profile.Profile, realm_id: str, request: phenotype.Request, user: Option<view plasma.User>, is_change: bool) -> phenotype.profile.Findings
+    needs { sql.Db } fails { sql.Error }
+{
+    // Nobody has a name that cannot be stored.
+    let names = [name.clone() for name in p.wanted_names() if is_storable(name, LONGEST)]
+    phenotype.profile.Findings {
+        holders: if is_change { marrow.user.claim(realm_id, names)? } else { marrow.user.namesakes(realm_id, names)? },
+        household: if p.needs_household() { phenotype.household.find(realm_id, request, user)? } else { .None },
+    }
+}
+
+/// Checks a request without storing anything, and returns what it would change. The review of data
+/// from an identity provider uses this with the user as the provider described them, and `None` to
+/// see whether the page is needed at all.
+pub fn review(plan: phenotype.plan.Plan, request: phenotype.Request, user: Option<view plasma.User>, given: phenotype.profile.Given) -> Vec<phenotype.profile.Change>
+    needs { sql.Db } fails { sql.Error, phenotype.Refused }
+{
+    let fresh = refresh(plan)?
+    if fresh is .Some(own) { judge(own, request, user, given)? } else { judge(plan, request, user, given)? }
+}
+
+priv fn judge(plan: phenotype.plan.Plan, request: phenotype.Request, user: Option<view plasma.User>, given: phenotype.profile.Given) -> Vec<phenotype.profile.Change>
+    needs { sql.Db } fails { sql.Error, phenotype.Refused }
+{
+    let own = given.clone()
+    if user is .Some(known) && !own.contains(phenotype.USERNAME) { own.put(phenotype.USERNAME, phenotype.profile.values_of(known, phenotype.USERNAME)) }
+    let p = phenotype.profile.make(plan, request, user, own)
+    p.validate(look_up(p, plan.realm_id, request, user, false)?)?
+    if user is .Some(known) { p.changes(known, true) } else { [] }
+}
+
+/// Adds a user with the realm's default role, groups and required actions. `now` is in milliseconds.
+/// Credentials, identities and other groups have functions of their own in `marrow`: call them in the
+/// same transaction.
+pub fn create(plan: phenotype.plan.Plan, request: phenotype.Request, id: str, edit: Edit, now: i64) -> Outcome needs { sql.Db } fails { sql.Error, phenotype.Refused } {
+    sql.tx_write(|mut tx: sql.Tx| -> Outcome {
+        provide { sql.InTx(tx.id()) } {
+            let fresh = refresh(plan)?
+            add(if fresh is .Some(own) { own } else { plan }, request, id, edit, now)?
+        }
+    })?
+}
+
+priv fn add(plan: phenotype.plan.Plan, request: phenotype.Request, id: str, edit: Edit, now: i64) -> Outcome needs { sql.Db } fails { sql.Error, phenotype.Refused } {
+    let realm_id = plan.realm_id
+    let p = phenotype.profile.make(plan, request, .None, edit.given)
+    p.validate(look_up(p, realm_id, request, .None, true)?)?
+    let username = p.first(phenotype.USERNAME)
+    if username.is_none() { username = p.first(phenotype.EMAIL) }
+    let .Some(name) = username else { fail sql.Error.Usage }
+    let blank = plasma.User { username: .Some(name.clone()), required_actions: .Some(plan.default_actions.clone()) }
+    let changes = p.changes(blank, false)
+    if !fits(changes) || !is_storable(name, LONGEST) { fail phenotype.Refused.Unstorable { is_new: true } }
+    let user = apply(blank, changes)
+    user.id = .Some(id.clone())
+    user.enabled = .Some(edit.enabled ?? false)
+    user.email_verified = .Some(edit.email_verified ?? false)
+    user.created_timestamp = .Some(edit.created_timestamp ?? now)
+    user.federation_link = edit.federation_link.clone()
+    user.required_actions = .Some(actions_after(plan.default_actions, edit.required_actions, false, edit.must_change_password))
+    marrow.user.create(realm_id, id, user, now) catch {
+        sql.Error.UniqueViolation { .. } => fail phenotype.Refused.Duplicate,
+        // The realm exists, so what is missing is the user store.
+        sql.Error.NotFound => fail phenotype.Refused.Unstorable { is_new: true },
+        _ => ?,
+    }
+    if plan.default_role is .Some(role) { marrow.user.add_role(realm_id, id, role)? }
+    for group in plan.default_groups { marrow.user.join_group(realm_id, id, group, .Unmanaged)? }
+    Outcome { user: move user, changes: move changes }
+}
+
+/// Changes a user. Fails with `NotFound` if there is no such user in the realm.
+pub fn update(plan: phenotype.plan.Plan, request: phenotype.Request, id: str, edit: Edit) -> Outcome needs { sql.Db } fails { sql.Error, phenotype.Refused } {
+    sql.tx_write(|mut tx: sql.Tx| -> Outcome {
+        provide { sql.InTx(tx.id()) } {
+            let fresh = refresh(plan)?
+            change(if fresh is .Some(own) { own } else { plan }, request, id, edit)?
+        }
+    })?
+}
+
+priv fn change(plan: phenotype.plan.Plan, request: phenotype.Request, id: str, edit: Edit) -> Outcome needs { sql.Db } fails { sql.Error, phenotype.Refused } {
+    let realm_id = plan.realm_id
+    let .Some(before) = marrow.user.lock(realm_id, id)? else { fail sql.Error.NotFound }
+    let given = edit.given.clone()
+    if request.context.is_admin() && !edit.removes { given.fill_from(before) }
+    if request.context == .UpdateEmail {
+        given = phenotype.profile.Given.new()
+        given.put(phenotype.USERNAME, phenotype.profile.values_of(before, phenotype.USERNAME))
+        given.put(phenotype.EMAIL, edit.given.get(phenotype.EMAIL).to_vec())
+    }
+    let p = phenotype.profile.make(plan, request, .Some(before), given)
+    p.validate(look_up(p, realm_id, request, .Some(before), true)?)?
+    let changes = p.changes(before, edit.removes)
+    if !fits(changes) { fail phenotype.Refused.Unstorable { is_new: false } }
+    let after = apply(before, changes)
+    let patch = plasma.User { enabled: edit.enabled, email_verified: edit.email_verified, federation_link: edit.federation_link.clone() }
+    for own in changes {
+        let first = (try own.after.get(0)).ok()
+        match own.name {
+            "username" => { patch.username = move first },
+            "email" => {
+                patch.email = .Some(first ?? "")
+                if request.context.unverifies() && patch.email_verified.is_none() { patch.email_verified = .Some(false) }
+            },
+            "firstName" => { patch.first_name = .Some(first ?? "") },
+            "lastName" => { patch.last_name = .Some(first ?? "") },
+            _ => if patch.attributes.is_none() { patch.attributes = after.attributes.clone() },
+        }
+    }
+    let actions = actions_after(before.required_actions ?? [], edit.required_actions, true, edit.must_change_password)
+    if request.context == .UpdateEmail {
+        // The user is done with this, and nothing waits for a confirmation any more.
+        actions.retain { own => own != "UPDATE_EMAIL" }
+        let attributes = after.attributes.take() ?? std.BTreeMap.new()
+        let had_pending = attributes.remove(phenotype.EMAIL_PENDING).is_some()
+        after.attributes = .Some(move attributes)
+        if had_pending { patch.attributes = after.attributes.clone() }
+    }
+    if actions != (before.required_actions ?? []) { patch.required_actions = .Some(actions.clone()) }
+    marrow.user.update(realm_id, id, patch) catch {
+        sql.Error.UniqueViolation { .. } => fail phenotype.Refused.Duplicate,
+        // The user exists, so what is missing is the user store.
+        sql.Error.NotFound => fail phenotype.Refused.Unstorable { is_new: false },
+        _ => ?,
+    }
+    after.required_actions = .Some(move actions)
+    if patch.enabled.is_some() { after.enabled = patch.enabled }
+    if patch.email_verified.is_some() { after.email_verified = patch.email_verified }
+    if patch.federation_link.is_some() { after.federation_link = patch.federation_link.clone(); after.origin = patch.federation_link.clone() }
+    Outcome { user: move after, was_enabled: before.enabled ?? false, changes: move changes }
+}
+
+/// The user as the caller may see it.
+pub fn find(plan: phenotype.plan.Plan, request: phenotype.Request, id: str, detail: phenotype.profile.Detail) -> Option<plasma.User>
+    needs { sql.Db } fails { sql.Error, phenotype.Refused }
+{
+    let fresh = refresh(plan)?
+    let .Some(user) = marrow.user.find(plan.realm_id, id)? else { return .None }
+    .Some(show(if fresh is .Some(own) { own } else { plan }, request, user, detail))
+}
+
+/// A loaded user as the caller may see it.
+pub fn show(plan: phenotype.plan.Plan, request: phenotype.Request, user: plasma.User, detail: phenotype.profile.Detail) -> plasma.User {
+    phenotype.profile.make(plan, request, .Some(user), phenotype.profile.Given.of_user(user)).show(user, detail)
+}
+
+/// The attributes of a user that the document does not name.
+pub fn unmanaged_attributes(plan: phenotype.plan.Plan, user: plasma.User) -> std.BTreeMap<str, Vec<str>> {
+    let request = phenotype.Request { context: .UserApi }
+    phenotype.profile.make(plan, request, .Some(user), phenotype.profile.Given.of_user(user)).unmanaged_attributes()
+}
+
+/// What administrators need to know to show a form for a new user.
+pub fn metadata(plan: phenotype.plan.Plan) -> plasma.UserProfileMetadata {
+    let request = phenotype.Request { context: .UserApi }
+    phenotype.profile.make(plan, request, .None, phenotype.profile.Given.new()).metadata()
+}
+
+/// Whether a user who logs in has to fill in or correct something first.
+pub fn needs_correction(plan: phenotype.plan.Plan, request: phenotype.Request, user: plasma.User) -> bool needs { sql.Db } fails { sql.Error, phenotype.Refused } {
+    let given = phenotype.profile.Given.of_user(user)
+    let _ = review(plan, request, .Some(user), given) catch {
+        phenotype.Refused.Invalid { .. } => return true,
+        phenotype.Refused.Duplicate => return true,
+        _ => ?,
+    }
+    false
+}
