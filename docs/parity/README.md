@@ -18,9 +18,10 @@ Everything Keycloak 26.8.4 does, one row for each item, with the place in its so
 | [operator.md](operator.md) | Kubernetes operator | 43 |
 | Total | | 2336 |
 
-Two more files plan the work:
+Three more files plan the work:
 
 - [conflicts.md](conflicts.md): 27 features that do not fit the rules of this project, with options for the customer.
+- [decisions.md](decisions.md): what the customer decided about them.
 - [order.md](order.md): 63 units of work in the order of their dependencies.
 
 ## Columns

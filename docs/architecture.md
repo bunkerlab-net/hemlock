@@ -6,7 +6,7 @@ This page describes the target design. It does not report what works today.
 
 ## Rules
 
-1. **All code is Blood.** Configuration formats such as YAML, HCL, Pkl, SQL and Dockerfiles are the only exceptions.
+1. **All code is Blood.** Configuration formats such as YAML, HCL, Pkl, SQL and Dockerfiles, and small shell scripts, are the exceptions. So is one small JavaScript file, for what a browser offers no other way to do. [decisions.md](parity/decisions.md) says exactly when.
 2. **Only official packages.** Dependencies come from `std` and Blood's own packages.
 3. **All state is in the database.** A replica keeps nothing that another replica needs: no files, no volumes, no sticky sessions. This covers user sessions, authentication sessions, authorization codes, action tokens, replay caches, login failures, signing keys and job leases.
 4. **Memory holds only disposable copies.** A cache entry must be safe to lose at any moment, and its version in the database decides whether it is current.
@@ -72,7 +72,7 @@ Each crate is laid out like a Rust crate: `crates/<name>/package.blood`, `src/`,
 | `graft` | Identity brokering, LDAP and Kerberos federation | It joins foreign tissue |
 | `serum` | Admin REST API, realm import and export | It is what you test and inject |
 | `skin` | Login, account and admin pages, email | It is what people see |
-| `scalpel` | Command-line administration tools | It operates |
+| `scalpel` | Command-line administration tools, and the tool that copies a Keycloak database | It operates |
 | `suture` | Declarative realm configuration, compatible with keycloak-config-cli 6.6.0 | It closes the gap between a file and a realm |
 | `surgeon` | Kubernetes operator | It holds the scalpel |
 | `treadmill` | HTTP load tester behind `scripts/bench.sh` | It puts the heart under stress |
