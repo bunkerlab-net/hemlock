@@ -1,0 +1,90 @@
+/// Metrics and probe state for one replica.
+namespace pulse
+
+/// How long one successful database check keeps the replica ready.
+pub const FRESH_NS: u64 = 15_000_000_000
+
+/// Request duration buckets in seconds. Password hashing sits in the upper half.
+priv const DURATION_BUCKETS: [f64; 12] = [0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0]
+
+pub shareable service Vitals {
+    /// Records one finished request. `route` must be a route pattern, never a raw path.
+    fn request_finished(method: str, route: str, status: u16, elapsed_ns: u64)
+    /// Records the result of a background database check.
+    fn database_checked(reachable: bool)
+    /// Makes the replica unready for good, at the start of a shutdown.
+    fn begin_shutdown()
+    /// Whether the database has answered at least once.
+    fn is_started() -> bool
+    /// Whether the replica should receive traffic.
+    fn is_ready() -> bool
+    /// All metrics in the Prometheus text format.
+    fn scrape() -> str
+}
+
+/// The Micrometer outcome label, which Keycloak dashboards group by.
+priv fn outcome(status: u16) -> str {
+    if status < 200 { "INFORMATIONAL" }
+    else if status < 300 { "SUCCESS" }
+    else if status < 400 { "REDIRECTION" }
+    else if status < 500 { "CLIENT_ERROR" }
+    else { "SERVER_ERROR" }
+}
+
+priv struct Instruments {
+    registry: metrics.Registry,
+    durations: metrics.HistogramVec,
+    database_up: metrics.Gauge,
+}
+
+priv fn Instruments.open() -> Instruments fails { metrics.Error } {
+    let registry = metrics.Registry.new()
+    errdefer metrics.Registry.close(move registry)
+    let durations = registry.histogram_vec(
+        "http_server_requests_seconds",
+        "Duration of HTTP requests",
+        ["method", "uri", "status", "outcome"],
+        DURATION_BUCKETS,
+    )?
+    errdefer metrics.HistogramVec.close(move durations)
+    let database_up = registry.gauge("hemlock_database_up", "Whether the last database check succeeded")?
+    Instruments { registry: move registry, durations: move durations, database_up: move database_up }
+}
+
+priv fn Instruments.close(move i: Instruments) {
+    let Instruments { registry, durations, database_up } = move i
+    metrics.Gauge.close(move database_up)
+    metrics.HistogramVec.close(move durations)
+    metrics.Registry.close(move registry)
+}
+
+pub layer Vitals.Live: Vitals needs { std.sys.Clock } fails { metrics.Error } {
+    let instruments: Instruments = Instruments.open()?
+    defer Instruments.close(move instruments)
+    // The monotonic time of the last successful check, or 0 before the first one.
+    let last_ok_ns: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let stopping: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+
+    fn request_finished(method: str, route: str, status: u16, elapsed_ns: u64) {
+        let seconds = elapsed_ns.to_f64() / 1_000_000_000.0
+        instruments.durations.observe([method.clone(), route.clone(), "$status", outcome(status)], seconds) ?? ()
+    }
+
+    fn database_checked(reachable: bool) {
+        instruments.database_up.set(if reachable { 1 } else { 0 })
+        if reachable { last_ok_ns.store(std.num.max(std.sys.Clock.now(), 1), .Release) }
+    }
+
+    fn begin_shutdown() { stopping.store(true, .Release) }
+
+    fn is_started() -> bool { last_ok_ns.load(.Acquire) > 0 }
+
+    fn is_ready() -> bool {
+        let last = last_ok_ns.load(.Acquire)
+        if last == 0 || stopping.load(.Acquire) { return false }
+        // Another thread may record a check after this clock reading, so the subtraction saturates.
+        std.sys.Clock.now().saturating_sub(last) <= FRESH_NS
+    }
+
+    fn scrape() -> str { instruments.registry.export_prometheus() }
+}

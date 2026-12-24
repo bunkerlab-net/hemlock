@@ -1,96 +1,71 @@
 /// The Hemlock server entry point.
 namespace heart
 
-priv const ROUTE_LIVE: u32 = 1
-priv const ROUTE_READY: u32 = 2
+pub const VERSION: str = "0.1.0"
 
-/// Routes answered on the reactor thread. Anything that touches the database runs on a worker.
-priv layer Valves: http.Exchange {
-    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        b.add_with_plan(.Get, "/health/live", ROUTE_LIVE, http.BodyPlan.Discard)?
-        b.add_with_plan(.Get, "/health/ready", ROUTE_READY, http.BodyPlan.Worker {})?
+priv fn open_pool(url: str) -> sql.pg.Pool
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Arrest }
+{
+    // The error stays generic because the URL holds a password.
+    sql.pg.Pool.open_url(url) catch { _ => fail Arrest { message: "HEMLOCK_DB_URL is not a valid PostgreSQL URL" } }
+}
+
+/// Serves with the log layer already chosen.
+priv fn serve(config: Config)
+    needs {
+        StopRequest, std.Log, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock,
+        std.sys.Random, std.sys.TlsRoots, std.sys.Process, marrow.SocketOptions,
     }
-
-    fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        if meta.route_id == ROUTE_LIVE {
-            http.Outcome.Reply(http.Response.text(200, "UP"))
-        } else {
-            http.Outcome.Reply(http.Response.status(meta.match_status))
+    fails { http.WorkerLimitExceeded, metrics.Error, Arrest }
+{
+    provide { pulse.Vitals.Live, PublicValves, http.SseHub.None } {
+        match config.database {
+            .Sqlite(path) => {
+                std.Log.warn("SQLite supports one replica only, use PostgreSQL for high availability")
+                provide { SqliteChamber(path) } { circulate(config)? }
+            }
+            .Postgres(url) => {
+                let pool = open_pool(url)?
+                defer pool.close()
+                provide { PostgresChamber(pool, config.db_read_timeout_ms) } { circulate(config)? }
+            }
         }
     }
 }
 
-priv fn ready() -> http.Response needs { sql.Db } {
-    if (sql"SELECT 1".scalar<i64>() ?? 0) == 1 {
-        http.Response.text(200, "UP")
-    } else {
-        http.Response.text(503, "DOWN")
+priv fn start()
+    needs { std.sys.Host, std.tasks.Tasks, std.sys.Signals, marrow.SocketOptions }
+    fails { std.sys.IoError, http.WorkerLimitExceeded, metrics.Error, Arrest }
+{
+    let config = Config.from_env()?
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    match config.log_format {
+        .Ecs => {
+            let ecs = pulse.EcsConfig {
+                service: "hemlock",
+                version: VERSION,
+                node: std.sys.Env.var("HOSTNAME") ?? "localhost",
+                min_level: config.log_level,
+            }
+            provide { pulse.Ecs(ecs), StopOnSignals(signals) } { serve(config)? }
+        }
+        .Pretty => {
+            provide { std.Log.Null, log.Stderr(log.Stderr.Config { format: .Auto, min_level: config.log_level }), StopOnSignals(signals) } { serve(config)? }
+        }
     }
 }
 
-/// Worker handler on SQLite: each request opens its own connection to our own trusted file.
-priv layer SqliteChamber(path: str): http.WorkerHandler needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    fn handle(_meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, marrow.SocketOptions } {
         try {
-            provide { sql.sqlite.Open(path, trusted: true) } { http.Outcome.Reply(ready()) }
+            start()?
+            0
         } catch {
-            e => {
-                std.sys.Stdio.eprintln("database: $e")
-                http.Outcome.Reply(http.Response.text(503, "DOWN"))
-            }
-        }
-    }
-}
-
-/// Worker handler on PostgreSQL: each request borrows the shared pool.
-priv layer PostgresChamber(pool: sql.pg.Pool): http.WorkerHandler
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
-{
-    fn handle(_meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        provide { sql.pg.Pooled(pool) } { http.Outcome.Reply(ready()) }
-    }
-}
-
-/// Why the server could not start or keep serving.
-priv struct Arrest {
-    message: str,
-}
-
-priv fn serve(port: u16)
-    needs { http.WorkerHandler, http.SseHub, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
-    fails { std.sys.IoError, http.WorkerLimitExceeded, Arrest }
-{
-    let pool = http.WorkerPool.new(http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: 256 } })?
-    defer pool.release()
-    let (server, handle) = http.BoundServer.bind(http.ServerConfig { addr: http.ANY_ADDR, port })?
-    defer handle.release()
-    let fault: str = scope {
-        let workers = fork { pool.run() }
-        defer pool.close()
-        let ended: str = provide { http.WorkerLane.FromPool(pool), Valves, http.Ticker.None, http.PipeLane.None } {
-            try {
-                server.run()?
-                ""
-            } catch {
-                std.sys.IoError { kind, .. } => "input or output failed: $kind",
-                _ => "two routes conflict",
-            }
-        }
-        pool.close()
-        workers.join_ok()
-        ended
-    }
-    if !fault.is_empty() { fail Arrest { message: fault } }
-}
-
-pub fn main() fails { std.sys.IoError, http.WorkerLimitExceeded, sql.Error, Arrest } {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None } {
-        if std.sys.Env.var("HEMLOCK_DB_URL") is .Some(url) {
-            let db = sql.pg.Pool.open_url(url)?
-            defer db.close()
-            provide { PostgresChamber(db) } { serve(8080)? }
-        } else {
-            provide { SqliteChamber("hemlock.db") } { serve(8080)? }
+            Arrest { message } => { std.sys.Stdio.eprintln("hemlock: $message"); 1 }
+            std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("hemlock: input or output failed: $kind"); 1 }
+            http.WorkerLimitExceeded { requested, limit } => { std.sys.Stdio.eprintln("hemlock: $requested workers exceed this host's limit of $limit"); 1 }
+            _ => { std.sys.Stdio.eprintln("hemlock: could not register metrics"); 1 }
         }
     }
 }

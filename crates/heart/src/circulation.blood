@@ -1,0 +1,181 @@
+/// Runs the listeners and workers together, and stops them in order.
+namespace heart
+
+/// How often the background task checks the database.
+priv const CHECK_INTERVAL_NS: u64 = 2_000_000_000
+/// How often the main task looks for a listener that stopped by itself.
+priv const WATCH_INTERVAL_NS: u64 = 250_000_000
+priv const MAX_IN_FLIGHT: u64 = 256
+/// Time to stop the workers and close the database after open requests finish.
+priv const SHUTDOWN_SLACK_MS: u64 = 15_000
+priv const EXIT_SHUTDOWN_OVERRUN: u8 = 70
+
+/// Tells the background tasks to stop.
+priv struct Halt {
+    requested: std.sync.Atomic<bool>,
+    changed: std.sync.WaitFlag,
+}
+
+priv fn Halt.new() -> Halt { Halt { requested: std.sync.Atomic.new(false), changed: std.sync.WaitFlag.new() } }
+priv fn Halt.close(move h: Halt) {
+    let Halt { requested: _, changed } = move h
+    std.sync.WaitFlag.close(move changed)
+}
+priv fn Halt.request(h: Halt) {
+    h.requested.store(true, .Release)
+    h.changed.notify_all()
+}
+
+priv fn watch_database(halt: Halt) needs { DatabaseProbe, pulse.Vitals, std.Log } {
+    let was_up = true
+    while !halt.requested.load(.Acquire) {
+        let up = DatabaseProbe.is_reachable()
+        pulse.Vitals.database_checked(up)
+        if up && !was_up { std.Log.info("the database is reachable again") }
+        if !up && was_up { std.Log.warn("the database is unreachable") }
+        was_up = up
+        let _ = halt.changed.wait_timeout(CHECK_INTERVAL_NS)
+    }
+}
+
+/// A bound port. Blood cannot move a linear value into a forked task, so the server waits in
+/// `berth` for the task that runs it.
+pub struct Listener {
+    berth: std.sync.Channel<http.BoundServer>,
+    handle: http.ServerHandle,
+}
+
+pub fn Listener.bind(port: u16, drain_ms: u64) -> Listener needs { std.sys.Net } fails { Arrest } {
+    let (server, handle) = http.BoundServer.bind(http.ServerConfig { addr: http.ANY_ADDR, port, drain_ms }) catch {
+        std.sys.IoError { kind, .. } => fail Arrest { message: "could not listen on port $port: $kind" },
+    }
+    let berth = std.sync.Channel.new<http.BoundServer>(1)
+    if move berth.try_send(move server) is .Err(refused) {
+        match move refused { .Full { item } | .Closed { item } => item.close() }
+    }
+    Listener { berth: move berth, handle: move handle }
+}
+
+/// Runs the server until its handle shuts it down. Returns why it stopped, or `""` for a clean stop.
+pub fn Listener.run(l: Listener) -> str
+    needs { http.Exchange, http.WorkerLane, http.SseHub, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let server = match move l.berth.try_recv() {
+        .Ok(server) => move server,
+        .Err(_) => return "the listener already ran",
+    }
+    provide { http.Ticker.None, http.PipeLane.None } {
+        try {
+            server.run()?
+            ""
+        } catch {
+            std.sys.IoError { kind, .. } => "input or output failed: $kind",
+            _ => "two routes conflict",
+        }
+    }
+}
+
+pub fn Listener.close(move l: Listener) needs { std.sys.Net } {
+    let Listener { berth, handle } = move l
+    std.sync.Channel.close_drain(move berth) { move server => server.close() }
+    handle.release()
+}
+
+/// Asks whether the server should stop.
+pub service StopRequest {
+    /// Waits up to `timeout_ns` and returns whether a stop has been requested.
+    fn wait(timeout_ns: u64) -> bool
+}
+
+/// Stops when a watched signal arrives.
+pub layer StopOnSignals(signals: std.sys.SignalWatcher): StopRequest needs { std.sys.Signals } {
+    fn wait(timeout_ns: u64) -> bool { (std.sys.Signals.wait(signals, .Some(timeout_ns)) ?? .None) is .Some(_) }
+}
+
+/// Blocks until a stop is requested or a listener stops by itself.
+priv fn await_stop(public: http.ServerHandle, management: http.ServerHandle) needs { StopRequest, std.Log } {
+    while !public.is_done() && !management.is_done() {
+        if StopRequest.wait(WATCH_INTERVAL_NS) {
+            std.Log.info("stop requested")
+            return
+        }
+    }
+}
+
+/// Ends the process if `stopped` is not requested within `limit_ms`, because a replica that hangs
+/// while stopping blocks a rollout.
+priv fn guard_shutdown(stopped: Halt, limit_ms: u64) needs { std.sys.Clock, std.sys.Process, std.Log } {
+    let deadline = std.sys.Clock.now().saturating_add(limit_ms * 1_000_000)
+    while !stopped.requested.load(.Acquire) {
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            std.Log.error("shutdown took too long, ending the process")
+            std.sys.Process.exit(EXIT_SHUTDOWN_OVERRUN)
+            return
+        }
+        let _ = stopped.changed.wait_timeout(std.num.min(deadline - now, WATCH_INTERVAL_NS))
+    }
+}
+
+/// Serves on bound listeners, then shuts down in the order `docs/architecture.md` describes.
+///
+/// Ends the process if stopping takes longer than `shutdown_limit_ms`.
+priv fn circulate_on(public: Listener, management: Listener, shutdown_delay_ms: u64, shutdown_limit_ms: u64)
+    needs {
+        http.Exchange, http.WorkerHandler, http.SseHub, DatabaseProbe, StopRequest, pulse.Vitals, std.Log,
+        std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process,
+    }
+    fails { http.WorkerLimitExceeded, Arrest }
+{
+    let pool = http.WorkerPool.new(http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: MAX_IN_FLIGHT, retry_after_secs: .Some(1) } })?
+    defer pool.release()
+    let halt = Halt.new()
+    defer Halt.close(move halt)
+    let stopped = Halt.new()
+    defer Halt.close(move stopped)
+
+    let fault: str = scope {
+        let managing = fork { provide { ManagementValves, http.WorkerLane.None } { management.run() } }
+        let working = fork { pool.run() }
+        let watching = fork { watch_database(halt) }
+        let serving = fork { provide { http.WorkerLane.FromPool(pool) } { public.run() } }
+        std.Log.info("hemlock is serving", [
+            .Uint("server.port", public.handle.port().to_u64()),
+            .Uint("hemlock.management.port", management.handle.port().to_u64()),
+        ])
+
+        await_stop(public.handle, management.handle)
+        pulse.Vitals.begin_shutdown()
+        let guarding = fork { guard_shutdown(stopped, shutdown_limit_ms) }
+        if !public.handle.is_done() { std.tasks.sleep(std.time.millis(shutdown_delay_ms.to_i64())) ?? () }
+        public.handle.shutdown()
+        let public_fault = serving.join_ok()
+        pool.close()
+        working.join_ok()
+        halt.request()
+        watching.join_ok()
+        management.handle.shutdown()
+        let management_fault = managing.join_ok()
+        stopped.request()
+        guarding.join_ok()
+        std.Log.info("hemlock stopped")
+        if public_fault.is_empty() { management_fault } else { public_fault }
+    }
+    if !fault.is_empty() { fail Arrest { message: fault } }
+}
+
+/// Binds both ports and serves until a stop is requested.
+pub fn circulate(config: Config)
+    needs {
+        http.Exchange, http.WorkerHandler, http.SseHub, DatabaseProbe, StopRequest, pulse.Vitals, std.Log,
+        std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process,
+    }
+    fails { http.WorkerLimitExceeded, Arrest }
+{
+    let public = Listener.bind(config.http_port, config.shutdown_timeout_ms)?
+    defer Listener.close(move public)
+    let management = Listener.bind(config.management_port, 1_000)?
+    defer Listener.close(move management)
+    let limit_ms = config.shutdown_delay_ms + config.shutdown_timeout_ms + SHUTDOWN_SLACK_MS
+    circulate_on(public, management, config.shutdown_delay_ms, limit_ms)?
+}

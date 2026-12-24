@@ -1,0 +1,161 @@
+namespace heart
+
+priv const SLOW: u32 = 7
+
+/// A public listener with one slow worker route.
+priv layer SlowValves: http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_with_plan(.Get, "/slow", SLOW, http.BodyPlan.Worker {})?
+    }
+    fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        http.Outcome.Reply(http.Response.status(meta.match_status))
+    }
+}
+
+/// Takes 600 ms per request.
+priv layer SlowChamber(database_up: bool): http.WorkerHandler, DatabaseProbe {
+    fn handle(_meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        pause(600)
+        http.Outcome.Reply(http.Response.text(200, "finished"))
+    }
+    fn is_reachable() -> bool { database_up }
+}
+
+priv layer StopOnFlag(stop: std.sync.Shared<std.sync.Atomic<bool>>): StopRequest {
+    fn wait(_timeout_ns: u64) -> bool {
+        pause(10)
+        std.sync.Shared.with(stop, { flag => flag.load(.Acquire) })
+    }
+}
+
+priv fn raise(stop: std.sync.Shared<std.sync.Atomic<bool>>) {
+    std.sync.Shared.with(stop, { flag => flag.store(true, .Release) })
+}
+
+priv fn pause(ms: u64) {
+    let never = std.sync.WaitFlag.new()
+    let _ = never.wait_timeout(ms * 1_000_000)
+    std.sync.WaitFlag.close(move never)
+}
+
+/// The status of `GET path`, or 0 when the connection fails.
+priv fn status(port: u16, path: str) -> u16 needs { http.Client } {
+    try { http.Client.execute(http.ClientRequest.get("http://127.0.0.1:$port$path"))?.status } catch { _ => 0 }
+}
+
+/// Whether `path` answers `want` within 5 seconds.
+priv fn becomes(port: u16, path: str, want: u16) -> bool needs { http.Client } {
+    for _ in 0..100u64 {
+        if status(port, path) == want { return true }
+        pause(50)
+    }
+    false
+}
+
+/// What a client saw while the server started, served and stopped.
+@derive(Eq, Show)
+priv struct Sightings {
+    started: bool,
+    ready: bool,
+    health_on_public_port: u16,
+    unready_after_stop: bool,
+    live_after_stop: u16,
+    slow_request: u16,
+    public_after_stop: u16,
+}
+
+/// Visits a healthy server, asks it to stop while a slow request is open, and keeps watching.
+priv fn visit_through_stop(public_port: u16, management_port: u16, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> Sightings
+    needs { http.Client, std.tasks.Tasks }
+{
+    let started = becomes(management_port, "/health/started", 200)
+    let ready = becomes(management_port, "/health/ready", 200)
+    let health_on_public_port = status(public_port, "/health/live")
+    let (unready_after_stop, live_after_stop, slow_request): (bool, u16, u16) = scope {
+        let slow = fork { status(public_port, "/slow") }
+        pause(200)
+        raise(stop)
+        let unready = becomes(management_port, "/health/ready", 503)
+        let live = status(management_port, "/health/live")
+        (unready, live, slow.join_ok())
+    }
+    pause(300)
+    let public_after_stop = status(public_port, "/slow")
+    Sightings { started, ready, health_on_public_port, unready_after_stop, live_after_stop, slow_request, public_after_stop }
+}
+
+/// The live, ready and started answers of a server whose database is unreachable.
+priv fn visit_without_database(port: u16, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> (bool, u16, u16) needs { http.Client } {
+    let live = becomes(port, "/health/live", 200)
+    let answer = (live, status(port, "/health/ready"), status(port, "/health/started"))
+    raise(stop)
+    answer
+}
+
+priv fn runs_cleanly(public: Listener, management: Listener, shutdown_delay_ms: u64) -> bool
+    needs {
+        http.Exchange, http.WorkerHandler, http.SseHub, DatabaseProbe, StopRequest, pulse.Vitals, std.Log,
+        std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process,
+    }
+{
+    try {
+        circulate_on(public, management, shutdown_delay_ms, 10_000)?
+        true
+    } catch { _ => false }
+}
+
+test "a stop fails readiness first, finishes open requests, and then closes the port" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, std.Log.Null, http.SseHub.None, http.DnsLookup, pulse.Vitals.Live, SlowValves,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        let public = Listener.bind(0, 5_000)?
+        defer Listener.close(move public)
+        let management = Listener.bind(0, 1_000)?
+        defer Listener.close(move management)
+        let public_port = public.handle.port()
+        let management_port = management.handle.port()
+
+        let (served, seen): (bool, Sightings) = scope {
+            let client = fork { visit_through_stop(public_port, management_port, stop) }
+            let served = provide { SlowChamber(true), StopOnFlag(stop) } { runs_cleanly(public, management, 100) }
+            (served, client.join_ok())
+        }
+
+        assert served
+        assert seen == Sightings {
+            started: true,
+            ready: true,
+            health_on_public_port: 404,
+            unready_after_stop: true,
+            live_after_stop: 200,
+            slow_request: 200,
+            public_after_stop: 0,
+        }
+    }
+}
+
+test "an unreachable database keeps a replica unready but alive" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, std.Log.Null, http.SseHub.None, http.DnsLookup, pulse.Vitals.Live, SlowValves,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        let public = Listener.bind(0, 1_000)?
+        defer Listener.close(move public)
+        let management = Listener.bind(0, 1_000)?
+        defer Listener.close(move management)
+        let port = management.handle.port()
+
+        let (served, seen): (bool, (bool, u16, u16)) = scope {
+            let client = fork { visit_without_database(port, stop) }
+            let served = provide { SlowChamber(false), StopOnFlag(stop) } { runs_cleanly(public, management, 0) }
+            (served, client.join_ok())
+        }
+        assert served
+        assert seen == (true, 503, 503)
+    }
+}

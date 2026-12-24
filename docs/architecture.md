@@ -45,6 +45,8 @@ Probes never query the database themselves. A background task checks it and reco
 3. The workers stop, this replica releases its job leases, and the database pool closes.
 4. The management port closes last, and the process exits with status 0.
 
+No wait on a database socket lasts longer than `HEMLOCK_DB_READ_TIMEOUT_MS`, 10 seconds by default, so a frozen database cannot hold a worker or block these steps. If they still take 15 seconds longer than the shutdown delay and drain limit together, the process ends with status 70.
+
 ## Logs and metrics
 
 Logs go to stderr. `HEMLOCK_LOG_FORMAT` chooses the format: `ecs` writes one Elastic Common Schema JSON object per line and is the default, and `pretty` writes plain text for people.

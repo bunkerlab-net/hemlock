@@ -1,0 +1,60 @@
+/// Time limits for database sockets.
+///
+/// Blood's PostgreSQL client limits how long it waits to connect, but not how long it waits for a
+/// reply. A database that stops answering without closing its connections would hold a worker
+/// forever, and shutdown with it.
+namespace marrow
+
+@derive(Copy)
+@repr(C)
+priv struct Timeval {
+    sec: i64,
+    usec: i64,
+}
+
+/// `setsockopt` is thread-safe, so workers may share it.
+pub shareable extern service SocketOptions {
+    fn set_timeval(fd: i32, level: i32, name: i32, value: Timeval, len: u32) -> i32 fails { std.os.Errno } = "setsockopt"
+}
+
+// `std` has the same numbers but keeps them private.
+priv const SO_RCVTIMEO: i32 = if std.os.linux() { 20 } else { 4102 }
+priv const SO_SNDTIMEO: i32 = if std.os.linux() { 21 } else { 4101 }
+
+priv fn limit_socket(fd: std.os.Fd, limit_ms: u64) needs { SocketOptions } fails { std.sys.IoError } {
+    let raw = fd.borrow().raw_fd()
+    let limit = Timeval { sec: (limit_ms / 1_000).to_i64(), usec: ((limit_ms % 1_000) * 1_000).to_i64() }
+    try {
+        let _ = SocketOptions.set_timeval(raw, std.os.SOL_SOCKET, SO_RCVTIMEO, limit, 16)?
+        let _ = SocketOptions.set_timeval(raw, std.os.SOL_SOCKET, SO_SNDTIMEO, limit, 16)?
+    } catch {
+        std.os.Errno { .. } => fail std.sys.io(.Invalid, "could not limit a database socket"),
+    }
+}
+
+/// Limits plain database connections to `limit_ms` per read or write. They block in the kernel, so
+/// the kernel enforces it.
+///
+/// Provide both tourniquets around the database only. A listener must be able to wait forever.
+pub layer Tourniquet.Net(limit_ms: u64): std.sys.Net needs { std.sys.Net, SocketOptions } {
+    fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        let fd = std.sys.Net.connect(addr, timeout)?
+        errdefer std.sys.Net.close_quiet(move fd)
+        limit_socket(fd, limit_ms)?
+        move fd
+    }
+
+    ..
+}
+
+/// Limits TLS database connections to `limit_ms` per wait. They ask the poller to wait forever.
+pub layer Tourniquet.Poll(limit_ms: u64): std.sys.Poll needs { std.sys.Poll } {
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        if timeout_ns is .Some(_) { return std.sys.Poll.wait(mut p, mut out, timeout_ns)? }
+        let ready = std.sys.Poll.wait(mut p, mut out, .Some(limit_ms * 1_000_000))?
+        if ready == 0 && !p.was_interrupted() { fail std.sys.io(.TimedOut, "the database did not answer in time") }
+        ready
+    }
+
+    ..
+}
