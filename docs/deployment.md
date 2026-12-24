@@ -67,3 +67,11 @@ See the [chart parameters](../deploy/helm/hemlock/README.md).
 Discover pods using `prometheus.io/*` annotations, or set `metrics.serviceMonitor.enabled=true` with Prometheus Operator. Use the `prometheus` service account in `monitoring` and label the scraper pod `app.kubernetes.io/name: prometheus`. To change the identity, set `metrics.namespace` and `metrics.serviceAccount`.
 
 Follow [Istio's STRICT mTLS scrape configuration](https://istio.io/v1.32/docs/ops/integrations/prometheus/#tls-settings). Scrape each pod IP directly over HTTPS on port 9000 at `/metrics` with Istio-issued client certificates. The `scrape` pod in `deploy/kind/probes.yaml` shows the certificate mounts. Metrics merging is off to prevent a second, plaintext scrape endpoint. Istio rewrites kubelet probes locally and stops its native sidecar after Hemlock exits.
+
+## Run without a container
+
+CI builds `hemlock-<version>-<triple>.zip` for Linux on amd64 and arm64 and for macOS on arm64. They are in the artifacts of each run. A build without a tag has its commit in the version.
+
+The Linux binary is static, so it runs on every distribution. The macOS binary is not notarized, so macOS blocks a copy that a browser downloaded. Allow it with `xattr -d com.apple.quarantine hemlock`.
+
+To build the same file for your own system, run `scripts/build-binary.sh <version>`. Linux needs `musl-tools`.
