@@ -1,0 +1,473 @@
+/// A bounded pool of connections to one directory, and the operations on it.
+///
+/// Every connection in the bank is logged in as the service account and nothing else. A password
+/// check opens a connection of its own and closes it, and no function puts such a connection into the
+/// bank, so an operation can never run as a user.
+namespace graft
+
+/// How many empty pages in a row a server may send before we stop asking.
+priv const MAX_EMPTY_PAGES: u64 = 1_000
+
+/// How deep `Bank.delete_tree` goes.
+priv const MAX_TREE_DEPTH: u64 = 64
+
+/// How many names `Bank.rename_aside` tries.
+priv const RENAME_ATTEMPTS: u64 = 5
+
+/// What an operation needs from the machine.
+pub bundle Supply = { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+
+priv struct Resting {
+    shunt: Shunt,
+    since_ns: u64,
+}
+
+/// Tasks may share a bank. `Bank.close` must end it.
+pub struct Bank {
+    priv donor: Donor,
+    priv roots: std.sync.Shared<tls.TrustStore>,
+    priv resting: std.sync.Shared<std.sync.Mutex<Vec<Resting>>>,
+    /// One permit for each connection that is in use.
+    priv permits: std.sync.Shared<std.sync.Semaphore>,
+}
+
+priv struct Loan {
+    shunt: Shunt,
+    /// Whether the connection was used before. The server may have closed it in the meantime.
+    reused: bool,
+}
+
+/// What a password check found.
+@derive(Eq, Show)
+pub enum Crossmatch {
+    /// The password is right. `must_change` says that the server wants a new one first.
+    Match { must_change: bool, policy: PolicyVerdict },
+    /// The password is wrong. Active Directory explains in `outcome.message` why.
+    Mismatch { outcome: Outcome, policy: PolicyVerdict },
+}
+
+/// How to store a new password.
+@derive(Copy, Eq, Show)
+pub enum PasswordWay {
+    /// The Password Modify operation. The server hashes the password.
+    ExtendedOperation,
+    /// A new value for `userpassword`.
+    Attribute,
+    /// A new value for `unicodePwd`. Active Directory accepts it only over TLS.
+    ActiveDirectory,
+}
+
+/// A search that returns one page at a time. It holds a connection until `Bank.end_drip`.
+pub struct Drip {
+    priv loan: Loan,
+    priv request: Request,
+    priv page: u32,
+    priv cookie: Vec<u8>,
+    priv started: bool,
+    priv finished: bool,
+    priv empty_pages: u64,
+    priv room: u64,
+    /// How long the caller still waits for the server. The time between two pages does not count.
+    priv patience_ns: u64,
+}
+
+/// Prepares a bank. It opens no connection yet. `roots` are the certificates that TLS trusts.
+pub fn Bank.open(move donor: Donor, move roots: tls.TrustStore) -> Bank fails { Error } {
+    if donor.endpoints.is_empty() { fail Error.BadUrl { why: "it is empty" } }
+    for endpoint in donor.endpoints {
+        if endpoint.sealed && donor.start_tls {
+            fail Error.BadUrl { why: "StartTLS needs ldap://" }
+        }
+    }
+    let permits = std.num.max(donor.max_shunts, 1)
+    Bank {
+        donor: move donor,
+        roots: std.sync.Shared.new(move roots),
+        resting: std.sync.Shared.new_mutex(Vec.new_linear<Resting>()),
+        permits: std.sync.Shared.new(std.sync.Semaphore.new(permits)),
+    }
+}
+
+/// Closes every connection. No operation may be running.
+pub fn Bank.close(move b: Bank) needs { Supply } {
+    b.drain()
+    let Bank { roots, resting, permits, donor: _ } = move b
+    std.sync.Shared.release(move roots)
+    std.sync.Shared.release(move permits)
+    std.sync.Shared.release_mutex_with(move resting) { move left => Vec.drain_with(move left) { move r => close_resting(move r) } }
+}
+
+priv fn close_resting(move r: Resting) needs { Supply } {
+    let Resting { shunt, .. } = move r
+    shunt.close()
+}
+
+/// How many unused connections are open.
+pub fn Bank.resting(b: Bank) -> u64 { std.sync.Shared.with_mutex(b.resting) { mut list => list.len() } }
+
+priv fn Bank.take_resting(b: Bank) -> Option<Resting> {
+    std.sync.Shared.with_mutex(b.resting) { mut list => if list.is_empty() { .None } else { .Some(list.items.pop()) } }
+}
+
+/// Closes every unused connection.
+pub fn Bank.drain(b: Bank) needs { Supply } {
+    loop {
+        match move b.take_resting() {
+            .Some(old) => close_resting(move old),
+            .None => return,
+        }
+    }
+}
+
+/// Connects to the first server that answers, and binds. The caller must look at the reply.
+priv fn Bank.join(b: Bank, request: Request, controls: [Control]) -> (Shunt, Reply) needs { Supply } fails { Error } {
+    let last = Error.BadUrl { why: "it is empty" }
+    for endpoint in b.donor.endpoints {
+        match move try b.join_one(endpoint, request, controls) {
+            .Ok(joined) => return move joined,
+            .Err(fault) => {
+                let busy = fault.code() == .Some(.Busy) || fault.code() == .Some(.Unavailable)
+                if !busy && !fault.is_outage() { fail fault }
+                last = fault
+            }
+        }
+    }
+    fail last
+}
+
+priv fn Bank.join_one(b: Bank, endpoint: Endpoint, request: Request, controls: [Control]) -> (Shunt, Reply) needs { Supply } fails { Error } {
+    let shunt = Shunt.open(b.donor, endpoint, b.roots)?
+    let answer = try shunt.ask(request, controls)
+    match move answer {
+        .Ok(reply) => {
+            // A server that cannot serve anybody now is as good as one that is down.
+            if reply.op is .Bind(outcome) && outcome.code is .Busy | .Unavailable {
+                let refusal = Error.Refused { outcome: outcome.clone() }
+                shunt.close()
+                fail refusal
+            }
+            (move shunt, move reply)
+        }
+        .Err(fault) => {
+            shunt.cut()
+            fail fault
+        }
+    }
+}
+
+/// A refusal while we log in says nothing about the operation that follows. Its code must not be taken
+/// for the operation's, or a missing service account would look like a missing user.
+priv fn login_fault(move fault: Error) -> Error {
+    match move fault {
+        .Refused { outcome } => .LoginRefused { outcome },
+        other => move other,
+    }
+}
+
+/// A new connection that is logged in as the service account.
+priv fn Bank.dial(b: Bank) -> Shunt needs { Supply } fails { Error } {
+    let request: Request = match b.donor.login {
+        .Some(login) => .Bind { credential: login.clone() },
+        .None => .BindAnonymously,
+    }
+    let (shunt, reply) = b.join(request, []) catch { fault => fail login_fault(fault) }
+    let settled = try reply.settle(request)
+    if settled is .Err(fault) {
+        shunt.close()
+        fail login_fault(fault)
+    }
+    move shunt
+}
+
+fn Bank.lend(b: Bank, fresh: bool) -> Loan needs { Supply } fails { Error } {
+    let patience = std.time.millis(std.num.min(b.donor.connect_limit_ms, 3_600_000).to_i64())
+    let permitted = std.sync.Shared.with(b.permits) { s => s.acquire_timeout(1, patience) }
+    if !permitted { fail Error.TimedOut { phase: .Queue } }
+    errdefer b.return_permit()
+    loop {
+        match move b.take_resting() {
+            .None => break,
+            .Some(resting) => {
+                let Resting { shunt, since_ns } = move resting
+                let rested_ms = now_ns().saturating_sub(since_ns) / 1_000_000
+                if !fresh && rested_ms < b.donor.idle_limit_ms && shunt.is_fit() { return Loan { shunt: move shunt, reused: true } }
+                shunt.close()
+                // The new connection takes the place of this one, so that the bank does not grow.
+                if fresh { break }
+            }
+        }
+    }
+    Loan { shunt: b.dial()?, reused: false }
+}
+
+priv fn Bank.return_permit(b: Bank) { std.sync.Shared.with(b.permits) { s => s.release(1) } }
+
+fn Bank.take_back(b: Bank, move loan: Loan) needs { Supply } {
+    let Loan { shunt, .. } = move loan
+    if shunt.is_severed() || !b.donor.reuse {
+        shunt.close()
+    } else {
+        shunt.rest()
+        let resting = Resting { shunt: move shunt, since_ns: now_ns() }
+        std.sync.Shared.with_mutex(b.resting) { mut list => list.push_linear(move resting) }
+    }
+    // The permit goes last, so whoever takes it finds the connection.
+    b.return_permit()
+    b.drop_expired()
+}
+
+/// Closes connections that nobody used for too long. The oldest is first in the list.
+priv fn Bank.drop_expired(b: Bank) needs { Supply } {
+    let limit_ns = b.donor.idle_limit_ms.saturating_mul(1_000_000)
+    loop {
+        let now = now_ns()
+        let expired: Option<Resting> = std.sync.Shared.with_mutex(b.resting) { mut list =>
+            if list.is_empty() || now.saturating_sub(list[0].since_ns) < limit_ns { .None } else { try { .Some(list.remove(0)?) } catch { std.NotFound { .. } => .None } }
+        }
+        match move expired {
+            .Some(old) => close_resting(move old),
+            .None => return,
+        }
+    }
+}
+
+/// The controls of every operation.
+priv fn Bank.controls(b: Bank) -> Vec<Control> { if b.donor.referrals { [] } else { [Control.manage_dsa_it()] } }
+
+/// Sends one request and checks its reply.
+///
+/// A connection that was used before may turn out to be closed. The request is then sent once more on
+/// a new connection, but only if it changes nothing, because the server may have done it already.
+priv fn Bank.ask(b: Bank, request: Request, controls: [Control]) -> (Outcome, Reply) needs { Supply } fails { Error } {
+    let harmless = request is .Compare { .. }
+    loop (fresh: bool = false) {
+        let loan = b.lend(fresh)?
+        let answer = try loan.shunt.ask(request, controls)
+        let reused = loan.reused
+        b.take_back(move loan)
+        match move answer {
+            .Ok(reply) => return (reply.settle(request)?, move reply),
+            .Err(fault) => if !(harmless && reused && fault is .Dropped { .. }) { fail fault },
+        }
+        continue(true)
+    }
+}
+
+/// Opens a connection, logs in as the service account and closes the connection again.
+pub fn Bank.probe(b: Bank) needs { Supply } fails { Error } { b.dial()?.close() }
+
+/// Checks a user's password by logging in with it, on a connection that serves nothing else.
+///
+/// An empty name or password fails with `EmptyCredential` and is never sent.
+pub fn Bank.crossmatch(b: Bank, dn: Dn, password: str) -> Crossmatch needs { Supply } fails { Error } {
+    let request: Request = .Bind { credential: Credential.new(dn.text, password)? }
+    let controls: Vec<Control> = if b.donor.ask_policy { [Control.password_policy()] } else { [] }
+    let (shunt, reply) = b.join(request, controls)?
+    shunt.close()
+    let policy = policy_verdict(reply.controls)
+    let settled = try reply.settle(request)
+    match move settled {
+        .Ok(_) => .Match { must_change: policy.fault == .Some(.ChangeAfterReset), policy },
+        .Err(fault) => {
+            if fault is .Refused { outcome } && outcome.code == .InvalidCredentials { return .Mismatch { outcome: outcome.clone(), policy } }
+            fail fault
+        }
+    }
+}
+
+/// Runs a search in one request. Active Directory returns at most 1000 entries this way.
+pub fn Bank.search(b: Bank, move search: Search) -> Harvest needs { Supply } fails { Error } {
+    b.search_until(move search, deadline_in(b.donor.total_limit_ms))?
+}
+
+priv fn Bank.search_until(b: Bank, move search: Search, until: u64) -> Harvest needs { Supply } fails { Error } {
+    let request: Request = .Search { search: move search }
+    let controls = b.controls()
+    loop (fresh: bool = false) {
+        let loan = b.lend(fresh)?
+        let room = b.donor.result_limit
+        let answer = try loan.shunt.search(request, controls, mut room, until)
+        let reused = loan.reused
+        b.take_back(move loan)
+        match move answer {
+            .Ok(sheaf) => {
+                let Sheaf { harvest, .. } = move sheaf
+                return move harvest
+            }
+            .Err(fault) => if !(reused && fault is .Dropped { .. }) { fail fault },
+        }
+        continue(true)
+    }
+}
+
+/// Runs a search in pages of `page` entries and returns them all.
+pub fn Bank.search_all(b: Bank, move search: Search, page: u32) -> Harvest needs { Supply } fails { Error } {
+    let drip = b.start_drip(move search, page)?
+    let all = Harvest { entries: [], references: [], cut_short: false }
+    let result: Result<(), Error> = try {
+        while b.next_page(mut drip)? is .Some(more) {
+            let Harvest { entries, references, cut_short } = more
+            all.entries.append_move(move entries)
+            all.references.append_move(move references)
+            all.cut_short = cut_short
+        }
+        .Ok(())
+    } catch { fault => .Err(fault) }
+    b.end_drip(move drip)
+    if result is .Err(fault) { fail fault }
+    all
+}
+
+/// Starts a search in pages. All pages come over one connection, because the server ties its place
+/// in the result to it. The caller must call `end_drip`, also after a failure.
+pub fn Bank.start_drip(b: Bank, move search: Search, page: u32) -> Drip needs { Supply } fails { Error } {
+    Drip {
+        loan: b.lend(false)?,
+        request: .Search { search: move search },
+        page: std.num.clamp(page, 1, 0x7fff_ffff),
+        cookie: [],
+        started: false,
+        finished: false,
+        empty_pages: 0,
+        room: b.donor.result_limit,
+        patience_ns: b.donor.total_limit_ms.saturating_mul(1_000_000),
+    }
+}
+
+/// The next page, or `.None` after the last one. A page may be empty although more follow.
+pub fn Bank.next_page(b: Bank, mut d: Drip) -> Option<Harvest> needs { Supply } fails { Error } {
+    if d.finished { return .None }
+    let controls = b.controls()
+    controls.push(Control.paged(d.page, d.cookie))
+    let until = now_ns().saturating_add(d.patience_ns)
+    let answer = try d.loan.shunt.search(d.request, controls, mut d.room, until)
+    if answer is .Err(fault) && fault is .Dropped { .. } && d.loan.reused && !d.started {
+        let old = std.mem.replace(mut d.loan.shunt, b.dial()?)
+        old.cut()
+        d.loan.reused = false
+        answer = try d.loan.shunt.search(d.request, controls, mut d.room, until)
+    }
+    d.patience_ns = until.saturating_sub(now_ns())
+    d.started = true
+    match move answer {
+        .Err(fault) => {
+            d.finished = true
+            fail fault
+        }
+        .Ok(sheaf) => {
+            let Sheaf { harvest, cookie } = move sheaf
+            d.empty_pages = if harvest.entries.is_empty() { d.empty_pages + 1 } else { 0 }
+            match move cookie {
+                .Some(next) if !harvest.cut_short => d.cookie = next,
+                _ => d.finished = true,
+            }
+            if !d.finished && d.empty_pages > MAX_EMPTY_PAGES { fail Error.Garbled { why: "the server sends empty pages without end" } }
+            .Some(move harvest)
+        }
+    }
+}
+
+/// Gives the connection back. If pages are left, it closes the connection, so that the server drops
+/// its place in the result.
+pub fn Bank.end_drip(b: Bank, move d: Drip) needs { Supply } {
+    let Drip { loan, started, finished, .. } = move d
+    if started && !finished { loan.shunt.sever() }
+    b.take_back(move loan)
+}
+
+/// One entry, or `.None` if it does not exist. No attribute names at all means all of them.
+pub fn Bank.read(b: Bank, dn: Dn, move attributes: Vec<str>) -> Option<Entry> needs { Supply } fails { Error } {
+    let search = Search { base: dn.clone(), scope: .Base, filter: Filter.present("objectclass"), attributes }
+    let harvest = b.search(move search) catch {
+        fault => if fault.code() == .Some(.NoSuchObject) { return .None } else { fail fault }
+    }
+    let Harvest { entries, cut_short, .. } = harvest
+    // A server that gave up did not say that the entry is missing.
+    if cut_short && entries.is_empty() { fail Error.Dropped { why: "the server stopped before it answered" } }
+    try { .Some(entries.pop()?) } catch { std.NotFound { .. } => .None }
+}
+
+pub fn Bank.add(b: Bank, dn: Dn, move attributes: Vec<Attribute>) needs { Supply } fails { Error } {
+    let _ = b.ask(.Add { dn: dn.clone(), attributes }, b.controls())?
+}
+
+/// Applies all changes or none.
+pub fn Bank.modify(b: Bank, dn: Dn, move changes: Vec<Change>) needs { Supply } fails { Error } {
+    let _ = b.ask(.Modify { dn: dn.clone(), changes }, b.controls())?
+}
+
+pub fn Bank.compare(b: Bank, dn: Dn, attr: str, value: [u8]) -> bool needs { Supply } fails { Error } {
+    let (outcome, _) = b.ask(.Compare { dn: dn.clone(), attr: attr.clone(), value: value.to_vec() }, b.controls())?
+    outcome.code == .CompareTrue
+}
+
+/// Renames an entry, and moves it if the parents differ.
+pub fn Bank.rename(b: Bank, old: Dn, new: Dn) needs { Supply } fails { Error } {
+    let .Some(first) = new.first() else { fail Error.BadName }
+    let parent = new.parent()
+    let superior: Option<Dn> = if parent == old.parent() { .None } else { parent }
+    let _ = b.ask(.Rename { dn: old.clone(), first: first.to_owned(), superior }, b.controls())?
+}
+
+/// Renames an entry like Keycloak: if the name is taken, it appends 0, then 1, up to 3. Returns the
+/// name that the entry got.
+pub fn Bank.rename_aside(b: Bank, old: Dn, new: Dn) -> Dn needs { Supply } fails { Error } {
+    let .Some(first) = new.first() else { fail Error.BadName }
+    let .Some(parent) = new.parent() else { fail Error.BadName }
+    let attrs = first.attrs()
+    let value = first.value(attrs[0]) ?? ""
+    let target = new.clone()
+    loop (attempt: u64 = 0) {
+        match try b.rename(old, target) {
+            .Ok(_) => return target,
+            .Err(fault) => if fault.code() != .Some(.EntryAlreadyExists) || attempt + 1 == RENAME_ATTEMPTS { fail fault },
+        }
+        let other = first.to_owned()
+        other.set(attrs[0], "$value$attempt") catch { BadDn { .. } => fail Error.BadName }
+        target = parent.with_first(move other)
+        continue(attempt + 1)
+    }
+}
+
+pub fn Bank.delete(b: Bank, dn: Dn) needs { Supply } fails { Error } { let _ = b.ask(.Delete { dn: dn.clone() }, b.controls())? }
+
+/// Deletes an entry and everything below it, as Keycloak does.
+pub fn Bank.delete_tree(b: Bank, dn: Dn) needs { Supply } fails { Error } { b.delete_below(dn, 0, deadline_in(b.donor.total_limit_ms))? }
+
+priv fn Bank.delete_below(b: Bank, dn: Dn, depth: u64, until: u64) needs { Supply } fails { Error } {
+    if now_ns() >= until { fail Error.TimedOut { phase: .Read } }
+    let refusal = match try b.delete(dn) {
+        .Ok(_) => return,
+        .Err(fault) => fault,
+    }
+    if refusal.code() != .Some(.NotAllowedOnNonLeaf) || depth >= MAX_TREE_DEPTH { fail refusal }
+    loop {
+        // `1.1` asks for no attributes.
+        let search = Search { base: dn.clone(), scope: .OneLevel, filter: Filter.present("objectclass"), attributes: ["1.1"] }
+        let harvest = b.search_until(move search, until)?
+        let deleted: u64 = 0
+        for entry in harvest.entries {
+            let child = Dn.parse(entry.dn) catch { BadDn { .. } => fail Error.Garbled { why: "an entry has an invalid name" } }
+            // A search follows aliases. What an alias points to is not ours to delete.
+            if child.is_below(dn) {
+                b.delete_below(child, depth + 1, until)?
+                deleted += 1
+            }
+        }
+        if !harvest.cut_short || deleted == 0 { break }
+    }
+    b.delete(dn)?
+}
+
+/// Sets the password of an entry. `hints` makes Active Directory apply its password policy to it.
+pub fn Bank.set_password(b: Bank, dn: Dn, password: str, way: PasswordWay, hints: bool) needs { Supply } fails { Error } {
+    if password.is_empty() { fail Error.EmptyCredential }
+    let request: Request = match way {
+        .ExtendedOperation => Request.password_modify(dn, password),
+        .Attribute => .Modify { dn: dn.clone(), changes: [Change.replace(Attribute.of_text("userpassword", password))] },
+        .ActiveDirectory => .Modify { dn: dn.clone(), changes: [Change.replace(Attribute.new("unicodePwd", [unicode_pwd(password)]))] },
+    }
+    let controls = b.controls()
+    if hints { controls.push(Control.policy_hints()) }
+    let _ = b.ask(request, controls)?
+}

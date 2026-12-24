@@ -1,0 +1,214 @@
+/// The part of ASN.1 BER that LDAP uses (RFC 4511 section 5.1): definite lengths and one-byte tags.
+///
+/// The reader never indexes its input. Every step either succeeds or fails with a `BerError`, so
+/// bytes from a hostile server cannot cause a trap.
+namespace graft
+
+/// How deep elements may nest. LDAP replies use five levels.
+pub const BER_MAX_DEPTH: u32 = 16
+
+/// The largest message that we accept: 16 MiB. Photos and certificates are the largest values in
+/// practice.
+pub const MAX_MESSAGE: u64 = 16_777_216
+
+const BOOLEAN: u8 = 0x01
+const INTEGER: u8 = 0x02
+const OCTETS: u8 = 0x04
+const ENUMERATED: u8 = 0x0a
+const SEQUENCE: u8 = 0x30
+const SET: u8 = 0x31
+
+@derive(Copy, Eq, Show)
+pub enum BerFault {
+    /// The input ends inside an element.
+    Truncated,
+    /// An indefinite length, or a length in more than four bytes.
+    BadLength,
+    /// A tag that the grammar does not allow here.
+    BadTag,
+    /// A value that does not fit its type.
+    BadValue,
+    /// More than `BER_MAX_DEPTH` levels.
+    TooDeep,
+    /// A message above the size limit.
+    TooLarge,
+}
+
+@derive(Copy, Eq, Show)
+pub struct BerError {
+    /// Where in the innermost element that was being read.
+    pub at: u64,
+    pub fault: BerFault,
+}
+
+@derive(Copy)
+pub struct Tlv {
+    pub tag: u8,
+    pub value: [u8],
+}
+
+/// Reads the elements of one value in order.
+@derive(Copy)
+pub struct BerReader {
+    priv src: std.bytes.Reader,
+    priv depth: u32,
+}
+
+pub fn BerReader.new(bytes: [u8]) -> BerReader { BerReader { src: std.bytes.Reader.new(bytes), depth: 0 } }
+
+fn BerReader.refuse(r: BerReader, fault: BerFault) -> BerError { BerError { at: r.src.pos(), fault } }
+
+pub fn BerReader.is_empty(r: BerReader) -> bool { r.src.is_empty() }
+
+/// Whether another element follows and has this tag.
+pub fn BerReader.sees(r: BerReader, tag: u8) -> bool { r.src.peek_u8() == .Some(tag) }
+
+pub fn BerReader.next(mut r: BerReader) -> Tlv fails { BerError } {
+    let .Some(tag) = r.src.u8() else { fail r.refuse(.Truncated) }
+    if tag & 0x1f == 0x1f { fail r.refuse(.BadTag) }
+    let .Some(first) = r.src.u8() else { fail r.refuse(.Truncated) }
+    let len: u64 = first.to_u64()
+    if first >= 0x80 {
+        let count = first & 0x7f
+        if count == 0 || count > 4 { fail r.refuse(.BadLength) }
+        len = 0
+        for _ in 0..count {
+            let .Some(byte) = r.src.u8() else { fail r.refuse(.Truncated) }
+            len = (len << 8) | byte.to_u64()
+        }
+    }
+    let .Some(value) = r.src.take(len) else { fail r.refuse(.Truncated) }
+    Tlv { tag, value }
+}
+
+/// The value of the next element, which must have this tag.
+pub fn BerReader.value(mut r: BerReader, tag: u8) -> [u8] fails { BerError } {
+    if !r.src.is_empty() && !r.sees(tag) { fail r.refuse(.BadTag) }
+    r.next()?.value
+}
+
+/// A reader for the elements inside the next element, which must have this tag.
+pub fn BerReader.enter(mut r: BerReader, tag: u8) -> BerReader fails { BerError } {
+    if r.depth >= BER_MAX_DEPTH { fail r.refuse(.TooDeep) }
+    BerReader { src: std.bytes.Reader.new(r.value(tag)?), depth: r.depth + 1 }
+}
+
+/// A signed number of at most eight bytes.
+pub fn BerReader.integer(mut r: BerReader, tag: u8) -> i64 fails { BerError } {
+    let bytes = r.value(tag)?
+    let .Some(number) = ber_integer(bytes) else { fail r.refuse(.BadValue) }
+    number
+}
+
+/// A number from 0 to 2147483647, the range that RFC 4511 calls `maxInt`.
+pub fn BerReader.count(mut r: BerReader, tag: u8) -> u32 fails { BerError } {
+    let number = r.integer(tag)?
+    if number < 0 || number > 0x7fff_ffff { fail r.refuse(.BadValue) }
+    number.to_u32()
+}
+
+pub fn BerReader.boolean(mut r: BerReader, tag: u8) -> bool fails { BerError } {
+    let bytes = std.bytes.Reader.new(r.value(tag)?)
+    let .Some(byte) = bytes.u8() else { fail r.refuse(.BadValue) }
+    if !bytes.is_empty() { fail r.refuse(.BadValue) }
+    byte != 0
+}
+
+/// Text that must be valid UTF-8.
+pub fn BerReader.text(mut r: BerReader, tag: u8) -> str fails { BerError } {
+    let bytes = r.value(tag)?
+    std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => fail r.refuse(.BadValue) }
+}
+
+fn ber_integer(bytes: [u8]) -> Option<i64> {
+    let src = std.bytes.Reader.new(bytes)
+    if src.remaining() > 8 { return .None }
+    let .Some(first) = src.u8() else { return .None }
+    // Extends the sign over the bytes that are not there.
+    let bits: u64 = if first >= 0x80 { std.u64.MAX << 8 } else { 0 }
+    bits = bits | first.to_u64()
+    while src.u8() is .Some(byte) { bits = (bits << 8) | byte.to_u64() }
+    .Some(bits.to_i64())
+}
+
+/// The length of the message at the start of `rx`, or `.None` until its header has arrived. The
+/// message itself may still be incomplete.
+pub fn message_len(rx: [u8], limit: u64) -> Option<u64> fails { BerError } {
+    let src = std.bytes.Reader.new(rx)
+    let .Some(tag) = src.u8() else { return .None }
+    if tag != SEQUENCE { fail BerError { at: 0, fault: .BadTag } }
+    let .Some(first) = src.u8() else { return .None }
+    let len: u64 = first.to_u64()
+    if first >= 0x80 {
+        let count = first & 0x7f
+        if count == 0 || count > 4 { fail BerError { at: 1, fault: .BadLength } }
+        len = 0
+        for _ in 0..count {
+            let .Some(byte) = src.u8() else { return .None }
+            len = (len << 8) | byte.to_u64()
+        }
+    }
+    // Four bytes of length cannot make this sum overflow.
+    let total = src.pos() + len
+    if total > limit { fail BerError { at: 1, fault: .TooLarge } }
+    .Some(total)
+}
+
+/// Writes elements. Lengths take the fewest bytes.
+pub struct BerWriter {
+    priv out: std.bytes.Bytes,
+}
+
+pub fn BerWriter.new() -> BerWriter { BerWriter { out: std.bytes.Bytes.new() } }
+
+pub fn BerWriter.finish(move w: BerWriter) -> std.bytes.Bytes {
+    let BerWriter { out } = move w
+    out
+}
+
+/// Starts an element that holds others. `close` needs the mark that this returns.
+pub fn BerWriter.open(mut w: BerWriter, tag: u8) -> u64 {
+    w.out.push_byte(tag)
+    w.out.push_byte(0)
+    w.out.len()
+}
+
+pub fn BerWriter.close(mut w: BerWriter, mark: u64) {
+    let len = w.out.len() - mark
+    if len < 0x80 {
+        w.out.set(mark - 1, len.to_u8())
+        return
+    }
+    let extra: u64 = if len <= 0xff { 1 } else if len <= 0xffff { 2 } else if len <= 0xff_ffff { 3 } else { 4 }
+    for _ in 0..extra { w.out.push_byte(0) }
+    w.out.copy_within(mark + extra, mark, len)
+    w.out.set(mark - 1, 0x80 | extra.to_u8())
+    for i in 0..extra { w.out.set(mark + i, ((len >> (8 * (extra - 1 - i))) & 0xff).to_u8()) }
+}
+
+pub fn BerWriter.octets(mut w: BerWriter, tag: u8, bytes: [u8]) {
+    let mark = w.open(tag)
+    w.out.push_bytes(bytes)
+    w.close(mark)
+}
+
+pub fn BerWriter.integer(mut w: BerWriter, tag: u8, number: i64) {
+    let mark = w.open(tag)
+    // The fewest bytes whose first bit still is the sign.
+    let last: i64 = 0
+    while last < 56 && (number >> (last + 7)) != 0 && (number >> (last + 7)) != -1 { last += 8 }
+    loop (shift: i64 = last) {
+        w.out.push_byte((number >> shift).to_u8())
+        if shift == 0 { break }
+        continue(shift - 8)
+    }
+    w.close(mark)
+}
+
+pub fn BerWriter.boolean(mut w: BerWriter, tag: u8, yes: bool) { w.octets(tag, [if yes { 0xffu8 } else { 0u8 }]) }
+
+/// The byte at `at`, or `.None` past the end.
+fn byte_at(bytes: [u8], at: u64) -> Option<u8> { if at < bytes.len() { .Some(bytes[at]) } else { .None } }
+
+/// Appends an element that is already encoded.
+fn BerWriter.raw(mut w: BerWriter, bytes: [u8]) { w.out.push_bytes(bytes) }

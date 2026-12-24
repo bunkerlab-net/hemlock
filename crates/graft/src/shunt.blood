@@ -1,0 +1,245 @@
+/// One LDAP connection. It carries one request at a time.
+namespace graft
+
+/// How large a read buffer an unused connection may keep.
+priv const KEPT_BUFFER: u64 = 262_144
+
+/// How long a goodbye may take.
+priv const GOODBYE_MS: u64 = 1_000
+
+/// The largest reply to anything but a search. It has no more than a few texts, and a password check
+/// must not cost the memory of a whole result.
+priv const MAX_RESULT: u64 = 262_144
+
+struct Shunt {
+    priv lumen: Lumen,
+    priv rx: std.bytes.Bytes,
+    /// Where the next message starts in `rx`.
+    priv at: u64,
+    priv next_id: u32,
+    priv read_limit_ms: u64,
+    /// Whether request and reply no longer line up. Such a connection is never used again.
+    priv severed: bool,
+}
+
+/// What a search returned.
+@derive(Eq, Show)
+pub struct Harvest {
+    pub entries: Vec<Entry>,
+    /// URLs of other servers that hold more of the result.
+    pub references: Vec<str>,
+    /// Whether the server stopped at one of its own limits, so entries are missing.
+    pub cut_short: bool,
+}
+
+priv struct Sheaf {
+    harvest: Harvest,
+    cookie: Option<Vec<u8>>,
+}
+
+priv fn garbled(fault: BerError) -> Error { Error.Garbled { why: "${fault.fault} at ${fault.at}" } }
+
+/// Connects to one server, with TLS if the donor asks for it. Nobody is logged in yet.
+fn Shunt.open(donor: Donor, endpoint: Endpoint, roots: std.sync.Shared<tls.TrustStore>) -> Shunt
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error }
+{
+    let host = endpoint.host
+    let deadline = deadline_in(donor.connect_limit_ms)
+    let ips = std.sys.Dns.resolve(host) catch { fault => fail Error.Unreachable { host: host.clone(), why: "$fault" } }
+    let addrs = std.sys.SocketAddr.from_dns(ips, endpoint.port) catch {
+        std.Malformed { .. } => fail Error.Unreachable { host: host.clone(), why: "the name has no usable address" }
+    }
+    let last = Error.Unreachable { host: host.clone(), why: "the name has no address" }
+    for i in 0..addrs.len() {
+        // An address that does not answer leaves time for the ones after it.
+        let now = now_ns()
+        let share = deadline.saturating_sub(now) / (addrs.len() - i)
+        match try Lumen.open(addrs[i], host, now + share) {
+            .Ok(lumen) => return Shunt.dress(move lumen, donor, endpoint, roots, deadline)?,
+            .Err(fault) => last = fault,
+        }
+    }
+    fail last
+}
+
+/// Adds TLS to a new connection.
+priv fn Shunt.dress(move lumen: Lumen, donor: Donor, endpoint: Endpoint, roots: std.sync.Shared<tls.TrustStore>, deadline: u64) -> Shunt
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error }
+{
+    if endpoint.sealed { return Shunt.new(lumen.seal(endpoint.host, roots, deadline)?, donor.read_limit_ms) }
+    let plain = Shunt.new(move lumen, donor.read_limit_ms)
+    if !donor.start_tls { return move plain }
+    let asked = try plain.ask_start_tls(deadline)
+    if asked is .Err(fault) {
+        plain.cut()
+        fail fault
+    }
+    let Shunt { lumen, .. } = move plain
+    Shunt.new(lumen.seal(endpoint.host, roots, deadline)?, donor.read_limit_ms)
+}
+
+priv fn Shunt.new(move lumen: Lumen, read_limit_ms: u64) -> Shunt {
+    Shunt { lumen: move lumen, rx: std.bytes.Bytes.new(), at: 0, next_id: 1, read_limit_ms, severed: false }
+}
+
+priv fn Shunt.ask_start_tls(mut s: Shunt, deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let request = Request.start_tls()
+    let id = s.send(request, [], deadline)?
+    let reply = s.receive(id, deadline, MAX_RESULT)?
+    let _ = reply.settle(request)?
+    // Bytes that came before the handshake are not protected by it. Whoever put them there wants us
+    // to take them for the server's.
+    if s.has_leftovers() { fail Error.Garbled { why: "the server sent data between StartTLS and TLS" } }
+}
+
+fn Shunt.is_severed(s: Shunt) -> bool { s.severed }
+
+/// Makes sure that the connection is not used again.
+fn Shunt.sever(mut s: Shunt) { s.severed = true }
+
+/// Whether bytes arrived that belong to no reply so far.
+priv fn Shunt.has_leftovers(s: Shunt) -> bool { s.at < s.rx.len() }
+
+/// Frees a large read buffer before the connection waits for its next use.
+fn Shunt.rest(mut s: Shunt) {
+    if s.has_leftovers() { return }
+    if s.rx.len() > KEPT_BUFFER { s.rx = std.bytes.Bytes.new() } else { s.rx.clear() }
+    s.at = 0
+}
+
+/// Whether this unused connection can carry another request.
+fn Shunt.is_fit(mut s: Shunt) -> bool needs { std.sys.Net } { !s.severed && !s.has_leftovers() && s.lumen.is_quiet() }
+
+/// Says goodbye and closes.
+fn Shunt.close(move s: Shunt) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if !s.severed { let _ = try s.send(.Unbind, [], deadline_in(GOODBYE_MS)) }
+    s.cut()
+}
+
+/// Closes without a goodbye.
+fn Shunt.cut(move s: Shunt) needs { std.sys.Net, std.sys.Poll } {
+    let Shunt { lumen, .. } = move s
+    lumen.close()
+}
+
+/// Sends a request and returns its message ID.
+priv fn Shunt.send(mut s: Shunt, request: Request, controls: [Control], deadline: u64) -> u32
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error }
+{
+    let id = s.next_id
+    s.next_id = if id >= 0x7fff_ffff { 1 } else { id + 1 }
+    let bytes = request.encode(id, controls)
+    let sent = try s.lumen.write(bytes, deadline)
+    // It may hold a password.
+    bytes.zeroize()
+    if sent is .Err(fault) {
+        s.severed = true
+        fail fault
+    }
+    id
+}
+
+/// The next reply to request `id`, which may have `limit` bytes.
+priv fn Shunt.receive(mut s: Shunt, id: u32, deadline: u64, limit: u64) -> Reply
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error }
+{
+    let result = try s.receive_any(deadline, limit)
+    match move result {
+        .Err(fault) => {
+            s.severed = true
+            fail fault
+        }
+        .Ok(reply) => {
+            if reply.id == id { return reply }
+            s.severed = true
+            if reply.id == 0 && reply.op is .Extended { outcome, .. } {
+                fail Error.Dropped { why: "the server ended the connection: ${outcome.code}" }
+            }
+            fail Error.Garbled { why: "the reply belongs to another request" }
+        }
+    }
+}
+
+priv fn Shunt.receive_any(mut s: Shunt, deadline: u64, limit: u64) -> Reply
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error }
+{
+    loop {
+        let len = message_len(s.rx.view_range(s.at, s.rx.len()), limit) catch { fault => fail garbled(fault) }
+        if len is .Some(n) && s.rx.len() - s.at >= n {
+            let reply = Reply.decode(s.rx.view_range(s.at, s.at + n)) catch { fault => fail garbled(fault) }
+            s.at += n
+            return reply
+        }
+        s.rx.consume(s.at)
+        s.at = 0
+        s.lumen.read(mut s.rx, deadline)?
+    }
+}
+
+/// Sends a request that has one reply.
+fn Shunt.ask(mut s: Shunt, request: Request, controls: [Control]) -> Reply
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error }
+{
+    let deadline = deadline_in(s.read_limit_ms)
+    let id = s.send(request, controls, deadline)?
+    s.receive(id, deadline, MAX_RESULT)?
+}
+
+/// Runs a search to its end, or until the time `until`. `room` is how many bytes the caller still
+/// accepts.
+fn Shunt.search(mut s: Shunt, request: Request, controls: [Control], mut room: u64, until: u64) -> Sheaf
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error }
+{
+    let id = s.send(request, controls, deadline_in(s.read_limit_ms))?
+    let harvest = Harvest { entries: [], references: [], cut_short: false }
+    loop {
+        let now = now_ns()
+        if now >= until {
+            s.severed = true
+            fail Error.TimedOut { phase: .Read }
+        }
+        // Each message has its own limit, because a large result takes longer than one wait.
+        let reply = s.receive(id, std.num.min(deadline_in(s.read_limit_ms), until), MAX_MESSAGE)?
+        // A server could also send references and notices without end.
+        let size = reply.weight()
+        if size > room {
+            // The rest of the result is still on its way, so the connection is of no use.
+            let _ = try s.send(.Abandon { id }, [], deadline_in(GOODBYE_MS))
+            s.severed = true
+            fail Error.TooLarge
+        }
+        room -= size
+        match move reply.op {
+            .Entry(entry) => harvest.entries.push(move entry),
+            .Reference(urls) => { for url in move urls { harvest.references.push(move url) } }
+            .Intermediate => {}
+            .SearchDone(outcome) => {
+                harvest.cut_short = outcome.code is .SizeLimitExceeded | .TimeLimitExceeded | .AdminLimitExceeded
+                if outcome.code != .Success && !harvest.cut_short { fail Error.Refused { outcome } }
+                let cookie = next_page(reply.controls) catch { fault => fail garbled(fault) }
+                return Sheaf { harvest: move harvest, cookie }
+            }
+            _ => {
+                s.severed = true
+                fail Error.Garbled { why: "the reply has another type than the request" }
+            }
+        }
+    }
+}
+
+/// About how much memory a reply takes.
+priv fn Reply.weight(r: Reply) -> u64 {
+    let total: u64 = 64
+    match r.op {
+        .Entry(entry) => {
+            total += entry.dn.len()
+            for attribute in entry.attributes {
+                total += attribute.name.len() + 64
+                for value in attribute.values { total += value.len() + 32 }
+            }
+        }
+        .Reference(urls) => { for url in urls { total += url.len() + 32 } }
+        _ => {}
+    }
+    total
+}

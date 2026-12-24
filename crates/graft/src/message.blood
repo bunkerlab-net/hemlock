@@ -1,0 +1,332 @@
+/// The LDAPv3 messages (RFC 4511).
+namespace graft
+
+/// An attribute with its values as the server stores them.
+@derive(Eq, Show)
+pub struct Attribute {
+    pub name: str,
+    pub values: Vec<Vec<u8>>,
+}
+
+pub fn Attribute.new(name: str, move values: Vec<Vec<u8>>) -> Attribute { Attribute { name: name.clone(), values } }
+
+pub fn Attribute.of_text(name: str, value: str) -> Attribute { Attribute.new(name, [std.bytes.of_str(value)]) }
+
+/// An entry as the server returned it.
+@derive(Eq, Show)
+pub struct Entry {
+    pub dn: str,
+    pub attributes: Vec<Attribute>,
+}
+
+/// An attribute by its name, which may differ in case.
+pub fn Entry.attribute(e: Entry, name: str) -> Option<view Attribute> from { e } {
+    for i in 0..e.attributes.len() {
+        if std.text.eq_ignore_ascii_case(e.attributes[i].name, name) { return e.attributes.get_view(i) }
+    }
+    .None
+}
+
+/// The first value of an attribute, if it is text.
+pub fn Entry.text(e: Entry, name: str) -> Option<str> {
+    let .Some(attribute) = e.attribute(name) else { return .None }
+    let .Some(value) = attribute.values.get_view(0) else { return .None }
+    try { .Some(std.text.from_utf8_slice(value.view_of())?) } catch { std.Malformed { .. } => .None }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ChangeKind { Add, Delete, Replace }
+
+@derive(Eq, Show)
+pub struct Change {
+    pub kind: ChangeKind,
+    pub attribute: Attribute,
+}
+
+pub fn Change.add(move attribute: Attribute) -> Change { Change { kind: .Add, attribute } }
+/// Deletes these values, or the whole attribute if there are none.
+pub fn Change.delete(move attribute: Attribute) -> Change { Change { kind: .Delete, attribute } }
+/// Replaces all values, or deletes the attribute if there are none.
+pub fn Change.replace(move attribute: Attribute) -> Change { Change { kind: .Replace, attribute } }
+
+@derive(Copy, Eq, Show)
+pub enum Scope { Base, OneLevel, Subtree }
+
+/// Keycloak's `searchScope`: 1 is one level and 2 is the whole subtree.
+pub fn Scope.from_config(value: str) -> Option<Scope> {
+    if value == "0" { return .Some(.Base) }
+    if value == "1" { return .Some(.OneLevel) }
+    if value == "2" { return .Some(.Subtree) }
+    .None
+}
+
+pub struct Search {
+    pub base: Dn,
+    pub scope: Scope = .Subtree,
+    pub filter: Filter,
+    /// Which attributes to return. None at all asks for every user attribute.
+    pub attributes: Vec<str> = [],
+    /// The most entries that the server may return. 0 leaves it to the server.
+    pub size_limit: u32 = 0,
+}
+
+/// A name and a password for a simple bind. Neither can be empty, so a value of this type never
+/// makes an anonymous login look like a successful one.
+pub struct Credential {
+    priv name: str,
+    priv password: std.Redacted<Vec<u8>>,
+}
+
+/// `name` is usually a DN. Active Directory also accepts `user@domain`.
+pub fn Credential.new(name: str, password: [u8]) -> Credential fails { Error } {
+    if std.text.trim_view(name).is_empty() || password.is_empty() { fail Error.EmptyCredential }
+    Credential { name: name.clone(), password: std.Redacted.new(password.to_vec()) }
+}
+
+pub fn Credential.name(c: Credential) -> view str from { c } { c.name }
+
+pub enum Request {
+    Bind { credential: Credential },
+    BindAnonymously,
+    Unbind,
+    Search { search: Search },
+    Modify { dn: Dn, changes: Vec<Change> },
+    Add { dn: Dn, attributes: Vec<Attribute> },
+    Delete { dn: Dn },
+    /// `superior` moves the entry below another parent.
+    Rename { dn: Dn, first: Rdn, superior: Option<Dn> },
+    Compare { dn: Dn, attr: str, value: Vec<u8> },
+    Abandon { id: u32 },
+    Extended { oid: str, value: Option<Vec<u8>> },
+}
+
+/// The whole message. The caller wipes it, because it may hold a password.
+pub fn Request.encode(r: Request, id: u32, controls: [Control]) -> std.bytes.Bytes {
+    let w = BerWriter.new()
+    let message = w.open(SEQUENCE)
+    w.integer(INTEGER, id.to_i64())
+    r.encode_operation(mut w)
+    if !controls.is_empty() {
+        let list = w.open(0xa0)
+        for control in controls { control.encode(mut w) }
+        w.close(list)
+    }
+    w.close(message)
+    w.finish()
+}
+
+priv fn encode_bind(mut w: BerWriter, name: str, password: [u8]) {
+    let mark = w.open(0x60)
+    w.integer(INTEGER, 3)
+    w.octets(OCTETS, name)
+    w.octets(0x80, password)
+    w.close(mark)
+}
+
+priv fn Request.encode_operation(r: Request, mut w: BerWriter) {
+    match r {
+        .Bind { credential } => encode_bind(mut w, credential.name, credential.password.expose().view_of()),
+        .BindAnonymously => encode_bind(mut w, "", ""),
+        .Unbind => w.octets(0x42, ""),
+        .Search { search } => search.encode(mut w),
+        .Modify { dn, changes } => {
+            let mark = w.open(0x66)
+            w.octets(OCTETS, dn.as_text())
+            let list = w.open(SEQUENCE)
+            for change in changes {
+                let item = w.open(SEQUENCE)
+                w.integer(ENUMERATED, match change.kind { .Add => 0, .Delete => 1, .Replace => 2 })
+                change.attribute.encode(mut w)
+                w.close(item)
+            }
+            w.close(list)
+            w.close(mark)
+        }
+        .Add { dn, attributes } => {
+            let mark = w.open(0x68)
+            w.octets(OCTETS, dn.as_text())
+            let list = w.open(SEQUENCE)
+            for attribute in attributes { attribute.encode(mut w) }
+            w.close(list)
+            w.close(mark)
+        }
+        .Delete { dn } => w.octets(0x4a, dn.as_text()),
+        .Rename { dn, first, superior } => {
+            let mark = w.open(0x6c)
+            w.octets(OCTETS, dn.as_text())
+            w.octets(OCTETS, first.to_str())
+            // The old name stops being a value of the entry, as JNDI does by default.
+            w.boolean(BOOLEAN, true)
+            if superior is .Some(parent) { w.octets(0x80, parent.as_text()) }
+            w.close(mark)
+        }
+        .Compare { dn, attr, value } => {
+            let mark = w.open(0x6e)
+            w.octets(OCTETS, dn.as_text())
+            encode_assertion(mut w, SEQUENCE, attr, value)
+            w.close(mark)
+        }
+        .Abandon { id } => w.integer(0x50, id.to_i64()),
+        .Extended { oid, value } => {
+            let mark = w.open(0x77)
+            w.octets(0x80, oid)
+            if value is .Some(bytes) { w.octets(0x81, bytes) }
+            w.close(mark)
+        }
+    }
+}
+
+priv fn Attribute.encode(a: Attribute, mut w: BerWriter) {
+    let mark = w.open(SEQUENCE)
+    w.octets(OCTETS, a.name)
+    let values = w.open(SET)
+    for value in a.values { w.octets(OCTETS, value) }
+    w.close(values)
+    w.close(mark)
+}
+
+priv fn Search.encode(s: Search, mut w: BerWriter) {
+    let mark = w.open(0x63)
+    w.octets(OCTETS, s.base.as_text())
+    w.integer(ENUMERATED, match s.scope { .Base => 0, .OneLevel => 1, .Subtree => 2 })
+    // Always follow aliases, as JNDI does by default.
+    w.integer(ENUMERATED, 3)
+    w.integer(INTEGER, s.size_limit.to_i64())
+    // The time limit is ours to keep, so the server gets none.
+    w.integer(INTEGER, 0)
+    w.boolean(BOOLEAN, false)
+    s.filter.encode(mut w)
+    let list = w.open(SEQUENCE)
+    for name in s.attributes { w.octets(OCTETS, name) }
+    w.close(list)
+    w.close(mark)
+}
+
+@derive(Eq, Show)
+pub enum ReplyOp {
+    Bind(Outcome),
+    Entry(Entry),
+    /// Other servers that hold a part of the result.
+    Reference(Vec<str>),
+    SearchDone(Outcome),
+    Modify(Outcome),
+    Add(Outcome),
+    Delete(Outcome),
+    Rename(Outcome),
+    Compare(Outcome),
+    Extended { outcome: Outcome, oid: Option<str>, value: Option<Vec<u8>> },
+    Intermediate,
+}
+
+@derive(Eq, Show)
+pub struct Reply {
+    /// The request it answers, or 0 for a notice that nobody asked for.
+    pub id: u32,
+    pub op: ReplyOp,
+    pub controls: Vec<Control>,
+}
+
+/// Reads one whole message from a server.
+pub fn Reply.decode(bytes: [u8]) -> Reply fails { BerError } {
+    if message_len(bytes, MAX_MESSAGE)? != .Some(bytes.len()) { fail BerError { at: 0, fault: .Truncated } }
+    let src = BerReader.new(bytes)
+    let message = src.enter(SEQUENCE)?
+    let id = message.count(INTEGER)?
+    let op = decode_operation(mut message)?
+    let controls: Vec<Control> = []
+    if message.sees(0xa0) {
+        let list = message.enter(0xa0)?
+        while !list.is_empty() { controls.push(Control.decode(mut list)?) }
+    }
+    // RFC 4511 section 4 lets later versions add elements here.
+    Reply { id, op, controls }
+}
+
+/// The outcome of the operation that this reply answers.
+fn Reply.settle(r: Reply, request: Request) -> Outcome fails { Error } {
+    let outcome: Outcome = match (request, r.op) {
+        (.Bind { .. }, .Bind(o)) => o.clone(),
+        (.BindAnonymously, .Bind(o)) => o.clone(),
+        (.Modify { .. }, .Modify(o)) => o.clone(),
+        (.Add { .. }, .Add(o)) => o.clone(),
+        (.Delete { .. }, .Delete(o)) => o.clone(),
+        (.Rename { .. }, .Rename(o)) => o.clone(),
+        (.Compare { .. }, .Compare(o)) => o.clone(),
+        (.Extended { .. }, .Extended { outcome: o, .. }) => o.clone(),
+        _ => fail Error.Garbled { why: "the reply has another type than the request" },
+    }
+    let answered = request is .Compare { .. } && outcome.code is .CompareTrue | .CompareFalse
+    if outcome.code != .Success && !answered { fail Error.Refused { outcome } }
+    outcome
+}
+
+priv fn decode_operation(mut message: BerReader) -> ReplyOp fails { BerError } {
+    let peek = message
+    let tag = peek.next()?.tag
+    if tag == 0x79 {
+        let _ = message.next()?
+        return .Intermediate
+    }
+    // Only constructed application tags are left.
+    if tag & 0xe0 != 0x60 { fail message.refuse(.BadTag) }
+    let body = message.enter(tag)?
+    if tag == 0x64 { return .Entry(decode_entry(mut body)?) }
+    if tag == 0x73 {
+        let urls: Vec<str> = []
+        while !body.is_empty() { urls.push(body.text(OCTETS)?) }
+        return .Reference(urls)
+    }
+    if tag == 0x78 {
+        let outcome = decode_outcome(mut body)?
+        let oid: Option<str> = .None
+        let value: Option<Vec<u8>> = .None
+        while !body.is_empty() {
+            if body.sees(0x8a) {
+                oid = .Some(body.text(0x8a)?)
+            } else if body.sees(0x8b) {
+                value = .Some(body.value(0x8b)?.to_vec())
+            } else {
+                let _ = body.next()?
+            }
+        }
+        return .Extended { outcome, oid, value }
+    }
+    match tag {
+        0x61 => .Bind(decode_outcome(mut body)?),
+        0x65 => .SearchDone(decode_outcome(mut body)?),
+        0x67 => .Modify(decode_outcome(mut body)?),
+        0x69 => .Add(decode_outcome(mut body)?),
+        0x6b => .Delete(decode_outcome(mut body)?),
+        0x6d => .Rename(decode_outcome(mut body)?),
+        0x6f => .Compare(decode_outcome(mut body)?),
+        _ => fail message.refuse(.BadTag),
+    }
+}
+
+priv fn decode_outcome(mut body: BerReader) -> Outcome fails { BerError } {
+    let code = ResultCode.from_code(body.count(ENUMERATED)?)
+    // Messages for people are not always UTF-8, and Active Directory ends them with a NUL.
+    let matched = std.text.from_utf8_lossy(body.value(OCTETS)?)
+    let message = std.text.trim_matches(std.text.from_utf8_lossy(body.value(OCTETS)?), "\0")
+    let referrals: Vec<str> = []
+    if body.sees(0xa3) {
+        let list = body.enter(0xa3)?
+        while !list.is_empty() { referrals.push(list.text(OCTETS)?) }
+    }
+    Outcome { code, matched, message, referrals }
+}
+
+priv fn decode_entry(mut body: BerReader) -> Entry fails { BerError } {
+    let dn = body.text(OCTETS)?
+    let attributes: Vec<Attribute> = []
+    let list = body.enter(SEQUENCE)?
+    while !list.is_empty() {
+        let item = list.enter(SEQUENCE)?
+        let name = item.text(OCTETS)?
+        let values: Vec<Vec<u8>> = []
+        let set = item.enter(SET)?
+        while !set.is_empty() { values.push(set.value(OCTETS)?.to_vec()) }
+        attributes.push(Attribute { name, values })
+    }
+    Entry { dn, attributes }
+}

@@ -1,0 +1,361 @@
+/// Search filters (RFC 4515), with the results of Keycloak's query conditions.
+///
+/// A filter is a tree, and the wire form is made from the tree, never from text. A value travels as
+/// an octet string with its own length, so a username cannot become part of the filter's structure.
+/// Only a filter that an administrator wrote is ever parsed.
+namespace graft
+
+/// How deep the parentheses of a parsed filter may nest.
+pub const FILTER_MAX_DEPTH: u64 = 64
+
+/// The Active Directory rule that follows group membership through nested groups.
+pub const RULE_IN_CHAIN: str = "1.2.840.113556.1.4.1941"
+
+/// The text is not a filter.
+@derive(Copy, Eq, Show)
+pub struct BadFilter {
+    pub at: u64,
+}
+
+@derive(Eq, Show)
+pub enum Filter {
+    All(Vec<Filter>),
+    Any(Vec<Filter>),
+    Not(Filter),
+    Equal { attr: str, value: Vec<u8> },
+    AtLeast { attr: str, value: Vec<u8> },
+    AtMost { attr: str, value: Vec<u8> },
+    Like { attr: str, value: Vec<u8> },
+    Present(str),
+    Substring { attr: str, start: Vec<u8>, middle: Vec<Vec<u8>>, end: Vec<u8> },
+    /// Compares by a matching rule of the server. `attr` or `rule` may be empty, but not both.
+    Matches { attr: str, rule: str, value: Vec<u8>, dn_too: bool },
+}
+
+pub fn Filter.equal(attr: str, value: [u8]) -> Filter { .Equal { attr: attr.clone(), value: value.to_vec() } }
+pub fn Filter.at_least(attr: str, value: [u8]) -> Filter { .AtLeast { attr: attr.clone(), value: value.to_vec() } }
+pub fn Filter.at_most(attr: str, value: [u8]) -> Filter { .AtMost { attr: attr.clone(), value: value.to_vec() } }
+pub fn Filter.present(attr: str) -> Filter { .Present(attr.clone()) }
+
+pub fn Filter.matches(attr: str, rule: str, value: [u8]) -> Filter {
+    .Matches { attr: attr.clone(), rule: rule.clone(), value: value.to_vec(), dn_too: false }
+}
+
+/// A search text in which `*` stands for anything, as in the user search of the admin console.
+pub fn Filter.wildcard(attr: str, text: str) -> Filter {
+    let bytes: [u8] = text
+    let pieces: Vec<Vec<u8>> = [[]]
+    for byte in bytes {
+        if byte == '*' {
+            pieces.push([])
+        } else {
+            let last = pieces.len() - 1
+            pieces[last].push(byte)
+        }
+    }
+    // Without an asterisk, the text is how a value starts.
+    if pieces.len() == 1 { pieces.push([]) }
+    Filter.from_pieces(attr, move pieces)
+}
+
+/// The pieces between the asterisks. The first and the last may be empty.
+priv fn Filter.from_pieces(attr: str, move pieces: Vec<Vec<u8>>) -> Filter {
+    let end = pieces.pop() ?? []
+    pieces.reverse()
+    let start = pieces.pop() ?? []
+    pieces.reverse()
+    pieces.retain({ piece => !piece.is_empty() })
+    if start.is_empty() && end.is_empty() && pieces.is_empty() { return Filter.present(attr) }
+    .Substring { attr: attr.clone(), start, middle: pieces, end }
+}
+
+fn Filter.encode(f: Filter, mut w: BerWriter) {
+    match f {
+        .All(filters) => encode_filters(mut w, 0xa0, filters),
+        .Any(filters) => encode_filters(mut w, 0xa1, filters),
+        .Not(inner) => {
+            let mark = w.open(0xa2)
+            inner.encode(mut w)
+            w.close(mark)
+        }
+        .Equal { attr, value } => encode_assertion(mut w, 0xa3, attr, value),
+        .AtLeast { attr, value } => encode_assertion(mut w, 0xa5, attr, value),
+        .AtMost { attr, value } => encode_assertion(mut w, 0xa6, attr, value),
+        .Like { attr, value } => encode_assertion(mut w, 0xa8, attr, value),
+        .Present(attr) => w.octets(0x87, attr),
+        .Substring { attr, start, middle, end } => {
+            let mark = w.open(0xa4)
+            w.octets(OCTETS, attr)
+            let pieces = w.open(SEQUENCE)
+            if !start.is_empty() { w.octets(0x80, start) }
+            for piece in middle { w.octets(0x81, piece) }
+            if !end.is_empty() { w.octets(0x82, end) }
+            w.close(pieces)
+            w.close(mark)
+        }
+        .Matches { attr, rule, value, dn_too } => {
+            let mark = w.open(0xa9)
+            if !rule.is_empty() { w.octets(0x81, rule) }
+            if !attr.is_empty() { w.octets(0x82, attr) }
+            w.octets(0x83, value)
+            if dn_too { w.boolean(0x84, true) }
+            w.close(mark)
+        }
+    }
+}
+
+priv fn encode_filters(mut w: BerWriter, tag: u8, filters: Vec<Filter>) {
+    let mark = w.open(tag)
+    for filter in filters { filter.encode(mut w) }
+    w.close(mark)
+}
+
+fn encode_assertion(mut w: BerWriter, tag: u8, attr: str, value: [u8]) {
+    let mark = w.open(tag)
+    w.octets(OCTETS, attr)
+    w.octets(OCTETS, value)
+    w.close(mark)
+}
+
+/// Escapes a value the way Keycloak's `EscapeStrategy.DEFAULT` does.
+pub fn escape_filter_value(value: [u8]) -> str {
+    let out = ""
+    for byte in value {
+        if byte == '\\' || byte == '*' || byte == '(' || byte == ')' || byte == 0 || byte >= 0x80 {
+            out.push("\\")
+            out.push(std.enc.hex_str([byte]))
+        } else {
+            out.push_byte(byte)
+        }
+    }
+    out
+}
+
+/// The text form, for logs and people.
+pub fn Filter.to_str(f: Filter) -> str {
+    let out = ""
+    f.write(mut out)
+    out
+}
+
+priv fn Filter.write(f: Filter, mut out: str) {
+    out.push("(")
+    match f {
+        .All(filters) => {
+            out.push("&")
+            for filter in filters { filter.write(mut out) }
+        }
+        .Any(filters) => {
+            out.push("|")
+            for filter in filters { filter.write(mut out) }
+        }
+        .Not(inner) => {
+            out.push("!")
+            inner.write(mut out)
+        }
+        .Equal { attr, value } => write_assertion(mut out, attr, "=", value),
+        .AtLeast { attr, value } => write_assertion(mut out, attr, ">=", value),
+        .AtMost { attr, value } => write_assertion(mut out, attr, "<=", value),
+        .Like { attr, value } => write_assertion(mut out, attr, "~=", value),
+        .Present(attr) => {
+            out.push(escape_filter_value(attr))
+            out.push("=*")
+        }
+        .Substring { attr, start, middle, end } => {
+            write_assertion(mut out, attr, "=", start)
+            out.push("*")
+            for piece in middle {
+                out.push(escape_filter_value(piece))
+                out.push("*")
+            }
+            out.push(escape_filter_value(end))
+        }
+        .Matches { attr, rule, value, dn_too } => {
+            out.push(escape_filter_value(attr))
+            if dn_too { out.push(":dn") }
+            if !rule.is_empty() {
+                out.push(":")
+                out.push(escape_filter_value(rule))
+            }
+            out.push(":=")
+            out.push(escape_filter_value(value))
+        }
+    }
+    out.push(")")
+}
+
+priv fn write_assertion(mut out: str, attr: str, operator: str, value: [u8]) {
+    out.push(escape_filter_value(attr))
+    out.push(operator)
+    out.push(escape_filter_value(value))
+}
+
+/// Reads filters. `at` never passes the end of `src`.
+@derive(Copy)
+priv struct FilterScanner {
+    src: [u8],
+    at: u64,
+}
+
+priv fn FilterScanner.peek(s: FilterScanner) -> Option<u8> { byte_at(s.src, s.at) }
+
+priv fn FilterScanner.refuse(s: FilterScanner) -> BadFilter { BadFilter { at: s.at } }
+
+priv fn FilterScanner.skip_spaces(mut s: FilterScanner) {
+    while s.peek() is .Some(byte) && std.text.is_ascii_space(byte) { s.at += 1 }
+}
+
+/// The filters up to a closing parenthesis or the end.
+priv fn FilterScanner.list(mut s: FilterScanner, depth: u64) -> Vec<Filter> fails { BadFilter } {
+    let filters: Vec<Filter> = []
+    s.skip_spaces()
+    while s.peek() == .Some('(') {
+        filters.push(s.filter(depth)?)
+        s.skip_spaces()
+    }
+    filters
+}
+
+priv fn FilterScanner.filter(mut s: FilterScanner, depth: u64) -> Filter fails { BadFilter } {
+    if depth >= FILTER_MAX_DEPTH || s.peek() != .Some('(') { fail s.refuse() }
+    s.at += 1
+    let kind = s.peek()
+    let filter: Filter = if kind == .Some('&') {
+        s.at += 1
+        .All(s.list(depth + 1)?)
+    } else if kind == .Some('|') {
+        s.at += 1
+        .Any(s.list(depth + 1)?)
+    } else if kind == .Some('!') {
+        s.at += 1
+        s.skip_spaces()
+        let inner = s.filter(depth + 1)?
+        s.skip_spaces()
+        .Not(move inner)
+    } else {
+        s.comparison(true)?
+    }
+    if s.peek() != .Some(')') { fail s.refuse() }
+    s.at += 1
+    filter
+}
+
+priv fn is_description_byte(byte: u8) -> bool {
+    // JNDI allows the underscore because it occurs in practice.
+    is_attr_byte(byte) || byte == ';' || byte == '_'
+}
+
+priv fn FilterScanner.description(mut s: FilterScanner) -> str {
+    let out = ""
+    while s.peek() is .Some(byte) && is_description_byte(byte) {
+        out.push_byte(byte)
+        s.at += 1
+    }
+    out
+}
+
+/// One comparison. `closed` says that a parenthesis ends it, otherwise it ends with the text.
+priv fn FilterScanner.comparison(mut s: FilterScanner, closed: bool) -> Filter fails { BadFilter } {
+    let attr = s.description()
+    let .Some(operator) = s.peek() else { fail s.refuse() }
+    if operator == ':' { return s.extensible(attr, closed)? }
+    if attr.is_empty() { fail s.refuse() }
+    s.at += 1
+    if operator == '=' { return Filter.from_pieces_or_equal(attr, s.pieces(closed, true)?) }
+    if s.peek() != .Some('=') { fail s.refuse() }
+    s.at += 1
+    let value = s.value(closed)?
+    if operator == '>' { return .AtLeast { attr, value } }
+    if operator == '<' { return .AtMost { attr, value } }
+    if operator == '~' { return .Like { attr, value } }
+    fail s.refuse()
+}
+
+priv fn Filter.from_pieces_or_equal(attr: str, move pieces: Vec<Vec<u8>>) -> Filter {
+    if pieces.len() == 1 { return .Equal { attr: attr.clone(), value: pieces.pop() ?? [] } }
+    Filter.from_pieces(attr, move pieces)
+}
+
+/// What follows the attribute in `attr:dn:rule:=value`.
+priv fn FilterScanner.extensible(mut s: FilterScanner, attr: str, closed: bool) -> Filter fails { BadFilter } {
+    let dn_too = false
+    let rule = ""
+    loop {
+        s.at += 1
+        if s.peek() == .Some('=') { break }
+        let word = s.description()
+        if word.is_empty() || !rule.is_empty() || s.peek() != .Some(':') { fail s.refuse() }
+        if !dn_too && std.text.eq_ignore_ascii_case(word, "dn") { dn_too = true } else { rule = word }
+    }
+    s.at += 1
+    if attr.is_empty() && rule.is_empty() { fail s.refuse() }
+    .Matches { attr: attr.clone(), rule, value: s.value(closed)?, dn_too }
+}
+
+priv fn FilterScanner.value(mut s: FilterScanner, closed: bool) -> Vec<u8> fails { BadFilter } {
+    let pieces = s.pieces(closed, false)?
+    pieces.pop() ?? []
+}
+
+/// The value, split at each `*` if `split` is set. Parentheses inside a value need no escaping as
+/// long as they are balanced, because JNDI accepts `(memberOf=CN=Staff (London),DC=corp)`.
+priv fn FilterScanner.pieces(mut s: FilterScanner, closed: bool, split: bool) -> Vec<Vec<u8>> fails { BadFilter } {
+    let pieces: Vec<Vec<u8>> = []
+    let piece: Vec<u8> = []
+    let open: u64 = 0
+    while s.peek() is .Some(byte) {
+        if byte == ')' {
+            if open == 0 {
+                if closed { break }
+                fail s.refuse()
+            }
+            open -= 1
+        }
+        if byte == '(' { open += 1 }
+        if byte == '\\' {
+            piece.push(s.escaped()?)
+            continue
+        }
+        s.at += 1
+        if split && byte == '*' {
+            pieces.push(std.mem.take(mut piece))
+        } else {
+            piece.push(byte)
+        }
+    }
+    if open != 0 { fail s.refuse() }
+    pieces.push(move piece)
+    pieces
+}
+
+/// `\2a`, or the older `\*`.
+priv fn FilterScanner.escaped(mut s: FilterScanner) -> u8 fails { BadFilter } {
+    s.at += 1
+    let .Some(first) = s.peek() else { fail s.refuse() }
+    s.at += 1
+    let .Some(high) = std.enc.hex_nibble(first) else { return first }
+    let .Some(second) = s.peek() else { fail s.refuse() }
+    let .Some(low) = std.enc.hex_nibble(second) else { fail s.refuse() }
+    s.at += 1
+    (high << 4) | low
+}
+
+/// Reads one filter. The outer parentheses may be missing, as in JNDI.
+pub fn Filter.parse(text: str) -> Filter fails { BadFilter } {
+    let s = FilterScanner { src: text, at: 0 }
+    s.skip_spaces()
+    let filter = if s.peek() == .Some('(') { s.filter(0)? } else { s.comparison(false)? }
+    s.skip_spaces()
+    if s.at != s.src.len() { fail s.refuse() }
+    filter
+}
+
+/// Reads a custom filter of the configuration, to be put inside a `Filter.All`. Keycloak pastes the
+/// text there, so an administrator may have written several filters next to each other. Blank text
+/// has none.
+pub fn Filter.parse_custom(text: str) -> Vec<Filter> fails { BadFilter } {
+    let s = FilterScanner { src: text, at: 0 }
+    let filters = s.list(0)?
+    if s.at != s.src.len() { fail s.refuse() }
+    filters
+}

@@ -1,0 +1,168 @@
+/// How the LDAP mappers of Keycloak convert values, without the storage around them.
+namespace graft
+
+/// What Keycloak writes for an empty value, because a directory refuses an empty string.
+pub const BLANK: str = " "
+
+/// Attributes that JNDI always treats as binary.
+priv const BINARY_ATTRIBUTES: [str; 15] = [
+    "userpassword", "javaserializeddata", "javaserializedobject", "jpegphoto", "audio", "thumbnailphoto", "thumbnaillogo",
+    "usercertificate", "cacertificate", "certificaterevocationlist", "authorityrevocationlist", "crosscertificatepair",
+    "photo", "personalsignature", "x500uniqueidentifier",
+]
+
+/// Whether the values of an attribute are bytes and not text. `configured` names the attributes that
+/// a mapper marks as binary.
+pub fn is_binary_attribute(name: str, configured: Vec<str>) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    if lower.contains(";binary") { return true }
+    for known in BINARY_ATTRIBUTES { if lower == known { return true } }
+    configured.any({ other => std.text.eq_ignore_ascii_case(other, name) })
+}
+
+priv fn trim_control(text: str) -> str { std.text.trim_bytes(text, { byte => byte <= 0x20 }) }
+
+/// The values as Keycloak keeps them: base64 for bytes, trimmed text for the rest, each one once.
+pub fn Attribute.to_texts(a: Attribute, binary: bool) -> Vec<str> {
+    // A tree, because values come from users and could be chosen to collide in a hash map.
+    let seen: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    let texts: Vec<str> = []
+    for value in a.values {
+        let text = if binary { std.enc.base64_str(value, .Standard) } else { trim_control(std.text.from_utf8_lossy(value)) }
+        if !seen.contains(text) {
+            seen.insert(text.clone(), true)
+            texts.push(text)
+        }
+    }
+    texts
+}
+
+/// Decodes base64 and skips every character that is not part of it, like Java's MIME decoder.
+priv fn base64_mime(text: str) -> Vec<u8> fails { std.Malformed } {
+    let bytes: [u8] = text
+    let packed: Vec<u8> = Vec.with_capacity<u8>(bytes.len())
+    for byte in bytes {
+        if std.text.is_ascii_alnum(byte) || byte == '+' || byte == '/' || byte == '=' { packed.push(byte) }
+    }
+    std.enc.base64_decode_vec_with(packed, .Standard, .Lenient)?
+}
+
+/// The attribute to write for these values. A binary value that is not base64 is left out.
+pub fn Attribute.from_texts(name: str, texts: Vec<str>, binary: bool) -> Attribute {
+    let values: Vec<Vec<u8>> = []
+    for text in texts {
+        let written = if trim_control(text).is_empty() { BLANK } else { text.clone() }
+        if binary {
+            match try base64_mime(written) {
+                .Ok(bytes) => values.push(move bytes),
+                .Err(_) => {}
+            }
+        } else {
+            values.push(std.bytes.of_str(written))
+        }
+    }
+    Attribute.new(name, move values)
+}
+
+/// What the user attribute mapper writes when the user has `values`. A mandatory attribute without a
+/// value gets the default. `force` is `attribute.force.default`, and turns a missing default into a
+/// blank.
+pub fn values_or_default(move values: Vec<str>, mandatory: bool, default: Option<str>, force: bool) -> Vec<str> {
+    if !values.is_empty() || !mandatory { return values }
+    if default is .Some(text) && !trim_control(text).is_empty() { return [text.clone()] }
+    if force { [BLANK.clone()] } else { [] }
+}
+
+/// Whether the user attribute mapper shows a binary value as a UUID. `decoder` is
+/// `binary.attribute.decoder`: `base64`, `uuid`, or `auto`, which looks at the attribute.
+pub fn shows_uuid(decoder: Option<str>, ldap_attribute: str, uuid_attribute: str) -> bool {
+    if decoder is .Some(text) {
+        if text == "base64" { return false }
+        if text == "uuid" { return true }
+    }
+    std.text.eq_ignore_ascii_case(ldap_attribute, uuid_attribute)
+}
+
+/// Java's `Boolean.parseBoolean`.
+pub fn is_true(value: Option<str>) -> bool { if value is .Some(text) { std.text.eq_ignore_ascii_case(text, "true") } else { false } }
+
+/// Part of a value list that Active Directory returned as `member;range=0-1499`.
+@derive(Eq, Show)
+pub struct Ranged {
+    /// The name without the range.
+    pub name: str,
+    /// The index of the last value in this part, or `.None` if nothing follows.
+    pub last: Option<u32>,
+}
+
+/// Reads the range from an attribute name. `.None` means that the name has no range.
+pub fn Ranged.parse(name: str) -> Option<Ranged> {
+    let bytes: [u8] = name
+    let split = name.find(";range=") ?? 0
+    if split == 0 { return .None }
+    let at = split + 7
+    let first = skip_digits(bytes, at)
+    if first == at || byte_at(bytes, first) != .Some('-') { return .None }
+    let from = first + 1
+    let base = name[..split].clone()
+    if byte_at(bytes, from) == .Some('*') && from + 1 == bytes.len() { return .Some(Ranged { name: base, last: .None }) }
+    if from == bytes.len() || skip_digits(bytes, from) != bytes.len() { return .None }
+    // Keycloak also takes a number that is too large as the end.
+    let last = std.num.parse_u64(name[from..]) ?? std.u64.MAX
+    .Some(Ranged { name: base, last: if last > 0x7fff_ffff { .None } else { .Some(last.to_u32()) } })
+}
+
+priv fn skip_digits(bytes: [u8], from: u64) -> u64 {
+    let at = from
+    while byte_at(bytes, at) is .Some(byte) && std.text.is_ascii_digit(byte) { at += 1 }
+    at
+}
+
+/// The attribute to ask for to get the values after `last`.
+pub fn range_after(name: str, last: u32) -> str { "$name;range=${last.to_u64() + 1}-*" }
+
+@derive(Eq, Show)
+pub struct FullName {
+    pub first: Option<str>,
+    pub last: Option<str>,
+}
+
+/// Splits a full name at its last space. A single word is a last name.
+pub fn FullName.parse(text: str) -> FullName {
+    let name = trim_control(text)
+    if name.is_empty() { return FullName { first: .None, last: .None } }
+    let split = name.rfind(" ") catch { std.NotFound { .. } => return FullName { first: .None, last: .Some(name) } }
+    FullName { first: .Some(name[..split].clone()), last: .Some(name[split + 1..].clone()) }
+}
+
+/// The full name to write. `fallback` is the username, which Keycloak uses only when the attribute
+/// is also the RDN and the mapper may write.
+pub fn FullName.to_text(n: FullName, fallback: Option<str>) -> str {
+    let first = n.first ?? ""
+    let last = n.last ?? ""
+    let has_first = !trim_control(first).is_empty()
+    let has_last = !trim_control(last).is_empty()
+    if has_first && has_last { return "$first $last" }
+    if has_first { return first.clone() }
+    if has_last { return last.clone() }
+    if fallback is .Some(name) { name.clone() } else { BLANK.clone() }
+}
+
+/// The text is not a certificate in PEM or base64.
+@derive(Copy, Eq, Show)
+pub struct BadCertificate {}
+
+/// The bytes to search for when the certificate mapper says that the directory stores DER
+/// (`is.der.formatted`). The PEM header may be missing.
+pub fn certificate_der(pem: str) -> Vec<u8> fails { BadCertificate } {
+    let body = pem.clone()
+    if pem.contains("-----BEGIN ") {
+        let start = pem.find("-----BEGIN ") ?? 0
+        let header = pem.find_from("-----", start + 11) catch { std.NotFound { .. } => fail BadCertificate {} }
+        let end = pem.find_from("-----END ", header + 5) catch { std.NotFound { .. } => fail BadCertificate {} }
+        body = pem[header + 5..end].clone()
+    }
+    let der = base64_mime(body) catch { std.Malformed { .. } => fail BadCertificate {} }
+    if der.is_empty() { fail BadCertificate {} }
+    der
+}

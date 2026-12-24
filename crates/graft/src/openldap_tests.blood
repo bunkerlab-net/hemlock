@@ -1,0 +1,286 @@
+/// The bank against a real OpenLDAP server, which `scripts/test-graft.sh` starts. Without it, these
+/// tests only say that they did nothing.
+namespace graft
+
+priv const SUFFIX: str = "dc=example,dc=org"
+
+@derive(Copy)
+priv enum Way { Plain, StartTls, Ldaps }
+
+priv fn is_frozen() -> bool needs { std.sys.Env } { std.sys.Env.var("HEMLOCK_TEST_LDAP_FROZEN").is_some() }
+
+priv fn live_port(name: str) -> Option<u16> needs { std.sys.Env } {
+    let .Some(text) = std.sys.Env.var(name) else { return .None }
+    .Some((std.num.parse_u64(text) ?? 0).to_u16())
+}
+
+/// How to reach the live server, if there is one.
+priv fn live_donor(way: Way) -> Option<Donor> needs { std.sys.Env } fails { Error } {
+    let .Some(port) = live_port(if way is .Ldaps { "HEMLOCK_TEST_LDAPS_PORT" } else { "HEMLOCK_TEST_LDAP_PORT" }) else { return .None }
+    .Some(Donor {
+        endpoints: [Endpoint { host: "localhost", port, sealed: way is .Ldaps }],
+        start_tls: way is .StartTls,
+        login: .Some(Credential.new("cn=service,$SUFFIX", "service-password")?),
+        ask_policy: true,
+    })
+}
+
+priv fn live_roots() -> tls.TrustStore needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, tls.Error } {
+    tls.TrustStore.from_pem(std.sys.Fs.read(std.sys.Env.var("HEMLOCK_TEST_LDAP_CA") ?? "")?)?
+}
+
+priv fn person(uid: str) -> Vec<Attribute> {
+    [
+        Attribute.new("objectClass", [std.bytes.of_str("inetOrgPerson")]), Attribute.of_text("uid", uid), Attribute.of_text("cn", "John Doe"),
+        Attribute.of_text("sn", "Doe"), Attribute.of_text("userPassword", "first"),
+    ]
+}
+
+test "OpenLDAP is either tested or reported as not tested" {
+    provide { std.sys.SystemStdio, std.sys.SystemEnv } {
+        std.sys.Stdio.eprintln(if live_port("HEMLOCK_TEST_LDAP_PORT").is_some() {
+            "graft is tested on OpenLDAP"
+        } else {
+            "OpenLDAP WAS NOT TESTED: run scripts/test-graft.sh"
+        })
+    }
+}
+
+/// Everything that must work the same over each kind of connection. Each run has its own subtree.
+priv fn exercise(way: Way, area: str) needs { Supply, std.sys.Env, std.sys.Fs, std.test.Asserts }
+    fails { Error, BadDn, BadMoment, std.sys.IoError, tls.Error, std.NotFound }
+{
+    let donor = live_donor(way)?
+    let .Some(config) = donor else { return }
+    let bank = Bank.open(move config, live_roots()?)?
+    defer bank.close()
+    bank.probe()?
+
+    let top = Dn.parse("ou=$area,$SUFFIX")?
+    let _ = try bank.delete_tree(top)
+    bank.add(top, [Attribute.of_text("objectClass", "organizationalUnit"), Attribute.of_text("ou", area)])?
+
+    // A name with every character that could break out of a DN or a filter.
+    let odd = "j*(o)hn,\\ \"d+oe\" <#;=é"
+    let user = top.child("uid", odd)?
+    bank.add(user, person(odd))?
+    assert (try bank.add(user, person(odd))) is .Err(fault) && fault.code() == .Some(.EntryAlreadyExists)
+    let found = bank.search(Search { base: top.clone(), filter: Filter.equal("uid", odd) })?
+    assert found.entries.len() == 1 && !found.cut_short
+    let .Some(entry) = found.entries.get_view(0) else { fail std.NotFound {} }
+    assert Dn.parse(entry.dn)? == user
+    assert entry.text("uid") == .Some(odd.clone())
+    // An asterisk is a character here and not a wildcard.
+    assert bank.search(Search { base: top.clone(), filter: Filter.equal("uid", "*") })?.entries.is_empty()
+    assert bank.search(Search { base: top.clone(), filter: Filter.wildcard("uid", "j*é") })?.entries.len() == 1
+    assert bank.search(Search { base: top.clone(), filter: Filter.wildcard("cn", "j*d*") })?.entries.len() == 1
+
+    // Passwords.
+    assert bank.crossmatch(user, "first")? is .Match { must_change: false, .. }
+    assert bank.crossmatch(user, "second")? is .Mismatch { outcome, .. } && outcome.code == .InvalidCredentials
+    assert bank.crossmatch(top.child("uid", "nobody")?, "first")? is .Mismatch { .. }
+    // This server would accept the login.
+    assert (try bank.crossmatch(user, "")) is .Err(.EmptyCredential)
+    // A blank, NUL characters around the right one, and a long one are passwords like any other.
+    for password in [" ", "\0", "\0first", "first\0", "first ", std.text.repeat("x", 100_000)] {
+        assert bank.crossmatch(user, password)? is .Mismatch { .. }
+    }
+    bank.set_password(user, "second", .ExtendedOperation, false)?
+    assert bank.crossmatch(user, "second")? is .Match { .. }
+    assert bank.crossmatch(user, "first")? is .Mismatch { .. }
+    bank.set_password(user, "thïrd", .Attribute, false)?
+    assert bank.crossmatch(user, "thïrd")? is .Match { .. }
+
+    // Changes and comparisons.
+    bank.modify(user, [Change.replace(Attribute.of_text("sn", "Smith")), Change.add(Attribute.of_text("mail", "a@x")), Change.add(Attribute.of_text("mail", "b@x"))])?
+    bank.modify(user, [Change.delete(Attribute.of_text("mail", "a@x"))])?
+    let .Some(changed) = bank.read(user, ["sn", "mail"])? else { fail std.NotFound {} }
+    assert changed.text("sn") == .Some("Smith") && changed.text("mail") == .Some("b@x")
+    assert bank.compare(user, "sn", "smith")?
+    assert !bank.compare(user, "sn", "Doe")?
+    assert (try bank.modify(user, [Change.replace(Attribute.new("sn", []))])) is .Err(fault) && fault.code() == .Some(.ObjectClassViolation)
+    // A change with one wrong part has no effect at all.
+    assert (try bank.modify(user, [Change.replace(Attribute.of_text("cn", "X")), Change.delete(Attribute.of_text("mail", "none"))])) is .Err(fault) && fault.code() == .Some(.NoSuchAttribute)
+    assert bank.compare(user, "cn", "John Doe")?
+
+    // Operational attributes, as the sync will read them.
+    let .Some(dated) = bank.read(user, ["createTimestamp", "entryUUID"])? else { fail std.NotFound {} }
+    let age_ms = std.sys.Clock.wall().ns / 1_000_000 - generalized_time(dated.text("createTimestamp") ?? "")?
+    assert age_ms > -60_000 && age_ms < 600_000
+    let uuid = dated.text("entryUUID") ?? ""
+    assert bank.search(Search { base: top.clone(), filter: Filter.equal("entryUUID", uuid) })?.entries.len() == 1
+    let recent = Filter.at_least("createTimestamp", ldap_time(std.time.Timestamp { ns: std.sys.Clock.wall().ns - 600_000_000_000 }))
+    assert bank.search(Search { base: top.clone(), filter: recent })?.entries.len() == 2
+
+    // Names.
+    let renamed = top.child("uid", "jane")?
+    bank.rename(user, renamed)?
+    assert bank.read(user, [])?.is_none()
+    let .Some(jane) = bank.read(renamed, ["uid"])? else { fail std.NotFound {} }
+    assert jane.attributes.len() == 1 && jane.attributes[0].values == [std.bytes.of_str("jane")]
+    let inner = top.child("ou", "inner")?
+    bank.add(inner, [Attribute.of_text("objectClass", "organizationalUnit"), Attribute.of_text("ou", "inner")])?
+    let moved = inner.child("uid", "jane")?
+    bank.rename(renamed, moved)?
+    bank.add(renamed, person("jane"))?
+    assert bank.rename_aside(renamed, moved)? == inner.child("uid", "jane0")?
+
+    // Deletion.
+    assert (try bank.delete(top)) is .Err(fault) && fault.code() == .Some(.NotAllowedOnNonLeaf)
+    bank.delete(moved)?
+    assert (try bank.delete(moved)) is .Err(fault) && fault.code() == .Some(.NoSuchObject)
+    bank.delete_tree(top)?
+    assert bank.read(top, [])?.is_none()
+
+    // Everything above needed one connection in the bank, however many passwords were checked.
+    assert bank.resting() == 1
+}
+
+priv fn may_run_live() -> bool needs { std.sys.Env } { live_port("HEMLOCK_TEST_LDAP_PORT").is_some() && !is_frozen() }
+
+test "OpenLDAP over a plain connection" {
+    provide { std.sys.Host } { if may_run_live() { exercise(.Plain, "plain")? } }
+}
+
+test "OpenLDAP over StartTLS" {
+    provide { std.sys.Host } { if may_run_live() { exercise(.StartTls, "starttls")? } }
+}
+
+test "OpenLDAP over LDAPS" {
+    provide { std.sys.Host } { if may_run_live() { exercise(.Ldaps, "ldaps")? } }
+}
+
+test "OpenLDAP returns a large result in pages" {
+    provide { std.sys.Host } {
+        if !may_run_live() { return }
+        for way in [Way.Plain, Way.Ldaps] {
+            let .Some(config) = live_donor(way)? else { fail std.NotFound {} }
+            let bank = Bank.open(move config, live_roots()?)?
+            defer bank.close()
+            let crowd = Dn.parse("ou=crowd,$SUFFIX")?
+            let everyone = Search { base: crowd.clone(), scope: .OneLevel, filter: Filter.present("uid"), attributes: ["uid"] }
+            let once = bank.search(everyone.clone())?
+            assert once.cut_short && once.entries.len() == 50
+
+            let all = bank.search_all(everyone.clone(), 50)?
+            assert !all.cut_short && all.entries.len() == 120
+            let names: Set<str> = Set.new()
+            for entry in all.entries { let _ = names.insert(entry.text("uid") ?? "") }
+            assert names.len() == 120
+
+            let drip = bank.start_drip(everyone.clone(), 40)?
+            let sizes: Vec<u64> = []
+            let failed: Option<Error> = try {
+                while bank.next_page(mut drip)? is .Some(page) { sizes.push(page.entries.len()) }
+                .None
+            } catch { fault => .Some(fault) }
+            bank.end_drip(move drip)
+            assert failed is .None
+            assert sizes == [40, 40, 40]
+
+            // Leaving in the middle costs the connection and nothing else.
+            let half = bank.start_drip(everyone.clone(), 10)?
+            let first = try bank.next_page(mut half)
+            bank.end_drip(move half)
+            assert first is .Ok(.Some(page)) && page.entries.len() == 10
+            assert bank.resting() == 0
+            assert bank.search_all(everyone, 50)?.entries.len() == 120
+        }
+    }
+}
+
+test "OpenLDAP drops an unused connection and the bank recovers" {
+    provide { std.sys.Host } {
+        if !may_run_live() { return }
+        for way in [Way.Plain, Way.StartTls, Way.Ldaps] {
+            let .Some(config) = live_donor(way)? else { fail std.NotFound {} }
+            let bank = Bank.open(move config, live_roots()?)?
+            defer bank.close()
+            let crowd = Dn.parse("ou=crowd,$SUFFIX")?
+            assert bank.read(crowd, [])?.is_some()
+            assert bank.resting() == 1
+            // The server's limit is one second.
+            std.sys.Clock.sleep(std.time.millis(2_500))
+            // A change is not repeated, so this works only if the bank noticed the end by itself.
+            bank.modify(crowd, [Change.replace(Attribute.of_text("description", "seen"))])?
+            assert bank.resting() == 1
+        }
+    }
+}
+
+test "OpenLDAP enforces its password policy" {
+    provide { std.sys.Host } {
+        if !may_run_live() { return }
+        let .Some(config) = live_donor(.Plain)? else { fail std.NotFound {} }
+        let bank = Bank.open(move config, live_roots()?)?
+        defer bank.close()
+        let user = Dn.parse("uid=policy,$SUFFIX")?
+        let _ = try bank.delete(user)
+        let attributes = person("policy")
+        attributes.push(Attribute.of_text("pwdPolicySubentry", "cn=strict,$SUFFIX"))
+        bank.add(user, move attributes)?
+        // Somebody else sets the password, so the user must choose a new one.
+        bank.set_password(user, "reset", .ExtendedOperation, false)?
+        assert bank.crossmatch(user, "reset")? is .Match { must_change: true, .. }
+        assert bank.crossmatch(user, "wrong")? is .Mismatch { .. }
+        assert bank.crossmatch(user, "wrong")? is .Mismatch { .. }
+        // Two failures lock the account, and then the right password fails too.
+        let locked = bank.crossmatch(user, "reset")?
+        assert locked is .Mismatch { policy, .. } && policy.fault == .Some(.AccountLocked)
+        bank.delete(user)?
+    }
+}
+
+test "OpenLDAP refers to other servers only when asked" {
+    provide { std.sys.Host } {
+        if !may_run_live() { return }
+        for follow in [false, true] {
+            let .Some(config) = live_donor(.Plain)? else { fail std.NotFound {} }
+            config.referrals = follow
+            let bank = Bank.open(move config, live_roots()?)?
+            defer bank.close()
+            let search = Search { base: Dn.parse(SUFFIX)?, scope: .OneLevel, filter: Filter.equal("ou", "elsewhere") }
+            let harvest = bank.search(move search)?
+            assert harvest.entries.len() == if follow { 0 } else { 1 }
+            assert harvest.references.len() == if follow { 1 } else { 0 }
+        }
+    }
+}
+
+test "a wrong account, certificate or host name stops the connection" {
+    provide { std.sys.Host } {
+        if !may_run_live() { return }
+        let .Some(wrong) = live_donor(.Plain)? else { fail std.NotFound {} }
+        wrong.login = .Some(Credential.new("cn=service,$SUFFIX", "wrong")?)
+        let refused = Bank.open(move wrong, live_roots()?)?
+        defer refused.close()
+        assert (try refused.probe()) is .Err(.LoginRefused { outcome }) && outcome.code == .InvalidCredentials
+        for way in [Way.StartTls, Way.Ldaps] {
+            let .Some(config) = live_donor(way)? else { fail std.NotFound {} }
+            let distrustful = Bank.open(config.clone(), tls.TrustStore.new())?
+            defer distrustful.close()
+            assert (try distrustful.probe()) is .Err(.Tls { .. })
+            // The certificate names `localhost`, not its address.
+            config.endpoints[0].host = "127.0.0.1"
+            let misnamed = Bank.open(move config, live_roots()?)?
+            defer misnamed.close()
+            assert (try misnamed.probe()) is .Err(.Tls { .. })
+        }
+    }
+}
+
+test "a frozen OpenLDAP costs one time limit" {
+    provide { std.sys.Host } {
+        if !is_frozen() { return }
+        for way in [Way.Plain, Way.StartTls, Way.Ldaps] {
+            let .Some(config) = live_donor(way)? else { fail std.NotFound {} }
+            config.connect_limit_ms = 500
+            config.read_limit_ms = 500
+            let bank = Bank.open(move config, live_roots()?)?
+            defer bank.close()
+            let start = std.sys.Clock.now()
+            assert (try bank.crossmatch(Dn.parse("cn=service,$SUFFIX")?, "service-password")) is .Err(.TimedOut { .. })
+            assert (std.sys.Clock.now() - start) / 1_000_000 < 3_000
+        }
+    }
+}

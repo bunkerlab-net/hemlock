@@ -1,0 +1,326 @@
+/// Distinguished names (RFC 4514), with the results of Keycloak's `LDAPDn` and Java's `LdapName`.
+///
+/// A name is built from attribute names and plain values, and only this file turns it into text. A
+/// value therefore cannot add or change a part of the name, whatever it contains.
+namespace graft
+
+/// The text is not a distinguished name.
+@derive(Copy, Eq, Show)
+pub struct BadDn {
+    pub at: u64,
+}
+
+@derive(Eq, Show)
+pub enum DnValue {
+    Text(str),
+    /// A value written as `#` and hexadecimal digits.
+    Octets(Vec<u8>),
+}
+
+@derive(Eq, Show)
+priv struct RdnPart {
+    attr: str,
+    value: DnValue,
+}
+
+/// One level of a name, such as `uid=john`. It rarely has more than one part, as in
+/// `uid=john+sn=Doe`. Parts are sorted by attribute.
+@derive(Show)
+pub struct Rdn {
+    priv parts: Vec<RdnPart>,
+}
+
+/// A distinguished name. Names compare without regard to case, as in Keycloak.
+@derive(Show)
+pub struct Dn {
+    /// The entry itself first and the root last.
+    priv rdns: Vec<Rdn>,
+    /// The text as the server or the administrator wrote it, or ours for a name that we built.
+    priv text: str,
+}
+
+impl std.Eq for Rdn {
+    fn eq(a: Self, b: Self) -> bool { a.key() == b.key() }
+}
+
+impl std.Eq for Dn {
+    fn eq(a: Self, b: Self) -> bool { a.text == b.text || (a.rdns.len() == b.rdns.len() && a.key() == b.key()) }
+}
+
+fn is_attr_byte(byte: u8) -> bool { std.text.is_ascii_alnum(byte) || byte == '-' || byte == '.' }
+
+priv fn is_dn_space(byte: u8) -> bool { byte == ' ' || byte == '\r' }
+
+/// Reads names. `at` never passes the end of `src`.
+@derive(Copy)
+priv struct DnScanner {
+    src: [u8],
+    at: u64,
+}
+
+priv fn DnScanner.peek(s: DnScanner) -> Option<u8> { byte_at(s.src, s.at) }
+
+priv fn DnScanner.refuse(s: DnScanner) -> BadDn { BadDn { at: s.at } }
+
+priv fn DnScanner.skip_spaces(mut s: DnScanner) {
+    while s.peek() is .Some(byte) && is_dn_space(byte) { s.at += 1 }
+}
+
+priv fn DnScanner.attr(mut s: DnScanner) -> str fails { BadDn } {
+    let name = ""
+    while s.peek() is .Some(byte) && is_attr_byte(byte) {
+        name.push_byte(byte)
+        s.at += 1
+    }
+    if name.is_empty() { fail s.refuse() }
+    name
+}
+
+/// The byte that a backslash and what follows it stand for.
+priv fn DnScanner.escaped(mut s: DnScanner) -> u8 fails { BadDn } {
+    s.at += 1
+    let .Some(first) = s.peek() else { fail s.refuse() }
+    s.at += 1
+    if first < 0x80 && !std.text.is_ascii_alnum(first) { return first }
+    let .Some(high) = std.enc.hex_nibble(first) else { fail s.refuse() }
+    let .Some(second) = s.peek() else { fail s.refuse() }
+    let .Some(low) = std.enc.hex_nibble(second) else { fail s.refuse() }
+    s.at += 1
+    (high << 4) | low
+}
+
+priv fn DnScanner.octets(mut s: DnScanner) -> Vec<u8> fails { BadDn } {
+    let out: Vec<u8> = []
+    s.at += 1
+    while s.peek() is .Some(first) && std.text.is_ascii_hexdigit(first) {
+        s.at += 1
+        let .Some(high) = std.enc.hex_nibble(first) else { fail s.refuse() }
+        let .Some(second) = s.peek() else { fail s.refuse() }
+        let .Some(low) = std.enc.hex_nibble(second) else { fail s.refuse() }
+        s.at += 1
+        out.push((high << 4) | low)
+    }
+    out
+}
+
+priv fn DnScanner.value(mut s: DnScanner) -> DnValue fails { BadDn } {
+    let first = s.peek()
+    if first == .Some('#') { return .Octets(s.octets()?) }
+    let quoted = first == .Some('"')
+    if quoted { s.at += 1 }
+    let out: Vec<u8> = []
+    // Spaces at the end count only when they are escaped or quoted.
+    let kept: u64 = 0
+    loop {
+        let .Some(byte) = s.peek() else {
+            if quoted { fail s.refuse() }
+            break
+        }
+        if byte == '\\' {
+            out.push(s.escaped()?)
+            kept = out.len()
+            continue
+        }
+        if quoted && byte == '"' {
+            s.at += 1
+            break
+        }
+        if !quoted && (byte == ',' || byte == ';' || byte == '+') { break }
+        out.push(byte)
+        s.at += 1
+        if quoted || !is_dn_space(byte) { kept = out.len() }
+    }
+    out.truncate(kept)
+    .Text(out.into_str() catch { std.Malformed { .. } => fail s.refuse() })
+}
+
+priv fn DnScanner.rdn(mut s: DnScanner) -> Rdn fails { BadDn } {
+    let parts: Vec<RdnPart> = []
+    loop {
+        s.skip_spaces()
+        let attr = s.attr()?
+        s.skip_spaces()
+        if s.peek() != .Some('=') { fail s.refuse() }
+        s.at += 1
+        s.skip_spaces()
+        let value = s.value()?
+        s.skip_spaces()
+        parts.push(RdnPart { attr, value })
+        if s.peek() != .Some('+') { break }
+        s.at += 1
+    }
+    let rdn = Rdn { parts }
+    rdn.sort()
+    rdn
+}
+
+fn is_attr_name(attr: str) -> bool {
+    let bytes: [u8] = attr
+    for byte in bytes { if !is_attr_byte(byte) { return false } }
+    !attr.is_empty()
+}
+
+/// Java writes a carriage return and a NUL as they are, which RFC 4514 forbids.
+priv fn push_dn_text(mut out: str, value: str) {
+    let bytes: [u8] = value
+    let first: u64 = 0
+    while byte_at(bytes, first) == .Some(' ') { first += 1 }
+    let last = bytes.len()
+    while last > first && byte_at(bytes, last - 1) == .Some(' ') { last -= 1 }
+    let at: u64 = 0
+    for c in value.chars() {
+        if c == 0 {
+            out.push("\\00")
+        } else if c == '\r' {
+            out.push("\\0d")
+        } else {
+            let special = c == ',' || c == '=' || c == '+' || c == '<' || c == '>' || c == '#' || c == ';' || c == '"' || c == '\\'
+            if special || at < first || at >= last { out.push("\\") }
+            out.push_scalar(c)
+        }
+        at += if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x1_0000 { 3 } else { 4 }
+    }
+}
+
+priv fn push_dn_value(mut out: str, value: DnValue) {
+    match value {
+        .Text(text) => push_dn_text(mut out, text),
+        .Octets(bytes) => {
+            out.push("#")
+            out.push(std.enc.hex_str(bytes))
+        }
+    }
+}
+
+/// A form in which equal values have equal text.
+priv fn RdnPart.key(p: RdnPart) -> str {
+    let out = std.text.upper(p.attr)
+    out.push("=")
+    match p.value {
+        .Text(text) => push_dn_text(mut out, std.text.upper(text)),
+        .Octets(_) => push_dn_value(mut out, p.value),
+    }
+    out
+}
+
+priv fn Rdn.sort(mut r: Rdn) {
+    if r.parts.len() > 1 { r.parts.sort_by({ (a: RdnPart, b: RdnPart) -> Ordering => a.key().cmp(b.key()) }) }
+}
+
+priv fn Rdn.key(r: Rdn) -> str { std.text.join([p.key() for p in r.parts], "+") }
+
+/// One level from an attribute name and a plain value. It fails if `attr` is not an attribute name.
+pub fn Rdn.new(attr: str, value: str) -> Rdn fails { BadDn } {
+    if !is_attr_name(attr) { fail BadDn { at: 0 } }
+    Rdn { parts: [RdnPart { attr: attr.clone(), value: .Text(value.clone()) }] }
+}
+
+/// The attribute names, in the order in which they are written.
+pub fn Rdn.attrs(r: Rdn) -> Vec<str> { [p.attr.clone() for p in r.parts] }
+
+/// The plain value of an attribute, whose name may differ in case. A value in the `#` form comes
+/// back in that form.
+pub fn Rdn.value(r: Rdn, attr: str) -> Option<str> {
+    for part in r.parts {
+        if std.text.eq_ignore_ascii_case(part.attr, attr) {
+            let .Text(text) = part.value else {
+                let form = ""
+                push_dn_value(mut form, part.value)
+                return .Some(form)
+            }
+            return .Some(text.clone())
+        }
+    }
+    .None
+}
+
+/// Changes the value of an attribute, or adds the attribute.
+pub fn Rdn.set(mut r: Rdn, attr: str, value: str) fails { BadDn } {
+    if !is_attr_name(attr) { fail BadDn { at: 0 } }
+    let at = r.parts.find_index({ p => std.text.eq_ignore_ascii_case(p.attr, attr) })
+    match at {
+        .Some(i) => r.parts[i].value = .Text(value.clone()),
+        .None => r.parts.push(RdnPart { attr: attr.clone(), value: .Text(value.clone()) }),
+    }
+    r.sort()
+}
+
+/// Removes an attribute and says whether it was there. The last attribute cannot be removed.
+pub fn Rdn.remove(mut r: Rdn, attr: str) -> bool fails { BadDn } {
+    let .Some(at) = r.parts.find_index({ p => std.text.eq_ignore_ascii_case(p.attr, attr) }) else { return false }
+    if r.parts.len() == 1 { fail BadDn { at: 0 } }
+    let _ = r.parts.remove(at) catch { std.NotFound { .. } => return false }
+    true
+}
+
+pub fn Rdn.to_str(r: Rdn) -> str {
+    let out = ""
+    for part in r.parts {
+        if !out.is_empty() { out.push("+") }
+        out.push(part.attr)
+        out.push("=")
+        push_dn_value(mut out, part.value)
+    }
+    out
+}
+
+/// The parts without any escaping. This is for people to read and is not a name.
+pub fn Rdn.to_plain(r: Rdn) -> str { std.text.join(["${p.attr}=${r.value(p.attr) ?? ""}" for p in r.parts], "+") }
+
+priv fn Dn.from_rdns(move rdns: Vec<Rdn>) -> Dn {
+    let text = std.text.join([r.to_str() for r in rdns], ",")
+    Dn { rdns, text }
+}
+
+/// The empty name. It is the root of the directory, where a server describes itself.
+pub fn Dn.root() -> Dn { Dn { rdns: [], text: "" } }
+
+/// Reads a name. Blank text is the empty name, because some servers fill mandatory member
+/// attributes with it.
+pub fn Dn.parse(text: str) -> Dn fails { BadDn } {
+    if std.text.trim_view(text).is_empty() { return Dn.root() }
+    let s = DnScanner { src: text, at: 0 }
+    let rdns: Vec<Rdn> = []
+    loop {
+        rdns.push(s.rdn()?)
+        let .Some(byte) = s.peek() else { break }
+        if byte != ',' && byte != ';' { fail s.refuse() }
+        s.at += 1
+    }
+    Dn { rdns, text: text.clone() }
+}
+
+pub fn Dn.is_root(d: Dn) -> bool { d.rdns.is_empty() }
+
+/// The text for the wire. A name that was read keeps its original text.
+pub fn Dn.as_text(d: Dn) -> view str from { d } { d.text }
+
+/// Equal names have equal keys, so a key can index a map.
+pub fn Dn.key(d: Dn) -> str { std.text.join([r.key() for r in d.rdns], ",") }
+
+/// The level of the entry itself, such as `uid=john`.
+pub fn Dn.first(d: Dn) -> Option<view Rdn> from { d } { d.rdns.get_view(0) }
+
+pub fn Dn.parent(d: Dn) -> Option<Dn> {
+    if d.rdns.is_empty() { return .None }
+    .Some(Dn.from_rdns(d.rdns.slice(1, d.rdns.len())))
+}
+
+/// The name of an entry directly below this one.
+pub fn Dn.child(d: Dn, attr: str, value: str) -> Dn fails { BadDn } { d.with_first(Rdn.new(attr, value)?) }
+
+pub fn Dn.with_first(d: Dn, move first: Rdn) -> Dn {
+    let rdns: Vec<Rdn> = [move first]
+    for rdn in d.rdns { rdns.push(rdn.clone()) }
+    Dn.from_rdns(move rdns)
+}
+
+/// Whether this entry is somewhere below `ancestor`. A name is not below itself.
+pub fn Dn.is_below(d: Dn, ancestor: Dn) -> bool {
+    if d.rdns.len() <= ancestor.rdns.len() { return false }
+    let skipped = d.rdns.len() - ancestor.rdns.len()
+    for i in 0..ancestor.rdns.len() {
+        if d.rdns[skipped + i] != ancestor.rdns[i] { return false }
+    }
+    true
+}

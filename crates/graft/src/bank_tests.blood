@@ -1,0 +1,615 @@
+/// The bank against a scripted server, for everything that a well-behaved server never does.
+namespace graft
+
+priv const PATIENCE_MS: u64 = 3_000
+
+/// What the scripted server does when a request arrives.
+priv enum Act {
+    /// Replies with an operation, and maybe controls, in hexadecimal digits.
+    Say(str),
+    /// Replies with bytes that need not be a message.
+    Blurt(Vec<u8>),
+    /// Replies with several operations and waits a tenth of a second before each.
+    Trickle(Vec<str>),
+    /// Never replies.
+    Ignore,
+    HangUp,
+}
+
+/// Accepts one connection for each script and follows it. Every request goes into the log.
+priv fn serve(listener: std.os.Fd, scripts: Vec<Vec<Act>>, log: std.sync.Shared<std.sync.Mutex<Vec<Heard>>>)
+    needs { Supply, std.tasks.Tasks }
+{
+    // The number of connections so far. Its lock also makes the tasks accept one after another.
+    let turn: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+    defer { let _ = std.sync.Mutex.into_inner(move turn) }
+    scope {
+        let running: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for _ in scripts { running.push_linear(fork { serve_next(listener, scripts, turn, log) }) }
+        Vec.drain_with(move running) { move task => task.join_ok() }
+    }
+}
+
+priv fn serve_next(listener: std.os.Fd, scripts: Vec<Vec<Act>>, turn: std.sync.Mutex<u64>, log: std.sync.Shared<std.sync.Mutex<Vec<Heard>>>) needs { Supply } {
+    let index: u64 = 0
+    let accepted = turn.with { mut n =>
+        index = n
+        n += 1
+        try accept_soon(listener)
+    }
+    match move accepted {
+        .Ok(fd) => follow(move fd, index, scripts[index], log),
+        .Err(_) => {}
+    }
+}
+
+priv fn accept_soon(listener: std.os.Fd) -> std.os.Fd needs { Supply } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    if std.sys.Poll.wait(mut poller, mut events, .Some(PATIENCE_MS * 1_000_000))? == 0 { fail std.sys.io(.TimedOut, "nobody connected") }
+    std.sys.Net.accept(listener)?
+}
+
+/// The next request as its message ID, its bytes and its line in the log.
+priv fn next_request(mut lumen: Lumen, mut rx: std.bytes.Bytes) -> (u32, str) needs { Supply } fails { Error, BerError } {
+    loop {
+        if message_len(rx, MAX_MESSAGE)? is .Some(n) && rx.len() >= n {
+            let bytes = rx.view_range(0, n).to_vec()
+            rx.consume(n)
+            let src = BerReader.new(bytes)
+            let message = src.enter(SEQUENCE)?
+            let id = message.count(INTEGER)?
+            let op = message.next()?
+            let line = std.enc.hex_str([op.tag])
+            if op.tag == 0x60 {
+                let bind = BerReader.new(op.value)
+                let _ = bind.count(INTEGER)?
+                line = "bind ${bind.text(OCTETS)?}"
+            }
+            if message.sees(0xa0) && std.text.from_utf8_lossy(message.next()?.value).contains(OID_PASSWORD_POLICY) { line.push(" with policy") }
+            return (id, line)
+        }
+        lumen.read(mut rx, deadline_in(PATIENCE_MS))?
+    }
+}
+
+priv fn follow(move fd: std.os.Fd, connection: u64, script: Vec<Act>, log: std.sync.Shared<std.sync.Mutex<Vec<Heard>>>) needs { Supply } {
+    let opened = try Lumen.from_fd(move fd)
+    let lumen = match move opened { .Ok(l) => move l, .Err(_) => return }
+    let rx = std.bytes.Bytes.new()
+    let at: u64 = 0
+    loop {
+        // After its script, the server waits for the client to leave.
+        let heard: Option<(u32, str)> = try next_request(mut lumen, mut rx)
+        let .Some((id, line)) = heard else { break }
+        std.sync.Shared.with_mutex(log) { mut all => all.push(Heard { connection, line }) }
+        if at >= script.len() { continue }
+        let reply: Vec<u8> = match script[at] {
+            .Say(text) => framed(id, text),
+            .Blurt(bytes) => bytes.clone(),
+            .Ignore => [],
+            .HangUp => break,
+            .Trickle(texts) => {
+                for text in texts {
+                    std.sys.Clock.sleep(std.time.millis(100))
+                    if (try lumen.write(std.bytes.Bytes.from_vec(framed(id, text)), deadline_in(PATIENCE_MS))).is_err() { break }
+                }
+                []
+            }
+        }
+        at += 1
+        let _ = try lumen.write(std.bytes.Bytes.from_vec(reply), deadline_in(PATIENCE_MS))
+    }
+    lumen.close()
+}
+
+priv fn framed(id: u32, text: str) -> Vec<u8> {
+    let w = BerWriter.new()
+    let message = w.open(SEQUENCE)
+    w.integer(INTEGER, id.to_i64())
+    w.raw(unhex(text) ?? [])
+    w.close(message)
+    w.finish().into_vec()
+}
+
+/// A result without texts. `tag` names the operation.
+priv fn result(tag: str, code: str) -> str { "$tag 07 0a 01 $code 04 00 04 00" }
+
+priv fn bind_ok() -> Act { .Say(result("61", "00")) }
+priv fn search_done() -> Act { .Say(result("65", "00")) }
+
+/// One entry named `cn=a`, without attributes.
+priv const ENTRY: str = "64 08 04 04 63 6e 3d 61 30 00"
+
+/// One request. `line` is the name that it binds with, or its tag.
+priv struct Heard {
+    connection: u64,
+    line: str,
+}
+
+priv struct Stage {
+    listener: std.os.Fd,
+    port: u16,
+    log: std.sync.Shared<std.sync.Mutex<Vec<Heard>>>,
+}
+
+priv fn Stage.open() -> Stage needs { Supply } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    errdefer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    Stage { listener: move listener, port, log: std.sync.Shared.new_mutex([]) }
+}
+
+/// Everything the server heard so far, one connection after the other.
+priv fn Stage.heard(s: Stage) -> Vec<str> {
+    let all = std.sync.Shared.with_mutex(s.log) { mut lines => lines.clone() }
+    let sorted: Vec<str> = []
+    for connection in 0..all.len() {
+        for heard in all { if heard.connection == connection { sorted.push(heard.line.clone()) } }
+    }
+    sorted
+}
+
+priv fn Stage.close(move s: Stage) needs { Supply } {
+    let Stage { listener, log, .. } = move s
+    std.sys.Net.close_quiet(move listener)
+    std.sync.Shared.release_mutex(move log)
+}
+
+priv fn endpoint(port: u16) -> Endpoint { Endpoint { host: "127.0.0.1", port, sealed: false } }
+
+priv fn donor(port: u16) -> Donor fails { Error } {
+    Donor {
+        endpoints: [endpoint(port)],
+        login: .Some(Credential.new("cn=service", "secret")?),
+        connect_limit_ms: 1_000,
+        read_limit_ms: 300,
+    }
+}
+
+priv fn anything() -> Search { Search { base: Dn.root(), filter: Filter.present("objectclass") } }
+
+priv fn john() -> Dn fails { BadDn } { Dn.parse("uid=john,dc=org")? }
+
+test "a password check fails over to the next server and reads the policy" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // It accepts connections, because the kernel does, and never answers.
+        let silent = Stage.open()?
+        defer silent.close()
+        let stage = Stage.open()?
+        defer stage.close()
+        let config = donor(stage.port)?
+        config.endpoints = [endpoint(silent.port), endpoint(stage.port)]
+        config.ask_policy = true
+        let bank = Bank.open(move config, tls.TrustStore.new())?
+        defer bank.close()
+        // The control says `changeAfterReset`.
+        let policy = "a0 26 30 24 04 19 ${std.enc.hex_str(OID_PASSWORD_POLICY)} 04 07 30 05 81 03 00 00 02"
+        let must_change: Act = .Say("${result("61", "00")} $policy")
+        scope {
+            let server = fork { serve(stage.listener, [[must_change.clone()], [.Say(result("61", "31"))]], stage.log) }
+            defer { std.tasks.Task.join_ok(move server) }
+            assert bank.crossmatch(john()?, "right")? is .Match { must_change: true, .. }
+            let wrong = bank.crossmatch(john()?, "wrong")?
+            assert wrong is .Mismatch { outcome, .. } && outcome.code == .InvalidCredentials
+            assert bank.resting() == 0
+        }
+        assert stage.heard() == ["bind uid=john,dc=org with policy", "42", "bind uid=john,dc=org with policy", "42"]
+    }
+}
+
+test "an empty name or password is never sent" {
+    provide { std.sys.Host } {
+        let stage = Stage.open()?
+        defer stage.close()
+        let bank = Bank.open(donor(stage.port)?, tls.TrustStore.new())?
+        defer bank.close()
+        assert (try bank.crossmatch(john()?, "")) is .Err(.EmptyCredential)
+        assert (try bank.crossmatch(Dn.root(), "secret")) is .Err(.EmptyCredential)
+        assert (try bank.set_password(john()?, "", .ExtendedOperation, false)) is .Err(.EmptyCredential)
+        // Nobody connected.
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        std.sys.Poll.register_fd(mut poller, stage.listener.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        let events: Vec<std.sys.PollEvent> = []
+        assert std.sys.Poll.wait(mut poller, mut events, .Some(20_000_000))? == 0
+    }
+}
+
+test "only a successful bind reply accepts a password" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let stage = Stage.open()?
+        defer stage.close()
+        let bank = Bank.open(donor(stage.port)?, tls.TrustStore.new())?
+        defer bank.close()
+        // The end of a search, a success for another message, an unknown code, no answer and noise.
+        let scripts: Vec<Vec<Act>> = [
+            [search_done()], [.Blurt(unhex("30 0c 02 01 63 61 07 0a 01 00 04 00 04 00")?)], [.Say("61 08 0a 02 10 00 04 00 04 00")], [.Ignore], [.HangUp],
+            [.Blurt(unhex("ff ff ff ff ff ff ff ff")?)], [.Blurt(unhex("30 84 7f ff ff ff")?)],
+        ]
+        scope {
+            let server = fork { serve(stage.listener, scripts, stage.log) }
+            defer { std.tasks.Task.join_ok(move server) }
+            assert (try bank.crossmatch(john()?, "x")) is .Err(.Garbled { .. })
+            assert (try bank.crossmatch(john()?, "x")) is .Err(.Garbled { .. })
+            assert (try bank.crossmatch(john()?, "x")) is .Err(.Refused { .. })
+            assert (try bank.crossmatch(john()?, "x")) is .Err(.TimedOut { phase: .Read })
+            assert (try bank.crossmatch(john()?, "x")) is .Err(.Dropped { .. })
+            assert (try bank.crossmatch(john()?, "x")) is .Err(.Garbled { .. })
+            assert (try bank.crossmatch(john()?, "x")) is .Err(.Garbled { .. })
+        }
+    }
+}
+
+test "a password check never touches the connections of the bank" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let stage = Stage.open()?
+        defer stage.close()
+        let bank = Bank.open(donor(stage.port)?, tls.TrustStore.new())?
+        defer bank.close()
+        scope {
+            let server = fork { serve(stage.listener, [[bind_ok(), search_done(), search_done()], [bind_ok()]], stage.log) }
+            defer { std.tasks.Task.join_ok(move server) }
+            let _ = bank.search(anything())?
+            assert bank.resting() == 1
+            assert bank.crossmatch(john()?, "right")? is .Match { must_change: false, .. }
+            assert bank.resting() == 1
+            let _ = bank.search(anything())?
+            bank.drain()
+        }
+        assert stage.heard() == ["bind cn=service", "63", "63", "42", "bind uid=john,dc=org", "42"]
+    }
+}
+
+test "a connection that the server closed is replaced" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let stage = Stage.open()?
+        defer stage.close()
+        let bank = Bank.open(donor(stage.port)?, tls.TrustStore.new())?
+        defer bank.close()
+        // The first server life ends when the second search arrives, so the bank cannot see it before.
+        let scripts: Vec<Vec<Act>> = [[bind_ok(), search_done(), .HangUp], [bind_ok(), search_done()]]
+        scope {
+            let server = fork { serve(stage.listener, scripts, stage.log) }
+            defer { std.tasks.Task.join_ok(move server) }
+            let _ = bank.search(anything())?
+            let _ = bank.search(anything())?
+            assert bank.resting() == 1
+            bank.drain()
+        }
+        assert stage.heard() == ["bind cn=service", "63", "63", "bind cn=service", "63", "42"]
+    }
+}
+
+test "a change is never sent twice" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let stage = Stage.open()?
+        defer stage.close()
+        let bank = Bank.open(donor(stage.port)?, tls.TrustStore.new())?
+        defer bank.close()
+        scope {
+            let server = fork { serve(stage.listener, [[bind_ok(), search_done(), .HangUp]], stage.log) }
+            defer { std.tasks.Task.join_ok(move server) }
+            let _ = bank.search(anything())?
+            // The server may have done the work before the connection ended, so the caller decides.
+            assert (try bank.delete(john()?)) is .Err(.Dropped { .. })
+            assert bank.resting() == 0
+            bank.drain()
+        }
+        assert stage.heard() == ["bind cn=service", "63", "4a"]
+    }
+}
+
+test "an unused connection that ended or spoke is not used" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let stage = Stage.open()?
+        defer stage.close()
+        let bank = Bank.open(donor(stage.port)?, tls.TrustStore.new())?
+        defer bank.close()
+        // The reply to the search comes with the notice that the server shuts down.
+        let notice = "30 24 02 01 00 78 1f 0a 01 34 04 00 04 00 8a 16 ${std.enc.hex_str(OID_DISCONNECT)}"
+        let done = framed(2, result("65", "00"))
+        done.push_bytes(unhex(notice)?)
+        scope {
+            let server = fork { serve(stage.listener, [[bind_ok(), .Blurt(done.clone())], [bind_ok(), .Say(result("6b", "00"))]], stage.log) }
+            defer { std.tasks.Task.join_ok(move server) }
+            let _ = bank.search(anything())?
+            bank.delete(john()?)?
+            bank.drain()
+        }
+        assert stage.heard() == ["bind cn=service", "63", "42", "bind cn=service", "4a", "42"]
+    }
+}
+
+test "a connection that nobody used for too long is closed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let stage = Stage.open()?
+        defer stage.close()
+        let config = donor(stage.port)?
+        config.idle_limit_ms = 0
+        let bank = Bank.open(move config, tls.TrustStore.new())?
+        defer bank.close()
+        scope {
+            let server = fork { serve(stage.listener, [[bind_ok(), search_done()]], stage.log) }
+            defer { std.tasks.Task.join_ok(move server) }
+            let _ = bank.search(anything())?
+            assert bank.resting() == 0
+        }
+        assert stage.heard() == ["bind cn=service", "63", "42"]
+    }
+}
+
+test "a server that stops answering costs one time limit and its connection" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let stage = Stage.open()?
+        defer stage.close()
+        let bank = Bank.open(donor(stage.port)?, tls.TrustStore.new())?
+        defer bank.close()
+        scope {
+            let server = fork { serve(stage.listener, [[bind_ok(), .Ignore]], stage.log) }
+            defer { std.tasks.Task.join_ok(move server) }
+            let start = std.sys.Clock.now()
+            assert (try bank.search(anything())) is .Err(.TimedOut { phase: .Read })
+            let waited_ms = (std.sys.Clock.now() - start) / 1_000_000
+            assert waited_ms >= 280 && waited_ms < 2_000
+            assert bank.resting() == 0
+            bank.drain()
+        }
+    }
+}
+
+/// Whether an operation ended at a limit of half a second, although the server kept answering.
+priv fn ended_in_time(start: u64, fault: Option<Error>) -> bool needs { std.sys.Clock } {
+    fault is .Some(.TimedOut { .. }) && (std.sys.Clock.now() - start) / 1_000_000 < 1_500
+}
+
+test "a server that answers a little at a time cannot hold the caller" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let stage = Stage.open()?
+        defer stage.close()
+        let config = donor(stage.port)?
+        config.total_limit_ms = 500
+        let bank = Bank.open(move config, tls.TrustStore.new())?
+        defer bank.close()
+        // Notices without end, pages without end, and a child that is there again after each deletion.
+        let notices: Vec<str> = []
+        let page = "${result("65", "00")} a0 24 30 22 04 16 ${std.enc.hex_str(OID_PAGED_RESULTS)} 04 08 30 06 02 01 00 04 01 aa"
+        let pages: Vec<Act> = [bind_ok()]
+        let child = "64 19 04 15 ${std.enc.hex_str("uid=x,uid=john,dc=org")} 30 00"
+        let tree: Vec<Act> = [bind_ok(), .Say(result("6b", "42"))]
+        for _ in 0..30 {
+            notices.push("79 00")
+            pages.push(.Trickle([page.clone()]))
+            tree.push(.Trickle([child.clone(), result("65", "04")]))
+            tree.push(.Say(result("6b", "00")))
+        }
+        let scripts: Vec<Vec<Act>> = [[bind_ok(), .Trickle(notices)], pages, tree]
+        scope {
+            let server = fork { serve(stage.listener, scripts, stage.log) }
+            defer { std.tasks.Task.join_ok(move server) }
+            let start = std.sys.Clock.now()
+            assert ended_in_time(start, (try bank.search(anything())).err())
+            start = std.sys.Clock.now()
+            assert ended_in_time(start, (try bank.search_all(anything(), 10)).err())
+            start = std.sys.Clock.now()
+            assert ended_in_time(start, (try bank.delete_tree(john()?)).err())
+            bank.drain()
+        }
+    }
+}
+
+test "only a search may have a large reply" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let stage = Stage.open()?
+        defer stage.close()
+        let bank = Bank.open(donor(stage.port)?, tls.TrustStore.new())?
+        defer bank.close()
+        // The header of a message of 1 MiB.
+        let scripts: Vec<Vec<Act>> = [[.Blurt(unhex("30 83 10 00 00")?)]]
+        scope {
+            let server = fork { serve(stage.listener, scripts, stage.log) }
+            defer { std.tasks.Task.join_ok(move server) }
+            assert (try bank.crossmatch(john()?, "x")) is .Err(.Garbled { .. })
+        }
+    }
+}
+
+test "StartTLS refuses to continue in plain text" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let stage = Stage.open()?
+        defer stage.close()
+        let config = donor(stage.port)?
+        config.start_tls = true
+        let bank = Bank.open(move config, tls.TrustStore.new())?
+        defer bank.close()
+        // A refusal, a success with a forged bind reply right behind it, and noise instead of TLS.
+        let forged = framed(1, "78 07 0a 01 00 04 00 04 00")
+        forged.push_bytes(framed(1, result("61", "00")))
+        scope {
+            let server = fork { serve(stage.listener, [[.Say(result("78", "02"))], [.Blurt(forged.clone())], [.Say(result("78", "00")), .Blurt(b"not TLS")]], stage.log) }
+            defer { std.tasks.Task.join_ok(move server) }
+            assert (try bank.probe()) is .Err(.LoginRefused { .. })
+            assert (try bank.probe()) is .Err(.Garbled { .. })
+            assert (try bank.probe()).is_err()
+            bank.drain()
+        }
+        // The password of the service account never left.
+        for line in stage.heard() { assert !line.starts_with("bind") }
+    }
+}
+
+test "the bank opens no more connections than allowed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let stage = Stage.open()?
+        defer stage.close()
+        let config = donor(stage.port)?
+        config.max_shunts = 1
+        config.connect_limit_ms = 200
+        let bank = Bank.open(move config, tls.TrustStore.new())?
+        defer bank.close()
+        scope {
+            let server = fork { serve(stage.listener, [[bind_ok(), search_done()]], stage.log) }
+            defer { std.tasks.Task.join_ok(move server) }
+            let drip = bank.start_drip(anything(), 10)?
+            assert (try bank.search(anything())) is .Err(.TimedOut { phase: .Queue })
+            bank.end_drip(move drip)
+            assert bank.resting() == 1
+            let _ = bank.search(anything())?
+            bank.drain()
+        }
+        assert stage.heard() == ["bind cn=service", "63", "42"]
+    }
+}
+
+test "tasks share the connections of a bank" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let stage = Stage.open()?
+        defer stage.close()
+        let config = donor(stage.port)?
+        config.max_shunts = 2
+        config.read_limit_ms = 2_000
+        let bank = Bank.open(move config, tls.TrustStore.new())?
+        defer bank.close()
+        let acts: Vec<Act> = [bind_ok()]
+        for _ in 0..20 { acts.push(search_done()) }
+        scope {
+            let server = fork { serve(stage.listener, [acts.clone(), acts.clone()], stage.log) }
+            defer { std.tasks.Task.join_ok(move server) }
+            std.tasks.par_for([1u64, 2, 3, 4, 5, 6, 7, 8]) { _ => search_often(bank) }
+            assert bank.resting() <= 2
+            bank.drain()
+        }
+        let searches: u64 = 0
+        for line in stage.heard() { if line == "63" { searches += 1 } }
+        assert searches == 16
+    }
+}
+
+test "a replacement for a closed connection stays within the limit" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let stage = Stage.open()?
+        defer stage.close()
+        let config = donor(stage.port)?
+        config.max_shunts = 1
+        let bank = Bank.open(move config, tls.TrustStore.new())?
+        defer bank.close()
+        scope {
+            let server = fork { serve(stage.listener, [[bind_ok()], [bind_ok()]], stage.log) }
+            defer { std.tasks.Task.join_ok(move server) }
+            bank.take_back(bank.lend(false)?)
+            // Another task took the place of the closed connection before this one asks for a new one.
+            bank.take_back(bank.lend(true)?)
+            let kept = bank.resting()
+            bank.drain()
+            assert kept == 1
+        }
+    }
+}
+
+priv fn search_often(bank: Bank) needs { Supply } { for _ in 0..2 { let _ = try bank.search(anything()) } }
+
+test "a result that is too large or endless ends the search" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let stage = Stage.open()?
+        defer stage.close()
+        let config = donor(stage.port)?
+        config.result_limit = 1_000
+        let bank = Bank.open(move config, tls.TrustStore.new())?
+        defer bank.close()
+        let flood: Vec<u8> = []
+        for _ in 0..100 { flood.push_bytes(framed(2, ENTRY)) }
+        scope {
+            let server = fork { serve(stage.listener, [[bind_ok(), .Blurt(flood.clone())]], stage.log) }
+            defer { std.tasks.Task.join_ok(move server) }
+            assert (try bank.search(anything())) is .Err(.TooLarge)
+            assert bank.resting() == 0
+            bank.drain()
+        }
+        assert stage.heard() == ["bind cn=service", "63", "50"]
+    }
+}
+
+test "a taken name gets a number, like in Keycloak" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let stage = Stage.open()?
+        defer stage.close()
+        let bank = Bank.open(donor(stage.port)?, tls.TrustStore.new())?
+        defer bank.close()
+        let taken: Vec<Act> = [bind_ok(), .Say(result("6d", "44")), .Say(result("6d", "44")), .Say(result("6d", "00"))]
+        for _ in 0..5 { taken.push(.Say(result("6d", "44"))) }
+        scope {
+            let server = fork { serve(stage.listener, [taken.clone()], stage.log) }
+            defer { std.tasks.Task.join_ok(move server) }
+            let old = Dn.parse("cn=x,dc=org")?
+            let new = Dn.parse("cn=John Doe,dc=org")?
+            assert bank.rename_aside(old, new)?.as_text() == "cn=John Doe1,dc=org"
+            let full = try bank.rename_aside(old, new)
+            assert full is .Err(fault) && fault.code() == .Some(.EntryAlreadyExists)
+            bank.drain()
+        }
+    }
+}
+
+test "deleting a tree leaves alone what an alias points to" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let stage = Stage.open()?
+        defer stage.close()
+        let bank = Bank.open(donor(stage.port)?, tls.TrustStore.new())?
+        defer bank.close()
+        // `cn=a` is not below `uid=john,dc=org`.
+        let listing = framed(3, ENTRY)
+        listing.push_bytes(framed(3, result("65", "00")))
+        let script: Vec<Act> = [bind_ok(), .Say(result("6b", "42")), .Blurt(listing), .Say(result("6b", "42"))]
+        scope {
+            let server = fork { serve(stage.listener, [script.clone()], stage.log) }
+            defer { std.tasks.Task.join_ok(move server) }
+            let result = try bank.delete_tree(john()?)
+            assert result is .Err(fault) && fault.code() == .Some(.NotAllowedOnNonLeaf)
+            bank.drain()
+        }
+        assert stage.heard() == ["bind cn=service", "4a", "63", "4a", "42"]
+    }
+}
+
+test "an entry is missing only if the server says so" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let stage = Stage.open()?
+        defer stage.close()
+        let bank = Bank.open(donor(stage.port)?, tls.TrustStore.new())?
+        defer bank.close()
+        // The account of the bank does not exist, then the server gives up, and then the entry is missing.
+        let scripts: Vec<Vec<Act>> = [[.Say(result("61", "20"))], [bind_ok(), .Say(result("65", "03")), .Say(result("65", "20"))]]
+        scope {
+            let server = fork { serve(stage.listener, scripts, stage.log) }
+            defer { std.tasks.Task.join_ok(move server) }
+            assert (try bank.read(john()?, [])) is .Err(.LoginRefused { outcome }) && outcome.code == .NoSuchObject
+            assert (try bank.read(john()?, [])) is .Err(.Dropped { .. })
+            assert bank.read(john()?, [])?.is_none()
+            bank.drain()
+        }
+    }
+}
+
+priv fn is_refused(move config: Donor) -> bool needs { Supply } {
+    match move try Bank.open(move config, tls.TrustStore.new()) {
+        .Ok(bank) => {
+            bank.close()
+            false
+        }
+        .Err(fault) => fault is .BadUrl { .. },
+    }
+}
+
+test "a bank refuses a donor that cannot work" {
+    provide { std.sys.Host } {
+        let config = donor(389)?
+        config.endpoints = []
+        assert is_refused(move config)
+        let both = donor(389)?
+        both.endpoints = [Endpoint { host: "h", port: 636, sealed: true }]
+        both.start_tls = true
+        assert is_refused(move both)
+    }
+}
