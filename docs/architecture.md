@@ -53,6 +53,16 @@ Logs go to stderr. `HEMLOCK_LOG_FORMAT` chooses the format: `ecs` writes one Ela
 
 Metrics use the Prometheus text format. Route labels are route patterns, never raw paths, so callers cannot create new series.
 
+## Consoles
+
+The admin and account consoles are Blood compiled to WebAssembly, built on `ui` and loaded by the unchanged JavaScript of `ui.web`. They use the same REST APIs as every other client, and the server gives them no special rights.
+
+- **Server calls.** The module may not import anything, so a view cannot reach the network itself. It queues requests, and our small JavaScript file wraps `WebAssembly.instantiate`, sends them with `fetch`, and hands each reply back as an ordinary `Msg`. While a request is open, the view schedules a timer, because the loader sleeps between frames.
+- **Secrets.** `ui` has no password field. The view must mask passwords and client secrets itself, and they must never reach the accessibility tree as readable text.
+- **Build.** The module needs Clang and `wasm-ld` from LLVM 21 or newer. LLVM 19 fails with undefined half-float helpers.
+
+A small test view, with one text field and one button, is 232 KB compressed.
+
 ## Crates
 
 Each crate is laid out like a Rust crate: `crates/<name>/package.blood`, `src/`, and `*_tests.blood` beside the code it tests.
