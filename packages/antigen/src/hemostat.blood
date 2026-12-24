@@ -1,0 +1,171 @@
+/// Password hashes are slow and large on purpose. A hemostat keeps many logins at once from taking all
+/// processors, all memory and all workers of a replica.
+namespace antigen
+
+/// What one replica may spend on password hashes.
+@derive(Copy, Eq, Show)
+pub struct HemostatOptions {
+    /// How many run at the same moment, at least 1. More than there are processors gains nothing. This
+    /// is Keycloak's `cpu-cores`.
+    pub at_once: u64,
+    /// How many requests may wait for a turn. Each of them holds the worker that answers it, so the next
+    /// one is told at once that the server is busy.
+    pub waiting: u64,
+    /// KiB for all of them together. A password whose hash alone needs more cannot be checked.
+    pub memory_kib: u64 = 131_072,
+    /// How long a request waits for its turn.
+    pub wait_ms: i64 = 10_000,
+}
+
+/// The options for a replica with this many processors, and with `workers` for each listener. Passwords
+/// never hold more than three quarters of the workers, so the others can answer everything else.
+pub fn HemostatOptions.fit(processors: u64, workers: u64) -> HemostatOptions {
+    let most = std.num.max(workers.saturating_sub(std.num.max(workers / 4, 1)), 1)
+    let at_once = std.num.clamp(processors, 1, most)
+    HemostatOptions { at_once, waiting: most - at_once }
+}
+
+/// Too many passwords are being checked right now. Answer with status 503.
+@derive(Copy, Eq, Show)
+pub struct Busy {}
+
+/// Every password hash goes through here. Give all listeners of a replica the same one.
+///
+/// `realm_id` says who asks. The next turn goes to the realm with the fewest hashes that run, and one
+/// realm cannot take the last quarter of the places to wait. So a realm where everybody logs in at once
+/// does not keep the others out.
+pub shareable service Hemostat {
+    fn hash(realm_id: str, password: [u8], policy: clot.ScarPolicy) -> clot.Scar fails { clot.Error, Busy }
+    fn verify(realm_id: str, scar: clot.Scar, password: [u8]) -> bool fails { clot.Error, Busy }
+    /// Fails if a password with these settings could never be checked here.
+    fn check(policy: clot.ScarPolicy) fails { clot.Error }
+}
+
+/// A request that waits at a gate.
+priv struct Drop { realm_id: str, memory: u64, gate: u64 }
+
+/// Who runs and who waits.
+priv struct Stream {
+    /// The realm of each hash that runs.
+    running: Vec<str> = [],
+    /// KiB that are free.
+    memory: u64,
+    /// The oldest first.
+    waiting: Vec<Drop> = [],
+    /// The gates where nobody stands.
+    free: Vec<u64>,
+}
+
+priv fn Stream.can_run(s: Stream, options: HemostatOptions, memory: u64) -> bool { s.running.len() < options.at_once && s.memory >= memory }
+
+priv fn Stream.run(mut s: Stream, realm_id: str, memory: u64) {
+    s.running.push(realm_id.clone())
+    s.memory -= memory
+}
+
+/// The place in the line of the oldest request of the realm with the fewest hashes that run.
+fn next_turn(s: Stream) -> Option<u64> {
+    let best: Option<u64> = .None
+    let fewest = std.u64.MAX
+    for i in 0..s.waiting.len() {
+        let count = s.running.filter({ own => own == s.waiting[i].realm_id }).len()
+        if count < fewest { best = .Some(i); fewest = count }
+    }
+    best
+}
+
+/// How a request goes on.
+@derive(Copy)
+priv enum Fate { Run, Wait { gate: u64 }, Leave }
+
+/// A gate has a permit from the moment when it opens until who stood there went on. There are enough gates
+/// for all who wait and for all who may go on and have not noticed yet.
+priv fn new_gates(options: HemostatOptions) -> Vec<std.sync.Semaphore> {
+    let gates: Vec<std.sync.Semaphore> = Vec.with_capacity(options.at_once + options.waiting)
+    for _ in 0..options.at_once + options.waiting { gates.push(std.sync.Semaphore.new(0)) }
+    gates
+}
+
+priv fn new_stream(options: HemostatOptions) -> std.sync.Mutex<Stream> {
+    std.sync.Mutex.new(Stream { memory: options.memory_kib, free: [i for i in 0..options.at_once + options.waiting] })
+}
+
+priv fn dismiss(move stream: std.sync.Mutex<Stream>) { let _ = std.sync.Mutex.into_inner(move stream) }
+
+priv fn check_cost(options: HemostatOptions, policy: clot.ScarPolicy) fails { clot.Error } {
+    policy.check()?
+    if policy.memory() > options.memory_kib { fail clot.Error.Unsupported { what: "password hashing with this much memory" } }
+}
+
+/// Opens the gates of those who can run now. If the next one needs more memory than is free, everybody
+/// else waits too. Otherwise small hashes could keep a large one out.
+fn advance(mut s: Stream, options: HemostatOptions, gates: Vec<std.sync.Semaphore>) {
+    while next_turn(s) is .Some(at) {
+        if !s.can_run(options, s.waiting[at].memory) { return }
+        let .Ok(own) = try s.waiting.remove(at) else { return }
+        s.run(own.realm_id, own.memory)
+        gates[own.gate].release(1)
+    }
+}
+
+/// Takes a turn, or waits for one.
+priv fn enter(options: HemostatOptions, stream: std.sync.Mutex<Stream>, gates: Vec<std.sync.Semaphore>, realm_id: str, memory: u64) fails { Busy } {
+    let most = options.waiting - options.waiting / 4
+    let fate = stream.with(|mut s: Stream| -> Fate {
+        if s.waiting.is_empty() && s.can_run(options, memory) {
+            s.run(realm_id, memory)
+            return Fate.Run
+        }
+        if s.waiting.len() >= options.waiting || s.waiting.filter({ own => own.realm_id == realm_id }).len() >= most { return Fate.Leave }
+        let .Ok(gate) = try s.free.pop() else { return Fate.Leave }
+        s.waiting.push(Drop { realm_id: realm_id.clone(), memory, gate })
+        advance(mut s, options, gates)
+        Fate.Wait { gate }
+    })
+    let gate = match fate { .Run => return, .Leave => fail Busy {}, .Wait { gate } => gate }
+    let opened = gates[gate].acquire_timeout(1, std.time.millis(options.wait_ms))
+    let may_run = stream.with(|mut s: Stream| -> bool {
+        let place = s.waiting.find_index { own => own.gate == gate }
+        if place is .Some(at) {
+            let _ = try s.waiting.remove(at)
+            // Someone else may need less memory.
+            advance(mut s, options, gates)
+        } else if !opened {
+            // The gate opened just after the time was over.
+            let _ = gates[gate].try_acquire(1)
+        }
+        s.free.push(gate)
+        place.is_none()
+    })
+    if !may_run { fail Busy {} }
+}
+
+priv fn leave(options: HemostatOptions, stream: std.sync.Mutex<Stream>, gates: Vec<std.sync.Semaphore>, realm_id: str, memory: u64) {
+    stream.with(|mut s: Stream| -> () {
+        if s.running.find_index({ own => own == realm_id }) is .Some(at) { let _ = try s.running.remove(at) }
+        s.memory += memory
+        advance(mut s, options, gates)
+    })
+}
+
+pub layer Hemostat.Live(options: HemostatOptions): Hemostat needs { std.sys.Random } {
+    let stream: std.sync.Mutex<Stream> = new_stream(options)
+    defer dismiss(move stream)
+    let gates: Vec<std.sync.Semaphore> = new_gates(options)
+
+    fn hash(realm_id: str, password: [u8], policy: clot.ScarPolicy) -> clot.Scar fails { clot.Error, Busy } {
+        check_cost(options, policy)?
+        enter(options, stream, gates, realm_id, policy.memory())?
+        defer leave(options, stream, gates, realm_id, policy.memory())
+        clot.Scar.hash(password, policy)?
+    }
+
+    fn verify(realm_id: str, scar: clot.Scar, password: [u8]) -> bool fails { clot.Error, Busy } {
+        check_cost(options, scar.policy())?
+        enter(options, stream, gates, realm_id, scar.policy().memory())?
+        defer leave(options, stream, gates, realm_id, scar.policy().memory())
+        scar.verify(password)?
+    }
+
+    fn check(policy: clot.ScarPolicy) fails { clot.Error } { check_cost(options, policy)? }
+}

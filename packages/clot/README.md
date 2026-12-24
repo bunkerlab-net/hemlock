@@ -32,7 +32,7 @@ Nobody has audited this package. Do not protect anything real with it until an i
 - JWE in compact form: `dir`, `A128KW`, `A256KW`, `RSA-OAEP`, `RSA-OAEP-256` and the `ECDH-ES` family, with AES-GCM and AES-CBC-HMAC.
 - PKCS#8, PKCS#1, SEC1 and SubjectPublicKeyInfo, in DER and PEM, both ways. An ML-DSA key can be read as a seed, expanded or both, and is written as its seed. A file whose parts contradict each other is refused.
 - Self-signed version 3 certificates. The parser reads versions 1 and 3.
-- Password hashes in Keycloak's `credentialData` and `secretData` JSON: `argon2`, `pbkdf2-sha256`, `pbkdf2-sha512` and `pbkdf2`.
+- Password hashes in Keycloak's `credentialData` and `secretData` JSON: `argon2` in versions 1.3 and 1.0, `pbkdf2-sha256`, `pbkdf2-sha512` and `pbkdf2`. `ScarPolicy.check` refuses settings that cost too much, and `Scar.decoy` costs as much as a real password and matches none. `antigen` decides how many hashes run at once.
 - HOTP, TOTP, recovery codes and random identifiers.
 
 ## What is ours and what is official
@@ -71,7 +71,8 @@ We wrote a part only where `std` and `tls` have none or keep it private.
 ## Differences from Keycloak
 
 - RSA keys below 2048 bits, with an exponent below 65537 or above 2^33, or with more than two primes are refused.
-- `RSA1_5`, encrypted PEM files, Argon2 version 1.0 and compressed JWE (`zip`) are not supported.
+- `RSA1_5`, encrypted PEM files and compressed JWE (`zip`) are not supported.
+- One-time codes have 6 to 8 digits.
 - ML-DSA is not in Keycloak 26.8.4. The JOSE names are those of RFC 9964. `at_hash` uses SHAKE256 with 64 bytes, as Keycloak's main branch does.
 - Ed448 public keys of small order are refused, and so is a PKCS#8 file with a public key that does not belong to the private key.
 - Tokens and keys must use canonical base64url, name each JSON member once, and give elliptic curve coordinates in full length. A header with `crit` is refused.

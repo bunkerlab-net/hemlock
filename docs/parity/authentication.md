@@ -158,28 +158,28 @@ Flow aliases and execution order are exact. Priority is in parentheses. Entries 
 
 | ID | Type | Does | Provider | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|
-| AUTH-CRED-01 | `password` | One password for each user, with history | `keycloak-password` | `services/src/main/java/org/keycloak/credential/PasswordCredentialProviderFactory.java` | default | antigen | missing |
-| AUTH-CRED-02 | `otp` | TOTP or HOTP secret with digits, period, algorithm and counter; several per user | `keycloak-otp` | `services/src/main/java/org/keycloak/credential/OTPCredentialProviderFactory.java` | default | antigen | missing |
+| AUTH-CRED-01 | `password` | One password for each user, with history | `keycloak-password` | `services/src/main/java/org/keycloak/credential/PasswordCredentialProviderFactory.java` | default | antigen | done |
+| AUTH-CRED-02 | `otp` | TOTP or HOTP secret with digits, period, algorithm and counter; several per user | `keycloak-otp` | `services/src/main/java/org/keycloak/credential/OTPCredentialProviderFactory.java` | default | antigen | done |
 | AUTH-CRED-03 | `webauthn` | Security key: AAGUID, credential id, public key, counter, transports | `keycloak-webauthn` | `services/src/main/java/org/keycloak/credential/WebAuthnCredentialProviderFactory.java` | default | antigen | missing |
 | AUTH-CRED-04 | `webauthn-passwordless` | Passkey, same data | `keycloak-webauthn-passwordless` | `services/src/main/java/org/keycloak/credential/WebAuthnPasswordlessCredentialProviderFactory.java` | default | antigen | missing |
-| AUTH-CRED-05 | `recovery-authn-codes` | Hashed recovery codes and the next one to use | `keycloak-recovery-authn-codes` | `services/src/main/java/org/keycloak/credential/RecoveryAuthnCodesCredentialProviderFactory.java` | default | antigen | missing |
+| AUTH-CRED-05 | `recovery-authn-codes` | Hashed recovery codes and the next one to use | `keycloak-recovery-authn-codes` | `services/src/main/java/org/keycloak/credential/RecoveryAuthnCodesCredentialProviderFactory.java` | default | antigen | done |
 
 
 | ID | Application id | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
-| AUTH-OTPAPP-01 | `freeotp` | Listed on the setup page if the OTP policy works with FreeOTP | `services/src/main/java/org/keycloak/authentication/otp/FreeOTPProvider.java` | default | antigen | missing |
-| AUTH-OTPAPP-02 | `google` | Listed if the policy works with Google Authenticator | `services/src/main/java/org/keycloak/authentication/otp/GoogleAuthenticatorProvider.java` | default | antigen | missing |
-| AUTH-OTPAPP-03 | `microsoft-authenticator` | Listed if the policy works with Microsoft Authenticator | `services/src/main/java/org/keycloak/authentication/otp/MicrosoftAuthenticatorOTPProvider.java` | default | antigen | missing |
+| AUTH-OTPAPP-01 | `freeotp` | Listed on the setup page if the OTP policy works with FreeOTP | `services/src/main/java/org/keycloak/authentication/otp/FreeOTPProvider.java` | default | antigen | done |
+| AUTH-OTPAPP-02 | `google` | Listed if the policy works with Google Authenticator | `services/src/main/java/org/keycloak/authentication/otp/GoogleAuthenticatorProvider.java` | default | antigen | done |
+| AUTH-OTPAPP-03 | `microsoft-authenticator` | Listed if the policy works with Microsoft Authenticator | `services/src/main/java/org/keycloak/authentication/otp/MicrosoftAuthenticatorOTPProvider.java` | default | antigen | done |
 
 ## Password hashing
 
 
 | ID | Algorithm | Parameters | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
-| AUTH-HASH-01 | `argon2` | Default outside FIPS: Argon2id 1.3, 7168 KB, 5 iterations, parallelism 1, 32 bytes, 16 byte salt | `crypto/default/src/main/java/org/keycloak/crypto/hash/Argon2PasswordHashProviderFactory.java` | default | clot | missing |
-| AUTH-HASH-02 | `pbkdf2-sha512` | 210000 iterations | `server-spi-private/src/main/java/org/keycloak/credential/hash/Pbkdf2Sha512PasswordHashProviderFactory.java` | default | clot | missing |
-| AUTH-HASH-03 | `pbkdf2-sha256` | 600000 iterations | `server-spi-private/src/main/java/org/keycloak/credential/hash/Pbkdf2Sha256PasswordHashProviderFactory.java` | default | clot | missing |
-| AUTH-HASH-04 | `pbkdf2` | HMAC-SHA1, 1300000 iterations | `server-spi-private/src/main/java/org/keycloak/credential/hash/Pbkdf2PasswordHashProviderFactory.java` | deprecated | clot | missing |
+| AUTH-HASH-01 | `argon2` | Default outside FIPS: Argon2id 1.3, 7168 KB, 5 iterations, parallelism 1, 32 bytes, 16 byte salt | `crypto/default/src/main/java/org/keycloak/crypto/hash/Argon2PasswordHashProviderFactory.java` | default | clot | done |
+| AUTH-HASH-02 | `pbkdf2-sha512` | 210000 iterations | `server-spi-private/src/main/java/org/keycloak/credential/hash/Pbkdf2Sha512PasswordHashProviderFactory.java` | default | clot | done |
+| AUTH-HASH-03 | `pbkdf2-sha256` | 600000 iterations | `server-spi-private/src/main/java/org/keycloak/credential/hash/Pbkdf2Sha256PasswordHashProviderFactory.java` | default | clot | done |
+| AUTH-HASH-04 | `pbkdf2` | HMAC-SHA1, 1300000 iterations | `server-spi-private/src/main/java/org/keycloak/credential/hash/Pbkdf2PasswordHashProviderFactory.java` | deprecated | clot | done |
 
 A login with a hash that does not match the current policy stores a new hash.
 
@@ -190,24 +190,24 @@ The realm field `passwordPolicy` holds them as `id(value) and id(value)`. Severa
 
 | ID | Policy id | Does | Default value | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|
-| AUTH-PWD-01 | `length` | Least length | `8` | `server-spi-private/src/main/java/org/keycloak/policy/LengthPasswordPolicyProviderFactory.java` | default | antigen | missing |
-| AUTH-PWD-02 | `maxLength` | Greatest length | `64` | `server-spi-private/src/main/java/org/keycloak/policy/MaximumLengthPasswordPolicyProviderFactory.java` | default | antigen | missing |
-| AUTH-PWD-03 | `digits` | Least number of digits | `1` | `server-spi-private/src/main/java/org/keycloak/policy/DigitsPasswordPolicyProviderFactory.java` | default | antigen | missing |
-| AUTH-PWD-04 | `lowerCase` | Least number of lowercase letters | `1` | `server-spi-private/src/main/java/org/keycloak/policy/LowerCasePasswordPolicyProviderFactory.java` | default | antigen | missing |
-| AUTH-PWD-05 | `upperCase` | Least number of uppercase letters | `1` | `server-spi-private/src/main/java/org/keycloak/policy/UpperCasePasswordPolicyProviderFactory.java` | default | antigen | missing |
-| AUTH-PWD-06 | `specialChars` | Least number of special characters | `1` | `server-spi-private/src/main/java/org/keycloak/policy/SpecialCharsPasswordPolicyProviderFactory.java` | default | antigen | missing |
-| AUTH-PWD-07 | `notUsername` | Must differ from the user name |  | `server-spi-private/src/main/java/org/keycloak/policy/NotUsernamePasswordPolicyProviderFactory.java` | default | antigen | missing |
-| AUTH-PWD-08 | `notContainsUsername` | Must not contain the user name |  | `server-spi-private/src/main/java/org/keycloak/policy/NotContainsUsernamePasswordPolicyProviderFactory.java` | default | antigen | missing |
-| AUTH-PWD-09 | `notEmail` | Must differ from the email address |  | `server-spi-private/src/main/java/org/keycloak/policy/NotEmailPasswordPolicyProviderFactory.java` | default | antigen | missing |
-| AUTH-PWD-10 | `regexPattern` | Must match a regular expression |  | `server-spi-private/src/main/java/org/keycloak/policy/RegexPatternsPasswordPolicyProviderFactory.java` | default | antigen | missing |
-| AUTH-PWD-11 | `passwordHistory` | Must differ from the last passwords | `3` | `server-spi-private/src/main/java/org/keycloak/policy/HistoryPasswordPolicyProviderFactory.java` | default | antigen | missing |
-| AUTH-PWD-12 | `passwordAge` | Must differ from passwords used in the last days | `30` | `server-spi-private/src/main/java/org/keycloak/policy/AgePasswordPolicyProviderFactory.java` | default | antigen | missing |
+| AUTH-PWD-01 | `length` | Least length | `8` | `server-spi-private/src/main/java/org/keycloak/policy/LengthPasswordPolicyProviderFactory.java` | default | antigen | done |
+| AUTH-PWD-02 | `maxLength` | Greatest length | `64` | `server-spi-private/src/main/java/org/keycloak/policy/MaximumLengthPasswordPolicyProviderFactory.java` | default | antigen | done |
+| AUTH-PWD-03 | `digits` | Least number of digits | `1` | `server-spi-private/src/main/java/org/keycloak/policy/DigitsPasswordPolicyProviderFactory.java` | default | antigen | done |
+| AUTH-PWD-04 | `lowerCase` | Least number of lowercase letters | `1` | `server-spi-private/src/main/java/org/keycloak/policy/LowerCasePasswordPolicyProviderFactory.java` | default | antigen | done |
+| AUTH-PWD-05 | `upperCase` | Least number of uppercase letters | `1` | `server-spi-private/src/main/java/org/keycloak/policy/UpperCasePasswordPolicyProviderFactory.java` | default | antigen | done |
+| AUTH-PWD-06 | `specialChars` | Least number of special characters | `1` | `server-spi-private/src/main/java/org/keycloak/policy/SpecialCharsPasswordPolicyProviderFactory.java` | default | antigen | done |
+| AUTH-PWD-07 | `notUsername` | Must differ from the user name |  | `server-spi-private/src/main/java/org/keycloak/policy/NotUsernamePasswordPolicyProviderFactory.java` | default | antigen | done |
+| AUTH-PWD-08 | `notContainsUsername` | Must not contain the user name |  | `server-spi-private/src/main/java/org/keycloak/policy/NotContainsUsernamePasswordPolicyProviderFactory.java` | default | antigen | done |
+| AUTH-PWD-09 | `notEmail` | Must differ from the email address |  | `server-spi-private/src/main/java/org/keycloak/policy/NotEmailPasswordPolicyProviderFactory.java` | default | antigen | done |
+| AUTH-PWD-10 | `regexPattern` | Must match a regular expression |  | `server-spi-private/src/main/java/org/keycloak/policy/RegexPatternsPasswordPolicyProviderFactory.java` | default | antigen | done |
+| AUTH-PWD-11 | `passwordHistory` | Must differ from the last passwords | `3` | `server-spi-private/src/main/java/org/keycloak/policy/HistoryPasswordPolicyProviderFactory.java` | default | antigen | done |
+| AUTH-PWD-12 | `passwordAge` | Must differ from passwords used in the last days | `30` | `server-spi-private/src/main/java/org/keycloak/policy/AgePasswordPolicyProviderFactory.java` | default | antigen | done |
 | AUTH-PWD-13 | `passwordBlacklist` | Must not be in a list file, checked with a Bloom filter | empty | `server-spi-private/src/main/java/org/keycloak/policy/DenylistPasswordPolicyProviderFactory.java`, `quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/policy/QuarkusDenylistPasswordPolicyProviderFactory.java` | default | antigen | missing |
-| AUTH-PWD-14 | `forceExpiredPasswordChange` | Days until the user must change the password | `365` | `server-spi-private/src/main/java/org/keycloak/policy/ForceExpiredPasswordPolicyProviderFactory.java` | default | antigen | missing |
-| AUTH-PWD-15 | `hashAlgorithm` | Hash algorithm | `argon2` | `server-spi-private/src/main/java/org/keycloak/policy/HashAlgorithmPasswordPolicyProviderFactory.java` | default | antigen | missing |
-| AUTH-PWD-16 | `hashIterations` | Hash iterations | `-1`, the algorithm's default | `server-spi-private/src/main/java/org/keycloak/policy/HashIterationsPasswordPolicyProviderFactory.java` | default | antigen | missing |
+| AUTH-PWD-14 | `forceExpiredPasswordChange` | Days until the user must change the password | `365` | `server-spi-private/src/main/java/org/keycloak/policy/ForceExpiredPasswordPolicyProviderFactory.java` | default | antigen | done |
+| AUTH-PWD-15 | `hashAlgorithm` | Hash algorithm | `argon2` | `server-spi-private/src/main/java/org/keycloak/policy/HashAlgorithmPasswordPolicyProviderFactory.java` | default | antigen | done |
+| AUTH-PWD-16 | `hashIterations` | Hash iterations | `-1`, the algorithm's default | `server-spi-private/src/main/java/org/keycloak/policy/HashIterationsPasswordPolicyProviderFactory.java` | default | antigen | done |
 | AUTH-PWD-17 | `maxAuthAge` | Greatest age in seconds of the login for a password change | `300` | `server-spi-private/src/main/java/org/keycloak/policy/MaxAuthAgePasswordPolicyProviderFactory.java` | default | antigen | missing |
-| AUTH-PWD-18 | `recoveryCodesWarningThreshold` | Warn when this many recovery codes are left | `4` | `server-spi-private/src/main/java/org/keycloak/policy/RecoveryCodesWarningThresholdPasswordPolicyProviderFactory.java` | default | antigen | missing |
+| AUTH-PWD-18 | `recoveryCodesWarningThreshold` | Warn when this many recovery codes are left | `4` | `server-spi-private/src/main/java/org/keycloak/policy/RecoveryCodesWarningThresholdPasswordPolicyProviderFactory.java` | default | antigen | done |
 
 ## Count
 

@@ -1,0 +1,278 @@
+/// Takes the steps that `scripts/record-antigen.sh` took with Keycloak, and compares the answers.
+namespace antigen
+
+/// The state between two steps.
+priv struct Bench {
+    rules: Rules,
+    /// What the realm is made of, for steps that change one half of the rules.
+    realm: plasma.Realm,
+    now: i64,
+    /// The secret and period or counter of each user's device.
+    devices: std.BTreeMap<str, (str, i64)>,
+}
+
+/// The day from which the script counted.
+priv const START: i64 = 1_800_000_000_000
+
+/// What an HTTP endpoint would answer.
+priv struct Answer { status: u64, body: std.json.Value = .Null }
+
+priv fn object(pairs: [(str, str)]) -> std.json.Value {
+    let out = std.json.object()
+    for pair in pairs { out.push(pair.0, std.json.Value.Str(pair.1.clone())) }
+    out.finish()
+}
+
+/// The English message for a rule, which Keycloak's admin API sends along.
+priv fn described(violation: Violation) -> str {
+    let tongue = skin.Tongue.new("en", .None, Map.new())
+    // No rule has more than one value.
+    let said = if violation.words.is_empty() { tongue.say(violation.key, []) } else {
+        match violation.words[0] {
+            .Count { n } => tongue.say(violation.key, [skin.Word.count(n)]),
+            .Text { text } => tongue.say(violation.key, [skin.Word.of(text)]),
+        }
+    }
+    said.replace("doesn't", "does not")
+}
+
+priv fn refusal(refused: Refused) -> Answer {
+    match refused {
+        .Policy { violation } => Answer { status: 400, body: object([("error", violation.key.clone()), ("error_description", described(violation))]) },
+        .LabelTaken => Answer { status: 409, body: object([("errorMessage", "User exists with same username or email")]) },
+        _ => Answer { status: 400, body: object([("errorMessage", "Could not create user")]) },
+    }
+}
+
+priv fn person(id: str) -> antigen.password.Person needs { sql.Db } fails { sql.Error } {
+    let .Some(user) = marrow.user.find(REALM, id)? else { fail sql.Error.NotFound }
+    antigen.password.Person { username: user.username, email: user.email }
+}
+
+priv fn give(rules: Rules, id: str, list: Vec<plasma.Credential>, now: i64)
+    needs { sql.Db, Hemostat, std.sys.Random } fails { sql.Error, clot.Error, Busy, Refused, antigen.credential.Unfit }
+{
+    let stored = marrow.credential.list(REALM, id, "")?
+    let ready = antigen.credential.prepare(rules, person(id)?, stored, list, .Admin, now)?
+    antigen.credential.store(rules, id, ready, now)?
+}
+
+/// The script writes the date of an old password as days before its start.
+priv fn dated(list: Vec<plasma.Credential>, now: i64) -> Vec<plasma.Credential> {
+    let out = list.clone()
+    for own in mut out { if own.created_date is .Some(at) { if at < 0 { own.created_date = .Some(now + at * 86_400_000) } } }
+    out
+}
+
+/// Remembers the device of a user, so that later steps can make its codes.
+priv fn note_device(mut bench: Bench, id: str, list: Vec<plasma.Credential>) fails { std.json.Bad } {
+    for own in list {
+        if !is_type(own, OTP) { continue }
+        let data = std.json.Value.parse(own.credential_data ?? "{}")?
+        bench.devices.insert(id.clone(), (plasma.encode(own), if text(data, "subType") == HOTP { field(data, "counter").as_i64() ?? 0 } else { -1 }))
+    }
+}
+
+/// The code that is `offset` steps away from the current one.
+priv fn code_at(bench: Bench, id: str, offset: i64) -> str needs { sql.Db } fails { sql.Error, clot.Error, plasma.Rejected, std.json.Bad } {
+    let (device, counter) = bench.devices.get_cloned(id) ?? ("{}", 0)
+    let own: plasma.Credential = plasma.decode(device)?
+    let data = std.json.Value.parse(own.credential_data ?? "")?
+    let secret = text(std.json.Value.parse(own.secret_data ?? "")?, "value")
+    // The two forms of base32 in the recording stand for the same bytes.
+    if !text(data, "secretEncoding").is_empty() { secret = "12345678901234567890" }
+    let beat = clot.Beat { hash: clot.BeatHash.from_name(text(data, "algorithm")) ?? .Sha1, digits: field(data, "digits").as_u64() ?? 6 }
+    let period = field(data, "period").as_i64() ?? 30
+    // The step must not change between making the code and checking it.
+    while counter < 0 && marrow.database_time()? % (period * 1_000) > period * 1_000 - 500 {}
+    let base = if counter >= 0 { counter } else { marrow.database_time()? / 1_000 / period }
+    beat.code(secret, (base + offset).to_u64())?
+}
+
+/// The credentials as the script shows them. Passwords cost less in the tests than in the recording.
+priv fn shown(list: Vec<plasma.Credential>, now: i64) -> str {
+    let all = list.clone()
+    for own in mut all { if !(own.id ?? "").starts_with("fixed-") { own.id = .Some("made") } }
+    let out = plasma.encode(all)
+    for own in all { if own.created_date is .Some(at) { if at > 1_700_000_000_000 { out = out.replace("\"createdDate\":$at", "\"createdDate\":\"now\"") } } }
+    out.replace("\\\"hashIterations\\\":1,\\\"algorithm\\\":\\\"argon2\\\"", "\\\"hashIterations\\\":5,\\\"algorithm\\\":\\\"argon2\\\"")
+        .replace("\\\"memory\\\":[\\\"64\\\"]", "\\\"memory\\\":[\\\"7168\\\"]")
+}
+
+priv fn act(mut bench: Bench, kind: str, who: str, body: std.json.Value) -> Answer
+    needs { sql.Db, Hemostat, std.sys.Random }
+    fails { sql.Error, clot.Error, Busy, Refused, antigen.credential.Unfit, antigen.policy.Rejected, plasma.Rejected, std.json.Bad }
+{
+    let rules = bench.rules
+    match kind {
+        "policy" => {
+            if body is .Object { .. } {
+                bench.rules.codes = antigen.otp.OtpPolicy.of_realm(plasma.decode(body.encode())?)
+            } else {
+                bench.realm.password_policy = body.as_str()
+                bench.rules = Rules.of_realm(bench.realm, cheap())?
+            }
+            Answer { status: 204 }
+        },
+        "create" => {
+            let user: plasma.User = plasma.decode(body.encode())?
+            marrow.user.create(REALM, who, plasma.User { username: .Some(who.clone()), email: user.email.clone(), enabled: .Some(true) }, bench.now)?
+            let list = dated(user.credentials ?? [], bench.now)
+            note_device(mut bench, who, list)?
+            give(bench.rules, who, list, bench.now)?
+            Answer { status: 201 }
+        },
+        "update" => {
+            let user: plasma.User = plasma.decode(body.encode())?
+            give(rules, who, user.credentials ?? [], bench.now)?
+            Answer { status: 204 }
+        },
+        "reset" => {
+            let password = text(body, "value")
+            // The endpoint itself refuses these.
+            if plasma.java.is_blank(password) { return Answer { status: 400, body: object([("error", "Empty password not allowed")]) } }
+            antigen.password.set(rules, who, password, .Some(field(body, "temporary").as_bool() ?? false), bench.now)?
+            Answer { status: 204 }
+        },
+        "credentials" => Answer { status: 200, body: std.json.Value.parse(shown(antigen.credential.list(REALM, who)?, bench.now))? },
+        "actions" => {
+            let .Some(user) = marrow.user.find(REALM, who)? else { fail sql.Error.NotFound }
+            Answer { status: 200, body: std.json.Value.parse(plasma.encode(user.required_actions ?? []))? }
+        },
+        "login" => {
+            let wrong = object([("error", "invalid_grant"), ("error_description", "Invalid user credentials")])
+            if !antigen.password.check(rules, known(who)?, body.as_str() ?? "")?.is_right() { return Answer { status: 400, body: wrong } }
+            let .Some(user) = marrow.user.find(REALM, who)? else { fail sql.Error.NotFound }
+            if !(user.required_actions ?? []).is_empty() {
+                return Answer { status: 400, body: object([("error", "invalid_grant"), ("error_description", "Account is not fully set up")]) }
+            }
+            // The direct grant asks for a code from everybody who has a device.
+            if !antigen.otp.devices(rules, who)?.is_empty() { return Answer { status: 400, body: wrong } }
+            Answer { status: 200, body: object([]) }
+        },
+        "code" => {
+            let code = code_at(bench, who, body.as_i64() ?? 0)?
+            let device = antigen.otp.devices(rules, who)?
+            if antigen.otp.check(rules, who, device[0].id, code)? { Answer { status: 200, body: object([]) } }
+            else { Answer { status: 400, body: object([("error", "invalid_grant"), ("error_description", "Invalid user credentials")]) } }
+        },
+        "PUT" => {
+            let id = who.replace("/userLabel", "")
+            antigen.credential.rename(REALM, "zoe", id, body.as_str() ?? "") catch {
+                Refused.LabelMissing => return Answer { status: 400, body: object([("error", "missingCredentialLabel"), ("error_description", "Credential label must not be empty")]) },
+                Refused.LabelTaken => return Answer { status: 409, body: object([("error", "conflict"), ("error_description", LABEL_TAKEN)]) },
+                e => fail e,
+            }
+            Answer { status: 204 }
+        },
+        "POST" => {
+            let parts = who.split("/")
+            antigen.credential.move_after(REALM, "zoe", parts[0], if parts[1] == "moveAfter" { .Some(parts[2].clone()) } else { .None })?
+            Answer { status: 204 }
+        },
+        "DELETE" => {
+            let _ = antigen.credential.remove(REALM, "zoe", who)?
+            Answer { status: 204 }
+        },
+        _ => fail sql.Error.Usage,
+    }
+}
+
+/// The steps where Hemlock differs on purpose. `README.md` says why.
+priv fn is_known_difference(file: str, who: str, kind: str) -> bool {
+    if file != "requests" { return false }
+    match who {
+        // An empty password is no password.
+        "user7" => kind == "credentials" || kind == "login",
+        // The answer is status 400.
+        "user8" | "user9" | "user20" | "user33" => kind == "create",
+        // Credentials that nobody can log in with are refused.
+        "user18" | "user19" => kind == "create" || kind == "credentials",
+        "user21" => kind == "create" || kind == "credentials" || kind == "login",
+        // Old passwords are kept.
+        "user16" => kind == "credentials",
+        // Credentials that come without a date get one.
+        "user29" | "user30" => kind == "credentials",
+        _ => false,
+    }
+}
+
+priv fn replay(file: str) -> Vec<str>
+    needs { sql.Db, std.sys.Fs, Hemostat, std.sys.Random }
+    fails { sql.Error, std.sys.IoError, std.Malformed, std.json.Bad, plasma.Rejected, clot.Error, Busy, Refused, antigen.credential.Unfit, antigen.policy.Rejected, antigen.denylist.Unreadable, std.os.Errno }
+{
+    plant()?
+    antigen.denylist.save("list.txt", antigen.denylist.from_file("list.bloom", std.sys.Fs.read("packages/antigen/testdata/list.bloom")?)?, 0)?
+    let realm = plasma.Realm { id: .Some(REALM), password_policy: if file == "requests" { .Some("length(3)") } else { .None } }
+    let bench = Bench { rules: Rules.of_realm(realm, cheap())?, realm, now: START, devices: std.BTreeMap.new() }
+    let wrong: Vec<str> = []
+    let steps = items(recorded(file)?)
+    for i in 0..steps.len() {
+        let step = steps[i]
+        let kind = text(step, "do")
+        let who = text(step, "who")
+        bench.now += 1
+        let ours = act(mut bench, kind, who, field(step, "body")) catch {
+            sql.Error.NotFound => Answer { status: 404, body: object([("error", "Credential not found")]) },
+            Refused.Policy { violation } => refusal(Refused.Policy { violation }),
+            antigen.credential.Unfit { why, .. } => refusal(why),
+            // Such a policy cannot be stored here, so no password meets it.
+            antigen.policy.Rejected { message } => { if message.contains("hashIterations") { bench.rules = rules_of("length(9999)")? }; Answer { status: 204 } },
+            e => fail e,
+        }
+        let theirs = field(step, "answer").encode()
+        let status = field(step, "status").as_u64() ?? 0
+        let is_same = ours.status == status && ours.body.encode() == theirs
+        // Both refuse the password then, each in its own words.
+        if theirs.contains("iterat") && ours.status == 400 { continue }
+        if is_same == is_known_difference(file, who, kind) {
+            wrong.push("$file $i $kind $who ${field(step, "body").encode()}\n  ours   ${ours.status} ${ours.body.encode()}\n  theirs $status $theirs")
+        }
+    }
+    assert !steps.is_empty()
+    wrong
+}
+
+test "passwords meet or break each rule as in Keycloak" {
+    provide { std.sys.Host, Hemostat.Live(roomy()) } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } { expect_none(replay("rules")?) }
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { expect_none(replay("rules")?) }
+        }
+    }
+}
+
+test "old passwords are kept, compared and deleted as in Keycloak" {
+    provide { std.sys.Host, Hemostat.Live(roomy()) } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } { expect_none(replay("history")?) }
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { expect_none(replay("history")?) }
+        }
+    }
+}
+
+test "requests with credentials have the same result as in Keycloak" {
+    provide { std.sys.Host, Hemostat.Live(roomy()) } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } { expect_none(replay("requests")?) }
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { expect_none(replay("requests")?) }
+        }
+    }
+}
+
+test "one-time codes work as often and as long as in Keycloak" {
+    provide { std.sys.Host, Hemostat.Live(roomy()) } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } { expect_none(replay("devices")?) }
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { expect_none(replay("devices")?) }
+        }
+    }
+}

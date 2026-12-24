@@ -1,0 +1,90 @@
+/// Credentials that Hemlock made, given to Keycloak.
+namespace antigen
+
+/// What the script needs for a login.
+priv struct Login { username: str, password: str, device: Option<(antigen.otp.OtpPolicy, str)> = .None }
+
+priv fn Login.json(l: Login) -> std.json.Value fails { std.json.Bad } {
+    let out = std.json.object()
+    out.push("username", std.json.Value.Str(l.username.clone()))
+    out.push("password", std.json.Value.Str(l.password.clone()))
+    if l.device is .Some((policy, secret)) {
+        out.push("secret", std.json.Value.Str(secret.clone()))
+        out.push("digest", std.json.Value.Str(plasma.java.lower(policy.algorithm.replace("Hmac", ""))))
+        out.push("digits", std.json.Value.parse("${policy.digits}")?)
+        out.push("period", std.json.Value.parse("${policy.period}")?)
+        // The code of the setup was the one before this.
+        if policy.type == HOTP { out.push("counter", std.json.Value.parse("${policy.initial_counter + 1}")?) }
+    }
+    out.finish()
+}
+
+/// A user with this password, hashed as the policy says.
+priv fn sign_up(name: str, password: str, policy: str, hashing: antigen.policy.Hashing) -> Login
+    needs { sql.Db, Hemostat, std.sys.Random } fails { sql.Error, clot.Error, Busy, Refused, antigen.policy.Rejected }
+{
+    let rules = Rules.of_realm(plasma.Realm { id: .Some(REALM), password_policy: .Some(policy.clone()) }, hashing)?
+    marrow.user.create(REALM, name, plasma.User {
+        username: .Some(name.clone()), enabled: .Some(true), email: .Some("$name@example.org"), first_name: .Some("A"), last_name: .Some("B"),
+    }, 0)?
+    antigen.password.set(rules, name, password, .None, 1_700_000_000_000)?
+    assert antigen.password.check(rules, known(name)?, password)?.is_right()
+    Login { username: name.clone(), password: password.clone() }
+}
+
+/// Adds an authenticator app to the user.
+priv fn add_device(mut login: Login, policy: antigen.otp.OtpPolicy)
+    needs { sql.Db, std.sys.Random } fails { sql.Error, clot.Error, Refused, antigen.policy.Rejected }
+{
+    let rules = Rules { codes: policy.clone(), ..rules_of("")? }
+    let secret = antigen.otp.new_secret()?
+    let beat = clot.Beat { hash: clot.BeatHash.from_name(policy.algorithm) ?? .Sha1, digits: policy.digits.to_u64(), period: policy.period.to_u64() }
+    let step = if policy.type == HOTP { policy.initial_counter.to_i64() } else { marrow.database_time()? / 1_000 / policy.period.to_i64() }
+    let _ = antigen.otp.enrol(rules, login.username, secret, "app", beat.code(secret, step.to_u64())?)?
+    login.device = .Some((policy.clone(), secret))
+}
+
+priv fn argon(version: clot.ArgonVersion, memory_kib: u32) -> antigen.policy.Hashing {
+    antigen.policy.Hashing { argon2: clot.ScarPolicy { version, memory_kib, ..clot.ScarPolicy.default(.Argon2) } }
+}
+
+test "makes credentials that Keycloak accepts" {
+    provide { std.sys.Host, Hemostat.Live(roomy()) } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } {
+            plant()?
+            let logins: Vec<Login> = [
+                sign_up("default", "correct horse", "", antigen.policy.Hashing.default())?, sign_up("argon-10", "pässwörd 😀", "", argon(.V10, 256))?,
+                sign_up("argon-13", "p\"\\w", "", argon(.V13, 1_024))?, sign_up("sha512", "correct horse", "hashAlgorithm(pbkdf2-sha512) and hashIterations(1000)", cheap())?,
+                sign_up("sha256", "pässwörd 😀", "hashAlgorithm(pbkdf2-sha256) and hashIterations(1000)", cheap())?,
+                sign_up("sha1", "x", "hashAlgorithm(pbkdf2) and hashIterations(1000)", cheap())?,
+                sign_up("totp-6", "pw", "", cheap())?, sign_up("totp-8", "pw", "", cheap())?, sign_up("hotp-6", "pw", "", cheap())?,
+            ]
+            add_device(mut logins[6], antigen.otp.OtpPolicy {})?
+            add_device(mut logins[7], antigen.otp.OtpPolicy { algorithm: "HmacSHA512", digits: 8, period: 60 })?
+            add_device(mut logins[8], antigen.otp.OtpPolicy { type: "hotp", algorithm: "HmacSHA256", initial_counter: 7 })?
+
+            let seen = recorded("accepted")?
+            let theirs = items(seen)
+            if std.sys.Env.var("HEMLOCK_ANTIGEN_OFFER") is .Some(path) {
+                let users: Vec<plasma.User> = []
+                for login in logins {
+                    let .Some(user) = marrow.user.find(REALM, login.username)? else { fail sql.Error.NotFound }
+                    user.id = .None
+                    user.credentials = .Some(antigen.credential.export(REALM, login.username)?)
+                    users.push(user)
+                }
+                let client = plasma.Client { client_id: .Some("app"), enabled: .Some(true), public_client: .Some(true), direct_access_grants_enabled: .Some(true) }
+                let realm = plasma.Realm { realm: .Some("offer"), enabled: .Some(true), clients: .Some([client]), users: .Some(users) }
+                let list = std.text.join([login.json()?.encode() for login in logins], ",")
+                std.sys.write_text(path, "{\"realm\":${plasma.encode(realm)},\"logins\":[$list]}")?
+            } else {
+                // The answers of Keycloak to the same users, from when the recording was made.
+                assert theirs.len() == logins.len()
+                for i in 0..logins.len() {
+                    let wrong = field(theirs[i], "wrong").as_u64() ?? 0
+                    assert text(theirs[i], "who") == logins[i].username && (wrong == 400 || wrong == 401) && field(theirs[i], "right").as_u64() == .Some(200)
+                }
+            }
+        }
+    }
+}

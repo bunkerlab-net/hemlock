@@ -1,0 +1,103 @@
+/// New authenticator apps, compared with the pages that `scripts/record-antigen.sh` used.
+namespace antigen.otp
+
+priv fn beat_of(p: OtpPolicy) -> clot.Beat {
+    clot.Beat { hash: clot.BeatHash.from_name(p.algorithm) ?? .Sha1, digits: p.digits.to_u64(), period: p.period.to_u64() }
+}
+
+/// What the page says after this form, or nothing if there is a new device.
+priv fn attempt(rules: antigen.Rules, who: str, own: std.json.Value, code: str) -> (Option<str>, str)
+    needs { sql.Db, std.sys.Random } fails { sql.Error, clot.Error, antigen.Refused }
+{
+    try { (.None, enrol(rules, who, antigen.text(own, "secret"), antigen.text(own, "label"), code)?) } catch {
+        antigen.Refused.CodeMissing => (.Some("Please specify authenticator code."), ""),
+        antigen.Refused.CodeWrong => (.Some("Invalid authenticator code."), ""),
+        antigen.Refused.LabelMissing => (.Some("Please specify device name."), ""),
+        antigen.Refused.LabelTaken => (.Some(antigen.LABEL_TAKEN.clone()), ""),
+        e => fail e,
+    }
+}
+
+priv fn check_setups() -> Vec<str>
+    needs { sql.Db, std.sys.Fs, std.sys.Random, std.test.Asserts }
+    fails { sql.Error, clot.Error, std.sys.IoError, std.Malformed, std.json.Bad, plasma.Rejected, antigen.policy.Rejected, antigen.Refused }
+{
+    antigen.plant()?
+    let wrong: Vec<str> = []
+    let known: Set<str> = Set.new()
+    let last = ("", "", "")
+    for own in antigen.items(antigen.recorded("setups")?) {
+        let rules = antigen.rules_of("")?
+        if own.get_view("again").is_some() {
+            // The code of the setup is used up.
+            assert !check(rules, last.0, last.1, last.2)?
+            continue
+        }
+        rules.codes = OtpPolicy.of_realm(antigen.realm_of(antigen.field(own, "policy"))?)
+        let who = antigen.text(own, "who")
+        if known.insert(who.clone()) { antigen.plant_user(who)? }
+        let display = antigen.text(own, "display")
+        let uri = rules.codes.uri(if display.is_empty() { "setups" } else { display }, who, antigen.text(own, "secret"))
+        if uri != antigen.text(own, "uri") { wrong.push("$who: $uri") }
+
+        let beat = beat_of(rules.codes)
+        let is_counted = rules.codes.type == antigen.HOTP
+        while !is_counted && marrow.database_time()? % (rules.codes.period.to_i64() * 1_000) > rules.codes.period.to_i64() * 1_000 - 500 {}
+        let step = if is_counted { rules.codes.initial_counter.to_i64() } else { marrow.database_time()? / 1_000 / rules.codes.period.to_i64() }
+        let secret = antigen.text(own, "secret")
+        let forms: Vec<(str, str)> = [("empty", ""), ("wrong", beat.code(secret, (step + 5_000).to_u64())?), ("right", beat.code(secret, step.to_u64())?)]
+        for (kind, code) in forms {
+            let (said, id) = attempt(rules, who, own, code)?
+            let theirs = antigen.items(antigen.field(own, kind))
+            let expected = if theirs.is_empty() { Option<str>.None } else { theirs[0].as_str() }
+            if said != expected { wrong.push("$who $kind: ${said ?? "nothing"} instead of ${expected ?? "nothing"}") }
+            if !id.is_empty() { last = (who.clone(), id, code.clone()) }
+        }
+    }
+    assert known.len() > 1
+    wrong
+}
+
+test "an authenticator app is set up as in Keycloak" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } { antigen.expect_none(check_setups()?) }
+        if antigen.postgres_url() is .Some(url) {
+            let pool = antigen.postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { antigen.expect_none(check_setups()?) }
+        }
+    }
+}
+
+test "the apps that fit a policy are those of Keycloak" {
+    provide { std.sys.Host } {
+        let count: u64 = 0
+        for own in antigen.items(antigen.recorded("apps")?) {
+            let realm = antigen.realm_of(antigen.field(own, "policy"))?
+            realm.find_otp_applications()
+            assert plasma.encode(realm.otp_supported_applications ?? []) == antigen.field(own, "apps").encode()
+            count += 1
+        }
+        assert count == 24
+    }
+}
+
+test "a secret for people comes in groups of four" {
+    assert secret_text("99tIQoO3RcC0ijl2sFae") == "HE4X ISKR N5HT GUTD IMYG S2TM GJZU MYLF"
+}
+
+priv fn is_usable(data: str, secret: str) -> bool {
+    (try check_stored(plasma.Credential { type: .Some("otp"), credential_data: .Some(data.clone()), secret_data: .Some(secret.clone()) })).is_ok()
+}
+
+test "a policy or a device that no code fits is refused" {
+    let realm = plasma.Realm { otp_policy_type: .Some("totp"), otp_policy_algorithm: .Some("HmacSHA1"), otp_policy_period: .Some(30) }
+    assert OtpPolicy.of_realm(realm).digits == 0
+    let good = "{\"subType\":\"totp\",\"digits\":6,\"period\":30,\"algorithm\":\"HmacSHA1\"}"
+    let secret = "{\"value\":\"12345678901234567890\"}"
+    assert is_usable(good, secret)
+    for (old, new) in [("\"digits\":6", "\"digits\":0"), ("\"period\":30", "\"period\":0"), ("HmacSHA1", "HmacMD5"), ("totp", "x"), ("\"period\"", "\"counter\":-1,\"period\""), ("}", "")] {
+        assert !is_usable(good.replace(old, new), secret)
+    }
+    assert !is_usable(good, "{\"value\":\"\"}") && !is_usable(good, "{}") && !is_usable(good, "")
+}

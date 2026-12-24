@@ -152,7 +152,7 @@ Each package is laid out like a Rust crate: `packages/<name>/package.blood`, `sr
 | `vein` | OpenID Connect and OAuth 2.0 | It carries tokens back |
 | `artery` | SAML 2.0 | It carries assertions out |
 | `capillary` | Docker registry, SCIM, OID4VC and other small protocols | The finest vessels |
-| `antigen` | Authentication flows, authenticators, required actions | It proves self from other |
+| `antigen` | Passwords, one-time codes and recovery codes with their policies, authentication flows, authenticators, required actions | It proves self from other |
 | `lymph` | Authorization services, UMA, admin permissions | It decides what is allowed |
 | `graft` | Identity brokering, LDAP and Kerberos federation | It joins foreign tissue |
 | `serum` | Admin REST API, realm import and export | It is what you test and inject |

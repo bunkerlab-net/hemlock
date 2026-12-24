@@ -1,0 +1,178 @@
+/// Lists of passwords that nobody may use, for the rule `passwordBlacklist(name)`.
+///
+/// Keycloak reads such a list from a folder on each server. Here it is in the database, so every
+/// replica has the same one. A list is stored as a Bloom filter: a password that is not on it is
+/// refused by mistake once in 10,000 times, or as often as whoever stored it chose.
+namespace antigen.denylist
+
+pub const FALSE_POSITIVES: f64 = 0.0001
+
+/// A file that is not a list of passwords.
+@derive(Eq, Show)
+pub struct Unreadable { pub message: str }
+
+/// A Bloom filter, in the form that Keycloak's `.bloom` files have.
+pub struct Filter {
+    /// How many bits each password sets.
+    pub hashes: u64,
+    /// Whole words of 64 bits, each with its high byte first.
+    pub bits: Vec<u8>,
+}
+
+/// Guava's `MURMUR128_MITZ_64`, the only way that Keycloak writes.
+priv const STRATEGY: u8 = 1
+/// About 280 million passwords.
+priv const MAX_BYTES: u64 = 671_088_640
+
+@inline
+priv fn rotate(x: u64, by: u64) -> u64 { (x << by) | (x >> (64 - by)) }
+
+@overflow(wrap)
+priv fn finish(x: u64) -> u64 {
+    let k = x ^ (x >> 33)
+    k = k * 0xff51afd7ed558ccd
+    k = k ^ (k >> 33)
+    k = k * 0xc4ceb9fe1a85ec53
+    k ^ (k >> 33)
+}
+
+/// MurmurHash3 with 128 bits, for x64, and with seed 0.
+@overflow(wrap)
+priv fn murmur(data: [u8]) -> (u64, u64) {
+    let (c1, c2) = (0x87c37b91114253d5u64, 0x4cf5ad432745937fu64)
+    let (h1, h2) = (0u64, 0u64)
+    let blocks = data.len / 16
+    for i in 0..blocks {
+        h1 = h1 ^ (rotate(std.bytes.load_u64_le(data, 16 * i) * c1, 31) * c2)
+        h1 = (rotate(h1, 27) + h2) * 5 + 0x52dce729
+        h2 = h2 ^ (rotate(std.bytes.load_u64_le(data, 16 * i + 8) * c2, 33) * c1)
+        h2 = (rotate(h2, 31) + h1) * 5 + 0x38495ab5
+    }
+    let tail = data[16 * blocks..]
+    let (k1, k2) = (0u64, 0u64)
+    for i in 0..tail.len {
+        if i < 8 { k1 = k1 | (tail[i].to_u64() << (8 * i)) } else { k2 = k2 | (tail[i].to_u64() << (8 * (i - 8))) }
+    }
+    h2 = h2 ^ (rotate(k2 * c2, 33) * c1)
+    h1 = h1 ^ (rotate(k1 * c1, 31) * c2)
+    h1 = h1 ^ data.len
+    h2 = h2 ^ data.len
+    h1 = h1 + h2
+    h2 = h2 + h1
+    h1 = finish(h1)
+    h2 = finish(h2)
+    h1 = h1 + h2
+    (h1, h2 + h1)
+}
+
+/// The bits that a password sets, as the byte of each and the bit in it. Passwords are compared
+/// without regard to case.
+@overflow(wrap)
+priv fn places(password: str, hashes: u64, size: u64) -> Vec<(u64, u8)> {
+    let (step, more) = murmur(plasma.java.lower(password))
+    let out: Vec<(u64, u8)> = Vec.with_capacity(hashes)
+    for _ in 0..hashes {
+        let bit = (step & 0x7fff_ffff_ffff_ffff) % (8 * size)
+        out.push((bit / 64 * 8 + 7 - bit % 64 / 8, 1u8 << (bit % 8).to_u8()))
+        step = step + more
+    }
+    out
+}
+
+/// Calls `each` with every line of a text. Lines end as Java's do: with `\n`, `\r`, or both.
+priv fn each_line(text: str, each: str -> ()) {
+    let bytes: [u8] = text
+    let from: u64 = 0
+    for at in 0..bytes.len {
+        if bytes[at] != '\n' && bytes[at] != '\r' { continue }
+        if bytes[at] == '\n' && at > 0 && bytes[at - 1] == '\r' { from = at + 1; continue }
+        each(text[from..at].clone())
+        from = at + 1
+    }
+    if from < bytes.len { each(text[from..].clone()) }
+}
+
+/// Makes a filter from a text with one password on each line.
+pub fn from_text(text: str, false_positives: f64) -> Filter fails { Unreadable } {
+    if !(false_positives > 0.0 && false_positives < 1.0) { fail Unreadable { message: "The share of false positives must be between 0 and 1" } }
+    let count: u64 = 0
+    each_line(text) { _line => count += 1 }
+    let ln2 = 0.6931471805599453
+    let bits = (-std.num.max(count, 1).to_f64() * false_positives.ln() / (ln2 * ln2)).to_u64()
+    let size = std.num.max((bits + 63) / 64, 1) * 8
+    if size > MAX_BYTES { fail Unreadable { message: "The password list is too long" } }
+    let hashes = std.num.clamp((-false_positives.ln() / ln2).round().to_u64(), 1, 255)
+    let filter = Filter { hashes, bits: Vec.zeroed_u8(size) }
+    each_line(text) { line => for place in places(line, hashes, size) { filter.bits[place.0] = filter.bits[place.0] | place.1 } }
+    filter
+}
+
+/// Reads a `.bloom` file of Keycloak.
+pub fn from_bloom(file: [u8]) -> Filter fails { Unreadable } {
+    if file.len < 6 || file[0] != STRATEGY || file[1] == 0 { fail Unreadable { message: "The file is not a Bloom filter of Keycloak" } }
+    let size = std.bytes.load_u32_be(file, 2).to_u64() * 8
+    if size == 0 || file.len != size + 6 { fail Unreadable { message: "The Bloom filter is incomplete" } }
+    if size > MAX_BYTES { fail Unreadable { message: "The password list is too long" } }
+    Filter { hashes: file[1].to_u64(), bits: file[6..].to_vec() }
+}
+
+/// Reads a file as Keycloak does: a name with `.bloom` at the end stands for a filter, and any other
+/// for a text.
+pub fn from_file(name: str, file: [u8]) -> Filter fails { Unreadable } {
+    if name.ends_with(".bloom") { return from_bloom(file)? }
+    let text = std.text.from_utf8_slice(file) catch { _ => fail Unreadable { message: "The password list is not UTF-8" } }
+    from_text(text, FALSE_POSITIVES)?
+}
+
+/// The filter as a `.bloom` file of Keycloak.
+pub fn Filter.to_bloom(f: Filter) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(f.bits.len() + 6)
+    out.push_byte(STRATEGY)
+    out.push_byte(f.hashes.to_u8())
+    out.push_u32_be((f.bits.len() / 8).to_u32())
+    out.push_bytes(f.bits)
+    out.into_vec()
+}
+
+pub fn Filter.contains(f: Filter, password: str) -> bool {
+    for place in places(password, f.hashes, f.bits.len()) { if f.bits[place.0] & place.1 == 0 { return false } }
+    true
+}
+
+/// Stores a list under the name that policies use. It takes the place of an older one, and counts from
+/// then on for every replica. The filter has to fit in memory whole.
+pub fn save(name: str, filter: Filter, now: i64) needs { sql.Db, std.sys.Random } fails { sql.Error, clot.Error } {
+    marrow.denylist.put(antigen.new_id()?, name, filter.hashes.to_i64(), filter.bits, now)?
+}
+
+/// This server does not have the list, or lost a part of it.
+@derive(Copy, Eq, Show)
+pub struct Missing {}
+
+/// Whether a password is on a stored list. It reads only the parts that count. A missing list is an
+/// error, because it would otherwise allow every password.
+pub fn is_listed(name: str, password: str) -> bool needs { sql.Db } fails { sql.Error, Missing } {
+    // Somebody may replace the list between the two queries.
+    for _ in 0u64..3 {
+        let .Some(list) = marrow.denylist.find(name)? else { fail Missing {} }
+        let size = std.num.max(list.size, 0).to_u64()
+        if size == 0 { return false }
+        let wanted = places(password, std.num.clamp(list.hashes, 1, 255).to_u64(), size)
+        let positions: Vec<i64> = []
+        for place in wanted {
+            let position = (place.0 / marrow.denylist.PART).to_i64()
+            if !positions.contains(position) { positions.push(position) }
+        }
+        let parts = marrow.denylist.parts(list.id, positions)?
+        if parts.len() < positions.len() { continue }
+        let listed = true
+        for place in wanted {
+            for part in parts {
+                if part.position.to_u64() != place.0 / marrow.denylist.PART { continue }
+                if part.bits.get_view(place.0 % marrow.denylist.PART) is .Some(byte) { if byte & place.1 == 0 { listed = false } } else { listed = false }
+            }
+        }
+        return listed
+    }
+    fail Missing {}
+}

@@ -1,0 +1,147 @@
+/// Several requests that change the credentials of one user at the same moment.
+namespace antigen
+
+/// Changes the password to "b" through another connection, while somebody else hashes one.
+priv layer Meddler(path: str): Hemostat needs { std.sys.Random, std.sys.Fs, std.sys.Clock } {
+    let calls: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+
+    fn hash(_realm_id: str, password: [u8], policy: clot.ScarPolicy) -> clot.Scar fails { clot.Error, Busy } {
+        // SQLite has one writer, so this fails if a transaction is open during a hash.
+        if calls.fetch_add(1, .AcqRel) == 0 { change(path, policy) }
+        clot.Scar.hash(password, policy)?
+    }
+
+    fn verify(_realm_id: str, scar: clot.Scar, password: [u8]) -> bool fails { clot.Error, Busy } { scar.verify(password)? }
+
+    fn check(policy: clot.ScarPolicy) fails { clot.Error } { policy.check()? }
+}
+
+priv fn change(path: str, policy: clot.ScarPolicy) needs { std.sys.Random, std.sys.Fs, std.sys.Clock } {
+    let _changed: Option<()> = try { provide { sql.sqlite.Open(path, trusted: true) } { swap(policy)? } }
+}
+
+priv fn swap(policy: clot.ScarPolicy) needs { sql.Db, std.sys.Random } fails { sql.Error, clot.Error } {
+    let own = marrow.credential.list(REALM, "ann", PASSWORD)?
+    let made = clot.Scar.hash("b", policy)?
+    assert marrow.credential.replace_data(REALM, "ann", own[0], made.secret_data(), made.credential_data())?
+}
+
+test "a login does not undo a change of the password that comes meanwhile" {
+    provide { std.sys.Host } {
+        let path = vial.sqlite(marrow.migrations())?
+        provide { sql.sqlite.Open(path, trusted: true), Meddler(path) } {
+            plant()?
+            plant_user("ann")?
+            let old = clot.Scar.hash("a", clot.ScarPolicy { iterations: 1, ..clot.ScarPolicy.default(.Pbkdf2) })?
+            marrow.credential.create(REALM, "ann", "c1", plasma.Credential { type: .Some("password"), secret_data: .Some(old.secret_data()), credential_data: .Some(old.credential_data()) }, 0)?
+            let rules = rules_of("")?
+            // The policy has other settings, so this hashes the password anew.
+            assert antigen.password.check(rules, known("ann")?, "a")?.is_right()
+            assert antigen.password.check(rules, known("ann")?, "b")?.is_right() && !antigen.password.check(rules, known("ann")?, "a")?.is_right()
+        }
+    }
+}
+
+test "a new password is compared with one that somebody else sets meanwhile" {
+    provide { std.sys.Host } {
+        let path = vial.sqlite(marrow.migrations())?
+        provide { sql.sqlite.Open(path, trusted: true), Meddler(path) } {
+            plant()?
+            plant_user("ann")?
+            let first = clot.Scar.hash("a", cheap().argon2)?
+            marrow.credential.create(REALM, "ann", "c1", plasma.Credential { type: .Some("password"), secret_data: .Some(first.secret_data()), credential_data: .Some(first.credential_data()) }, 0)?
+            let said = try { antigen.password.set(rules_of("passwordHistory(2)")?, "ann", "b", .None, 5)?; "taken" } catch {
+                Refused.Policy { violation } => violation.key.clone(),
+                e => fail e,
+            }
+            assert said == "invalidPasswordHistoryMessage"
+        }
+    }
+}
+
+priv const REQUESTS: u64 = 6
+
+/// One request of a kind, and what came of it.
+priv fn request(kind: str, worker: u64) -> str needs { sql.Db, Hemostat, std.sys.Random } {
+    try {
+        if kind == "password" { antigen.password.set(rules_of("passwordHistory(50)")?, "ann", "password$worker", .None, worker.to_i64())? }
+        else if kind == "recovery" { antigen.recovery.store(rules_of("")?, "ann", antigen.recovery.new_codes()?, .None, 0)? }
+        else {
+            let rules = rules_of("")?
+            rules.codes = antigen.otp.OtpPolicy { type: HOTP }
+            let secret = antigen.otp.new_secret()?
+            let _ = antigen.otp.enrol(rules, "ann", secret, if kind == "named" { "phone" } else { "" }, clot.Beat {}.code(secret, 0)?)?
+        }
+        "done"
+    } catch {
+        Busy {} => "busy",
+        Refused.LabelTaken => "label taken",
+        Refused.LabelMissing => "label missing",
+        _ => "failed",
+    }
+}
+
+priv fn request_in_file(path: str, kind: str, worker: u64) -> str needs { Hemostat, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let said: Option<str> = try { provide { sql.sqlite.Open(path, trusted: true) } { request(kind, worker) } }
+    said ?? "the file did not open"
+}
+
+priv fn request_as_replica(pool: sql.pg.Pool, kind: str, worker: u64) -> str
+    needs { Hemostat, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    provide { sql.pg.Pooled(pool) } { request(kind, worker) }
+}
+
+/// What the user must have after these answers to requests of a kind.
+priv fn judge(kind: str, answers: Vec<str>)
+    needs { sql.Db, Hemostat, std.sys.Random, std.test.Asserts } fails { sql.Error, clot.Error, Busy, Refused, antigen.policy.Rejected }
+{
+    let done = answers.filter({ said => said == "done" }).len()
+    let all = marrow.credential.list(REALM, "ann", "")?
+    match kind {
+        "password" => {
+            for said in answers { assert said == "done" || said == "busy" }
+            // Each one that was set is either the password or an old one.
+            assert done > 0 && all.len() == done && marrow.credential.list(REALM, "ann", PASSWORD)?.len() == 1
+            let right: u64 = 0
+            for i in 0..REQUESTS { if antigen.password.check(rules_of("")?, known("ann")?, "password$i")?.is_right() { right += 1; assert answers[i] == "done" } }
+            assert right == 1
+        },
+        "recovery" => {
+            assert done == REQUESTS && all.len() == 1 && antigen.recovery.supply(all[0], 0)?.left == 12
+        },
+        _ => {
+            assert done == 1 && all.len() == 1
+            for said in answers { assert said == "done" || said == (if kind == "named" { "label taken" } else { "label missing" }) }
+        },
+    }
+    for own in all { let _ = marrow.credential.delete(REALM, "ann", own.id ?? "")? }
+}
+
+test "first setups at the same moment leave one of each kind" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Hemostat.Live(roomy()) } {
+        let path = vial.sqlite(marrow.migrations())?
+        for kind in ["password", "recovery", "named", "unnamed"] {
+            provide { sql.sqlite.Open(path, trusted: true) } {
+                if kind == "password" {
+                    plant()?
+                    plant_user("ann")?
+                }
+            }
+            let answers = std.tasks.run_workers(REQUESTS, |i: u64| -> str { request_in_file(path, kind, i) })
+            provide { sql.sqlite.Open(path, trusted: true) } { judge(kind, answers)? }
+        }
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } {
+                plant()?
+                plant_user("ann")?
+            }
+            for kind in ["password", "recovery", "named", "unnamed"] {
+                let answers = std.tasks.run_workers(REQUESTS, |i: u64| -> str { request_as_replica(pool, kind, i) })
+                provide { sql.pg.Pooled(pool) } { judge(kind, answers)? }
+            }
+        }
+    }
+}

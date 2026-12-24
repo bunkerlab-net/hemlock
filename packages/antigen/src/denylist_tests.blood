@@ -1,0 +1,125 @@
+namespace antigen.denylist
+
+/// What `scripts/record-antigen.sh` gave to Keycloak.
+priv const LIST: str = "password\nSecret123\r\n\nПАРОЛЬ\nİstanbul\nlast"
+
+test "a list becomes the same file as in Keycloak" {
+    provide { std.sys.Host } {
+        let theirs = std.sys.Fs.read("packages/antigen/testdata/list.bloom")?
+        assert std.enc.hex_str(from_text(LIST, FALSE_POSITIVES)?.to_bloom()) == std.enc.hex_str(theirs)
+        let read = from_file("list.bloom", theirs)?
+        for listed in ["password", "PASSWORD", "secret123", "пароль", "LAST", ""] { assert read.contains(listed) }
+        assert !read.contains("passwords") && !read.contains("fine")
+    }
+}
+
+test "files that are no lists are refused" {
+    let good = from_text(LIST, FALSE_POSITIVES)?.to_bloom()
+    let other = good.clone()
+    other[0] = 0
+    let none = good.clone()
+    none[1] = 0
+    let long = good.clone()
+    long[2] = 255
+    let files: Vec<Vec<u8>> = [[], [120], other, none, long, good.slice(0, good.len() - 1), [1, 13, 0, 0, 0, 0]]
+    for file in files {
+        let read = try from_file("x.bloom", file)
+        assert read.is_err()
+    }
+    let latin = try from_file("x.txt", b"pass\xffword")
+    assert latin.is_err()
+    let shares: Vec<f64> = [0.0, 1.0, -0.5, 2.0]
+    for share in shares {
+        let made = try from_text("x", share)
+        assert made.is_err()
+    }
+}
+
+test "a filter refuses one of 10,000 other passwords by mistake" {
+    let many = ""
+    for i in 0u64..20_000 { many.push("word$i\n") }
+    let filter = from_text(many, FALSE_POSITIVES)?
+    let mistakes: u64 = 0
+    for i in 0u64..200_000 { if filter.contains("other$i") { mistakes += 1 } }
+    assert mistakes > 3 && mistakes < 50
+}
+
+priv fn check_lists() needs { sql.Db, std.sys.Random, std.test.Asserts } fails { sql.Error, clot.Error, Unreadable, Missing } {
+    let _ = marrow.migrate()?
+    // Enough passwords for a list of more than one part.
+    let many = ""
+    for i in 0u64..5_000 { many.push("word$i\n") }
+    let filter = from_text(many, FALSE_POSITIVES)?
+    assert filter.bits.len() > 2 * marrow.denylist.PART
+    save("many.txt", filter, 1)?
+    save("few.txt", from_text(LIST, FALSE_POSITIVES)?, 2)?
+    for i in 0u64..100 { assert is_listed("many.txt", "WORD${i * 49}")? }
+    assert is_listed("few.txt", "last")? && !is_listed("few.txt", "word1")?
+    // A new list with the name takes the place of the old one.
+    save("many.txt", from_text("one", FALSE_POSITIVES)?, 3)?
+    assert is_listed("many.txt", "One")? && !is_listed("many.txt", "word1")?
+    assert [list.name.clone() for list in marrow.denylist.list()?] == ["few.txt", "many.txt"]
+    // Without its list, a rule refuses to answer.
+    assert marrow.denylist.delete("few.txt")? && !marrow.denylist.delete("few.txt")?
+    let gone = try { let _ = is_listed("few.txt", "last")?; false } catch { Missing {} => true, e => fail e }
+    assert gone
+}
+
+test "a stored list is read in parts" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } { check_lists()? }
+        if antigen.postgres_url() is .Some(url) {
+            let pool = antigen.postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { check_lists()? }
+        }
+    }
+}
+
+/// One of several replicas. The first two store a list again and again, and the others read it.
+/// Returns what went wrong.
+priv fn take_part(worker: u64, first: Filter, second: Filter) -> str needs { sql.Db, std.sys.Random } {
+    for i in 0u64..10 {
+        let said = try {
+            if worker < 2 { save("list.txt", if (i + worker) % 2 == 0 { first } else { second }, 0)?; "" }
+            else if !is_listed("list.txt", "in both")? { "a listed password was free" }
+            else if is_listed("list.txt", "in neither")? { "a free password was listed" } else { "" }
+        } catch {
+            sql.Error.UniqueViolation => "two writers met",
+            Missing {} => "the list was missing",
+            _ => "a query failed",
+        }
+        if !said.is_empty() { return said }
+    }
+    ""
+}
+
+priv fn take_part_in_file(path: str, worker: u64, first: Filter, second: Filter) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let said: Option<str> = try { provide { sql.sqlite.Open(path, trusted: true) } { take_part(worker, first, second) } }
+    said ?? "the file did not open"
+}
+
+priv fn take_part_as_replica(pool: sql.pg.Pool, worker: u64, first: Filter, second: Filter) -> str
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    provide { sql.pg.Pooled(pool) } { take_part(worker, first, second) }
+}
+
+test "a list stays whole while replicas replace it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let many = "in both\n"
+        for i in 0u64..5_000 { many.push("word$i\n") }
+        let (first, second) = (from_text(many, FALSE_POSITIVES)?, from_text("in both", FALSE_POSITIVES)?)
+        let path = vial.sqlite(marrow.migrations())?
+        provide { sql.sqlite.Open(path, trusted: true) } { save("list.txt", first, 0)? }
+        assert std.tasks.run_workers(4, |i: u64| -> str { take_part_in_file(path, i, first, second) }) == ["", "", "", ""]
+        if antigen.postgres_url() is .Some(url) {
+            let pool = antigen.postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { let _ = marrow.migrate()? }
+            // The two writers make the list first, so that every reader finds one.
+            assert std.tasks.run_workers(2, |i: u64| -> str { take_part_as_replica(pool, i, first, second) }) == ["", ""]
+            assert std.tasks.run_workers(8, |i: u64| -> str { take_part_as_replica(pool, i, first, second) }) == ["", "", "", "", "", "", "", ""]
+        }
+    }
+}

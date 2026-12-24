@@ -1,0 +1,149 @@
+/// Recovery codes: a list of codes on paper, for when the authenticator app is lost. Each works once,
+/// and only in the order of the list.
+namespace antigen.recovery
+
+/// One code that was not used yet.
+priv struct Code { number: i64, hash: str }
+
+/// `credentialData`. The first two fields mean nothing today, but stay as they are.
+priv struct Data { iterations: Option<i64> = .None, algorithm: Option<str> = .None, total: i64, remaining: i64 }
+
+priv struct Stored { data: Data, codes: Vec<Code> }
+
+priv fn number(data: std.json.Value, name: str) -> Option<i64> { if data.get_view(name) is .Some(value) { value.as_i64() } else { .None } }
+
+priv fn text(data: std.json.Value, name: str) -> Option<str> { if data.get_view(name) is .Some(value) { value.as_str() } else { .None } }
+
+priv fn Stored.of(own: plasma.Credential) -> Stored fails { antigen.Refused } {
+    let damaged = antigen.Refused.Unusable { message: "Recovery codes need credentialData and secretData in JSON" }
+    let data = std.json.Value.parse(own.credential_data ?? "") catch { _ => fail damaged }
+    let secret = std.json.Value.parse(own.secret_data ?? "") catch { _ => fail damaged }
+    let .Some(list) = secret.get_view("codes") else { fail damaged }
+    let .List { items } = list else { fail damaged }
+    let codes: Vec<Code> = []
+    for i in 0..items.len() {
+        let .Some(hash) = text(items.get(i), "encodedHashedValue") else { fail damaged }
+        codes.push(Code { number: number(items.get(i), "number") ?? 0, hash })
+    }
+    Stored {
+        data: Data {
+            iterations: number(data, "hashIterations"), algorithm: text(data, "algorithm"),
+            total: number(data, "totalCodes") ?? 0, remaining: number(data, "remainingCodes") ?? 0,
+        },
+        codes: move codes,
+    }
+}
+
+/// Fails if the codes could never be checked.
+fn check_stored(own: plasma.Credential) fails { antigen.Refused } { let _ = Stored.of(own)? }
+
+priv fn Data.text(d: Data) -> str {
+    let out = std.json.Writer.new()
+    out.object { mut o =>
+        if d.iterations is .Some(n) { o.field_i64("hashIterations", n) }
+        if d.algorithm is .Some(name) { o.field_str("algorithm", name) }
+        o.field_i64("totalCodes", d.total)
+        o.field_i64("remainingCodes", d.remaining)
+    }
+    out.finish()
+}
+
+priv fn secret_text(codes: Vec<Code>) -> str {
+    let out = std.json.Writer.new()
+    out.object { mut o =>
+        o.field_array("codes") { mut list =>
+            for code in codes {
+                list.object { mut one =>
+                    one.field_i64("number", code.number)
+                    one.field_str("encodedHashedValue", code.hash)
+                }
+            }
+        }
+    }
+    out.finish()
+}
+
+/// Twelve new codes, to show once. Keep them on the server until the user says that they are written
+/// down, and then call [[store]].
+pub fn new_codes() -> Vec<str> needs { std.sys.Random } fails { clot.Error } { clot.new_recovery_codes()? }
+
+/// Stores the hashes of new codes, in place of the codes that the user had.
+pub fn store(rules: antigen.Rules, user_id: str, codes: [str], label: Option<str>, now: i64)
+    needs { sql.Db, std.sys.Random } fails { sql.Error, clot.Error, antigen.Refused }
+{
+    let list: Vec<Code> = []
+    for code in codes { list.push(Code { number: list.len().to_i64() + 1, hash: clot.hash_recovery_code(code) }) }
+    let count = codes.len.to_i64()
+    let data = Data { algorithm: .Some("SHA-512"), total: count, remaining: count }
+    let own = plasma.Credential {
+        id: .Some(antigen.new_id()?), type: .Some(antigen.RECOVERY_CODES.clone()), user_label: label.clone(), created_date: .Some(now),
+        secret_data: .Some(secret_text(list)), credential_data: .Some(data.text()),
+    }
+    sql.tx_write(|mut tx: sql.Tx| -> () { provide { sql.InTx(tx.id()) } { put(rules.realm_id, user_id, antigen.lock(rules.realm_id, user_id)?, own, now)? } })?
+}
+
+/// Stores `own` in place of the recovery codes in `stored`. The user must be locked in this transaction.
+fn put(realm_id: str, user_id: str, stored: Vec<plasma.Credential>, own: plasma.Credential, now: i64) needs { sql.Db } fails { sql.Error, antigen.Refused } {
+    antigen.check_label([], antigen.RECOVERY_CODES, "", own.user_label)?
+    for old in stored { if antigen.is_type(old, antigen.RECOVERY_CODES) { let _ = marrow.credential.delete(realm_id, user_id, old.id ?? "")? } }
+    marrow.credential.create(realm_id, user_id, own.id ?? "", own, now)?
+}
+
+/// Checks the next code of the list, and returns how many are left after it, or `.None` for a wrong
+/// code. People may type the code with dashes. Of several logins with one code, exactly one succeeds.
+///
+/// With the last code the list goes away, and the user has to make a new one before the login ends.
+pub fn check(rules: antigen.Rules, user_id: str, code: str) -> Option<u64> needs { sql.Db } fails { sql.Error } {
+    let realm_id = rules.realm_id
+    let found = marrow.credential.list(realm_id, user_id, antigen.RECOVERY_CODES)?
+    if found.is_empty() { return .None }
+    let own = found[0]
+    let .Ok(stored) = try Stored.of(own) else { return .None }
+    if stored.codes.is_empty() { return .None }
+    if !clot.check_recovery_code(code.replace("-", ""), stored.codes[0].hash) { return .None }
+
+    stored.codes = stored.codes.slice(1, stored.codes.len())
+    let left = stored.codes.len()
+    let secret = secret_text(stored.codes)
+    stored.data.remaining = left.to_i64()
+    let data = stored.data.text()
+    let is_first = false
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            is_first = marrow.credential.replace_data(realm_id, user_id, own, secret, data)?
+            if is_first && left == 0 {
+                let _ = marrow.credential.delete(realm_id, user_id, own.id ?? "")?
+                marrow.user.add_required_action(realm_id, user_id, antigen.CONFIGURE_RECOVERY_CODES)?
+            }
+        }
+    })?
+    if is_first { .Some(left) } else { .None }
+}
+
+/// What the account console says about recovery codes.
+@derive(Copy, Eq, Show)
+pub struct Supply {
+    pub total: i64,
+    pub left: i64,
+    /// Whether to ask for new codes.
+    pub is_low: bool,
+}
+
+/// How many codes a credential still has. Fails with `Unusable` if its data is damaged.
+pub fn supply(own: plasma.Credential, threshold: i32) -> Supply fails { antigen.Refused } {
+    let data = Stored.of(own)?.data
+    Supply { total: data.total, left: data.remaining, is_low: data.remaining < threshold.to_i64() }
+}
+
+/// With fewer codes than this, the user should make new ones. The setting `warning_threshold` of the
+/// required action `CONFIGURE_RECOVERY_AUTHN_CODES` counts before the password policy.
+pub fn threshold(rules: antigen.Rules, actions: [plasma.RequiredAction]) -> i32 {
+    for action in actions {
+        if (action.provider_id ?? "") != antigen.CONFIGURE_RECOVERY_CODES { continue }
+        let config = action.config ?? std.BTreeMap.new()
+        if config.get_view("warning_threshold") is .Some(setting) {
+            if setting is .Some(text) { if phenotype.number.parse_int(text) is .Some(own) { return own } }
+        }
+    }
+    rules.passwords.recovery_threshold()
+}

@@ -1,0 +1,108 @@
+/// Credentials of realm files that are old, damaged or written by hand. `scripts/record-antigen.sh` has
+/// what Keycloak does with them in requests, and it does the same with files.
+namespace antigen
+
+/// The value and salt of the password "secret" with one PBKDF2 pass.
+priv fn hashed(data: str) -> plasma.Credential needs { std.sys.Random } fails { clot.Error } {
+    let made = clot.Scar.hash("secret", clot.ScarPolicy { iterations: 1, ..clot.ScarPolicy.default(.Pbkdf2Sha512) })?
+    plasma.Credential { type: .Some("password"), credential_data: .Some(data.clone()), secret_data: .Some(made.secret_data()) }
+}
+
+priv fn device(data: str) -> plasma.Credential {
+    plasma.Credential { type: .Some("otp"), credential_data: .Some(data.clone()), secret_data: .Some("{\"value\":\"12345678901234567890\"}") }
+}
+
+/// What an import of these credentials says about the user "ann", and what the user has afterwards.
+priv fn take(list: Vec<plasma.Credential>) -> (Vec<str>, Vec<plasma.Credential>)
+    needs { sql.Db, Hemostat, std.sys.Random } fails { sql.Error, clot.Error, Busy, Refused, antigen.policy.Rejected }
+{
+    let rules = rules_of("length(4)")?
+    for old in marrow.credential.list(REALM, "ann", "")? { let _ = marrow.credential.delete(REALM, "ann", old.id ?? "")? }
+    let ready = antigen.credential.prepare(rules, antigen.password.Person { username: .Some("ann") }, [], list, .File, 0) catch {
+        antigen.credential.Unfit { user, why } => return ([antigen.credential.Unfit { user, why }.text()], []),
+        e => fail e,
+    }
+    antigen.credential.store(rules, "ann", ready, 0)?
+    (ready.warnings.clone(), marrow.credential.list(REALM, "ann", "")?)
+}
+
+test "a realm file keeps credentials that this server cannot check, and says so" {
+    provide { std.sys.Host, Hemostat.Live(HemostatOptions { at_once: 1, waiting: 0, memory_kib: 8_192 }) } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } {
+            plant()?
+            plant_user("ann")?
+            let empty = plasma.Credential { type: .Some("password"), credential_data: .Some("{}"), secret_data: .Some("{}") }
+            for own in [
+                hashed("{\"hashIterations\":1,\"algorithm\":\"bcrypt\"}")?, empty.clone(),
+                hashed("{\"hashIterations\":5,\"algorithm\":\"argon2\",\"additionalParameters\":{\"hashLength\":[\"64\"],\"memory\":[\"65536\"],\"type\":[\"id\"],\"version\":[\"1.3\"],\"parallelism\":[\"1\"]}}")?,
+                device("{\"subType\":\"totp\",\"digits\":4,\"period\":30,\"algorithm\":\"HmacSHA1\"}"),
+                plasma.Credential { type: .Some("recovery-authn-codes"), credential_data: .Some("{}"), secret_data: .Some("{}") },
+            ] {
+                let (said, kept) = take([own.clone()])?
+                assert said.len() == 1 && said[0].starts_with("A credential of user ann was kept, but nobody can log in with it: ")
+                assert kept.len() == 1 && kept[0].credential_data == own.credential_data && kept[0].secret_data == own.secret_data
+                assert !antigen.password.check(rules_of("")?, known("ann")?, "secret")?.is_right()
+            }
+            // A second factor that nobody can use still asks for a code.
+            let _ = take([device("{\"digits\":4}")])?
+            let devices = antigen.otp.devices(rules_of("")?, "ann")?
+            assert devices.len() == 1 && !antigen.otp.check(rules_of("")?, "ann", devices[0].id, "1234")?
+            // A new password takes the place of one that cannot be checked.
+            let _ = take([empty])?
+            antigen.password.set(rules_of("passwordHistory(3)")?, "ann", "other", .None, 1)?
+            assert antigen.password.check(rules_of("")?, known("ann")?, "other")?.is_right()
+        }
+    }
+}
+
+test "a realm file that Keycloak refuses is refused with the user and the reason" {
+    provide { std.sys.Host, Hemostat.Live(roomy()) } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } {
+            plant()?
+            plant_user("ann")?
+            let phone = plasma.Credential { user_label: .Some("Phone"), ..device("{\"subType\":\"totp\",\"digits\":6,\"period\":30,\"algorithm\":\"HmacSHA1\"}") }
+            let again = plasma.Credential { user_label: .Some("PHONE"), ..phone.clone() }
+            let refusals: Vec<(Vec<plasma.Credential>, str)> = [
+                ([hashed("x")?], "A credential of type password needs credentialData and secretData in JSON"),
+                ([hashed("[]")?], "A credential of type password needs credentialData and secretData in JSON"),
+                ([plasma.Credential { type: .Some("password"), value: .Some("abc") }], "the password breaks the password policy (invalidPasswordMinLengthMessage)"),
+                ([phone, again], "two credentials of one type have the same label"),
+                ([plasma.Credential {}], "A credential needs a type"),
+            ]
+            for (list, why) in refusals {
+                let (said, kept) = take(list)?
+                assert said == ["The credentials of user ann were refused: $why"] && kept.is_empty()
+            }
+        }
+    }
+}
+
+test "credentials that were written by hand work" {
+    provide { std.sys.Host, Hemostat.Live(roomy()) } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } {
+            plant()?
+            plant_user("ann")?
+            let (said, kept) = take([
+                hashed("{\"hashIterations\":\"1\",\"algorithm\":\"pbkdf2-sha512\"}")?,
+                device("{\"subType\":\"totp\",\"digits\":\"6\",\"counter\":\"0\",\"period\":\"30\",\"algorithm\":\"HmacSHA1\"}"),
+            ])?
+            assert said.is_empty() && kept.len() == 2
+            assert antigen.password.check(rules_of("")?, known("ann")?, "secret")?.is_right()
+            let code = clot.Beat {}.code("12345678901234567890", (marrow.database_time()? / 30_000).to_u64())?
+            assert antigen.otp.check(rules_of("")?, "ann", kept[1].id ?? "", code)?
+        }
+    }
+}
+
+test "of two credentials with one id the first counts" {
+    provide { std.sys.Host, Hemostat.Live(roomy()) } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } {
+            plant()?
+            plant_user("ann")?
+            let own = plasma.Credential { id: .Some("same"), ..hashed("{\"hashIterations\":1,\"algorithm\":\"pbkdf2-sha512\"}")? }
+            let (said, kept) = take([own, plasma.Credential { id: .Some("same"), type: .Some("password"), value: .Some("plain") }])?
+            assert said.is_empty() && kept.len() == 1 && kept[0].id == .Some("same")
+            assert antigen.password.check(rules_of("")?, known("ann")?, "secret")?.is_right()
+        }
+    }
+}

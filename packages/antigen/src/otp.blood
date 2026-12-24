@@ -1,0 +1,225 @@
+/// One-time codes from an authenticator app or a small device: TOTP counts time, and HOTP counts uses.
+namespace antigen.otp
+
+/// `otpPolicy*` of a realm: how new devices make their codes, and how far a code may be off.
+@derive(Eq, Show)
+pub struct OtpPolicy {
+    /// `totp` or `hotp`.
+    pub type: str = "totp",
+    pub algorithm: str = "HmacSHA1",
+    pub initial_counter: i32 = 0,
+    pub digits: i32 = 6,
+    /// How many codes before and after the current one still count. HOTP looks only ahead.
+    pub look_ahead: i32 = 1,
+    /// Seconds.
+    pub period: i32 = 30,
+    /// Whether a TOTP code works more than once.
+    pub is_reusable: bool = false,
+}
+
+/// The settings of a realm. They count only together with their type, as in Keycloak.
+pub fn OtpPolicy.of_realm(realm: plasma.Realm) -> OtpPolicy {
+    let .Some(type) = realm.otp_policy_type else { return OtpPolicy {} }
+    OtpPolicy {
+        type: type.clone(), algorithm: realm.otp_policy_algorithm.clone() ?? "", initial_counter: realm.otp_policy_initial_counter ?? 0,
+        digits: realm.otp_policy_digits ?? 0, look_ahead: realm.otp_policy_look_ahead_window ?? 0, period: realm.otp_policy_period ?? 0,
+        is_reusable: realm.otp_policy_code_reusable ?? false,
+    }
+}
+
+priv fn OtpPolicy.window(p: OtpPolicy) -> u64 { std.num.max(p.look_ahead, 0).to_u64() }
+
+/// The kind of code that a stored device or a policy describes.
+priv struct Pulse { is_counted: bool, beat: clot.Beat, counter: u64 }
+
+priv fn unusable(message: str) -> antigen.Refused { antigen.Refused.Unusable { message: message.clone() } }
+
+priv fn pulse(type: str, algorithm: str, digits: i64, period: i64, counter: i64) -> Pulse fails { antigen.Refused } {
+    let is_counted = type == antigen.HOTP
+    if !is_counted && type != antigen.TOTP { fail unusable("The type of a one-time code must be totp or hotp") }
+    let .Some(hash) = clot.BeatHash.from_name(algorithm) else { fail unusable("One-time codes need HmacSHA1, HmacSHA256 or HmacSHA512") }
+    if digits < 6 || digits > 8 { fail unusable("One-time codes need 6 to 8 digits") }
+    if !is_counted && (period < 1 || period > std.i32.MAX.to_i64()) { fail unusable("The period of one-time codes must be at least one second") }
+    if counter < 0 || counter > std.i32.MAX.to_i64() { fail unusable("The counter of one-time codes is out of range") }
+    // Keycloak also stores a period for HOTP, where it means nothing and can be 0.
+    Pulse { is_counted, beat: clot.Beat { hash, digits: digits.to_u64(), period: if is_counted { 30 } else { period.to_u64() } }, counter: counter.to_u64() }
+}
+
+/// A stored device with its secret.
+priv struct Device { pulse: Pulse, key: Vec<u8>, period: i64, encoding: Option<str> }
+
+/// A whole number, also one that was written as text. Keycloak reads both.
+priv fn whole(data: std.json.Value, name: str) -> i64 {
+    let .Some(value) = data.get_view(name) else { return 0 }
+    if value.as_str() is .Some(text) { (phenotype.number.parse_int(text) ?? 0).to_i64() } else { value.as_i64() ?? 0 }
+}
+
+priv fn word(data: std.json.Value, name: str) -> Option<str> { if data.get_view(name) is .Some(value) { value.as_str() } else { .None } }
+
+/// Base32 as Keycloak reads it, which skips every character that does not belong to it.
+priv fn base32(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let (held, bits) = (0u64, 0u64)
+    let bytes: [u8] = text
+    for c in bytes {
+        let digit: u8 = if c >= 'A' && c <= 'Z' { c - 'A' } else if c >= 'a' && c <= 'z' { c - 'a' } else if c >= '2' && c <= '7' { c - '2' + 26 } else { continue }
+        held = (held << 5 | digit.to_u64()) & 0xfff
+        bits += 5
+        if bits >= 8 {
+            bits -= 8
+            out.push(((held >> bits) & 0xff).to_u8())
+        }
+    }
+    out
+}
+
+priv fn Device.of(own: plasma.Credential) -> Device fails { antigen.Refused } {
+    let damaged = "A one-time code credential needs credentialData and secretData in JSON"
+    let data = std.json.Value.parse(own.credential_data ?? "") catch { _ => fail unusable(damaged) }
+    let secret = std.json.Value.parse(own.secret_data ?? "") catch { _ => fail unusable(damaged) }
+    let .Some(value) = word(secret, "value") else { fail unusable(damaged) }
+    let period = whole(data, "period")
+    let made = pulse(word(data, "subType") ?? "", word(data, "algorithm") ?? "", whole(data, "digits"), period, whole(data, "counter"))?
+    let encoding = word(data, "secretEncoding")
+    let key = if encoding is .Some(name) {
+        if std.text.ascii_upper_str(name) != "BASE32" { fail unusable("The secret of a one-time code can only be encoded in BASE32") }
+        base32(value)
+    } else { std.bytes.of_str(value) }
+    if key.is_empty() { fail unusable("The secret of a one-time code is empty") }
+    Device { pulse: made, key: move key, period, encoding }
+}
+
+/// Fails if codes for this credential could never be checked.
+fn check_stored(own: plasma.Credential) fails { antigen.Refused } { let _ = Device.of(own)? }
+
+/// Keycloak's `credentialData`.
+priv fn data_of(p: Pulse, period: i64, counter: u64, encoding: Option<str>) -> str {
+    let out = std.json.Writer.new()
+    out.object { mut o =>
+        o.field_str("subType", if p.is_counted { antigen.HOTP } else { antigen.TOTP })
+        o.field_u64("digits", p.beat.digits)
+        o.field_u64("counter", counter)
+        o.field_i64("period", period)
+        o.field_str("algorithm", p.beat.hash.name())
+        if encoding is .Some(name) { o.field_str("secretEncoding", name) }
+    }
+    out.finish()
+}
+
+priv fn secret_of(secret: str) -> str {
+    let out = std.json.Writer.new()
+    out.object { mut o => o.field_str("value", secret) }
+    out.finish()
+}
+
+/// Remembers that a TOTP code was used, until its time is over. Returns `false` if it was used before.
+/// Of several logins with one code at the same moment, exactly one gets `true`.
+///
+/// The code counts and not its period, because one code can by chance be right for two periods.
+priv fn use_up(realm_id: str, credential_id: str, code: str, p: Pulse, window: u64, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let life = p.beat.period.to_i64() * 1_000 * (2 * std.num.min(window, clot.MAX_WINDOW).to_i64() + 1)
+    marrow.once.put(realm_id, plasma.SingleUseObject { key: "otp.$credential_id.$code", notes: std.BTreeMap.new(), expires_at: now + life })?
+}
+
+/// Checks a code of one device. A code that is right is used up, unless the realm lets TOTP codes be
+/// used again. An HOTP counter only goes up, also when several replicas check codes at once.
+///
+/// Do not call this inside a transaction: if that fails later, the code would work once more. The time
+/// is that of the database, so that replicas agree on it.
+pub fn check(rules: antigen.Rules, user_id: str, credential_id: str, code: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let .Some(own) = marrow.credential.find(rules.realm_id, user_id, credential_id)? else { return false }
+    if !antigen.is_type(own, antigen.OTP) { return false }
+    let .Ok(device) = try Device.of(own) else { return false }
+    let window = rules.codes.window()
+    if device.pulse.is_counted {
+        let next = device.pulse.beat.check_hotp(device.key, code, device.pulse.counter, window) catch { _ => return false }
+        let .Some(counter) = next else { return false }
+        if counter > std.i32.MAX.to_u64() { return false }
+        return marrow.credential.replace_data(rules.realm_id, user_id, own, own.secret_data ?? "", data_of(device.pulse, device.period, counter, device.encoding))?
+    }
+    let now = marrow.database_time()?
+    let step = device.pulse.beat.check_totp(device.key, code, (now / 1_000).to_u64(), window) catch { _ => return false }
+    if step.is_none() { return false }
+    if rules.codes.is_reusable { return true }
+    use_up(rules.realm_id, credential_id, code, device.pulse, window, now)?
+}
+
+/// A device in a list that the user chooses from. The first one is the one that the user prefers.
+@derive(Eq, Show)
+pub struct Choice { pub id: str, pub label: Option<str> }
+
+pub fn devices(rules: antigen.Rules, user_id: str) -> Vec<Choice> needs { sql.Db } fails { sql.Error } {
+    [Choice { id: own.id.clone() ?? "", label: own.user_label.clone() } for own in marrow.credential.list(rules.realm_id, user_id, antigen.OTP)?]
+}
+
+/// A secret for a new device. Keep it on the server until the user has shown a first code.
+pub fn new_secret() -> str needs { std.sys.Random } fails { clot.Error } { clot.new_beat_secret()? }
+
+/// Stores a new device after its first code was right, and returns the id of the credential. That code
+/// is then used up.
+///
+/// It fails with `CodeMissing`, `CodeWrong`, `LabelTaken`, or `LabelMissing` if the user has another
+/// device and gave this one no name.
+pub fn enrol(rules: antigen.Rules, user_id: str, secret: str, label: str, code: str) -> str
+    needs { sql.Db, std.sys.Random } fails { sql.Error, clot.Error, antigen.Refused }
+{
+    if plasma.java.is_blank(code) { fail antigen.Refused.CodeMissing }
+    let policy = rules.codes
+    let made = pulse(policy.type, policy.algorithm, policy.digits.to_i64(), policy.period.to_i64(), policy.initial_counter.to_i64())?
+    let window = policy.window()
+    let now = marrow.database_time()?
+    let counter = made.counter
+    if made.is_counted {
+        let .Some(next) = made.beat.check_hotp(secret, code, counter, window)? else { fail antigen.Refused.CodeWrong }
+        counter = next
+    } else if made.beat.check_totp(secret, code, (now / 1_000).to_u64(), window)?.is_none() { fail antigen.Refused.CodeWrong }
+    let id = antigen.new_id()?
+    let own = plasma.Credential {
+        type: .Some(antigen.OTP.clone()), user_label: .Some(label.clone()), created_date: .Some(now),
+        secret_data: .Some(secret_of(secret)), credential_data: .Some(data_of(made, policy.period.to_i64(), counter, .None)),
+    }
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            let stored = antigen.lock(rules.realm_id, user_id)?
+            let others = stored.find_index { credential => antigen.is_type(credential, antigen.OTP) }
+            if others.is_some() && plasma.java.is_blank(label) { fail antigen.Refused.LabelMissing }
+            antigen.check_label(stored, antigen.OTP, id, own.user_label)?
+            marrow.credential.create(rules.realm_id, user_id, id, own, now)?
+            if !made.is_counted && !policy.is_reusable { let _ = use_up(rules.realm_id, id, code, made, window, now)? }
+        }
+    })?
+    id
+}
+
+/// `URLEncoder.encode` in UTF-8.
+priv fn encoded(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let bytes: [u8] = text
+    for b in bytes {
+        if std.text.is_ascii_alnum(b) || b == '.' || b == '-' || b == '*' || b == '_' { out.push_byte(b) }
+        else if b == ' ' { out.push_byte('+') }
+        else { out.push_byte('%'); out.push_hex(b.to_u64(), 2, .Upper) }
+    }
+    out.to_str() ?? ""
+}
+
+/// The address in the QR code that an authenticator app scans. `issuer` is the display name of the
+/// realm, or its name if it has none. The address holds the secret.
+pub fn OtpPolicy.uri(p: OtpPolicy, issuer: str, username: str, secret: str) -> str {
+    // A colon would end the name of the issuer.
+    let name = encoded(issuer.replace(":", " ")).replace("+", "%20")
+    let algorithm = p.algorithm.replace("HmacSHA", "SHA")
+    let last = if p.type == antigen.HOTP { "counter=${p.initial_counter}" } else { "period=${p.period}" }
+    "otpauth://${p.type}/$name:${encoded(username)}?secret=${clot.beat_secret_base32(secret)}&digits=${p.digits}&algorithm=$algorithm&issuer=$name&$last"
+}
+
+/// The secret for people who type it: base32 in groups of four.
+pub fn secret_text(secret: str) -> str {
+    let all = clot.beat_secret_base32(secret)
+    let out = ""
+    for i in 0..all.len() {
+        if i > 0 && i % 4 == 0 { out.push(" ") }
+        out.push(all[i..i + 1])
+    }
+    out
+}

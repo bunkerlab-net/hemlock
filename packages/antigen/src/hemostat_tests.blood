@@ -1,0 +1,90 @@
+namespace antigen
+
+priv fn drop(realm_id: str, memory: u64, gate: u64) -> Drop { Drop { realm_id: realm_id.clone(), memory, gate } }
+
+test "the next turn goes to the realm that has the fewest" {
+    let stream = Stream { running: ["a", "a", "b"], memory: 0, free: [] }
+    assert next_turn(stream).is_none()
+    stream.waiting = [drop("a", 0, 0), drop("b", 0, 1), drop("b", 0, 2)]
+    assert next_turn(stream) == .Some(1)
+    stream.waiting.push(drop("c", 0, 3))
+    assert next_turn(stream) == .Some(3)
+    stream.running = []
+    assert next_turn(stream) == .Some(0)
+}
+
+test "small hashes do not keep a large one out" {
+    let options = HemostatOptions { at_once: 9, waiting: 9, memory_kib: 100 }
+    let gates = new_gates(options)
+    let stream = Stream { running: ["a"], memory: 50, waiting: [drop("a", 80, 0), drop("a", 10, 1)], free: [] }
+    advance(mut stream, options, gates)
+    assert stream.waiting.len() == 2 && stream.memory == 50
+    stream.memory = 100
+    advance(mut stream, options, gates)
+    assert stream.waiting.is_empty() && stream.memory == 10 && gates[0].available_permits() == 1 && gates[1].available_permits() == 1
+}
+
+test "passwords leave a quarter of the workers alone" {
+    assert HemostatOptions.fit(4, 32) == HemostatOptions { at_once: 4, waiting: 20 }
+    assert HemostatOptions.fit(12, 4) == HemostatOptions { at_once: 3, waiting: 0 }
+    assert HemostatOptions.fit(0, 1) == HemostatOptions { at_once: 1, waiting: 0 }
+}
+
+/// Asks for a turn that another request has. The fifth who is refused ends that one.
+priv fn push_in(options: HemostatOptions, stream: std.sync.Mutex<Stream>, gates: Vec<std.sync.Semaphore>, refused: std.sync.Atomic<u64>) -> str {
+    let came = try enter(options, stream, gates, "a", 1)
+    if came.is_ok() {
+        leave(options, stream, gates, "a", 1)
+        return "made"
+    }
+    if refused.fetch_add(1, .AcqRel) == 4 {
+        // Another realm still finds a place to wait.
+        assert stream.with(|mut s: Stream| -> u64 { s.waiting.len() }) == 3
+        leave(options, stream, gates, "a", 1)
+        if (try enter(options, stream, gates, "b", 1)).is_err() { return "kept out" }
+        leave(options, stream, gates, "b", 1)
+    }
+    "busy"
+}
+
+test "who finds no place to wait is told so at once, and a realm leaves places for others" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let options = HemostatOptions { at_once: 1, waiting: 4, memory_kib: 1, wait_ms: 60_000 }
+        let stream = new_stream(options)
+        defer dismiss(move stream)
+        let gates = new_gates(options)
+        let refused: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+        enter(options, stream, gates, "a", 1)?
+        let results = std.tasks.run_workers(8, |_i: u64| -> str { push_in(options, stream, gates, refused) })
+        results.sort()
+        assert results == ["busy", "busy", "busy", "busy", "busy", "made", "made", "made"]
+    }
+}
+
+/// Takes turns with different needs, and never waits long.
+priv fn mill(options: HemostatOptions, stream: std.sync.Mutex<Stream>, gates: Vec<std.sync.Semaphore>, worker: u64) -> u64 needs { std.tasks.Tasks } {
+    let made: u64 = 0
+    for i in 0u64..200 {
+        let (realm_id, memory) = (if (worker + i) % 3 == 0 { "a" } else { "b" }, (worker * 7 + i) % 11)
+        if (try enter(options, stream, gates, realm_id, memory)).is_err() { continue }
+        made += 1
+        if i % 5 == 0 { std.tasks.sleep(std.time.Duration { ns: 300_000 }) ?? () }
+        leave(options, stream, gates, realm_id, memory)
+    }
+    made
+}
+
+test "every turn, all memory and every gate comes back" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Many give up at the moment when their gate opens.
+        let options = HemostatOptions { at_once: 3, waiting: 6, memory_kib: 10, wait_ms: 1 }
+        let stream = new_stream(options)
+        defer dismiss(move stream)
+        let gates = new_gates(options)
+        let made = std.tasks.run_workers(16, |i: u64| -> u64 { mill(options, stream, gates, i) })
+        assert made.any({ count => count > 0 })
+        let (running, waiting, memory, free) = stream.with(|mut s: Stream| -> (u64, u64, u64, u64) { (s.running.len(), s.waiting.len(), s.memory, s.free.len()) })
+        assert running == 0 && waiting == 0 && memory == 10 && free == 9
+        for i in 0..gates.len() { assert gates[i].available_permits() == 0 }
+    }
+}

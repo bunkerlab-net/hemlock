@@ -1,0 +1,156 @@
+/// Argon2 version 1.0, for passwords that were stored with it. `std` has version 1.3 (RFC 9106) only.
+///
+/// The versions differ in two places: the number that goes into the first hash, and that later passes
+/// replace a block here, where version 1.3 mixes it with what was there.
+namespace clot
+
+priv const VERSION: u32 = 0x10
+/// A block of 1 KiB, in words.
+priv const WORDS: u64 = 128
+
+@inline(always)
+@overflow(wrap)
+priv fn blend(x: u64, y: u64) -> u64 { x + y + 2 * (x & 0xffff_ffff) * (y & 0xffff_ffff) }
+
+@inline(always)
+priv fn turn_right(x: u64, by: u64) -> u64 { (x >> by) | (x << (64 - by)) }
+
+@inline(always)
+priv fn quarter(mut z: [u64; 128], a: u64, b: u64, c: u64, d: u64) {
+    z[a] = blend(z[a], z[b])
+    z[d] = turn_right(z[d] ^ z[a], 32)
+    z[c] = blend(z[c], z[d])
+    z[b] = turn_right(z[b] ^ z[c], 24)
+    z[a] = blend(z[a], z[b])
+    z[d] = turn_right(z[d] ^ z[a], 16)
+    z[c] = blend(z[c], z[d])
+    z[b] = turn_right(z[b] ^ z[c], 63)
+}
+
+/// The round of BLAKE2b on 16 words: four rows of two pairs. `pair` is the distance between pairs.
+@inline(always)
+priv fn round(mut z: [u64; 128], from: u64, pair: u64) {
+    let (a, b, c, d) = (from, from + 2 * pair, from + 4 * pair, from + 6 * pair)
+    quarter(mut z, a, b, c, d)
+    quarter(mut z, a + 1, b + 1, c + 1, d + 1)
+    quarter(mut z, a + pair, b + pair, c + pair, d + pair)
+    quarter(mut z, a + pair + 1, b + pair + 1, c + pair + 1, d + pair + 1)
+    quarter(mut z, a, b + 1, c + pair, d + pair + 1)
+    quarter(mut z, a + 1, b + pair, c + pair + 1, d)
+    quarter(mut z, a + pair, b + pair + 1, c, d + 1)
+    quarter(mut z, a + pair + 1, b, c + 1, d + pair)
+}
+
+/// `out = G(x, y)`, the compression function.
+priv fn compress(x: [u64; 128], y: [u64; 128], mut out: [u64; 128]) {
+    let sum: [u64; 128] = [0; 128]
+    for i in 0..WORDS { sum[i] = x[i] ^ y[i] }
+    for i in 0..WORDS { out[i] = sum[i] }
+    for row in 0u64..8 { round(mut out, row * 16, 2) }
+    for column in 0u64..8 { round(mut out, column * 2, 16) }
+    for i in 0..WORDS { out[i] = out[i] ^ sum[i] }
+}
+
+/// BLAKE2b with an output of any length, which Argon2 calls H'.
+priv fn stretch(input: [u8], len: u64) -> Vec<u8> fails { std.crypto.Blake2bError } {
+    let whole = std.bytes.Bytes.with_capacity(input.len + 4)
+    whole.push_u32_le(len.to_u32())
+    whole.push_bytes(input)
+    if len <= 64 { return std.crypto.blake2b(whole, len)? }
+    let out: Vec<u8> = Vec.with_capacity(len)
+    let last = std.crypto.blake2b(whole, 64)?
+    while len - out.len() > 64 {
+        for i in 0u64..32 { out.push(last[i]) }
+        let left = len - out.len()
+        last = std.crypto.blake2b(last, std.num.min(left, 64))?
+    }
+    for byte in last { out.push(byte) }
+    out
+}
+
+priv fn load(memory: Vec<u64>, block: u64) -> [u64; 128] {
+    let out: [u64; 128] = [0; 128]
+    let from: [u64] = memory.view_of()[block * WORDS..(block + 1) * WORDS]
+    for i in 0..WORDS { out[i] = from[i] }
+    out
+}
+
+priv fn store(mut memory: Vec<u64>, block: u64, value: [u64; 128]) { for i in 0..WORDS { memory[block * WORDS + i] = value[i] } }
+
+/// The caller has checked the settings and has bounded the work.
+fn argon2_v10(password: [u8], salt: [u8], p: std.crypto.Argon2Params, len: u64) -> Vec<u8> fails { std.crypto.Blake2bError } {
+    let lanes = p.parallelism.to_u64()
+    let segment = p.mem_kib.to_u64() / (4 * lanes)
+    let lane_len = 4 * segment
+    let start = std.crypto.Blake2b.new()
+    let head = std.bytes.Bytes.new()
+    for n in [p.parallelism, len.to_u32(), p.mem_kib, p.iterations, VERSION, p.variant.type_id(), password.len.to_u32()] { head.push_u32_le(n) }
+    start.update(head)
+    start.update(password)
+    let tail = std.bytes.Bytes.new()
+    tail.push_u32_le(salt.len.to_u32())
+    tail.push_bytes(salt)
+    // Neither a secret nor associated data.
+    tail.push_u64_le(0)
+    start.update(tail)
+    let seed: [u8; 72] = [0; 72]
+    start.finish_into_wipe(mut seed[0..64])
+
+    let memory: Vec<u64> = Vec.filled(lane_len * lanes * WORDS, 0u64)
+    defer std.mem.volatile_zero_slice(mut memory)
+    for lane in 0..lanes {
+        for column in 0u64..2 {
+            std.bytes.store_u32_le_slice(mut seed, 64, column.to_u32())
+            std.bytes.store_u32_le_slice(mut seed, 68, lane.to_u32())
+            let bytes = stretch(seed, 1024)?
+            for i in 0..WORDS { memory[(lane * lane_len + column) * WORDS + i] = std.bytes.load_u64_le(bytes, 8 * i) }
+        }
+    }
+
+    let zero: [u64; 128] = [0; 128]
+    for pass in 0..p.iterations.to_u64() {
+        for slice in 0u64..4 {
+            let blind = p.variant is .Argon2i || (p.variant is .Argon2id && pass == 0 && slice < 2)
+            for lane in 0..lanes {
+                let counter: [u64; 128] = [0; 128]
+                counter[0] = pass
+                counter[1] = lane
+                counter[2] = slice
+                counter[3] = lane_len * lanes
+                counter[4] = p.iterations.to_u64()
+                counter[5] = p.variant.type_id().to_u64()
+                let addresses: [u64; 128] = [0; 128]
+                let first: u64 = if pass == 0 && slice == 0 { 2 } else { 0 }
+                for index in first..segment {
+                    let column = slice * segment + index
+                    let before = lane * lane_len + if column == 0 { lane_len - 1 } else { column - 1 }
+                    if blind && (index == first || index % WORDS == 0) {
+                        counter[6] = index / WORDS + 1
+                        let half: [u64; 128] = [0; 128]
+                        compress(zero, counter, mut half)
+                        compress(zero, half, mut addresses)
+                    }
+                    let random = if blind { addresses[index % WORDS] } else { memory[before * WORDS] }
+                    let from_lane = if pass == 0 && slice == 0 { lane } else { (random >> 32) % lanes }
+                    let same = from_lane == lane
+                    // How many blocks of that lane can be used: those that are finished, without the
+                    // one that comes right before.
+                    let finished = if pass == 0 { slice * segment } else { lane_len - segment }
+                    let area = if same { finished + index - 1 } else if index == 0 { finished - 1 } else { finished }
+                    let low = random & 0xffff_ffff
+                    let back = area - 1 - ((area * ((low * low) >> 32)) >> 32)
+                    let origin = if pass == 0 || slice == 3 { 0 } else { (slice + 1) * segment }
+                    let made: [u64; 128] = [0; 128]
+                    compress(load(memory, before), load(memory, from_lane * lane_len + (origin + back) % lane_len), mut made)
+                    store(mut memory, lane * lane_len + column, made)
+                }
+            }
+        }
+    }
+
+    let sum: [u64; 128] = [0; 128]
+    for lane in 0..lanes { for i in 0..WORDS { sum[i] = sum[i] ^ memory[((lane + 1) * lane_len - 1) * WORDS + i] } }
+    let bytes: [u8; 1024] = [0; 1024]
+    for i in 0..WORDS { std.bytes.store_u64_le_slice(mut bytes, 8 * i, sum[i]) }
+    stretch(bytes, len)?
+}
