@@ -1,0 +1,447 @@
+/// Taking in a realm: what a request or a file describes becomes a whole realm, with the defaults for what it
+/// leaves out (`RealmManager.importRealm`).
+///
+/// [[read_in]] does everything that takes long and needs no transaction. [[take_in]] stores the result.
+namespace serum
+
+/// A realm that is ready to be stored.
+struct Intake {
+    id: str,
+    name: str,
+    whole: plasma.Realm,
+    keys: Vec<plasma.Component>,
+    users: Vec<plasma.User>,
+    /// The authorization settings of clients, by `clientId`.
+    servers: Vec<(str, plasma.ResourceServer)>,
+    /// What does not come in as it is described. An administrator has to hear of it.
+    notes: Vec<str>,
+}
+
+priv const DEFAULT_SCOPES: str = "createDefaultClientScopes"
+priv const OFFLINE: str = "offline_access"
+/// The scope of clients that call the admin API.
+priv const ADMIN_API: str = "kc-admin-api"
+priv const MANAGEMENT: str = "realm-management"
+
+// Roles
+
+/// The roles of a new realm by owner, while an import puts them together.
+priv struct Cast { roles: std.BTreeMap<str, Vec<plasma.Role>> }
+
+priv fn Cast.has(c: Cast, owner: str, name: str) -> bool { (c.roles.get_cloned(owner) ?? []).any({ own => own.name == .Some(name.clone()) }) }
+
+/// Adds a role unless one has its name. Returns whether it did.
+priv fn Cast.add(mut c: Cast, owner: str, role: plasma.Role) -> bool {
+    if c.has(owner, role.name ?? "") { return false }
+    let all = c.roles.remove(owner) ?? []
+    all.push(role.clone())
+    c.roles.insert(owner.clone(), move all)
+    true
+}
+
+/// Puts roles of one owner into the role `name` of `parent`.
+priv fn Cast.enclose(mut c: Cast, parent: str, name: str, owner: str, children: Vec<str>) {
+    let all = c.roles.remove(parent) ?? []
+    for own in mut all {
+        if own.name != .Some(name.clone()) { continue }
+        let parts = own.composites.take() ?? plasma.Composites {}
+        if owner.is_empty() {
+            let same = parts.realm.take() ?? []
+            for child in children { if !same.contains(child) { same.push(child.clone()) } }
+            parts.realm = .Some(move same)
+        } else {
+            let clients = parts.client.take() ?? std.BTreeMap.new()
+            let same = clients.remove(owner) ?? []
+            for child in children { if !same.contains(child) { same.push(child.clone()) } }
+            clients.insert(owner.clone(), move same)
+            parts.client = .Some(move clients)
+        }
+        own.composites = .Some(move parts)
+    }
+    c.roles.insert(parent.clone(), move all)
+}
+
+/// Adds the roles that something names and that are not described, as Keycloak does.
+priv fn Cast.add_named(mut c: Cast, owner: str, names: Vec<str>) { for name in names { let _ = c.add(owner, plasma.Role { name: .Some(name.trim().clone()) }) } }
+
+priv fn Cast.add_of_groups(mut c: Cast, groups: Vec<plasma.Group>) {
+    for own in groups {
+        c.add_named("", own.realm_roles ?? [])
+        (own.client_roles ?? std.BTreeMap.new()).for_each { client, names => c.add_named(client, names) }
+        c.add_of_groups(own.sub_groups)
+    }
+}
+
+/// The roles of an import with those that every realm has. `fresh` are the clients that the file does not have.
+priv fn cast_of(sent: plasma.Realm, usual: plasma.Realm, default_role: str, fresh: Vec<str>, age: Age) -> Cast {
+    let out = Cast { roles: std.BTreeMap.new() }
+    let given = sent.roles ?? plasma.Roles {}
+    out.roles = given.client.clone() ?? std.BTreeMap.new()
+    out.roles.insert("", given.realm.clone() ?? [])
+    let described = sent.default_role ?? plasma.Role {}
+    let _ = out.add("", plasma.Role { id: described.id.clone(), name: .Some(default_role.clone()), description: .Some(described.description.clone() ?? "$${role_default-roles}"), attributes: described.attributes.clone() })
+
+    let own = usual.roles ?? plasma.Roles {}
+    for role in own.realm ?? [] {
+        let name = role.name ?? ""
+        if name == default_role || !out.add("", role) { continue }
+        if name == OFFLINE || name == "uma_authorization" { out.enclose("", default_role, "", [name.clone()]) }
+    }
+    let by_client = own.client ?? std.BTreeMap.new()
+    for owner in by_client.keys_cloned() {
+        let roles = by_client.get_cloned(owner) ?? []
+        if fresh.contains(owner) {
+            for role in roles { let _ = out.add(owner, role) }
+            if owner == "account" { out.enclose("", default_role, owner, ["view-profile", "manage-account"]) }
+            continue
+        }
+        // The file of an older version lacks the roles that came later.
+        let is_management = owner == MANAGEMENT || owner == stem.admin_client(stem.MASTER)
+        if !is_management && owner != "account" { continue }
+        let later = later_account_roles(age)
+        let added = [role.name.clone() ?? "" for role in roles if (is_management || later.contains(role.name ?? "")) && out.add(owner, role)]
+        // They are also inside the roles that contain them today.
+        for role in roles {
+            let inside = [name.clone() for name in ((role.composites ?? plasma.Composites {}).client ?? std.BTreeMap.new()).get_cloned(owner) ?? [] if added.contains(name)]
+            if !inside.is_empty() { out.enclose(owner, role.name ?? "", owner, inside) }
+        }
+        if owner == stem.admin_client(stem.MASTER) { out.enclose("", "admin", owner, added) }
+    }
+
+    // Roles that others name
+    if sent.default_role.is_none() {
+        let names = sent.default_roles ?? []
+        out.add_named("", names)
+        out.enclose("", default_role, "", names)
+        for client in sent.clients ?? [] {
+            if client.default_roles is .Some(own_names) {
+                out.add_named(client.client_id ?? "", own_names)
+                out.enclose("", default_role, client.client_id ?? "", own_names)
+            }
+        }
+    }
+    for mapping in sent.scope_mappings ?? [] { out.add_named("", mapping.roles ?? []) }
+    (sent.client_scope_mappings ?? std.BTreeMap.new()).for_each { owner, all => for mapping in all { out.add_named(owner, mapping.roles ?? []) } }
+    out.add_of_groups(sent.groups ?? [])
+    out
+}
+
+// Flows
+
+/// Adds a flow of a new realm with the flows in it and their settings, unless one with its name is there.
+priv fn add_flow(alias: str, usual: plasma.Realm, mut flows: Vec<plasma.AuthenticationFlow>, mut configs: Vec<plasma.AuthenticatorConfig>) {
+    if flows.any({ own => own.alias == .Some(alias.clone()) }) { return }
+    for own in usual.authentication_flows ?? [] {
+        if own.alias != .Some(alias.clone()) { continue }
+        flows.push(own.clone())
+        for step in own.authentication_executions ?? [] {
+            if step.flow_alias is .Some(inner) { add_flow(inner, usual, mut flows, mut configs) }
+            if step.authenticator_config is .Some(name) {
+                if configs.any({ one => one.alias == .Some(name.clone()) }) { continue }
+                for config in usual.authenticator_config ?? [] { if config.alias == .Some(name.clone()) { configs.push(config.clone()) } }
+            }
+        }
+    }
+}
+
+priv fn merge_flows(sent: plasma.Realm, usual: plasma.Realm, mut whole: plasma.Realm, mut notes: Vec<str>) {
+    let flows = sent.authentication_flows.clone() ?? []
+    let configs = sent.authenticator_config.clone() ?? []
+    for own in mut configs { own.config = .Some(filled(own.config)) }
+    for own in flows {
+        for step in own.authentication_executions ?? [] {
+            let id = step.authenticator ?? ""
+            if step.flow_alias.is_none() && step_provider(id).is_none() && provider("form", id).is_none() {
+                notes.push("The flow '${own.alias ?? ""}' has the step '$id', which Hemlock does not have. Nobody can log in with that flow.")
+            }
+        }
+    }
+    for own in usual.authentication_flows ?? [] { if own.top_level { add_flow(own.alias ?? "", usual, mut flows, mut configs) } }
+    whole.authentication_flows = .Some(move flows)
+    whole.authenticator_config = .Some(move configs)
+    // `whole` has the bindings of a new realm so far.
+    if sent.browser_flow is .Some(own) { whole.browser_flow = .Some(own.clone()) }
+    if sent.registration_flow is .Some(own) { whole.registration_flow = .Some(own.clone()) }
+    if sent.direct_grant_flow is .Some(own) { whole.direct_grant_flow = .Some(own.clone()) }
+    if sent.reset_credentials_flow is .Some(own) { whole.reset_credentials_flow = .Some(own.clone()) }
+    if sent.client_authentication_flow is .Some(own) { whole.client_authentication_flow = .Some(own.clone()) }
+    if sent.docker_authentication_flow is .Some(own) { whole.docker_authentication_flow = .Some(own.clone()) }
+    if sent.first_broker_login_flow is .Some(own) { whole.first_broker_login_flow = .Some(own.clone()) }
+    if sent.required_actions is .Some(given) {
+        let all = given.clone()
+        for own in usual.required_actions ?? [] { if own.alias == .Some("delete_account") && !all.any({ one => one.alias == own.alias }) { all.push(own.clone()) } }
+        whole.required_actions = .Some(move all)
+    }
+}
+
+// Clients and scopes
+
+/// A client of a file with everything that it leaves out.
+priv fn whole_client(given: plasma.Client) -> plasma.Client needs { std.sys.Clock, std.sys.Random } fails { Refusal, clot.Error, std.os.Errno } {
+    // The defaults of a protocol are for clients that an administrator makes.
+    let sent = unmasked(given.clone())
+    let protocol = sent.protocol.take()
+    let id = if is_blank(sent.id) { plasma.new_id()? } else { sent.id.clone() ?? "" }
+    let out = filled_client(sent, id)?
+    let attributes = out.attributes.take() ?? std.BTreeMap.new()
+    if protocol == .Some("saml") { put_missing(mut attributes, [("saml.artifact.binding.identifier", artifact_identifier(out.client_id ?? ""))]) }
+    if plasma.entry(given.attributes, "realm_client") is .Some(own) { attributes.insert("realm_client", .Some(own.to_owned())) }
+    out.attributes = .Some(move attributes)
+    out.protocol = .Some(protocol ?? "openid-connect")
+    if given.registered_nodes is .Some(nodes) { out.registered_nodes = .Some(bare_nodes(.None, nodes)) }
+    let mappers = given.protocol_mappers.clone() ?? []
+    if given.client_id == .Some("security-admin-console") && !mappers.any({ own => own.name == .Some("locale") }) { mappers.push(stem.attribute_mapper("locale", "locale", "locale", "String")) }
+    out.protocol_mappers = .Some(ready_mappers(mappers)?)
+    out.default_roles = .None
+    out
+}
+
+/// Merges the clients of a file with those of every realm. Returns the names of the ones that are added.
+priv fn merge_clients(sent: plasma.Realm, usual: plasma.Realm, mut whole: plasma.Realm) -> Vec<str> needs { std.sys.Clock, std.sys.Random } fails { Refusal, clot.Error, std.os.Errno } {
+    let out: Vec<plasma.Client> = []
+    let names = std.BTreeSet.new<str>()
+    let flow_ids = [own.id.clone() ?? "" for own in sent.authentication_flows ?? []]
+    for own in sent.clients ?? [] {
+        let client = whole_client(own)?
+        // Keycloak shows these for the clients of a file, whether it has them or not.
+        let attributes = client.attributes.take() ?? std.BTreeMap.new()
+        put_missing(mut attributes, [("post.logout.redirect.uris", "+"), ("realm_client", "false")])
+        client.attributes = .Some(move attributes)
+        client.authentication_flow_binding_overrides = .Some(client.authentication_flow_binding_overrides.clone() ?? std.BTreeMap.new())
+        let name = client.client_id.clone() ?? ""
+        if !names.insert(name.clone()) { fail taken("The client '$name' is there twice") }
+        for binding in setting_names(own.authentication_flow_binding_overrides) {
+            let flow = setting(own.authentication_flow_binding_overrides, binding)
+            if !flow.trim().is_empty() && !flow_ids.contains(flow) { fail wrong("Unable to resolve auth flow binding override for: $binding") }
+        }
+        out.push(client)
+    }
+    let fresh: Vec<str> = []
+    let has_account = names.contains("account")
+    for own in usual.clients ?? [] {
+        let name = own.client_id.clone() ?? ""
+        if names.contains(name) || (name == "account-console" && has_account) { continue }
+        out.push(own.clone())
+        fresh.push(name)
+    }
+    whole.clients = .Some(move out)
+    fresh
+}
+
+priv fn setting_names(map: Option<std.BTreeMap<str, Option<str>>>) -> Vec<str> { (map ?? std.BTreeMap.new()).keys_cloned() }
+
+priv fn merge_scopes(sent: plasma.Realm, usual: plasma.Realm, fresh: Vec<str>, mut whole: plasma.Realm, mut notes: Vec<str>) {
+    let mappings = sent.scope_mappings.clone() ?? []
+    let wants_usual = sent.client_scopes.is_none() || setting(sent.attributes, DEFAULT_SCOPES) == "true"
+    if !wants_usual || !(sent.client_scopes ?? []).is_empty() {
+        let all = sent.client_scopes.clone() ?? []
+        for own in mut all { if own.name is .Some(name) { own.name = .Some(scope_name(name)) } }
+        let (defaults, optionals) = (sent.default_default_client_scopes.clone() ?? [], sent.default_optional_client_scopes.clone() ?? [])
+        // The clients that every realm has know only the scopes of the file, and not the ones that are added here.
+        let known = [own.clone() for own in all if optionals.contains(own.name ?? "")]
+        let clients = whole.clients.take() ?? []
+        for own in mut clients {
+            if wants_usual || !fresh.contains(own.client_id ?? "") { continue }
+            own.optional_client_scopes = .Some([scope.name.clone() ?? "" for scope in known if (scope.protocol.clone() ?? "openid-connect") == "openid-connect"])
+        }
+        whole.clients = .Some(move clients)
+        for own in usual.client_scopes ?? [] {
+            let name = own.name.clone() ?? ""
+            if all.any({ one => one.name == own.name }) || !(wants_usual || name == OFFLINE || name == ADMIN_API) { continue }
+            all.push(own.clone())
+            if (usual.default_default_client_scopes ?? []).contains(name) { defaults.push(name.clone()) }
+            if (usual.default_optional_client_scopes ?? []).contains(name) { optionals.push(name.clone()) }
+            if name == OFFLINE { mappings.push(plasma.ScopeMapping { client_scope: .Some(OFFLINE.clone()), roles: .Some([OFFLINE.clone()]) }) }
+        }
+        whole.default_default_client_scopes = .Some(known_scopes(defaults, all, mut notes))
+        whole.default_optional_client_scopes = .Some([name.clone() for name in known_scopes(optionals, all, mut notes) if !defaults.contains(name)])
+        whole.client_scopes = .Some(move all)
+    } else { for own in usual.scope_mappings ?? [] { mappings.push(own.clone()) } }
+    whole.scope_mappings = .Some(move mappings)
+    let by_client = sent.client_scope_mappings.clone() ?? std.BTreeMap.new()
+    if fresh.contains("account-console") {
+        let own = by_client.remove("account") ?? []
+        for mapping in (usual.client_scope_mappings ?? std.BTreeMap.new()).get_cloned("account") ?? [] { own.push(mapping.clone()) }
+        by_client.insert("account", move own)
+    }
+    whole.client_scope_mappings = .Some(move by_client)
+}
+
+priv fn known_scopes(names: Vec<str>, all: Vec<plasma.ClientScope>, mut notes: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in names {
+        if out.contains(name) { continue }
+        if all.any({ own => own.name == .Some(name.clone()) }) { out.push(name.clone()) } else { notes.push("The client scope '$name' is a default of the realm, but the file does not have it") }
+    }
+    out
+}
+
+// Components and keys
+
+priv const USER_STORES: str = "org.keycloak.storage.UserStorageProvider"
+
+/// The keys among the components of a file, ready to be stored. A masked or a broken one is left out.
+priv fn keys_of(name: str, sent: plasma.Realm, mut notes: Vec<str>) -> Vec<plasma.Component> needs { std.sys.Clock, std.sys.Random } fails { clot.Error } {
+    let out: Vec<plasma.Component> = []
+    for own in (sent.components ?? std.BTreeMap.new()).get_cloned(marrow.component.KEY_PROVIDER) ?? [] {
+        let key = plasma.Component { id: own.id.clone(), name: own.name.clone(), provider_id: own.provider_id.clone(), config: own.config.clone() }
+        let label = own.name.clone() ?? (own.provider_id.clone() ?? "")
+        let is_masked = false
+        (own.config ?? std.BTreeMap.new()).for_each { _name, values => is_masked = is_masked || values.contains(plasma.MASK) }
+        if is_masked { notes.push("The key '$label' has no secret in the file, so the realm gets new keys"); continue }
+        stem.key.make_ready(name, mut key) catch {
+            stem.Refused { message } => { notes.push("The key '$label' was left out: $message"); continue }
+            clot.Error.Unsupported { what } => { notes.push("The key '$label' was left out: Hemlock does not support $what"); continue }
+            problem => fail problem
+        }
+        out.push(key)
+    }
+    if out.is_empty() { if sent.private_key is .Some(text) {
+        let config = std.BTreeMap.new<str, Vec<str>>()
+        config.insert("privateKey", [text.clone()])
+        config.insert("priority", ["100"])
+        if sent.certificate is .Some(certificate) { config.insert("certificate", [certificate.clone()]) }
+        let key = plasma.Component { name: .Some("rsa"), provider_id: .Some("rsa"), config: .Some(move config) }
+        let is_ready = true
+        stem.key.make_ready(name, mut key) catch { stem.Refused { message } => { notes.push("The key of the realm was left out: $message"); is_ready = false }, problem => fail problem }
+        if is_ready { out.push(move key) }
+    } }
+    // Without a key to sign with nobody could log in.
+    if !out.any({ own => (own.provider_id ?? "").starts_with("rsa") || (own.provider_id ?? "").starts_with("ec") || (own.provider_id ?? "").starts_with("ed") || (own.provider_id ?? "").starts_with("mldsa") }) {
+        for own in move stem.key.defaults(name)? { out.push(own) }
+    }
+    out
+}
+
+/// A user store of a file from before Keycloak 3 as a component.
+priv fn old_store(own: plasma.UserFederationProvider) -> plasma.ComponentExport {
+    let config = std.BTreeMap.new<str, Vec<str>>()
+    (own.config ?? std.BTreeMap.new()).for_each { name, value => if value is .Some(text) { config.insert(name.clone(), [text.clone()]) } }
+    for pair in [("priority", own.priority), ("fullSyncPeriod", own.full_sync_period), ("changedSyncPeriod", own.changed_sync_period), ("lastSync", own.last_sync)] { config.insert(pair.0.clone(), ["${pair.1}"]) }
+    plasma.ComponentExport { id: own.id.clone(), name: .Some(own.display_name.clone() ?? (own.provider_name.clone() ?? "")), provider_id: own.provider_name.clone(), config: .Some(move config) }
+}
+
+priv fn merge_components(sent: plasma.Realm, usual: plasma.Realm, mut whole: plasma.Realm, mut notes: Vec<str>) {
+    let all = sent.components.clone() ?? std.BTreeMap.new()
+    let _ = all.remove(marrow.component.KEY_PROVIDER)
+    let old = sent.user_federation_providers ?? []
+    if !old.is_empty() {
+        let stores = all.remove(USER_STORES) ?? []
+        for own in old { stores.push(old_store(own)) }
+        all.insert(USER_STORES.clone(), move stores)
+        if !(sent.user_federation_mappers ?? []).is_empty() { notes.push("The old userFederationMappers were left out: export the realm again with a newer Keycloak") }
+    }
+    let known = usual.components ?? std.BTreeMap.new()
+    for type in known.keys_cloned() { if (all.get_cloned(type) ?? []).is_empty() && (type != stem.USER_PROFILE || sent.components.is_none()) { all.insert(type.clone(), known.get_cloned(type) ?? []) } }
+    for type in all.keys_cloned() {
+        if known.contains(type) || type == stem.USER_PROFILE { continue }
+        let count = (all.get_cloned(type) ?? []).len()
+        if count > 0 { notes.push("$count components of the type $type are stored, but this version of Hemlock does not use them") }
+    }
+    whole.components = .Some(move all)
+}
+
+// The whole
+
+/// The settings of a realm file or request, checked. `may_exist` says that the caller replaces a realm.
+priv fn check_realm(sent: plasma.Realm, may_exist: bool) needs { sql.Db } fails { Refusal, sql.Error } {
+    if is_blank(sent.realm) { fail wrong("Realm name cannot be empty") }
+    if !is_blank(sent.id) { stem.check_name(sent.id ?? "") catch { stem.Refused { message } => fail thrown(400, message) } }
+    if !may_exist && marrow.realm.mark(sent.realm ?? "")?.is_some() { fail taken("Realm ${sent.realm ?? ""} already exists") }
+    stem.check_name(sent.realm ?? "") catch { stem.Refused { message } => fail thrown(400, message) }
+    check_texts(sent) catch { stem.Refused { message } => fail thrown(400, message) }
+    if sent.smtp_server is .Some(server) { syringe.check(server) catch { fault => fail thrown(400, fault.reason()) } }
+    check_settings(sent)?
+}
+
+/// Makes a whole realm of what somebody sent, with keys and hashed passwords.
+fn read_in(move sent: plasma.Realm, may_exist: bool) -> Intake needs { sql.Db, antigen.Hemostat, std.sys.Clock, std.sys.Random } fails { Refusal, sql.Error, clot.Error, std.os.Errno } {
+    check_realm(sent, may_exist)?
+    // There can be many, and the copies below do not need them.
+    let users = sent.users.take() ?? []
+    modernize(mut sent)
+    let name = sent.realm.clone() ?? ""
+    let id = if is_blank(sent.id) { plasma.new_id()? } else { sent.id.clone() ?? "" }
+    let notes: Vec<str> = []
+    let usual = stem.seed(name, plasma.Realm { realm: .Some(name.clone()) }, stem.Features {})
+    let age = age_of(sent.keycloak_version)
+    rejuvenate(age, usual, mut sent, mut notes)
+    let whole = stem.seed(name, sent.clone(), stem.Features {})
+    whole.id = .Some(id.clone())
+    let default_role = (whole.default_role ?? plasma.Role {}).name.clone() ?? ""
+
+    let holder = sent.admin_permissions_client.clone()
+    if holder is .Some(own) {
+        let all = [client.clone() for client in sent.clients ?? [] if client.client_id != own.client_id]
+        if own.client_id.is_some() { all.push(own.clone()) }
+        if sent.clients.is_some() { sent.clients = .Some(move all) }
+    }
+    let fresh = merge_clients(sent, usual, mut whole)?
+    merge_scopes(sent, usual, fresh, mut whole, mut notes)
+    let cast = cast_of(sent, usual, default_role, fresh, age)
+    let realm_roles = cast.roles.remove("")
+    whole.roles = .Some(plasma.Roles { realm: realm_roles, client: .Some(cast.roles) })
+    merge_flows(sent, usual, mut whole, mut notes)
+    merge_components(sent, usual, mut whole, mut notes)
+    let keys = keys_of(name, sent, mut notes)?
+    whole.groups = sent.groups.clone()
+    whole.default_groups = if sent.groups.is_some() { sent.default_groups.clone() } else { .None }
+    whole.identity_providers = sent.identity_providers.clone()
+    whole.identity_provider_mappers = sent.identity_provider_mappers.clone()
+    if !(sent.identity_providers ?? []).is_empty() { notes.push("${(sent.identity_providers ?? []).len()} identity providers are stored, but this version of Hemlock does not log in with them") }
+    if sent.client_profiles is .Some(profiles) { whole.client_profiles = .Some(sound_profiles(profiles)?) }
+    if sent.client_policies is .Some(policies) { whole.client_policies = .Some(sound_policies(sent.client_profiles ?? .Null, policies)?) }
+    let attributes = whole.attributes.take() ?? std.BTreeMap.new()
+    let _ = attributes.remove(DEFAULT_SCOPES)
+    whole.attributes = .Some(move attributes)
+    for client in whole.clients ?? [] {
+        let problems = unfitness(whole, client)
+        if !problems.is_empty() { fail wrong("Invalid client ${client.client_id ?? ""}: ${std.text.join(problems, "; ")}") }
+    }
+
+    let servers: Vec<(str, plasma.ResourceServer)> = []
+    for client in sent.clients ?? [] {
+        if client.authorization_settings is .Some(own) { servers.push((client.client_id.clone() ?? "", own.clone())) }
+            else if client.authorization_services_enabled == .Some(true) { servers.push((client.client_id.clone() ?? "", plasma.ResourceServer {})) }
+    }
+    if !(sent.federated_users ?? []).is_empty() { notes.push("${(sent.federated_users ?? []).len()} federatedUsers were left out: Hemlock keeps nothing about users of other stores") }
+    ready_users(whole, mut users, mut notes)?
+    Intake { id, name, whole, keys, users, servers, notes }
+}
+
+/// Stores a realm that [[read_in]] made. It has to run in the transaction that ends with [[finish_in]], so that
+/// all of the realm is there or nothing. More users can come in between, such as those of other files.
+fn take_in(intake: Intake, creator: Option<str>) -> Settlement needs { sql.Db, std.sys.Clock, std.sys.Random } fails { Refusal, sql.Error, clot.Error, std.os.Errno } {
+    let id = intake.id.clone()
+    let bed = stem.adopt(id, intake.whole, creator, intake.keys) catch {
+        sql.Error.UniqueViolation => fail taken("The realm '${intake.name}', or an id in it, is there already"),
+        stem.Refused { message } => fail wrong(message),
+        problem => fail problem,
+    }
+    let texts = intake.whole.localization_texts ?? std.BTreeMap.new()
+    for locale in texts.keys_cloned() {
+        let own = std.BTreeMap.new<str, str>()
+        (texts.get_cloned(locale) ?? std.BTreeMap.new()).for_each { key, text => if text is .Some(value) { own.insert(key.clone(), value.clone()) } }
+        marrow.localization.put(id, locale, own)?
+    }
+    let settlement = Settlement.new(move bed, intake.whole)?
+    settlement.notes = intake.notes.clone()
+    settlement.add(intake.users)?
+    settlement
+}
+
+/// Stores what needs the users of a realm, and returns what an administrator has to hear.
+fn finish_in(move settlement: Settlement, intake: Intake) -> Vec<str> needs { sql.Db, std.sys.Clock, std.sys.Random } fails { Refusal, sql.Error, clot.Error, std.os.Errno } {
+    let id = intake.id.clone()
+    settlement.add_accounts(intake.whole.clients ?? [])?
+    for own in intake.whole.organizations ?? [] { settlement.add_organization(own)? }
+    for own in intake.servers {
+        let client = settlement.bed.client(own.0) catch { stem.Refused { message } => fail wrong(message) }
+        lymph.server.restore(id, client, own.1) catch {
+            lymph.Refused { error, error_description, error_message, .. } => fail wrong("The authorization settings of the client '${own.0}' were refused: ${error_description ?? error_message ?? error ?? ""}"),
+            problem => fail problem,
+        }
+    }
+    if intake.whole.admin_permissions_enabled == .Some(true) { let _ = lymph.schema.enable(id)? }
+    settlement.notes.clone()
+}

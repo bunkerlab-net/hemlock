@@ -1,0 +1,176 @@
+/// The users of an import: from names to ids, and into the database in groups.
+namespace serum
+
+/// How many users are read, checked and stored at once. The memory that an import needs beyond its file grows
+/// with this, and no longer with the number of users.
+const CROWD: u64 = 1_000
+
+/// A realm whose users are moving in. It lives as long as the transaction.
+struct Settlement {
+    /// The ids of what the realm has.
+    bed: stem.Directory,
+    /// The ids of its components, for users of a user store.
+    components: std.BTreeSet<str>,
+    shares_emails: bool,
+    now: i64,
+    names: std.BTreeSet<str> = std.BTreeSet.new(),
+    emails: std.BTreeSet<str> = std.BTreeSet.new(),
+    /// The clients whose service account has come.
+    served: std.BTreeSet<str> = std.BTreeSet.new(),
+    notes: Vec<str> = [],
+    /// How many notes about one user each were left out.
+    silenced: u64 = 0,
+}
+
+/// More notes than this about single users help nobody.
+priv const MOST_NOTES: u64 = 100
+
+fn Settlement.new(move bed: stem.Directory, realm: plasma.Realm) -> Settlement needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let components = std.BTreeSet.new<str>()
+    for own in marrow.component.list(bed.realm_id, .None, .None, .None)? { let _ = components.insert(own.id.clone() ?? "") }
+    Settlement { bed: move bed, components: move components, shares_emails: realm.duplicate_emails_allowed == .Some(true), now: wall_ms() }
+}
+
+/// Hashes the plain passwords of users and checks their credentials. That takes long, so it happens before the
+/// transaction.
+fn ready_users(realm: plasma.Realm, mut users: Vec<plasma.User>, mut notes: Vec<str>) needs { sql.Db, antigen.Hemostat, std.sys.Clock, std.sys.Random } fails { Refusal, sql.Error, clot.Error } {
+    if users.is_empty() { return }
+    let rules = antigen.Rules.of_realm(realm, antigen.policy.Hashing.default()) catch { antigen.policy.Rejected { message } => fail wrong(message) }
+    for own in mut users {
+        let list = own.credentials.take() ?? []
+        if list.is_empty() { continue }
+        let person = antigen.password.Person { username: own.username.clone(), email: own.email.clone() }
+        let ready = antigen.credential.prepare(rules, person, [], list, .File, wall_ms()) catch {
+            antigen.credential.Unfit { user, why } => fail wrong(antigen.credential.Unfit { user, why }.text()),
+            antigen.Busy {} => fail .Thrown(aorta.Fault.of_status(503)),
+            problem => fail problem,
+        }
+        for note in ready.warnings { if notes.len() < MOST_NOTES { notes.push(note.clone()) } }
+        own.credentials = .Some(ready.settled())
+    }
+}
+
+priv fn Settlement.note(mut s: Settlement, text: str) { if s.notes.len() < MOST_NOTES { s.notes.push(text.clone()) } else { s.silenced += 1 } }
+
+/// The id of a role that a user has by name. One that is missing is made, as in Keycloak.
+priv fn Settlement.role(mut s: Settlement, owner: str, name: str) -> str needs { sql.Db, std.sys.Random } fails { Refusal, sql.Error, clot.Error, std.os.Errno } {
+    let wanted = name.trim().clone()
+    if s.bed.roles.get_view(owner) is .Some(own) { if own.get_view(wanted) is .Some(id) { return id.to_owned() } }
+    let client: Option<str> = if owner.is_empty() { .None } else { .Some(s.bed.client(owner) catch { stem.Refused { .. } => fail wrong("Unable to find client role mappings for client: $owner") }) }
+    let id = plasma.new_id()?
+    marrow.role.create(s.bed.realm_id, client, id, plasma.Role { name: .Some(wanted.clone()) })?
+    let all = s.bed.roles.remove(owner) ?? std.BTreeMap.new()
+    all.insert(wanted, id.clone())
+    s.bed.roles.insert(owner.clone(), move all)
+    id
+}
+
+/// A user with ids in place of names.
+priv fn Settlement.citizen(mut s: Settlement, given: plasma.User) -> marrow.census.Citizen needs { sql.Db, std.sys.Random } fails { Refusal, sql.Error, clot.Error, std.os.Errno } {
+    let user = modern_user(given.clone())
+    let name = plasma.java.lower(user.username ?? "")
+    if name.trim().is_empty() { fail wrong("A user has no username") }
+    if !s.names.insert(name.clone()) { fail taken("The user '$name' is there twice") }
+    let email = plasma.java.lower(user.email ?? "")
+    if !s.shares_emails && !email.trim().is_empty() && !s.emails.insert(email.clone()) { fail taken("Two users have the email address '$email'") }
+    if is_blank(user.id) { user.id = .Some(plasma.new_id()?) }
+    if user.federation_link is .Some(store) { if !s.components.contains(store) { user.federation_link = .None; s.note("The user '$name' comes from a user store that the realm does not have, and is kept as its own user") } }
+    let out = marrow.census.Citizen { user: plasma.User {}, credentials: user.credentials.take() ?? [] }
+    for own in mut out.credentials { if is_blank(own.id) { own.id = .Some(plasma.new_id()?) } }
+    for role in user.realm_roles ?? [] { out.role_ids.push(s.role("", role)?) }
+    let by_client = user.client_roles.take() ?? std.BTreeMap.new()
+    for client in by_client.keys_cloned() { for role in by_client.get_cloned(client) ?? [] { out.role_ids.push(s.role(client, role)?) } }
+    for path in user.groups ?? [] {
+        let whole = if path.starts_with("/") { path.clone() } else { "/$path" }
+        out.group_ids.push(s.bed.groups.get_cloned(whole) ?? fail wrong("Unable to find group specified by path: $path"))
+    }
+    for own in user.federated_identities ?? [] {
+        let alias = own.identity_provider ?? ""
+        if s.bed.providers.get_cloned(alias) is .Some(provider_id) {
+            out.accounts.push(marrow.census.Account { provider_id, external_id: own.user_id.clone() ?? "", external_name: own.user_name.clone() })
+        } else { s.note("The account of the user '$name' at '$alias' was left out, because the realm does not have that identity provider") }
+    }
+    for own in user.client_consents ?? [] { out.consents.push(s.consent(own)?) }
+    if user.service_account_client_id is .Some(client) {
+        out.client_id = .Some(s.bed.client(client) catch { stem.Refused { .. } => fail wrong("Unable to find client specified for service account link. Client: $client") })
+        if !s.served.insert(client.clone()) { fail wrong("The client '$client' has two service accounts") }
+    }
+    if user.verifiable_credentials.is_some() || user.issued_verifiable_credentials.is_some() { s.note("The verifiable credentials of the user '$name' were left out, because Hemlock does not issue any") }
+    out.user = user
+    out
+}
+
+priv fn Settlement.consent(s: Settlement, given: plasma.UserConsent) -> marrow.census.Consent fails { Refusal } {
+    let client = given.client_id.clone() ?? ""
+    let client_id = s.bed.client(client) catch { stem.Refused { .. } => fail wrong("Unable to find client consent mappings for client: $client") }
+    let scope_ids: Vec<str> = []
+    for name in given.granted_client_scopes ?? [] {
+        // The part after a colon belongs to the user, and the scope does not have it.
+        let plain = name[..name.find(":") ?? name.len()].clone()
+        let found = if s.bed.scopes.contains(name) { s.bed.scopes.get_cloned(name) } else { s.bed.scopes.get_cloned(plain) }
+        scope_ids.push(found ?? fail wrong("Unable to find client scope referenced in consent mappings of user. Client scope name: $name"))
+    }
+    let made = given.created_date ?? s.now
+    marrow.census.Consent { client_id, scope_ids, created_at: made, updated_at: given.last_updated_date ?? made }
+}
+
+/// Stores users whose credentials are ready.
+fn Settlement.add(mut s: Settlement, users: Vec<plasma.User>) needs { sql.Db, std.sys.Random } fails { Refusal, sql.Error, clot.Error, std.os.Errno } {
+    let at: u64 = 0
+    while at < users.len() {
+        let end = std.num.min(at + CROWD, users.len())
+        let crowd: Vec<marrow.census.Citizen> = Vec.with_capacity(end - at)
+        for i in at..end { crowd.push(s.citizen(users[i])?) }
+        marrow.census.settle(s.bed.realm_id, crowd, s.now) catch {
+            sql.Error.UniqueViolation => fail taken("One of the users ${at + 1} to $end has an id, a credential or an account at an identity provider that is taken"),
+            problem => fail problem,
+        }
+        for own in crowd { antigen.credential.claim_keys(s.bed.realm_id, own.credentials)? }
+        at = end
+    }
+}
+
+/// Gives each client that needs one the service account that the file does not have.
+fn Settlement.add_accounts(mut s: Settlement, clients: Vec<plasma.Client>) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { Refusal, sql.Error, clot.Error } {
+    for own in clients {
+        let name = own.client_id ?? ""
+        if own.service_accounts_enabled != .Some(true) || s.served.contains(name) { continue }
+        add_account(s.bed.realm_id, own.id ?? "", name)?
+    }
+    if s.silenced > 0 { s.notes.push("... and ${s.silenced} more about single users") }
+}
+
+/// Adds an organization with its members, groups and identity providers.
+fn Settlement.add_organization(mut s: Settlement, given: plasma.Organization) needs { sql.Db, std.sys.Random } fails { Refusal, sql.Error, clot.Error, std.os.Errno } {
+    let realm_id = s.bed.realm_id.clone()
+    let name = given.name.clone() ?? ""
+    let id = if is_blank(given.id) { plasma.new_id()? } else { given.id.clone() ?? "" }
+    let own = given.clone()
+    let group_id = plasma.new_id()?
+    marrow.organization.create(realm_id, id, group_id, own) catch { sql.Error.UniqueViolation => fail taken("The organization '$name', or one of its domains, is there already"), problem => fail problem }
+    for provider in given.identity_providers ?? [] {
+        let alias = provider.alias ?? ""
+        let links = provider.organization_links ?? []
+        let (joins, kind): (Option<bool>, Option<str>) = if links.is_empty() { (.Some(true), .None) } else { (.Some(links[0].auto_membership ?? true), links[0].membership_type.clone()) }
+        marrow.organization.link_provider(realm_id, id, alias, joins, kind) catch { sql.Error.NotFound => fail wrong("The organization '$name' names the identity provider '$alias', which does not exist"), problem => fail problem }
+    }
+    let known = std.BTreeSet.new<str>()
+    s.add_groups_of(group_id, given.groups ?? [], mut known)?
+    for member in given.members ?? [] {
+        let username = member.username ?? ""
+        let user = marrow.user.find_by_username(realm_id, username)? ?? fail wrong("The organization '$name' has the member '$username', who does not exist")
+        marrow.organization.add_member(realm_id, id, user.id ?? "", member.membership_type ?? .Unmanaged)?
+        for group in member.groups ?? [] { if known.contains(group) { marrow.user.join_group(realm_id, user.id ?? "", group, .Unmanaged)? } else { fail wrong("The member '$username' of the organization '$name' is in a group that does not exist") } }
+    }
+}
+
+/// Groups of an organization. They keep their ids, because its members name them by id.
+priv fn Settlement.add_groups_of(mut s: Settlement, parent: str, groups: Vec<plasma.Group>, mut known: std.BTreeSet<str>) needs { sql.Db, std.sys.Random } fails { Refusal, sql.Error, clot.Error, std.os.Errno } {
+    for own in groups {
+        let id = if is_blank(own.id) { plasma.new_id()? } else { own.id.clone() ?? "" }
+        marrow.group.create(s.bed.realm_id, .Some(parent.clone()), id, own)?
+        for role in own.realm_roles ?? [] { marrow.group.add_role(s.bed.realm_id, id, s.role("", role)?)? }
+        let _ = known.insert(id.clone())
+        s.add_groups_of(id, own.sub_groups, mut known)?
+    }
+}

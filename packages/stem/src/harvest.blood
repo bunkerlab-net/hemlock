@@ -1,0 +1,208 @@
+/// Reads a realm back as an export writes it, with names in place of ids. [[plant]] is the way in.
+///
+/// The number of queries does not depend on the size of the realm.
+namespace stem
+
+/// What to put into an export.
+@derive(Copy, Eq, Show)
+pub struct Yield {
+    pub clients: bool = true,
+    pub groups_and_roles: bool = true,
+    /// Private keys. Keycloak has them only in an export for another server.
+    pub keys: bool = true,
+}
+
+/// The names of what a realm has, by id.
+pub struct Labels {
+    /// `clientId`s by internal id.
+    pub clients: std.BTreeMap<str, str> = std.BTreeMap.new(),
+    /// The `clientId` of the owner, which is empty for a realm role, and the name of each role.
+    pub roles: std.BTreeMap<str, (str, str)> = std.BTreeMap.new(),
+    pub scopes: std.BTreeMap<str, str> = std.BTreeMap.new(),
+    /// Paths of groups.
+    pub groups: std.BTreeMap<str, str> = std.BTreeMap.new(),
+    pub providers: std.BTreeMap<str, str> = std.BTreeMap.new(),
+}
+
+/// Names by owner. Those of the realm are under the empty name.
+pub fn Labels.of_roles(l: Labels, ids: [str]) -> std.BTreeMap<str, Vec<str>> {
+    let out = std.BTreeMap.new<str, Vec<str>>()
+    for id in ids {
+        let .Some((owner, name)) = l.roles.get_cloned(id) else { continue }
+        let own = out.remove(owner) ?? []
+        own.push(name)
+        out.insert(owner, move own)
+    }
+    out
+}
+
+/// The names of the things with these ids. An id without a name is left out.
+pub fn labels_of(names: std.BTreeMap<str, str>, ids: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for id in ids { if names.get_cloned(id) is .Some(name) { out.push(name) } }
+    out
+}
+
+/// The names of everything in a realm.
+pub fn labels(realm_id: str) -> Labels needs { sql.Db } fails { sql.Error } {
+    let out = Labels {}
+    out.clients = marrow.census.client_names(realm_id)?
+    for own in marrow.census.roles(realm_id)? {
+        let owner = if own.client_role == .Some(true) { out.clients.get_cloned(own.container_id ?? "") ?? "" } else { "" }
+        out.roles.insert(own.id.clone() ?? "", (owner, own.name.clone() ?? ""))
+    }
+    for own in marrow.scope.list(realm_id)? { out.scopes.insert(own.id.clone() ?? "", own.name.clone() ?? "") }
+    for own in marrow.census.groups(realm_id)? { out.groups.insert(own.id.clone() ?? "", own.path.clone() ?? "") }
+    for own in marrow.broker.list(realm_id, "", marrow.Page.all())? { out.providers.insert(own.internal_id.clone() ?? "", own.alias.clone() ?? "") }
+    out
+}
+
+/// A list that an export leaves out when it is empty.
+priv fn unless_empty<T: Clone>(all: Vec<T>) -> Option<Vec<T>> { if all.is_empty() { .None } else { .Some(all.clone()) } }
+
+priv fn roles_of_realm(realm_id: str, names: Labels, with_clients: bool) -> plasma.Roles needs { sql.Db } fails { sql.Error } {
+    let parts = marrow.census.role_parts(realm_id)?
+    let realm: Vec<plasma.Role> = []
+    let clients = std.BTreeMap.new<str, Vec<plasma.Role>>()
+    // A client without roles has an empty list.
+    if with_clients { names.clients.for_each { _id, name => clients.insert(name.clone(), []) } }
+    for role in move marrow.census.roles(realm_id)? {
+        let children = names.of_roles(parts.get_cloned(role.id ?? "") ?? [])
+        if !children.is_empty() {
+            let own = children.remove("")
+            role.composites = .Some(plasma.Composites { realm: own, client: if children.is_empty() { .None } else { .Some(move children) } })
+        }
+        let (owner, _) = names.roles.get_cloned(role.id ?? "") ?? ("", "")
+        if owner.is_empty() { realm.push(role); continue }
+        if !with_clients { continue }
+        let own = clients.remove(owner) ?? []
+        own.push(role)
+        clients.insert(owner, move own)
+    }
+    plasma.Roles { realm: unless_empty(realm), client: if clients.is_empty() { .None } else { .Some(move clients) } }
+}
+
+/// Adds which roles a client or a client scope may put into tokens.
+priv fn add_reach(source: plasma.ScopeMapping, given: std.BTreeMap<str, Vec<str>>, mut realm: plasma.Realm) {
+    for owner in given.keys_cloned() {
+        let mapping = source.clone()
+        mapping.roles = given.get_cloned(owner)
+        if owner.is_empty() {
+            let all = realm.scope_mappings.take() ?? []
+            all.push(move mapping)
+            realm.scope_mappings = .Some(move all)
+        } else {
+            let all = realm.client_scope_mappings.take() ?? std.BTreeMap.new()
+            let own = all.remove(owner) ?? []
+            own.push(move mapping)
+            all.insert(owner.clone(), move own)
+            realm.client_scope_mappings = .Some(move all)
+        }
+    }
+}
+
+/// The groups of the realm as a tree, with their roles.
+priv fn tree_of_groups(realm_id: str, names: Labels) -> Vec<plasma.Group> needs { sql.Db } fails { sql.Error } {
+    let roles = marrow.census.roles_of(realm_id, .Group)?
+    let below = std.BTreeMap.new<str, Vec<plasma.Group>>()
+    for own in move marrow.census.groups(realm_id)? {
+        let given = names.of_roles(roles.get_cloned(own.id ?? "") ?? [])
+        own.realm_roles = .Some(given.remove("") ?? [])
+        own.client_roles = .Some(move given)
+        let parent = own.parent_id.clone() ?? ""
+        let same = below.remove(parent) ?? []
+        same.push(own)
+        below.insert(parent, move same)
+    }
+    gathered(mut below, "")
+}
+
+priv fn gathered(mut below: std.BTreeMap<str, Vec<plasma.Group>>, parent: str) -> Vec<plasma.Group> {
+    let out = below.remove(parent) ?? []
+    for own in mut out {
+        own.sub_groups = gathered(mut below, own.id ?? "")
+        own.sub_group_count = .None
+    }
+    out
+}
+
+priv fn flows_of_realm(realm_id: str) -> Vec<plasma.AuthenticationFlow> needs { sql.Db } fails { sql.Error } {
+    let aliases = std.BTreeMap.new<str, str>()
+    let flows = marrow.flow.list(realm_id)?
+    for flow in flows { aliases.insert(flow.id.clone() ?? "", flow.alias.clone() ?? "") }
+    let configs = std.BTreeMap.new<str, str>()
+    for config in marrow.flow.configs(realm_id)? { configs.insert(config.id.clone() ?? "", config.alias.clone() ?? "") }
+    let steps = std.BTreeMap.new<str, Vec<plasma.ExportedExecution>>()
+    for step in marrow.flow.all_executions(realm_id)? {
+        let flow = step.parent_flow.clone() ?? ""
+        let own = steps.remove(flow) ?? []
+        own.push(plasma.ExportedExecution {
+            authenticator: step.authenticator.clone(),
+            authenticator_config: if step.authenticator_config is .Some(id) { configs.get_cloned(id) } else { .None },
+            authenticator_flow: step.authenticator_flow,
+            flow_alias: if step.flow_id is .Some(id) { aliases.get_cloned(id) } else { .None },
+            requirement: .Some(match step.requirement ?? .Disabled { .Required => "REQUIRED", .Alternative => "ALTERNATIVE", .Conditional => "CONDITIONAL", .Disabled => "DISABLED" }),
+            priority: step.priority,
+        })
+        steps.insert(flow, move own)
+    }
+    for flow in mut flows { flow.authentication_executions = .Some(steps.remove(flow.id ?? "") ?? []) }
+    flows
+}
+
+/// Every component by type, each with those below it.
+priv fn components_of_realm(realm_id: str, with_keys: bool) -> std.BTreeMap<str, Vec<plasma.ComponentExport>> needs { sql.Db } fails { sql.Error } {
+    let all = [own.clone() for own in marrow.component.list(realm_id, .None, .None, .None)? if !with_keys || own.provider_type != .Some(marrow.component.KEY_PROVIDER)]
+    if with_keys { for key in marrow.component.realm_keys(realm_id)? { all.push(stem.key.with_secrets(key)) } }
+    let below = std.BTreeMap.new<str, Vec<plasma.Component>>()
+    for own in move all {
+        let parent = own.parent_id.clone() ?? realm_id.clone()
+        let same = below.remove(parent) ?? []
+        same.push(own)
+        below.insert(parent, move same)
+    }
+    nested(mut below, realm_id)
+}
+
+priv fn nested(mut below: std.BTreeMap<str, Vec<plasma.Component>>, parent: str) -> std.BTreeMap<str, Vec<plasma.ComponentExport>> {
+    let out = std.BTreeMap.new<str, Vec<plasma.ComponentExport>>()
+    for own in below.remove(parent) ?? [] {
+        let type = own.provider_type.clone() ?? ""
+        let same = out.remove(type) ?? []
+        same.push(plasma.ComponentExport {
+            id: own.id.clone(), name: own.name.clone(), provider_id: own.provider_id.clone(), sub_type: own.sub_type.clone(), config: own.config.clone(),
+            sub_components: .Some(nested(mut below, own.id ?? "")),
+        })
+        out.insert(type, move same)
+    }
+    out
+}
+
+/// A realm with everything in it but its users, organizations and authorization settings. It has every secret in
+/// plain text.
+pub fn harvest(realm_id: str, names: Labels, wanted: Yield) -> plasma.Realm needs { sql.Db } fails { sql.Error } {
+    let .Some(realm) = marrow.realm.find(realm_id)? else { fail sql.Error.NotFound }
+    if wanted.clients {
+        let all = marrow.client.list(realm_id, marrow.Page.all())?
+        let reach = marrow.census.roles_of(realm_id, .Client)?
+        for client in mut all { add_reach(plasma.ScopeMapping { client: client.client_id.clone() }, names.of_roles(reach.get_cloned(client.id ?? "") ?? []), mut realm) }
+        realm.clients = .Some(move all)
+    }
+    if wanted.groups_and_roles {
+        realm.roles = .Some(roles_of_realm(realm_id, names, wanted.clients)?)
+        realm.groups = .Some(tree_of_groups(realm_id, names)?)
+    }
+    let scopes = marrow.scope.list(realm_id)?
+    let reach = marrow.census.roles_of(realm_id, .Scope)?
+    for scope in scopes { add_reach(plasma.ScopeMapping { client_scope: scope.name.clone() }, names.of_roles(reach.get_cloned(scope.id ?? "") ?? []), mut realm) }
+    realm.client_scopes = .Some(move scopes)
+    realm.default_default_client_scopes = .Some([scope.name.clone() ?? "" for scope in marrow.realm.default_scopes(realm_id, true)?])
+    realm.default_optional_client_scopes = .Some([scope.name.clone() ?? "" for scope in marrow.realm.default_scopes(realm_id, false)?])
+    realm.authentication_flows = .Some(flows_of_realm(realm_id)?)
+    realm.authenticator_config = .Some(marrow.flow.configs(realm_id)?)
+    realm.required_actions = .Some(marrow.flow.required_actions(realm_id)?)
+    realm.identity_providers = .Some(marrow.broker.list(realm_id, "", marrow.Page.all())?)
+    realm.identity_provider_mappers = .Some(marrow.broker.mappers(realm_id, .None)?)
+    realm.components = .Some(components_of_realm(realm_id, wanted.keys)?)
+    realm
+}

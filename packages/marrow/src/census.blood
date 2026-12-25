@@ -1,0 +1,314 @@
+/// Everybody in a realm at once, for its import and export: users with all that belongs to them, groups, and
+/// who has which role.
+///
+/// The number of queries does not depend on the number of users in a call. Whoever adds something here makes
+/// a realm in the same transaction, or has called `marrow.realm.touch`. The ids that a caller gives are ids
+/// of this realm, which he has read or made himself in the same transaction: nothing checks them again.
+namespace marrow.census
+
+/// What a user agreed to give to a client. All ids are internal ones.
+pub struct Consent { pub client_id: str, pub scope_ids: Vec<str>, pub created_at: i64, pub updated_at: i64 }
+
+/// An account of a user at an identity provider.
+pub struct Account { pub provider_id: str, pub external_id: str, pub external_name: Option<str> }
+
+/// A user and what belongs to him.
+pub struct Citizen {
+    /// It needs an id and a username. Its lists of names are not read.
+    pub user: plasma.User,
+    /// Each needs an id, a type, `secret_data` and `credential_data`. The first one is what the user prefers.
+    pub credentials: Vec<plasma.Credential> = [],
+    pub role_ids: Vec<str> = [],
+    pub group_ids: Vec<str> = [],
+    /// The client whose service account this is.
+    pub client_id: Option<str> = .None,
+    pub accounts: Vec<Account> = [],
+    pub consents: Vec<Consent> = [],
+}
+
+priv const PRIORITY_STEP: i64 = 10
+
+priv fn maybe(text: Option<str>) -> sql.Val { if text is .Some(own) { sql.text(own) } else { sql.null() } }
+
+/// Adds users. It fails with `UniqueViolation` if a name, an email address or an id is taken.
+pub fn settle(realm_id: str, all: Vec<Citizen>, now: i64) needs { sql.Db } fails { sql.Error } {
+    let shares = marrow.realm.shares_emails(realm_id)?
+    let _ = sql.insert_many_chunked("user_account", [
+        "id", "realm_id", "username", "email", "unique_email", "first_name", "first_name_lower", "last_name", "last_name_lower", "enabled", "email_verified", "created_at",
+        "not_before", "federation_id", "service_client_id",
+    ], all, marrow.MAX_BINDS, |own: Citizen, mut out: Vec<sql.Val>| -> () {
+        let user = own.user
+        let email = marrow.user.email_of(marrow.user.field_of(user.email, user.attributes, "email"))
+        let first = marrow.user.field_of(user.first_name, user.attributes, "firstName")
+        let last = marrow.user.field_of(user.last_name, user.attributes, "lastName")
+        out.push(sql.text(user.id ?? ""))
+        out.push(sql.text(realm_id))
+        out.push(sql.text(plasma.java.lower(user.username ?? "")))
+        out.push(maybe(email))
+        out.push(if shares { sql.null() } else { maybe(email) })
+        out.push(maybe(first))
+        out.push(maybe(marrow.user.lowered(first)))
+        out.push(maybe(last))
+        out.push(maybe(marrow.user.lowered(last)))
+        out.push(sql.bool(user.enabled ?? false))
+        out.push(sql.bool(user.email_verified ?? false))
+        out.push(sql.int(user.created_timestamp ?? now))
+        out.push(sql.int((user.not_before ?? 0).to_i64()))
+        out.push(maybe(user.federation_link))
+        out.push(maybe(own.client_id))
+    })?
+    add_attributes([own.user.clone() for own in all if own.user.attributes.is_some()])?
+    let actions: Vec<(str, str)> = []
+    let roles: Vec<(str, str)> = []
+    let groups: Vec<(str, str)> = []
+    let credentials: Vec<(str, i64, plasma.Credential)> = []
+    let accounts: Vec<(str, Account)> = []
+    for own in all {
+        let id = own.user.id ?? ""
+        for action in unique(own.user.required_actions ?? []) { actions.push((id.clone(), action.clone())) }
+        for role in unique(own.role_ids) { roles.push((id.clone(), role.clone())) }
+        for group in unique(own.group_ids) { groups.push((id.clone(), group.clone())) }
+        for i in 0..own.credentials.len() { credentials.push((id.clone(), (i.to_i64() + 1) * PRIORITY_STEP, own.credentials[i].clone())) }
+        for account in own.accounts { accounts.push((id.clone(), Account { provider_id: account.provider_id.clone(), external_id: account.external_id.clone(), external_name: account.external_name.clone() })) }
+    }
+    add_pairs("user_required_action", ["user_id", "action"], actions)?
+    add_pairs("user_role", ["user_id", "role_id"], roles)?
+    let _ = sql.insert_many_chunked("user_group_member", ["user_id", "group_id", "membership_type"], groups, marrow.MAX_BINDS, |row: (str, str), mut out: Vec<sql.Val>| -> () {
+        out.push(sql.text(row.0))
+        out.push(sql.text(row.1))
+        out.push(sql.text(marrow.user.membership_text(.Unmanaged)))
+    })?
+    let _ = sql.insert_many_chunked("credential", ["id", "user_id", "type", "label", "created_at", "priority", "secret_data", "credential_data"], credentials, marrow.MAX_BINDS, |row: (str, i64, plasma.Credential), mut out: Vec<sql.Val>| -> () {
+        out.push(sql.text(row.2.id ?? ""))
+        out.push(sql.text(row.0))
+        out.push(sql.text(row.2.type ?? ""))
+        out.push(maybe(row.2.user_label))
+        out.push(sql.int(row.2.created_date ?? now))
+        out.push(sql.int(row.1))
+        out.push(sql.text(row.2.secret_data ?? ""))
+        out.push(sql.text(row.2.credential_data ?? ""))
+    })?
+    let _ = sql.insert_many_chunked("federated_identity", ["user_id", "identity_provider_id", "external_id", "external_name"], accounts, marrow.MAX_BINDS, |row: (str, Account), mut out: Vec<sql.Val>| -> () {
+        out.push(sql.text(row.0))
+        out.push(sql.text(row.1.provider_id))
+        out.push(sql.text(row.1.external_id))
+        out.push(maybe(row.1.external_name))
+    })?
+    add_consents(all)?
+}
+
+priv fn unique(all: Vec<str>) -> Vec<str> {
+    if all.len() < 2 { return all.clone() }
+    let seen = std.BTreeSet.new<str>()
+    [own.clone() for own in all if seen.insert(own.clone())]
+}
+
+priv fn add_pairs(table: str, columns: [str], rows: Vec<(str, str)>) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.insert_many_chunked(table, columns, rows, marrow.MAX_BINDS, |row: (str, str), mut out: Vec<sql.Val>| -> () {
+        out.push(sql.text(row.0))
+        out.push(sql.text(row.1))
+    })?
+}
+
+priv struct Trait { owner: str, name: str, position: i64, value: str }
+
+priv fn add_attributes(users: Vec<plasma.User>) needs { sql.Db } fails { sql.Error } {
+    let rows: Vec<Trait> = []
+    for user in users {
+        (user.attributes ?? std.BTreeMap.new()).for_each { name, values =>
+            if !marrow.user.is_field(name) { for i in 0..values.len() { rows.push(Trait { owner: user.id.clone() ?? "", name: name.clone(), position: i.to_i64(), value: values[i].clone() }) } }
+        }
+    }
+    let _ = sql.insert_many_chunked("user_attribute", ["user_id", "name", "position", "value", "value_key"], rows, marrow.MAX_BINDS, |row: Trait, mut out: Vec<sql.Val>| -> () {
+        out.push(sql.text(row.owner))
+        out.push(sql.text(row.name))
+        out.push(sql.int(row.position))
+        out.push(sql.text(row.value))
+        out.push(sql.text(marrow.user.value_key(row.value)))
+    })?
+}
+
+priv fn add_consents(all: Vec<Citizen>) needs { sql.Db } fails { sql.Error } {
+    let heads: Vec<(str, str, i64, i64)> = []
+    let parts: Vec<(str, str, str)> = []
+    for own in all {
+        let id = own.user.id ?? ""
+        for consent in own.consents {
+            heads.push((id.clone(), consent.client_id.clone(), consent.created_at, consent.updated_at))
+            for scope in unique(consent.scope_ids) { parts.push((id.clone(), consent.client_id.clone(), scope.clone())) }
+        }
+    }
+    let _ = sql.insert_many_chunked("user_consent", ["user_id", "client_id", "created_at", "updated_at"], heads, marrow.MAX_BINDS, |row: (str, str, i64, i64), mut out: Vec<sql.Val>| -> () {
+        out.push(sql.text(row.0))
+        out.push(sql.text(row.1))
+        out.push(sql.int(row.2))
+        out.push(sql.int(row.3))
+    })?
+    let _ = sql.insert_many_chunked("user_consent_scope", ["user_id", "client_id", "scope_id"], parts, marrow.MAX_BINDS, |row: (str, str, str), mut out: Vec<sql.Val>| -> () {
+        out.push(sql.text(row.0))
+        out.push(sql.text(row.1))
+        out.push(sql.text(row.2))
+    })?
+}
+
+// Reading
+
+@derive(sql.Row)
+priv struct CredentialRow { user_id: str, id: str, type: str, label: Option<str>, created_at: i64, secret_data: str, credential_data: str }
+
+@derive(sql.Row)
+priv struct AccountRow { user_id: str, provider_id: str, external_id: str, external_name: Option<str> }
+
+@derive(sql.Row)
+priv struct ConsentRow { user_id: str, client_id: str, created_at: i64, updated_at: i64 }
+
+@derive(sql.Row)
+priv struct ConsentScopeRow { user_id: str, client_id: str, scope_id: str }
+
+/// The ids of users by username. The names are in lower case, and one that nobody has is not in the result.
+pub fn known_names(realm_id: str, names: [str]) -> std.BTreeMap<str, str> needs { sql.Db } fails { sql.Error } { known(realm_id, "username", names)? }
+
+/// The ids of users by email address, for a realm where nobody shares one.
+pub fn known_emails(realm_id: str, emails: [str]) -> std.BTreeMap<str, str> needs { sql.Db } fails { sql.Error } { known(realm_id, "email", emails)? }
+
+priv fn known(realm_id: str, column: str, texts: [str]) -> std.BTreeMap<str, str> needs { sql.Db } fails { sql.Error } {
+    let out = std.BTreeMap.new<str, str>()
+    let own = sql.frag("u.$column")
+    for chunk in marrow.chunks(texts) {
+        for link in move sql"SELECT $own AS source, u.id AS target FROM user_account u WHERE u.realm_id = $realm_id AND $own IN ${sql.list(chunk)}".query_as<marrow.authorization.Link>()? { out.insert(link.source, link.target) }
+    }
+    out
+}
+
+/// The next `count` users by username, after the user with the name `after`, which is empty at first. Only
+/// the service accounts of clients have a `client_id`.
+pub fn page(realm_id: str, after: str, count: i64, sort: Whom) -> Vec<Citizen> needs { sql.Db } fails { sql.Error } {
+    let kind = if sort is .ServiceAccounts { sql"AND u.service_client_id IS NOT NULL" } else { sql.frag("") }
+    let users = marrow.user.look_up(sql"WHERE u.realm_id = $realm_id AND u.username > $after $kind ORDER BY u.username LIMIT $count")?
+    if users.is_empty() { return [] }
+    let ids = [own.id.clone() ?? "" for own in users]
+    let credentials = std.BTreeMap.new<str, Vec<plasma.Credential>>()
+    for row in move sql"""
+        SELECT c.user_id, c.id, c.type, c.label, c.created_at, c.secret_data, c.credential_data FROM ${marrow.given(ids)} CROSS JOIN credential c
+        WHERE c.user_id = w.value ORDER BY c.user_id, c.priority, c.id
+        """.query_as<CredentialRow>()? {
+        marrow.gather(mut credentials, row.user_id, plasma.Credential {
+            id: .Some(row.id), type: .Some(row.type), user_label: row.label, created_date: .Some(row.created_at), secret_data: .Some(row.secret_data), credential_data: .Some(row.credential_data),
+        })
+    }
+    let roles = links(sql"SELECT l.user_id AS source, l.role_id AS target FROM ${marrow.given(ids)} CROSS JOIN user_role l WHERE l.user_id = w.value")?
+    let groups = links(sql"SELECT l.user_id AS source, l.group_id AS target FROM ${marrow.given(ids)} CROSS JOIN user_group_member l WHERE l.user_id = w.value")?
+    let accounts = std.BTreeMap.new<str, Vec<Account>>()
+    for row in move sql"""
+        SELECT f.user_id, f.identity_provider_id AS provider_id, f.external_id, f.external_name FROM ${marrow.given(ids)} CROSS JOIN federated_identity f WHERE f.user_id = w.value
+        """.query_as<AccountRow>()? { marrow.gather(mut accounts, row.user_id, Account { provider_id: row.provider_id, external_id: row.external_id, external_name: row.external_name }) }
+    let consents = consents_of(ids)?
+    let out: Vec<Citizen> = Vec.with_capacity(users.len())
+    for user in move users {
+        let id = user.id.clone() ?? ""
+        out.push(Citizen {
+            user, credentials: credentials.remove(id) ?? [], role_ids: roles.remove(id) ?? [], group_ids: groups.remove(id) ?? [], accounts: accounts.remove(id) ?? [], consents: consents.remove(id) ?? [],
+        })
+    }
+    out
+}
+
+/// Whom [[page]] looks for.
+@derive(Copy, Eq, Show)
+pub enum Whom { Everybody, ServiceAccounts }
+
+priv fn consents_of(ids: [str]) -> std.BTreeMap<str, Vec<Consent>> needs { sql.Db } fails { sql.Error } {
+    let scopes = std.BTreeMap.new<str, Vec<str>>()
+    for row in move sql"""
+        SELECT s.user_id, s.client_id, s.scope_id FROM ${marrow.given(ids)} CROSS JOIN user_consent_scope s WHERE s.user_id = w.value
+        """.query_as<ConsentScopeRow>()? { marrow.gather(mut scopes, "${row.user_id}/${row.client_id}", row.scope_id) }
+    let out = std.BTreeMap.new<str, Vec<Consent>>()
+    for row in move sql"""
+        SELECT g.user_id, g.client_id, g.created_at, g.updated_at FROM ${marrow.given(ids)} CROSS JOIN user_consent g WHERE g.user_id = w.value
+        """.query_as<ConsentRow>()? {
+        let scope_ids = scopes.remove("${row.user_id}/${row.client_id}") ?? []
+        marrow.gather(mut out, row.user_id, Consent { client_id: row.client_id, scope_ids, created_at: row.created_at, updated_at: row.updated_at })
+    }
+    out
+}
+
+/// The targets of each source.
+priv fn links(query: sql.Query) -> std.BTreeMap<str, Vec<str>> needs { sql.Db } fails { sql.Error } {
+    let out = std.BTreeMap.new<str, Vec<str>>()
+    for link in move query.query_as<marrow.authorization.Link>()? { marrow.gather(mut out, link.source, link.target) }
+    out
+}
+
+// Groups and roles
+
+/// Adds groups. Each needs an id and a name, and comes after its parent.
+pub fn settle_groups(realm_id: str, all: Vec<plasma.Group>) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.insert_many_chunked("user_group", ["id", "realm_id", "parent_id", "is_organization", "name", "name_lower", "description"], all, marrow.MAX_BINDS, |own: plasma.Group, mut out: Vec<sql.Val>| -> () {
+        out.push(sql.text(own.id ?? ""))
+        out.push(sql.text(realm_id))
+        out.push(maybe(own.parent_id))
+        out.push(sql.bool(false))
+        out.push(sql.text(own.name ?? ""))
+        out.push(sql.text(plasma.java.lower(own.name ?? "")))
+        out.push(maybe(own.description))
+    })?
+    let rows: Vec<Trait> = []
+    for own in all {
+        (own.attributes ?? std.BTreeMap.new()).for_each { name, values =>
+            for i in 0..values.len() { rows.push(Trait { owner: own.id.clone() ?? "", name: name.clone(), position: i.to_i64(), value: values[i].clone() }) }
+        }
+    }
+    let _ = sql.insert_many_chunked("group_attribute", ["group_id", "name", "position", "value"], rows, marrow.MAX_BINDS, |row: Trait, mut out: Vec<sql.Val>| -> () {
+        out.push(sql.text(row.owner))
+        out.push(sql.text(row.name))
+        out.push(sql.int(row.position))
+        out.push(sql.text(row.value))
+    })?
+}
+
+/// Who or what can have roles, besides users.
+@derive(Copy, Eq, Show)
+pub enum Holder {
+    /// Everybody in a group gets them.
+    Group,
+    /// They may be in the tokens of a client.
+    Client,
+    /// They may be in the tokens with a client scope.
+    Scope,
+}
+
+priv fn Holder.table(h: Holder) -> (str, str) {
+    match h { .Group => ("group_role", "group_id"), .Client => ("client_role_scope", "client_id"), .Scope => ("client_scope_role_scope", "scope_id") }
+}
+
+/// Gives roles, as pairs of the holder and the role.
+pub fn give_roles(holder: Holder, pairs: Vec<(str, str)>) needs { sql.Db } fails { sql.Error } {
+    let (table, column) = holder.table()
+    let seen = std.BTreeSet.new<str>()
+    add_pairs(table, [column, "role_id"], [own.clone() for own in pairs if seen.insert("${own.0}/${own.1}")])?
+}
+
+/// The ids of the roles of each holder in the realm.
+pub fn roles_of(realm_id: str, holder: Holder) -> std.BTreeMap<str, Vec<str>> needs { sql.Db } fails { sql.Error } {
+    let (table, column) = holder.table()
+    links(sql"SELECT l.${sql.ident(column)} AS source, l.role_id AS target FROM ${sql.ident(table)} l JOIN role r ON r.id = l.role_id WHERE r.realm_id = $realm_id ORDER BY r.name")?
+}
+
+/// The ids of the roles directly inside each composite role of the realm.
+pub fn role_parts(realm_id: str) -> std.BTreeMap<str, Vec<str>> needs { sql.Db } fails { sql.Error } {
+    links(sql"SELECT c.parent_id AS source, c.child_id AS target FROM role_composite c JOIN role r ON r.id = c.child_id WHERE r.realm_id = $realm_id ORDER BY r.name")?
+}
+
+/// Every role of the realm and its clients. `container_id` has the internal id of the client, or that of the
+/// realm.
+pub fn roles(realm_id: str) -> Vec<plasma.Role> needs { sql.Db } fails { sql.Error } { marrow.role.query(sql"WHERE r.realm_id = $realm_id ORDER BY r.name, r.id")? }
+
+/// Every group of the realm, without those of organizations. `parent_id` says where it is.
+pub fn groups(realm_id: str) -> Vec<plasma.Group> needs { sql.Db } fails { sql.Error } { marrow.group.query(sql"WHERE g.realm_id = $realm_id AND g.is_organization = FALSE ORDER BY g.name, g.id")? }
+
+/// The `client_id` of every client of the realm, by its internal id.
+pub fn client_names(realm_id: str) -> std.BTreeMap<str, str> needs { sql.Db } fails { sql.Error } {
+    let out = std.BTreeMap.new<str, str>()
+    for own in move sql"SELECT id AS source, client_id AS target FROM client WHERE realm_id = $realm_id".query_as<marrow.authorization.Link>()? { out.insert(own.source, own.target) }
+    out
+}

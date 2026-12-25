@@ -1,0 +1,156 @@
+/// Writing out a realm, in the form that [[read_in]] and Keycloak read (`ExportUtils`).
+namespace serum
+
+/// The user as an export has him, without credentials.
+priv fn person_out(own: marrow.census.Citizen, names: stem.Labels, wanted: stem.Yield) -> plasma.User {
+    let user = own.user.clone()
+    user.totp = .Some(own.credentials.any({ one => one.type == .Some("otp") }))
+    user.disableable_credential_types = .Some([])
+    if user.required_actions.is_none() { user.required_actions = .Some([]) }
+    if user.not_before.is_none() { user.not_before = .Some(0) }
+    if !own.accounts.is_empty() {
+        user.federated_identities = .Some([
+            plasma.FederatedIdentity { identity_provider: names.providers.get_cloned(one.provider_id), user_id: .Some(one.external_id.clone()), user_name: one.external_name.clone() } for one in own.accounts
+        ])
+    }
+    if !own.consents.is_empty() {
+        user.client_consents = .Some([
+            plasma.UserConsent {
+                client_id: names.clients.get_cloned(one.client_id), granted_client_scopes: .Some(stem.labels_of(names.scopes, one.scope_ids)), created_date: .Some(one.created_at), last_updated_date: .Some(one.updated_at),
+            } for one in own.consents
+        ])
+    }
+    if wanted.groups_and_roles {
+        let roles = names.of_roles(own.role_ids)
+        user.realm_roles = roles.remove("")
+        if !roles.is_empty() { user.client_roles = .Some(move roles) }
+        // The groups of organizations have no label. An export has them with the organization.
+        user.groups = .Some(stem.labels_of(names.groups, own.group_ids))
+    }
+    user
+}
+
+/// The next `count` users after the one with the name `after`, each with his hashed credentials.
+fn people_out(realm_id: str, names: stem.Labels, after: str, count: i64) -> Vec<plasma.User> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<plasma.User> = []
+    for own in marrow.census.page(realm_id, after, count, .Everybody)? {
+        let user = person_out(own, names, stem.Yield {})
+        let credentials = own.credentials.clone()
+        antigen.credential.for_files(mut credentials)
+        user.credentials = .Some(move credentials)
+        out.push(user)
+    }
+    out
+}
+
+/// The organizations with their members, groups and identity providers.
+priv fn organizations_out(realm_id: str) -> Vec<plasma.Organization> needs { sql.Db } fails { sql.Error } {
+    let all = marrow.organization.list(realm_id, "", false, false, marrow.Page.all())?
+    if all.is_empty() { return all }
+    let (group_roles, names) = (marrow.census.roles_of(realm_id, .Group)?, stem.labels(realm_id)?)
+    for own in mut all {
+        let id = own.id.clone() ?? ""
+        let root = marrow.organization.group_of(realm_id, id)?
+        let groups = groups_below(realm_id, root, group_roles, names)?
+        let ids: Vec<str> = []
+        list_ids(groups, mut ids)
+        let members = marrow.organization.members(realm_id, id, "", false, .None, marrow.Page.all())?
+        let joined = if ids.is_empty() { std.BTreeMap.new<str, Vec<str>>() } else { marrow.group.memberships(realm_id, [one.id.clone() ?? "" for one in members])? }
+        own.members = .Some([member_out(one, joined, ids) for one in members])
+        own.groups = .Some(move groups)
+        own.identity_providers = .Some([link_out(one, id) for one in marrow.organization.providers(realm_id, id)?])
+    }
+    all
+}
+
+/// A member has the name, the kind of membership, and the ids of the groups of this organization.
+priv fn member_out(member: plasma.User, joined: std.BTreeMap<str, Vec<str>>, groups: Vec<str>) -> plasma.User {
+    let own = [id.clone() for id in joined.get_cloned(member.id ?? "") ?? [] if groups.contains(id)]
+    plasma.User { username: member.username.clone(), membership_type: member.membership_type, groups: if own.is_empty() { .None } else { .Some(move own) } }
+}
+
+priv fn link_out(provider: plasma.IdentityProvider, organization: str) -> plasma.IdentityProvider {
+    plasma.IdentityProvider { alias: provider.alias.clone(), organization_links: .Some([link.clone() for link in provider.organization_links ?? [] if link.organization_id == .Some(organization.clone())]) }
+}
+
+priv fn list_ids(groups: Vec<plasma.Group>, mut out: Vec<str>) {
+    for own in groups {
+        out.push(own.id.clone() ?? "")
+        list_ids(own.sub_groups, mut out)
+    }
+}
+
+priv fn groups_below(realm_id: str, parent: str, roles: std.BTreeMap<str, Vec<str>>, names: stem.Labels) -> Vec<plasma.Group> needs { sql.Db } fails { sql.Error } {
+    let out = marrow.group.list(realm_id, .Some(parent.clone()), "", false, marrow.Page.all())?
+    for own in mut out {
+        let given = names.of_roles(roles.get_cloned(own.id ?? "") ?? [])
+        own.realm_roles = .Some(given.remove("") ?? [])
+        own.client_roles = .Some(move given)
+        own.sub_groups = groups_below(realm_id, own.id ?? "", roles, names)?
+    }
+    out
+}
+
+/// The service accounts of all clients, without credentials.
+priv fn accounts_out(realm_id: str, names: stem.Labels, wanted: stem.Yield) -> Vec<plasma.User> needs { sql.Db } fails { sql.Error } {
+    let all: Vec<plasma.User> = []
+    let after = ""
+    loop {
+        let page = marrow.census.page(realm_id, after, CROWD.to_i64(), .ServiceAccounts)?
+        for own in page { all.push(person_out(own, names, wanted)) }
+        if page.len() < CROWD { return all }
+        after = page[page.len() - 1].user.username.clone() ?? ""
+    }
+}
+
+/// A realm with everything in it but its users and organizations. Every secret is in plain text:
+/// [[partial_export]] masks them afterwards.
+priv fn realm_out(realm_id: str, names: stem.Labels, wanted: stem.Yield) -> plasma.Realm needs { sql.Db } fails { sql.Error } {
+    let realm = stem.harvest(realm_id, names, wanted)?
+    realm.keycloak_version = .Some(KEYCLOAK_VERSION.clone())
+    if realm.localization_texts.is_none() { realm.localization_texts = .Some(std.BTreeMap.new()) }
+    if realm.clients.take() is .Some(clients) {
+        for own in mut clients {
+            if own.authorization_services_enabled == .Some(true) || own.client_id == .Some(lymph.schema.CLIENT) { own.authorization_settings = lymph.server.export(realm_id, own.id ?? "")? }
+        }
+        realm.clients = .Some(move clients)
+    }
+    realm
+}
+
+/// A realm for another server, with everything in it but its users.
+fn whole_realm_out(realm_id: str, names: stem.Labels) -> plasma.Realm needs { sql.Db } fails { sql.Error } {
+    let realm = realm_out(realm_id, names, stem.Yield {})?
+    realm.organizations = .Some(organizations_out(realm_id)?)
+    realm
+}
+
+/// `POST partial-export`: the realm with masks in place of secrets.
+fn partial_export(mut t: Turn) -> aorta.Reply needs { Tools } fails { Refusal, sql.Error, lymph.Undecided } {
+    let wanted = stem.Yield { clients: t.flag("exportClients"), groups_and_roles: t.flag("exportGroupsAndRoles"), keys: false }
+    if wanted.groups_and_roles && !t.ward.may_list(.Groups)? { fail forbidden() }
+    if wanted.clients && !t.ward.client(.None)?.view { fail forbidden() }
+    let id = t.realm_id()
+    let names = stem.labels(id)?
+    let realm = realm_out(id, names, wanted)?
+    if wanted.clients {
+        let accounts = accounts_out(id, names, wanted)?
+        if !accounts.is_empty() { realm.users = .Some(move accounts) }
+    }
+    plasma.Redact.redact<plasma.Realm>(mut realm)
+    if realm.components.take() is .Some(components) {
+        // What Keycloak finds out about a key that it made is no setting of it.
+        let keys = components.remove(marrow.component.KEY_PROVIDER) ?? []
+        for own in mut keys {
+            if !(own.provider_id ?? "").ends_with("-generated") { continue }
+            let config = own.config.take() ?? std.BTreeMap.new()
+            for name in ["certificate", "keyUse"] { let _ = config.remove(name) }
+            own.config = .Some(move config)
+        }
+        if !keys.is_empty() { components.insert(marrow.component.KEY_PROVIDER.clone(), move keys) }
+        realm.components = .Some(move components)
+    }
+    let reply = show(realm)
+    reply.media = "application/json"
+    reply
+}

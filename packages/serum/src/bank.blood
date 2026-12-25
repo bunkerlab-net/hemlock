@@ -1,0 +1,337 @@
+/// Realms in files: what `hemlock export` writes, and what `hemlock import` and the start of a server read. The
+/// names and the layout are Keycloak's, so files of one go into the other.
+///
+/// A folder has `{realm}-realm.json`, and `{realm}-users-{n}.json` where the users are apart. One file has one
+/// realm or a list of them.
+///
+/// Each realm comes in with all its users in one transaction. Users in files of their own are read one file
+/// after the other, so the memory that they need does not grow with their number.
+namespace serum
+
+/// Why files could not be read or written, for the administrator.
+pub struct Contaminated { pub message: str }
+
+/// Where the files are.
+@derive(Eq, Show)
+pub enum Shelf { File(str), Folder(str) }
+
+/// Where an export puts users.
+@derive(Copy, Eq, Show)
+pub enum UsersGo { Nowhere, IntoRealm, IntoOneFile, IntoFiles }
+
+/// `{realm}-users-{n}.json`
+@derive(plasma.Transfuse)
+priv struct UsersFile {
+    realm: Option<str> = .None,
+    users: Option<Vec<plasma.User>> = .None,
+    federated_users: Option<Vec<plasma.User>> = .None,
+}
+
+priv const REALM_ENDING: str = "-realm.json"
+
+priv fn spoiled(message: str) -> Contaminated { Contaminated { message: message.clone() } }
+
+/// The reason of a refusal without its JSON.
+priv fn why(refusal: Refusal) -> str {
+    match refusal {
+        .Thrown(fault) => fault.description.clone() ?? fault.error.clone(),
+        .Told { body, .. } => {
+            let told: ErrorMessage = plasma.decode_stored(body) catch { _ => return body.clone() }
+            told.error_message.clone() ?? body.clone()
+        }
+    }
+}
+
+// Placeholders
+
+/// Puts variables of the environment in place of `${NAME}`, `${NAME:default}` and `${ONE,OTHER}`. A name that
+/// has no value stays as it is, because texts of a realm such as `${client_account}` look the same.
+fn filled_in(text: str, depth: u64) -> str needs { std.sys.Env } fails { Contaminated } {
+    if !text.contains("$${") { return text.clone() }
+    if depth > 32 { fail spoiled("A placeholder in the file leads to itself") }
+    let s: [u8] = text
+    let out = ""
+    let (from, at): (u64, u64) = (0, 0)
+    while at + 1 < s.len {
+        if s[at] != '$' || s[at + 1] != '{' { at += 1; continue }
+        let (end, open): (u64, u64) = (at + 2, 1)
+        while end < s.len {
+            if s[end] == '{' { open += 1 } else if s[end] == '}' { open -= 1; if open == 0 { break } }
+            end += 1
+        }
+        // Without an end it is no placeholder, and nothing after it is one either.
+        if end >= s.len { break }
+        out.push(text[from..at])
+        let name = filled_in(text[at + 2..end].clone(), depth + 1)?
+        if value_of(name) is .Some(value) { out.push(filled_in(value, depth + 1)?) } else { out.push("$${$name}") }
+        at = end + 1
+        from = at
+    }
+    out.push(text[from..])
+    out
+}
+
+priv fn value_of(name: str) -> Option<str> needs { std.sys.Env } {
+    if name == "/" || name == ":" { return .Some(name.clone()) }
+    let (names, fallback) = if (try name.find(":")).ok() is .Some(at) && at > 0 { (name[..at].clone(), Option<str>.Some(name[at + 1..].clone())) } else { (name.clone(), Option<str>.None) }
+    for own in [name.clone(), names.clone()] { if !own.is_empty() && !own.contains("\0") { if std.sys.Env.var(own) is .Some(value) { return .Some(value) } } }
+    for own in names.split(",") { if !own.is_empty() { if std.sys.Env.var(own) is .Some(value) { return .Some(value) } } }
+    fallback
+}
+
+// Reading
+
+priv fn read_file(path: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Contaminated } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => fail spoiled("Could not read the file $path: ${kind.message()}"),
+        std.Malformed { .. } => fail spoiled("The file $path is not UTF-8"),
+    }
+    filled_in(text, 0)?
+}
+
+priv fn decoded<T: plasma.Transfuse>(path: str, text: str) -> T fails { Contaminated } {
+    plasma.decode<T>(text) catch { plasma.Rejected { path: place, reason } => fail spoiled("The file $path cannot be read: ${if place.is_empty() { "" } else { "$place: " }}$reason") }
+}
+
+/// Whether `name` is `{realm}{middle}{digits}.json`.
+priv fn is_part(name: str, realm: str, middle: str) -> bool {
+    let start = "$realm$middle"
+    if !name.starts_with(start) || !name.ends_with(".json") || name.len() < start.len() + 6 { return false }
+    let digits: [u8] = name[start.len()..name.len() - 5]
+    for own in digits { if own < '0' || own > '9' { return false } }
+    true
+}
+
+/// The names of the files in a folder, sorted.
+priv fn files_in(folder: str) -> Vec<str> needs { std.sys.Fs } fails { Contaminated } {
+    let entries = std.sys.Fs.list(folder) catch { std.sys.IoError { kind, .. } => fail spoiled("Could not read the folder $folder: ${kind.message()}") }
+    let names = [entry.name.clone() for entry in entries if entry.name.ends_with(".json")]
+    names.sort()
+    names
+}
+
+/// The realms with a file of their own in a folder, the master realm first.
+priv fn realms_in(names: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    if names.contains("${stem.MASTER}$REALM_ENDING") { out.push(stem.MASTER.clone()) }
+    for name in names { if name.ends_with(REALM_ENDING) && !out.contains(name[..name.len() - REALM_ENDING.len()]) { out.push(name[..name.len() - REALM_ENDING.len()].clone()) } }
+    out
+}
+
+/// What an import does with a realm that is there already.
+@derive(Copy, Eq, Show)
+pub enum Existing { Replace, Keep }
+
+/// Reads the realms at `shelf` into the database. `is_fresh` says that the master realm was made a moment ago for
+/// this import, so that a file with one always replaces it.
+pub fn import_realms(shelf: Shelf, existing: Existing, is_fresh: bool)
+    needs { sql.Db, antigen.Hemostat, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.Log } fails { Contaminated, sql.Error }
+{
+    match shelf {
+        .File(path) => {
+            let text = read_file(path)?
+            let realms: Vec<plasma.Realm> = if text.trim().starts_with("[") { decoded(path, text)? } else { [decoded<plasma.Realm>(path, text)?] }
+            text = ""
+            // The master realm comes first, because the others get a client there.
+            let sorted: Vec<plasma.Realm> = []
+            let others: Vec<plasma.Realm> = []
+            for own in move realms { if own.realm == .Some(stem.MASTER.clone()) { sorted.push(own) } else { others.push(own) } }
+            std.Vec.append_move(mut sorted, others)
+            for own in move sorted { import_one(move own, existing, is_fresh, [])? }
+        }
+        .Folder(folder) => {
+            let names = files_in(folder)?
+            for realm in realms_in(names) {
+                let path = "$folder/$realm$REALM_ENDING"
+                let whole: plasma.Realm = decoded(path, read_file(path)?)?
+                if whole.realm != .Some(realm.clone()) { fail spoiled("The file $path has the realm '${whole.realm ?? ""}', so its name has to be '${whole.realm ?? ""}$REALM_ENDING'") }
+                let parts = ["$folder/$name" for name in names if is_part(name, realm, "-users-") || is_part(name, realm, "-federated-users-")]
+                import_one(move whole, existing, is_fresh, parts)?
+            }
+        }
+    }
+}
+
+/// The import at the start of a server: every realm in a folder that is not there yet. Besides the files of an
+/// export the folder can have realms in files with other names.
+pub fn import_at_start(folder: str, is_fresh: bool) needs { sql.Db, antigen.Hemostat, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.Log } fails { Contaminated, sql.Error } {
+    import_realms(.Folder(folder.clone()), .Keep, is_fresh)?
+    for name in files_in(folder)? { if !name.contains(REALM_ENDING) && !name.contains("-users-") { import_realms(.File("$folder/$name"), .Keep, is_fresh)? } }
+}
+
+/// Reads one realm with the users in `parts`.
+priv fn import_one(move sent: plasma.Realm, existing: Existing, is_fresh: bool, parts: Vec<str>)
+    needs { sql.Db, antigen.Hemostat, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.Log } fails { Contaminated, sql.Error }
+{
+    let name = sent.realm.clone() ?? ""
+    let is_master = name == stem.MASTER
+    let may_replace = existing == .Replace || (is_master && is_fresh)
+    let label: [std.log.Field; 1] = [.Str("keycloak.realm.name", name)]
+    if !may_replace && marrow.realm.mark(name)?.is_some() {
+        std.Log.info("the realm is there already, so its file is not imported", label)
+        return
+    }
+    try {
+        let intake = read_in(move sent, true)?
+        let notes = sql.tx_write(|mut tx: sql.Tx| -> Vec<str> { provide { sql.InTx(tx.id()) } {
+            if marrow.realm.mark(name)? is .Some(old) {
+                // Another replica was faster.
+                if !may_replace { return ["another server imported the realm at the same moment"] }
+                std.Log.info("the realm is there already and is replaced", label)
+                remove_realm(old.id, name)?
+            }
+            let settlement = take_in(intake, .None)?
+            for path in parts { add_part(mut settlement, intake.whole, name, path)? }
+            let heard = finish_in(move settlement, intake)?
+            if is_master { stem.hand_over_all()? }
+            heard
+        } })?
+        for note in notes { std.Log.warn(note, label) }
+        std.Log.info("imported the realm", label)
+    } catch {
+        Refusal.Thrown(fault) => fail spoiled("The realm '$name' was not imported: ${why(Refusal.Thrown(fault.clone()))}"),
+        Refusal.Told { status, body } => fail spoiled("The realm '$name' was not imported: ${why(Refusal.Told { status, body: body.clone() })}"),
+        stem.Refused { message } => fail spoiled("The realm '$name' was not imported: $message"),
+        Contaminated { message } => fail spoiled(message),
+        std.os.Errno { .. } | clot.Error.NoEntropy | clot.Error.Fault | clot.Error.BadKey { .. } | clot.Error.BadSignature | clot.Error.BadToken { .. }
+            | clot.Error.Undecryptable | clot.Error.Unsupported { .. } | clot.Error.BadCredential { .. } => fail spoiled("The realm '$name' was not imported: a key in it cannot be read, or the system has no random numbers"),
+        problem => fail problem,
+    }
+}
+
+/// Deletes a realm and its client in the master realm.
+fn remove_realm(id: str, name: str) needs { sql.Db } fails { sql.Error } {
+    if name != stem.MASTER {
+        let master = master_id()?
+        // Changes to the master realm wait here, so that two deletions cannot wait for each other.
+        marrow.realm.touch(master)?
+        if marrow.client.glance(master, stem.admin_client(name))? is .Some(client) { let _ = marrow.client.delete(master, client.id ?? "")? }
+    }
+    let _ = marrow.realm.delete(id)?
+}
+
+/// Adds the users of one file.
+priv fn add_part(mut settlement: Settlement, realm: plasma.Realm, name: str, path: str)
+    needs { sql.Db, antigen.Hemostat, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.Log } fails { Contaminated, Refusal, sql.Error, clot.Error, std.os.Errno }
+{
+    let file: UsersFile = decoded(path, read_file(path)?)?
+    if file.realm is .Some(own) && own != name { fail spoiled("The file $path has users of the realm '$own'") }
+    let others = (file.federated_users ?? []).len()
+    if others > 0 { settlement.notes.push("$others federatedUsers in $path were left out: Hemlock keeps nothing about users of other stores") }
+    let users = file.users.take() ?? []
+    ready_users(realm, mut users, mut settlement.notes)?
+    settlement.add(users)?
+    std.Log.info("imported ${users.len()} users", [.Str("file.path", path)])
+}
+
+// Writing
+
+priv fn lost(path: str, problem: std.sys.IoError) -> Contaminated { spoiled("Could not write the file $path: ${problem.kind.message()}") }
+
+/// Opens a file that only its owner may read, because an export has every secret of a realm.
+priv fn open_file(path: str) -> std.os.Fd needs { std.sys.Fs } fails { Contaminated } {
+    std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 0o600) catch { problem => fail lost(path, problem) }
+}
+
+priv fn put(fd: std.os.Fd, path: str, text: str) needs { std.sys.Fs } fails { Contaminated } { std.sys.Fs.write_all(fd, text) catch { problem => fail lost(path, problem) } }
+
+priv fn pretty(text: str) -> str { std.json.format_pretty_with(text, std.json.PrettyOptions { max_output: std.u64.MAX }) ?? text.clone() }
+
+/// The user with whom the next page of an export goes on, or nothing after the last one.
+priv struct Queue { realm_id: str, names: stem.Labels, after: str = "", is_done: bool = false }
+
+/// The next users as the items of a JSON list, with a comma between them. It is empty after the last one.
+priv fn Queue.next(mut q: Queue, count: u64) -> str needs { sql.Db } fails { sql.Error } {
+    if q.is_done { return "" }
+    let page = people_out(q.realm_id, q.names, q.after, count.to_i64())?
+    q.is_done = page.len() < count
+    if page.is_empty() { return "" }
+    q.after = page[page.len() - 1].username.clone() ?? ""
+    let text = pretty(plasma.encode(page))
+    text[1..text.len() - 1].trim().clone()
+}
+
+/// Writes every user that is left into a list.
+priv fn put_users(fd: std.os.Fd, path: str, mut queue: Queue, move first: str) needs { sql.Db, std.sys.Fs } fails { Contaminated, sql.Error } {
+    put(fd, path, "\"users\": [\n")?
+    let text = move first
+    while !text.is_empty() {
+        put(fd, path, text)?
+        text = queue.next(CROWD)?
+        if !text.is_empty() { put(fd, path, ",\n")? }
+    }
+    put(fd, path, "\n]\n}")?
+}
+
+/// Writes a realm as one object, with its users if `with_users` says so.
+priv fn put_realm(fd: std.os.Fd, path: str, realm_id: str, with_users: bool) needs { sql.Db, std.sys.Fs } fails { Contaminated, sql.Error } {
+    let names = stem.labels(realm_id)?
+    let text = pretty(plasma.encode(whole_realm_out(realm_id, names)?))
+    let queue = Queue { realm_id: realm_id.clone(), names }
+    let first = if with_users { queue.next(CROWD)? } else { "" }
+    if first.is_empty() { put(fd, path, text)?; return }
+    // The users take the place of the last brace.
+    put(fd, path, text[..text.len() - 1].trim())?
+    put(fd, path, ",\n")?
+    put_users(fd, path, mut queue, move first)?
+}
+
+/// Writes the users of a realm into files with at most `count` each, or into one if `count` is 0.
+priv fn put_parts(folder: str, name: str, realm_id: str, count: u64) needs { sql.Db, std.sys.Fs, std.Log } fails { Contaminated, sql.Error } {
+    let queue = Queue { realm_id: realm_id.clone(), names: stem.labels(realm_id)? }
+    let n: u64 = 0
+    loop {
+        let first = queue.next(if count == 0 { CROWD } else { count })?
+        if first.is_empty() { return }
+        let path = "$folder/$name-users-$n.json"
+        let fd = open_file(path)?
+        defer std.sys.Fs.close(move fd) ?? ()
+        put(fd, path, "{\n\"realm\": ${std.json.encode(name)},\n")?
+        if count == 0 { put_users(fd, path, mut queue, move first)? } else {
+            put(fd, path, "\"users\": [\n")?
+            put(fd, path, first)?
+            put(fd, path, "\n]\n}")?
+        }
+        std.Log.info("exported users", [.Str("file.path", path)])
+        n += 1
+    }
+}
+
+/// Writes the realms of the database to `shelf`, or only the one named `only`. `per_file` counts the users in
+/// each file with [[UsersGo.IntoFiles]]. One file always has the users in the realm.
+pub fn export_realms(shelf: Shelf, only: Option<str>, go: UsersGo, per_file: u64) needs { sql.Db, std.sys.Fs, std.Log } fails { Contaminated, sql.Error } {
+    if per_file == 0 { fail spoiled("There has to be at least 1 user in each file") }
+    // Everything in the export is from the same moment.
+    sql.tx_with(.ReadOnly, |mut tx: sql.Tx| -> () { provide { sql.InTx(tx.id()) } {
+        marrow.stand_still()?
+        let realms = [(own.id.clone() ?? "", own.realm.clone() ?? "") for own in marrow.realm.list()? if only.is_none() || own.realm == only]
+        if realms.is_empty() { fail spoiled("There is no realm '${only ?? ""}'") }
+        match shelf {
+            .File(path) => {
+                let fd = open_file(path)?
+                defer std.sys.Fs.close(move fd) ?? ()
+                if only.is_none() { put(fd, path, "[\n")? }
+                for i in 0..realms.len() {
+                    if i > 0 { put(fd, path, ",\n")? }
+                    put_realm(fd, path, realms[i].0, true)?
+                    std.Log.info("exported the realm", [.Str("keycloak.realm.name", realms[i].1), .Str("file.path", path)])
+                }
+                if only.is_none() { put(fd, path, "\n]")? }
+            }
+            .Folder(folder) => {
+                std.sys.Fs.make_dir_all(folder) catch { problem => fail lost(folder, problem) }
+                for own in realms {
+                    // The users of an earlier export would come in with this one.
+                    for name in files_in(folder)? { if is_part(name, own.1, "-users-") || is_part(name, own.1, "-federated-users-") { std.sys.Fs.remove("$folder/$name") catch { problem => fail lost("$folder/$name", problem) } } }
+                    let path = "$folder/${own.1}$REALM_ENDING"
+                    let fd = open_file(path)?
+                    defer std.sys.Fs.close(move fd) ?? ()
+                    put_realm(fd, path, own.0, go == .IntoRealm)?
+                    std.Log.info("exported the realm", [.Str("keycloak.realm.name", own.1), .Str("file.path", path)])
+                    if go == .IntoOneFile { put_parts(folder, own.1, own.0, 0)? }
+                    if go == .IntoFiles { put_parts(folder, own.1, own.0, per_file)? }
+                }
+            }
+        }
+    } })?
+}
