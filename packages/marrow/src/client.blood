@@ -145,16 +145,60 @@ pub fn update(realm_id: str, id: str, move patch: plasma.Client) needs { sql.Db 
     })?
 }
 
+/// Somebody else holds what a deletion needs, for longer than a login takes.
+priv struct Contended {}
+
+/// How many times [[seize]] begins again before it waits for whoever is there.
+priv const TRIES: u64 = 10
+/// How many times it looks again, 10 ms apart, whether everything is free.
+priv const LOOKS: u64 = 50
+
+/// Locks the rows of a table that nobody else holds, and looks again until it has all of them. It never waits for
+/// one, because whoever holds it can wait for this transaction.
+priv fn gather(table: str, which: sql.Query) needs { sql.Db } fails { sql.Error, Contended } {
+    for _ in 0..LOOKS {
+        let held = sql"SELECT (SELECT count(*) FROM ${sql.ident(table)} WHERE $which) - (SELECT count(*) FROM (SELECT id FROM ${sql.ident(table)} WHERE $which FOR UPDATE SKIP LOCKED) free)"
+        if held.scalar<i64>()? == 0 { return }
+        let _ = sql"SELECT count(*) FROM (SELECT pg_sleep(0.01)) pause".scalar<i64>()?
+    }
+    fail Contended {}
+}
+
+/// Locks the client with every browser and session at it. A login holds its browser, then its session, and needs the
+/// client last, so this takes them in the same order. First it closes the gate where [[marrow.login.create]] stands,
+/// so that no new login comes in between. Those under way do not need the gate.
+priv fn seize(realm_id: str, id: str) needs { sql.Db } fails { sql.Error } {
+    if !(sql.Db.dialect() is .Postgres) { return }
+    let (browsers, sessions) = (
+        sql"realm_id = $realm_id AND id IN (SELECT root_id FROM authentication_session WHERE client_id = $id)",
+        sql"realm_id = $realm_id AND id IN (SELECT user_session_id FROM client_session WHERE client_id = $id)",
+    )
+    for _ in 0..TRIES {
+        try {
+            sql.tx_write(|mut tx: sql.Tx| -> () {
+                provide { sql.InTx(tx.id()) } {
+                    let _ = sql"SELECT id FROM client WHERE id = $id AND realm_id = $realm_id FOR NO KEY UPDATE".scalar_opt<str>()?
+                    gather("root_authentication_session", browsers)?
+                    gather("user_session", sessions)?
+                    let _ = sql"SELECT id FROM client WHERE id = $id AND realm_id = $realm_id FOR UPDATE".scalar_opt<str>()?
+                    // Another application's session may have come to this client meanwhile.
+                    gather("user_session", sessions)?
+                }
+            })?
+            return
+        } catch { Contended {} => {}, problem => fail problem }
+    }
+    marrow.login.hold(browsers)?
+    marrow.session.hold(sessions)?
+}
+
 /// Deletes the client with its roles, sessions, consents and service account. Returns whether it
 /// existed.
 pub fn delete(realm_id: str, id: str) -> bool needs { sql.Db } fails { sql.Error } {
     sql.tx_write(|mut tx: sql.Tx| -> bool {
         provide { sql.InTx(tx.id()) } {
             marrow.realm.touch(realm_id)?
-            // A login at the client holds its browser, then its session, and needs the client last. So this waits for
-            // both before it takes the client.
-            marrow.login.hold(realm_id, id)?
-            marrow.session.hold(sql"realm_id = $realm_id AND id IN (SELECT user_session_id FROM client_session WHERE client_id = $id)")?
+            seize(realm_id, id)?
             let objects = sql.column<str>(sql"SELECT id FROM role WHERE client_id = $id AND realm_id = $realm_id")?
             objects.push(id.clone())
             marrow.authorization.forget_objects(realm_id, objects)?
