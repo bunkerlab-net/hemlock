@@ -7,36 +7,36 @@ namespace marrow.login
 pub const MAX_TABS: i64 = 300
 
 @derive(sql.Row)
-priv struct TabRow { root_id: str, realm_id: str, tab_id: str, client_id: str, created_at: i64, state: str, version: i64 }
+priv struct TabRow { root_id: str, realm_id: str, tab_id: str, client_id: str, created_at: i64, state: str, version: i64, expires_at: i64 }
 
 /// Adds a tab, and its root if that is new. The whole root now lasts until `expires_at`. When the
 /// root had expired by `created_at`, its old tabs are gone: they do not come back with it.
 pub fn create(session: plasma.AuthenticationSession, expires_at: i64) needs { sql.Db } fails { sql.Error } {
-    sql.tx_write(|mut tx: sql.Tx| -> () {
-        let _ = tx.exec(sql"""
-            DELETE FROM root_authentication_session WHERE id = ${session.root_id} AND realm_id = ${session.realm_id} AND expires_at <= ${session.created_at}
-            """)?
+    let _ = marrow.change_all([
+        sql"DELETE FROM root_authentication_session WHERE id = ${session.root_id} AND realm_id = ${session.realm_id} AND expires_at <= ${session.created_at}",
         // This also locks the root, so that two new tabs cannot both miss the limit.
-        marrow.must_change(tx.exec(sql"""
+        sql"""
             INSERT INTO root_authentication_session (id, realm_id, expires_at) VALUES (${session.root_id}, ${session.realm_id}, $expires_at)
             ON CONFLICT (id) DO UPDATE SET expires_at = excluded.expires_at WHERE root_authentication_session.realm_id = excluded.realm_id
-            """)?)?
-        marrow.must_change(tx.exec(sql"""
+        """,
+        sql"""
             INSERT INTO authentication_session (root_id, tab_id, client_id, created_at, state, version)
-            SELECT ${session.root_id}, ${session.tab_id}, id, ${session.created_at}, ${plasma.encode(session.state)}, 0
-            FROM client WHERE id = ${session.client_id} AND realm_id = ${session.realm_id}
-            """)?)?
-        let _ = tx.exec(sql"""
+            SELECT r.id, ${session.tab_id}, c.id, ${session.created_at}, ${plasma.encode(session.state)}, 0
+            FROM client c JOIN root_authentication_session r ON r.realm_id = c.realm_id
+            WHERE c.id = ${session.client_id} AND r.id = ${session.root_id} AND r.realm_id = ${session.realm_id}
+        """,
+        sql"""
             DELETE FROM authentication_session WHERE root_id = ${session.root_id} AND tab_id IN (
                 SELECT tab_id FROM authentication_session WHERE root_id = ${session.root_id} AND tab_id <> ${session.tab_id}
                 ORDER BY created_at DESC, tab_id LIMIT ${std.i64.MAX} OFFSET ${MAX_TABS - 1})
-            """)?
-    })?
+            AND EXISTS (SELECT 1 FROM root_authentication_session WHERE id = ${session.root_id} AND realm_id = ${session.realm_id})
+        """,
+    ], [1, 2])?
 }
 
 priv fn query(tail: sql.Query) -> Vec<plasma.AuthenticationSession> needs { sql.Db } fails { sql.Error } {
     let rows = sql"""
-        SELECT t.root_id, r.realm_id, t.tab_id, t.client_id, t.created_at, t.state, t.version
+        SELECT t.root_id, r.realm_id, t.tab_id, t.client_id, t.created_at, t.state, t.version, r.expires_at
         FROM authentication_session t JOIN root_authentication_session r ON r.id = t.root_id $tail
         """.query_as<TabRow>()?
     let tabs: Vec<plasma.AuthenticationSession> = []
@@ -47,6 +47,7 @@ priv fn query(tail: sql.Query) -> Vec<plasma.AuthenticationSession> needs { sql.
             realm_id: row.realm_id,
             client_id: row.client_id,
             created_at: row.created_at,
+            expires_at: row.expires_at,
             state: marrow.thaw(row.state)?,
             version: row.version,
         })
@@ -63,25 +64,71 @@ pub fn tabs(realm_id: str, root_id: str, now: i64) -> Vec<plasma.AuthenticationS
     query(sql"WHERE r.id = $root_id AND r.realm_id = $realm_id AND r.expires_at > $now ORDER BY t.created_at, t.tab_id")?
 }
 
-/// Stores the state if nobody changed it since `session` was read, and counts up its version.
-/// Returns whether it did. After `false`, read the login again: another request moved it on.
-pub fn save(mut session: plasma.AuthenticationSession) -> bool needs { sql.Db } fails { sql.Error } {
-    let saved = sql"""
+priv fn saving(session: plasma.AuthenticationSession) -> sql.Query {
+    sql"""
         UPDATE authentication_session SET state = ${plasma.encode(session.state)}, version = version + 1
         WHERE root_id IN (SELECT id FROM root_authentication_session WHERE id = ${session.root_id} AND realm_id = ${session.realm_id})
         AND tab_id = ${session.tab_id} AND version = ${session.version}
-        """.exec()? > 0
+    """
+}
+
+/// Stores the state if nobody changed it since `session` was read, and counts up its version.
+/// Returns whether it did. After `false`, read the login again: another request moved it on.
+pub fn save(mut session: plasma.AuthenticationSession) -> bool needs { sql.Db } fails { sql.Error } {
+    let saved = saving(session).exec()? > 0
     if saved { session.version = session.version.saturating_add(1) }
     saved
 }
 
-/// Ends the login in one tab. Returns whether it was there: when a login succeeds twice at the same
-/// moment, only one caller gets `true`.
-pub fn delete(realm_id: str, root_id: str, tab_id: str) -> bool needs { sql.Db } fails { sql.Error } {
-    sql"""
-        DELETE FROM authentication_session WHERE root_id = $root_id AND tab_id = $tab_id
-        AND root_id IN (SELECT id FROM root_authentication_session WHERE realm_id = $realm_id)
-        """.exec()? > 0
+/// [[save]], after which every login of the browser lasts until `expires_at`. That holds also if the state was
+/// not stored, because the browser is there. A login that had ended by `now` stays over.
+pub fn save_until(mut session: plasma.AuthenticationSession, now: i64, expires_at: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let done = marrow.run_all([
+        saving(session),
+        sql"UPDATE root_authentication_session SET expires_at = $expires_at WHERE id = ${session.root_id} AND realm_id = ${session.realm_id} AND expires_at > $now",
+    ])?
+    if done[0] == 0 { return false }
+    session.version = session.version.saturating_add(1)
+    session.expires_at = expires_at
+    true
+}
+
+/// Whether the browser still has a login in progress here.
+pub fn is_open(realm_id: str, root_id: str, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM root_authentication_session WHERE id = $root_id AND realm_id = $realm_id AND expires_at > $now".scalar<i64>()? > 0
+}
+
+/// What was there when a login ended.
+@derive(Copy, Eq, Show)
+pub enum Finished {
+    /// Nothing: somebody else ended it before, or its time was over.
+    Gone,
+    /// The last login of the browser.
+    Last,
+    /// A login with others beside it.
+    Others,
+}
+
+/// Ends the login in one tab. When a login succeeds twice at the same moment, only one caller gets
+/// something else than `Gone`. Logins in other tabs last until `expires_at` at most, which is after `now`.
+pub fn finish(realm_id: str, root_id: str, tab_id: str, now: i64, expires_at: i64) -> Finished needs { sql.Db } fails { sql.Error } {
+    let done = marrow.change_all([
+        // This locks the browser's logins, so that of two that end now one is the last.
+        sql"""
+            UPDATE root_authentication_session SET expires_at = CASE WHEN expires_at > $expires_at THEN $expires_at ELSE expires_at END
+            WHERE id = $root_id AND realm_id = $realm_id AND expires_at > $now
+        """,
+        sql"""
+            DELETE FROM authentication_session WHERE tab_id = $tab_id
+            AND root_id IN (SELECT id FROM root_authentication_session WHERE id = $root_id AND realm_id = $realm_id AND expires_at > $now)
+        """,
+        sql"""
+            DELETE FROM root_authentication_session WHERE id = $root_id AND realm_id = $realm_id
+            AND NOT EXISTS (SELECT 1 FROM authentication_session WHERE root_id = $root_id)
+        """,
+    ], [])?
+    if done[0] == 0 || done[1] == 0 { return .Gone }
+    if done[2] > 0 { .Last } else { .Others }
 }
 
 /// Ends every login of the browser.

@@ -1,0 +1,101 @@
+/// The steps that ask for a one-time code or a recovery code.
+namespace antigen.step.code
+
+const FIELD_CODE: str = "totp"
+const FIELD_RECOVERY: str = "recoveryCodeInput"
+
+/// The page for a one-time code. `selected` is the device that the user chose before, or empty.
+fn page(mut p: antigen.passage.Passage, selected: str) -> antigen.screen.Screen needs { sql.Db } fails { sql.Error } {
+    let devices = devices_of(mut p)?
+    let first = if devices.is_empty() { "" } else { devices[0].id.clone() }
+    antigen.screen.page(.Code { devices, selected: if selected.is_empty() { first } else { selected.clone() } })
+}
+
+priv fn devices_of(mut p: antigen.passage.Passage) -> Vec<antigen.otp.Choice> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<antigen.otp.Choice> = []
+    for own in p.credentials()? { if antigen.is_type(own, antigen.OTP) { out.push(antigen.otp.Choice { id: own.id.clone() ?? "", label: own.user_label.clone() }) } }
+    out
+}
+
+fn send(mut p: antigen.passage.Passage) -> antigen.step.Verdict
+    needs { sql.Db, antigen.Hemostat, std.sys.Clock } fails { sql.Error, antigen.Busy, antigen.passage.Stop }
+{
+    let .Some(user) = p.user()? else { fail antigen.passage.stop(.UnknownUser) }
+    let user_id = user.id.clone() ?? ""
+    let chosen = p.request.field("selectedCredentialId") ?? ""
+    let sheet = page(mut p, chosen)?
+    let selected = if sheet.kind is .Code { selected, .. } { selected.clone() } else { "" }
+    p.event.detail("selected_credential_id", selected)
+    let lock = antigen.guard.take(mut p, .Some(user.clone()), "")?
+    if lock is .Temporary | .Permanent {
+        p.event.user_id = user_id
+        p.report(antigen.step.form.error_of(lock))
+        return .Ask { screen: sheet.with_fault(FIELD_CODE, if lock is .Temporary { "accountTemporarilyDisabledMessageTotp" } else { "accountPermanentlyDisabledMessageTotp" }) }
+    }
+    let .Some(code) = p.request.field("otp") else { return .Ask { screen: sheet } }
+    if antigen.otp.check(p.rules, user_id, selected, code)? { return .Done { credential: antigen.OTP.clone() } }
+    p.event.user_id = user_id
+    p.report("invalid_user_credentials")
+    .AskAgain { screen: sheet.with_fault(FIELD_CODE, "invalidTotpMessage") }
+}
+
+/// The page for a recovery code. It names the one that comes next.
+fn recovery_page(mut p: antigen.passage.Passage) -> antigen.screen.Screen needs { sql.Db } fails { sql.Error } {
+    let next: i64 = 0
+    for own in p.credentials()? { if next == 0 && antigen.is_type(own, antigen.RECOVERY_CODES) { next = antigen.recovery.next_number(own) } }
+    antigen.screen.page(.Recovery { number: next })
+}
+
+fn send_recovery(mut p: antigen.passage.Passage) -> antigen.step.Verdict
+    needs { sql.Db, antigen.Hemostat, std.sys.Clock } fails { sql.Error, antigen.Busy, antigen.passage.Stop }
+{
+    let .Some(user) = p.user()? else { fail antigen.passage.stop(.UnknownUser) }
+    let user_id = user.id.clone() ?? ""
+    let sheet = recovery_page(mut p)?
+    p.event.detail("credential_type", antigen.RECOVERY_CODES)
+    p.event.user_id = user_id.clone()
+    let lock = antigen.guard.take(mut p, .Some(user.clone()), "")?
+    if lock is .Temporary | .Permanent {
+        p.report(antigen.step.form.error_of(lock))
+        return .Ask { screen: sheet.with_fault(FIELD_RECOVERY, "recovery-codes-error-invalid") }
+    }
+    if antigen.recovery.check(p.rules, user_id, p.request.field(FIELD_RECOVERY) ?? "")?.is_some() {
+        // The last code leaves the user with something to do.
+        p.forget_user()
+        return .Done { credential: antigen.RECOVERY_CODES.clone() }
+    }
+    p.report("invalid_user_credentials")
+    .AskAgain { screen: sheet.with_fault(FIELD_RECOVERY, "recovery-codes-error-invalid") }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Vote { Skip, Show, Abstain }
+
+/// What an administrator wrote as an outcome.
+priv fn vote_of(text: str) -> Vote { match text { "skip" => .Skip, "force" => .Show, _ => .Abstain } }
+
+/// `auth-conditional-otp-form`: whether this user has to give a code. The first rule that says something
+/// decides, and without any the user has to.
+fn is_needed(mut p: antigen.passage.Passage, step: antigen.pathway.Step) -> bool needs { sql.Db } fails { sql.Error, antigen.passage.Stop } {
+    let .Some(user) = p.user()? else { fail antigen.passage.stop(.UnknownUser) }
+    if by_attribute(p, step, user) is .Skip { return false }
+    if by_attribute(p, step, user) is .Show { return true }
+    if p.ways.setting(step, "skipOtpRole") is .Some(name) { if antigen.step.condition.has_role(p, user, name)? { return false } }
+    if p.ways.setting(step, "forceOtpRole") is .Some(name) { if antigen.step.condition.has_role(p, user, name)? { return true } }
+    // Anybody can send a header. Only what a trusted proxy lets through may skip the code.
+    if p.request.is_proxied { if p.ways.setting(step, "noOtpRequiredForHeaderPattern") is .Some(source) { if has_header(p, source)? { return false } } }
+    if p.ways.setting(step, "forceOtpForHeaderPattern") is .Some(source) { if has_header(p, source)? { return true } }
+    !(vote_of(p.ways.setting(step, "defaultOtpOutcome") ?? "") is .Skip)
+}
+
+priv fn by_attribute(p: antigen.passage.Passage, step: antigen.pathway.Step, user: plasma.User) -> Vote {
+    let .Some(name) = p.ways.setting(step, "otpControlAttribute") else { return .Abstain }
+    let values = phenotype.profile.values_of(user, name)
+    if values.is_empty() { .Abstain } else { vote_of(plasma.java.trim(values[0])) }
+}
+
+/// Whether a header matches, as `Name: value`, in any case.
+priv fn has_header(p: antigen.passage.Passage, source: str) -> bool fails { antigen.passage.Stop } {
+    for (name, value) in p.request.headers { if antigen.step.condition.matches("(?is)$source", "${plasma.java.trim(name)}: ${plasma.java.trim(value)}")? { return true } }
+    false
+}

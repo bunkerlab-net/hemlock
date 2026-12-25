@@ -1,0 +1,111 @@
+/// The flows and the rules of realms, in memory. They only change with the version of the realm, and a login
+/// asks for them on each of its requests.
+namespace antigen
+
+/// How many realms stay in memory. Beyond that, the one that was read first goes.
+priv const MAX_VOLUMES: u64 = 1_000
+
+/// What a login needs to know about its realm.
+pub struct Volume {
+    pub rules: Rules,
+    pub ways: antigen.pathway.Pathways,
+    pub profile: phenotype.plan.Plan,
+    /// The identity providers that the login pages offer, in their order.
+    pub providers: Vec<Gate>,
+}
+
+/// An identity provider on a login page.
+@derive(Eq, Show)
+pub struct Gate { pub alias: str, pub name: str }
+
+/// A setting of the realm cannot be used, so nobody can log in until an administrator changes it.
+@derive(Eq, Show)
+pub struct Unreadable { pub what: str }
+
+/// What a provider is called when nobody gave it a name.
+priv fn usual_name(type: str, alias: str) -> str {
+    match type {
+        "bitbucket" => "BitBucket",
+        "facebook" => "Facebook",
+        "github" => "GitHub",
+        "gitlab" => "GitLab",
+        "google" => "Google",
+        "instagram" => "Instagram",
+        "linkedin-openid-connect" => "LinkedIn",
+        "microsoft" => "Microsoft",
+        "openshift-v4" => "Openshift v4",
+        "paypal" => "PayPal",
+        "stackoverflow" => "StackOverflow",
+        "twitter" => "Twitter",
+        _ => alias.clone(),
+    }
+}
+
+priv fn gates_of(realm_id: str) -> Vec<Gate> needs { sql.Db } fails { sql.Error } {
+    let found: Vec<(i64, Gate)> = []
+    for own in marrow.broker.list(realm_id, "", marrow.Page.all())? {
+        if !own.enabled || (own.hide_on_login ?? false) { continue }
+        let alias = own.alias.clone() ?? ""
+        let name = own.display_name.clone() ?? ""
+        let order = antigen.level.number(if plasma.entry(own.config, "guiOrder") is .Some(text) { .Some(text.to_owned()) } else { .None })
+        found.push((order ?? 10_000, Gate { name: if plasma.java.is_blank(name) { usual_name(own.provider_id ?? "", alias) } else { name }, alias }))
+    }
+    found.sort_by { (a: (i64, Gate), b: (i64, Gate)) -> std.Ordering => a.0.cmp(b.0) }
+    [own.1.clone() for own in found]
+}
+
+/// Make one for the whole process.
+pub shareable service Library {
+    /// The volume, if it is here in exactly this version. Release what you get.
+    fn lend(realm_id: str, version: i64) -> Option<std.sync.Shared<Volume>>
+    /// Puts a volume in place of its old version.
+    fn shelve(move volume: std.sync.Shared<Volume>)
+}
+
+priv fn close(move all: std.sync.Mutex<Vec<std.sync.Shared<Volume>>>) {
+    Vec.drain_with(std.sync.Mutex.into_inner(move all)) { move volume => std.sync.Shared.release(move volume) }
+}
+
+priv fn place(all: Vec<std.sync.Shared<Volume>>, realm_id: str) -> Option<u64> {
+    for i in 0..all.len() { if std.sync.Shared.with(all[i], { own => own.ways.realm_id == realm_id }) { return .Some(i) } }
+    .None
+}
+
+pub layer Library.Live: Library {
+    let volumes: std.sync.Mutex<Vec<std.sync.Shared<Volume>>> = std.sync.Mutex.new(Vec.new_linear<std.sync.Shared<Volume>>())
+    defer close(move volumes)
+
+    fn lend(realm_id: str, version: i64) -> Option<std.sync.Shared<Volume>> {
+        volumes.with { mut all =>
+            let .Some(i) = place(all, realm_id) else { return .None }
+            if !std.sync.Shared.with(all[i], { own => own.ways.version == version }) { return .None }
+            .Some(std.sync.Shared.share(all[i]))
+        }
+    }
+
+    fn shelve(move volume: std.sync.Shared<Volume>) {
+        let realm_id = std.sync.Shared.with(volume, { own => own.ways.realm_id.clone() })
+        let gone: Option<std.sync.Shared<Volume>> = volumes.with { mut all =>
+            let old = place(all, realm_id)
+            all.push_linear(move volume)
+            if old is .Some(i) { (try all.remove(i)).ok() } else if all.len() > MAX_VOLUMES { (try all.remove(0)).ok() } else { .None }
+        }
+        // Outside the lock, because this may free a lot.
+        if move gone is .Some(old) { std.sync.Shared.release(move old) }
+    }
+}
+
+/// The volume of a realm at `version`. Release it.
+pub fn open(realm: plasma.Realm, version: i64) -> std.sync.Shared<Volume> needs { sql.Db, Library } fails { sql.Error, Unreadable } {
+    if move Library.lend(realm.id ?? "", version) is .Some(volume) { return move volume }
+    let rules = Rules.of_realm(realm, antigen.policy.Hashing.default()) catch { _ => fail Unreadable { what: "the password policy" } }
+    let realm_id = realm.id.clone() ?? ""
+    let profile = phenotype.plan.load(realm_id) catch {
+        phenotype.Refused.Damaged { message } => fail Unreadable { what: "the user profile: $message" },
+        phenotype.Refused.Invalid { .. } | phenotype.Refused.Duplicate | phenotype.Refused.Unstorable { .. } => fail Unreadable { what: "the user profile" },
+        _ => ?
+    }
+    let fresh = std.sync.Shared.new(Volume { rules, ways: antigen.pathway.load(realm, version)?, profile, providers: gates_of(realm_id)? })
+    Library.shelve(std.sync.Shared.share(fresh))
+    move fresh
+}

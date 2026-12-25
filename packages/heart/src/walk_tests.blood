@@ -1,0 +1,475 @@
+/// Takes the steps that `scripts/record-logins.sh` recorded, and compares every answer.
+namespace heart
+
+/// What a tab of a browser shows.
+struct Tab {
+    /// The page, and the one before it.
+    now: str = "",
+    before: str = "",
+    /// Where the last answer pointed.
+    next: str = "",
+    /// The last form, to send it once more.
+    sent: Vec<str> = ["", ""],
+}
+
+struct Walk {
+    name: str,
+    bed: Bed,
+    jars: std.BTreeMap<str, Jar> = std.BTreeMap.new(),
+    tabs: std.BTreeMap<str, Tab> = std.BTreeMap.new(),
+    wrong: Vec<str> = [],
+}
+
+/// Where Hemlock differs on purpose: a walk, the number of a step (from 1), and what differs there.
+priv const DIFFERENT: [(str, u64, str); 19] = [
+    // `form_post` has a page in our own look.
+    ("address", 28, "page"), ("address", 28, "body"), ("password", 26, "page"), ("password", 26, "body"),
+    // A login that ends in the request that began it is never stored, so it leaves an older restart cookie alone.
+    ("password", 15, "cookies"),
+    // A page about a wrong request begins no login, so it sets no cookies.
+    ("levels", 13, "cookies"), ("levels", 14, "cookies"),
+    // A step without its settings says so, and lets nobody in.
+    ("gates", 26, "events"), ("gates", 26, "text"),
+    // The oldest session ends. The recorded ones began in the same second.
+    ("gates", 39, "sessions"),
+    // A password in a header gets the same answer for an unknown name as for a wrong password.
+    ("gates", 41, "cookies"), ("gates", 42, "status"), ("gates", 42, "events"), ("gates", 42, "page"), ("gates", 42, "heading"), ("gates", 42, "text"),
+    // The reason in the event has no words of a Java library.
+    ("lost", 11, "events"),
+    // An address that does not exist is no part of a login.
+    ("lost", 59, "cache"), ("consent", 4, "cache"),
+]
+
+// ---------------------------------------------------------------- what is compared
+
+/// Values that differ each time.
+priv const HIDDEN: [str; 10] = [
+    "session_code", "tab_id", "code", "session_state", "id_token", "access_token", "auth_session_id", "response", "kc_state_checker", "token_id",
+]
+
+priv fn is_hidden(name: str) -> bool { for own in HIDDEN { if own == name { return true } }; false }
+
+priv fn Walk.named(w: Walk, text: str) -> str {
+    let out = text.clone()
+    for own in w.bed.names { out = out.replace(own.0, own.1) }
+    out
+}
+
+priv fn query_line(own: std.json.Value) -> str { std.text.join(["${text_in(pair, 0)}=${text_in(pair, 1)}" for pair in parts(own)], "&") }
+
+/// A recorded address in one line.
+priv fn address_line(own: std.json.Value) -> str { "${text_at(own, "to")}?${query_line(part(own, "query"))}#${query_line(part(own, "fragment"))}" }
+
+priv fn read_query(text: str) -> str {
+    let out: Vec<str> = []
+    for own in pairs_of(text) {
+        let value = own.1.clone()
+        if is_hidden(own.0) { value = "*" }
+        if own.0 == "client_data" { value = if (try std.enc.base64_decode_vec(own.1, .UrlNoPad)) is .Ok(bytes) { std.text.from_utf8_lossy(bytes) } else { "?" } }
+        out.push("${own.0}=$value")
+    }
+    std.text.join(out, "&")
+}
+
+/// An address of ours in the same form.
+priv fn Walk.read_address(w: Walk, address: str) -> str {
+    let hash = address.find("#") ?? address.len()
+    let start = address[..hash].clone()
+    let ask = start.find("?") ?? start.len()
+    let to = start[..ask].clone()
+    let own = if to.starts_with("http://localhost:8080") { to[21..].clone() } else { to }
+    w.named("$own?${read_query(start[std.num.min(ask + 1, start.len())..].clone())}#${read_query(address[std.num.min(hash + 1, address.len())..].clone())}")
+}
+
+/// The cookies in one line, with their flags.
+priv fn Walk.cookies(w: Walk, heard: Heard) -> str {
+    let out: Vec<str> = []
+    for own in heard.headers {
+        if own.0 != "set-cookie" { continue }
+        let bits = own.1.replace("/realms/${w.name}/", "/realms/R/").split(";")
+        let (name, value) = halves(bits[0], "=")
+        let shown = if value.starts_with("\"username:") || value.starts_with("username:") || value.len() < 12 { value } else { "*" }
+        out.push("$name=$shown ${std.text.join([bit.trim() for bit in bits[1..] if !bit.trim().starts_with("Version")], ";")}")
+    }
+    out.sort()
+    std.text.join(out, "\n")
+}
+
+/// An answer that sets the restart cookie and also removes it leaves none of it to compare.
+priv fn recorded_cookies(step: std.json.Value) -> str {
+    let all = parts(part(step, "cookies"))
+    let is_double = [text_at(own, "value") for own in all if text_at(own, "name") == "KC_RESTART"].len() == 2
+    let out: Vec<str> = []
+    for own in all {
+        if is_double && text_at(own, "name") == "KC_RESTART" && text_at(own, "value").is_empty() { continue }
+        out.push("${text_at(own, "name")}=${text_at(own, "value")} ${text_at(own, "flags")}")
+    }
+    out.sort()
+    std.text.join(out, "\n")
+}
+
+/// The input fields of a page, one in each line.
+priv fn fields(tags: Vec<Tag>) -> str {
+    let out: Vec<str> = []
+    for tag in tags {
+        if tag.name != "input" || !tag.has("name") { continue }
+        let type = if tag.has("type") { tag.at("type") } else { "text" }
+        // A user with several devices has a radio button for each here, and a script in the recordings.
+        if tag.at("name") == "selectedCredentialId" { if type != "radio" || tag.has("checked") { out.push("selectedCredentialId hidden ${tag.at("value")}") }; continue }
+        let value = match type {
+            "checkbox" => "${tag.has("checked")}",
+            "radio" => "${tag.at("value")} ${tag.has("checked")}",
+            _ => if is_hidden(tag.at("name")) { "*" } else { tag.at("value") },
+        }
+        out.push("${tag.at("name")} $type $value")
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn recorded_fields(page: std.json.Value) -> str {
+    std.text.join([{
+        let checked = "${part(own, "checked").as_bool() ?? false}"
+        let value = match text_at(own, "type") { "checkbox" => checked, "radio" => "${text_at(own, "value")} $checked", _ => text_at(own, "value") }
+        "${text_at(own, "name")} ${text_at(own, "type")} $value"
+    } for own in parts(part(page, "fields")) if text_at(own, "name") != "authenticationExecution"], "\n")
+}
+
+/// Words that have no order.
+priv fn in_order(words: str) -> str { let all = std.text.split(words, " "); all.sort(); std.text.join(all, " ") }
+
+priv fn event_line(type: str, error: str, client: str, user: str, has_session: bool, details: Vec<(str, str)>) -> str {
+    let all = ["${own.0}=${if ["code_id", "token_id", "not_before"].any({ name => name == own.0 }) { "*" } else if own.0 == "scope" { in_order(own.1) } else { own.1 }}" for own in details]
+    all.sort()
+    "$type $error client=$client user=$user session=$has_session ${std.text.join(all, " ")}"
+}
+
+/// The events since the last call, one in each line.
+priv fn Walk.events(w: Walk) -> str needs { sql.Db } fails { sql.Error } {
+    let out: Vec<str> = []
+    for own in marrow.event.search(w.bed.realm_id, marrow.event.Filter { ascending: true }, marrow.Page.all())? {
+        let details: Vec<(str, str)> = []
+        let all = own.details.clone() ?? std.BTreeMap.new()
+        for name in all.keys_cloned() { details.push((name.clone(), (all.get_cloned(name) ?? .None) ?? "")) }
+        out.push(w.named(event_line(own.type ?? "", own.error ?? "", own.client_id ?? "", own.user_id ?? "", own.session_id.is_some(), details)))
+    }
+    let _ = sql"DELETE FROM event WHERE realm_id = ${w.bed.realm_id}".exec()?
+    out.sort()
+    std.text.join(out, "\n")
+}
+
+priv fn recorded_events(step: std.json.Value) -> str {
+    let out = [{
+        let details: Vec<(str, str)> = []
+        if part(own, "details") is .Object { keys, values } { for i in 0..keys.len() { details.push((keys.get(i).clone(), values.get(i).as_str() ?? "")) } }
+        event_line(text_at(own, "type"), text_at(own, "error"), text_at(own, "client"), text_at(own, "user"), !text_at(own, "session").is_empty(), details)
+    } for own in parts(part(step, "events"))]
+    out.sort()
+    std.text.join(out, "\n")
+}
+
+/// Notes a difference, unless it is one of [[DIFFERENT]].
+priv fn Walk.expect(mut w: Walk, at: u64, what: str, recorded: str, here: str) {
+    if recorded == here { return }
+    for own in DIFFERENT { if own.0 == w.name && own.1 == at && own.2 == what { return } }
+    w.wrong.push("${w.name} $at $what\n  recorded: ${recorded.replace("\n", "\n            ")}\n  here:     ${here.replace("\n", "\n            ")}")
+}
+
+priv fn Walk.compare(mut w: Walk, at: u64, step: std.json.Value, heard: Heard) needs { sql.Db } fails { sql.Error } {
+    w.expect(at, "status", "${part(step, "status").as_i64() ?? 0}", "${heard.status}")
+    // Our pages about an error tell every cache to forget them too.
+    if !text_at(step, "cache").is_empty() { w.expect(at, "cache", text_at(step, "cache"), heard.header("cache-control")) }
+    let location = part(step, "location")
+    let to = heard.header("location")
+    w.expect(at, "location", if location.is_null() { "" } else { address_line(location) }, if to.is_empty() { "" } else { w.read_address(to) })
+    w.expect(at, "cookies", recorded_cookies(step), w.cookies(heard))
+    w.expect(at, "events", recorded_events(step), w.events()?)
+    let page = part(step, "page")
+    if page.is_null() {
+        w.expect(at, "page", "false", "${heard.body.contains("<html")}")
+        w.expect(at, "body", text_at(step, "body"), if heard.body.contains("<html") { "" } else { heard.body })
+        return
+    }
+    let body = heard.body[heard.body.find("<body") ?? 0..].clone()
+    let tags = tags_of(body)
+    w.expect(at, "page", text_at(page, "id"), if tags.is_empty() { "" } else { tags[0].at("data-page-id") })
+    let text = text_of(body)
+    if !text.contains(squeezed(text_at(page, "heading"))) { w.expect(at, "heading", text_at(page, "heading"), text) }
+    for own in parts(part(page, "texts")) { if !text.contains(squeezed(own.as_str() ?? "")) { w.expect(at, "text", own.as_str() ?? "", text) } }
+    for own in parts(part(page, "problems")) { if !tags.any({ tag => tag.at("id") == (own.as_str() ?? "") }) { w.expect(at, "problem", own.as_str() ?? "", "") } }
+    if !text_at(page, "attempted").is_empty() && !tags.any({ tag => tag.at("value") == text_at(page, "attempted") }) { w.expect(at, "attempted", text_at(page, "attempted"), "") }
+    // The page with the ways to log in has one form with several buttons here.
+    let forms: Vec<str> = []
+    for own in parts(part(page, "forms")) { let line = "${text_at(own, "id")} ${address_line(own)}"; if !forms.contains(line) { forms.push(line) } }
+    w.expect(at, "forms", std.text.join(forms, "\n"),
+        std.text.join(["${tag.at("id")} ${w.read_address(tag.at("action"))}" for tag in tags if tag.name == "form"], "\n"))
+    w.expect(at, "fields", recorded_fields(page), w.named(fields(tags)))
+    let choices = [text_at(own, "value") for own in parts(part(page, "fields")) if text_at(own, "name") == "authenticationExecution"]
+    w.expect(at, "choices", std.text.join(choices, "\n"),
+        w.named(std.text.join([tag.at("value") for tag in tags if tag.name == "button" && tag.at("name") == "authenticationExecution"], "\n")))
+    // The link that starts again and the languages are something else than links in the recordings.
+    w.expect(at, "links", std.text.join([address_line(own) for own in parts(part(page, "links"))], "\n"),
+        std.text.join([w.read_address(tag.at("href")) for tag in tags if tag.name == "a" && tag.at("id") != "reset-login" && !tag.at("href").contains("kc_locale=")], "\n"))
+}
+
+// ---------------------------------------------------------------- what a browser does
+
+/// The address of the main form of a page, or of the form with this id.
+fn action_of(page: str, id: str) -> str {
+    for tag in tags_of(page) { if tag.name == "form" && (id.is_empty() || tag.at("id") == id) { return tag.at("action") } }
+    ""
+}
+
+/// The code of the device that every user of these walks has.
+fn device_code(steps: i64) -> str needs { std.sys.Clock } fails { clot.Error } {
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    clot.Beat {}.code(std.bytes.of_str("12345678901234567890"), (now / 30 + steps).to_u64())?
+}
+
+/// The fields that a step sends. `@code` is a one-time code, and `@credential-1` the second credential.
+priv fn Walk.with(w: Walk, step: std.json.Value) -> Vec<(str, str)> needs { std.sys.Clock } fails { clot.Error } {
+    let out: Vec<(str, str)> = []
+    for own in parts(part(step, "with")) {
+        let name = text_in(own, 0)
+        let value = text_in(own, 1)
+        let sent = if value.starts_with("@code") {
+            device_code(value[5..].clone().parse_i64() ?? 0)?
+        } else if value.starts_with("@") && value.len() > 1 {
+            let found = ""
+            for known in w.bed.names { if found.is_empty() && known.1 == value[1..].clone() { found = known.0.clone() } }
+            found
+        } else { value }
+        out.push((name, sent))
+    }
+    out
+}
+
+priv fn post(to: str, body: str) -> (str, str, str) { ("POST", to.clone(), body.clone()) }
+
+/// What the browser asks for in one step: method, address and form.
+priv fn Walk.request_of(mut w: Walk, step: std.json.Value) -> (str, str, str) needs { std.sys.Clock } fails { clot.Error } {
+    let tab = w.tabs.get_cloned(text_at(step, "tab")) ?? Tab {}
+    let with = w.with(step)?
+    let auth = "/realms/${w.name}/protocol/openid-connect/auth"
+    match text_at(step, "do") {
+        "go" => ("GET", "$auth?${form_of(with)}", ""),
+        "basic" => ("GET", "$auth?${form_of(with[1..])}", ""),
+        "send" => post(auth, form_of(with)),
+        "fill" => {
+            let sent: Vec<str> = [action_of(tab.now, ""), form_of(with)]
+            tab.sent = sent.clone()
+            w.tabs.insert(text_at(step, "tab"), tab)
+            post(sent[0], sent[1])
+        }
+        "vote" => {
+            let code = ""
+            for tag in tags_of(tab.now) { if tag.at("name") == "session_code" { code = tag.at("value") } }
+            post(action_of(tab.now, ""), "session_code=$code&${form_of(with)}")
+        }
+        "again" => post(tab.sent[0], tab.sent[1]),
+        "old" => post(action_of(tab.before, ""), form_of(with)),
+        "other" => post(action_of(tab.now, "kc-select-try-another-way-form"), "tryAnotherWay=on"),
+        "pick" => {
+            let wanted = with[0].1.clone()
+            let id = wanted.clone()
+            for own in w.bed.names { if id == wanted && own.1 == wanted && tab.now.contains(own.0) { id = own.0.clone() } }
+            post(action_of(tab.now, ""), form_of([("authenticationExecution", id)]))
+        }
+        "follow" => ("GET", tab.next, ""),
+        "reload" => {
+            let action = action_of(tab.now, "")
+            let .Ok(at) = try action.find("session_code=") else { return ("GET", action, "") }
+            let end = action[at..].clone().find("&") ?? 0
+            ("GET", "${action[..at].clone()}${action[at + end + 1..].clone()}", "")
+        }
+        "link" => {
+            let to = ""
+            for tag in tags_of(tab.now) { if tag.at("id") == with[0].1 { to = tag.at("href") } }
+            ("GET", to, "")
+        }
+        "get" => {
+            let action = action_of(tab.now, "")
+            let known = pairs_of(action[std.num.min((action.find("?") ?? 0) + 1, action.len())..].clone())
+            let query: Vec<str> = []
+            for own in with[1..] {
+                let value = own.1.clone()
+                if value == "@" { value = ""; for one in known { if one.0 == own.0 { value = wired(one.1) } } }
+                query.push("${own.0}=$value")
+            }
+            ("GET", "/realms/${w.name}/${with[0].1}?${std.text.join(query, "&")}", "")
+        }
+        other => ("", other, ""),
+    }
+}
+
+priv fn Walk.visit(mut w: Walk, at: u64, step: std.json.Value)
+    needs { sql.Db, aorta.Genome, hilum.Memory, hilum.Trail, vein.Shelf, antigen.Library, antigen.Hemostat, std.Log, std.sys.Clock, std.sys.Random }
+    fails { http.Rejected, aorta.Fault, sql.Error, clot.Error }
+{
+    let name = text_at(step, "tab")
+    let browser = name[..1].clone()
+    let (method, address, body) = w.request_of(step)?
+    // The application is somewhere else.
+    if address.starts_with("http://") && !address.starts_with("http://localhost:8080/") { return }
+    let target = if address.starts_with("http://localhost:8080/") { address[21..].clone() } else { address.clone() }
+    let jar = w.jars.get_cloned(browser) ?? Jar {}
+    let answer = Heard {}
+    if target.starts_with("/") {
+        let headers = "Accept: text/html\nAccept-Language: en\nCookie: ${jar.header()}"
+        if text_at(step, "do") == "basic" { headers = "$headers\nAuthorization: Basic ${std.enc.base64_str(w.with(step)?[0].1, .Standard)}" }
+        if method == "POST" { headers = "$headers\nContent-Type: application/x-www-form-urlencoded\nContent-Length: ${body.len()}" }
+        answer = call(method, target, headers, body)?
+    }
+    jar.take(answer)
+    w.jars.insert(browser, jar)
+    let tab = w.tabs.get_cloned(name) ?? Tab {}
+    if answer.body.contains("<form") || answer.body.contains("id=\"loginRestartLink\"") {
+        tab.before = tab.now
+        tab.now = answer.body.clone()
+    }
+    tab.next = answer.header("location")
+    w.tabs.insert(name, tab)
+    w.compare(at, step, answer)?
+}
+
+/// Changes what a recorded administrator changed.
+priv fn Walk.change(w: Walk, step: std.json.Value) needs { sql.Db } fails { sql.Error, plasma.Rejected, marrow.client.Unsupported } {
+    let realm_id = w.bed.realm_id
+    let set = part(step, "set").encode()
+    match text_at(step, "kind") {
+        "realm" => marrow.realm.update(realm_id, plasma.decode_stored(set)?)?,
+        "user" => marrow.user.update(realm_id, "id-${text_at(step, "name")}", plasma.decode_stored(set)?)?,
+        _ => if marrow.client.find_by_client_id(realm_id, text_at(step, "name"))? is .Some(client) { marrow.client.update(realm_id, client.id ?? "", plasma.decode_stored(set)?)? },
+    }
+}
+
+/// Compares what the server knows about a user.
+priv fn Walk.state(mut w: Walk, at: u64, step: std.json.Value) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let id = "id-${text_at(step, "name")}"
+    let now = std.sys.Clock.wall().ns / 1_000_000
+    let user = marrow.user.find(w.bed.realm_id, id)? ?? plasma.User {}
+    let realm = marrow.realm.settings(w.bed.realm_id)? ?? plasma.Realm {}
+    let is_enabled = user.enabled ?? false
+    w.expect(at, "enabled", "${part(step, "enabled").as_bool() ?? false}", "$is_enabled")
+    let reasons = if user.attributes is .Some(all) { all.get_cloned("disabledReason") ?? [] } else { [] }
+    w.expect(at, "reason", text_at(step, "reason"), std.text.join(reasons, ","))
+    w.expect(at, "actions", std.text.join([own.as_str() ?? "" for own in parts(part(step, "actions"))], ","), std.text.join(user.required_actions ?? [], ","))
+    let life = marrow.session.Lifetimes { limits: realm.session_limits(), now }
+    let sessions: Vec<str> = []
+    for session in marrow.session.of_user(w.bed.realm_id, id, false, life)? {
+        let clients: Vec<str> = []
+        for own in marrow.session.clients(session)? { if marrow.client.find(w.bed.realm_id, own.client_id)? is .Some(client) { clients.push(client.client_id ?? "") } }
+        clients.sort()
+        sessions.push("${session.login_username} ${session.remember_me} ${std.text.join(clients, "+")}")
+    }
+    sessions.sort()
+    let recorded = [{
+        "${text_at(own, "username")} ${part(own, "rememberMe").as_bool() ?? false} ${std.text.join([client.as_str() ?? "" for client in parts(part(own, "clients"))], "+")}"
+    } for own in parts(part(step, "sessions"))]
+    recorded.sort()
+    w.expect(at, "sessions", std.text.join(recorded, "\n"), std.text.join(sessions, "\n"))
+    let count = marrow.failure.find(w.bed.realm_id, id)?
+    let is_locked = !is_enabled || (count is .Some(own) && own.locked_until > marrow.database_time()?)
+    let here = if count is .Some(own) { "${own.failures} ${own.temporary_lockouts} ${own.secondary_failures}" } else { "0 0 0" }
+    w.expect(at, "failures", "${part(step, "failures").as_i64() ?? 0} ${part(step, "lockouts").as_i64() ?? 0} ${part(step, "secondary").as_i64() ?? 0} ${part(step, "locked").as_bool() ?? false}", "$here $is_locked")
+}
+
+/// Lets time go by. The database has a clock of its own, so what it wrote gets older.
+/// `ahead` is how far the clock of the server is ahead.
+priv fn nap(ahead: std.sync.Shared<std.sync.Atomic<i64>>, ms: i64) needs { sql.Db } fails { sql.Error } {
+    std.sync.Shared.with(ahead, { own => own.store(own.load(.Acquire) + ms, .Release) })
+    let _ = sql"UPDATE login_failure SET locked_until = CASE WHEN locked_until > $ms THEN locked_until - $ms ELSE 0 END, last_failure_at = last_failure_at - $ms".exec()?
+}
+
+/// Takes the steps of one walk, and returns what went differently.
+priv fn replay(name: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.os.Libc }
+    fails {
+        sql.Error, clot.Error, std.sys.IoError, std.os.Errno, std.Malformed, std.json.Bad, http.Rejected, aorta.Fault, aorta.Refusal, plasma.Rejected,
+        antigen.Busy, antigen.credential.Unfit, antigen.Refused, antigen.policy.Rejected, stem.Refused, marrow.client.Unsupported,
+        metrics.Error,
+    }
+{
+    let file = std.json.Value.parse(std.sys.Fs.read_text("packages/heart/testdata/walks/$name.json")?)?
+    let path = vial.sqlite(marrow.migrations())?
+    let ahead: std.sync.Shared<std.sync.Atomic<i64>> = std.sync.Shared.new_atomic(0)
+    defer std.sync.Shared.release_atomic(move ahead)
+    let genotype = aorta.Genotype.resolve(aorta.GeneTherapy {})?
+    provide {
+        LateClock(ahead), std.Log.Null, pulse.Chart.Blank, pulse.Vitals.Live([], pulse.EventMeter {}), aorta.Genome.Of(genotype), hilum.Memory.Live,
+        hilum.Trail.Live(hilum.LogStyle {}, pulse.EventMeter {}), vein.Shelf.Live, antigen.Library.Live, antigen.Hemostat.Live(antigen.HemostatOptions.fit(2, 4), places()),
+        sql.sqlite.Open(path, trusted: true),
+    } {
+        let w = Walk { name: name.clone(), bed: plant_realm(name, part(file, "realm"))? }
+        let at: u64 = 0
+        for step in parts(part(file, "steps")) {
+            at += 1
+            match text_at(step, "do") {
+                "change" => w.change(step)?,
+                "state" => w.state(at, step)?,
+                "nap" => nap(ahead, (part(step, "seconds").as_i64() ?? 0) * 1_000)?,
+                "lose" => { let jar = w.jars.get_cloned(text_at(step, "tab")) ?? Jar {}; let _ = jar.cookies.remove(text_at(step, "name")); w.jars.insert(text_at(step, "tab"), jar) }
+                "spoil" => {
+                    let jar = w.jars.get_cloned(text_at(step, "tab")) ?? Jar {}
+                    if jar.cookies.get_cloned(text_at(step, "name")) is .Some(value) {
+                        let from: u64 = if value.starts_with("\"") { 9 } else { 8 }
+                        jar.cookies.insert(text_at(step, "name"), "${value[..from].clone()}_${value[from + 1..].clone()}")
+                    }
+                    w.jars.insert(text_at(step, "tab"), jar)
+                }
+                _ => w.visit(at, step)?,
+            }
+        }
+        w.wrong
+    }
+}
+
+test "a login goes as recorded: password" {
+    provide { std.sys.Host, std.os.Libc } { let wrong = replay("password")?; if !wrong.is_empty() { std.test.fail_msg(std.text.join(wrong, "\n")) } }
+}
+
+test "a login goes as recorded: remember" {
+    provide { std.sys.Host, std.os.Libc } { let wrong = replay("remember")?; if !wrong.is_empty() { std.test.fail_msg(std.text.join(wrong, "\n")) } }
+}
+
+test "a login goes as recorded: address" {
+    provide { std.sys.Host, std.os.Libc } { let wrong = replay("address")?; if !wrong.is_empty() { std.test.fail_msg(std.text.join(wrong, "\n")) } }
+}
+
+test "a login goes as recorded: tabs" {
+    provide { std.sys.Host, std.os.Libc } { let wrong = replay("tabs")?; if !wrong.is_empty() { std.test.fail_msg(std.text.join(wrong, "\n")) } }
+}
+
+test "a login goes as recorded: lost" {
+    provide { std.sys.Host, std.os.Libc } { let wrong = replay("lost")?; if !wrong.is_empty() { std.test.fail_msg(std.text.join(wrong, "\n")) } }
+}
+
+test "a login goes as recorded: late" {
+    provide { std.sys.Host, std.os.Libc } { let wrong = replay("late")?; if !wrong.is_empty() { std.test.fail_msg(std.text.join(wrong, "\n")) } }
+}
+
+test "a login goes as recorded: devices" {
+    provide { std.sys.Host, std.os.Libc } { let wrong = replay("devices")?; if !wrong.is_empty() { std.test.fail_msg(std.text.join(wrong, "\n")) } }
+}
+
+test "a login goes as recorded: choice" {
+    provide { std.sys.Host, std.os.Libc } { let wrong = replay("choice")?; if !wrong.is_empty() { std.test.fail_msg(std.text.join(wrong, "\n")) } }
+}
+
+test "a login goes as recorded: conditions" {
+    provide { std.sys.Host, std.os.Libc } { let wrong = replay("conditions")?; if !wrong.is_empty() { std.test.fail_msg(std.text.join(wrong, "\n")) } }
+}
+
+test "a login goes as recorded: levels" {
+    provide { std.sys.Host, std.os.Libc } { let wrong = replay("levels")?; if !wrong.is_empty() { std.test.fail_msg(std.text.join(wrong, "\n")) } }
+}
+
+test "a login goes as recorded: gates" {
+    provide { std.sys.Host, std.os.Libc } { let wrong = replay("gates")?; if !wrong.is_empty() { std.test.fail_msg(std.text.join(wrong, "\n")) } }
+}
+
+test "a login goes as recorded: guard" {
+    provide { std.sys.Host, std.os.Libc } { let wrong = replay("guard")?; if !wrong.is_empty() { std.test.fail_msg(std.text.join(wrong, "\n")) } }
+}
+
+test "a login goes as recorded: consent" {
+    provide { std.sys.Host, std.os.Libc } { let wrong = replay("consent")?; if !wrong.is_empty() { std.test.fail_msg(std.text.join(wrong, "\n")) } }
+}

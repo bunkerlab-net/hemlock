@@ -40,9 +40,10 @@ k apply -f deploy/kind/probes.yaml
 kind load docker-image --name hemlock "$image" localhost/treadmill:e2e
 # Treadmill sends its IPv4 destination as Host. Keep the population fixed for fault tests.
 gateway=$(k -n istio-system get service istio-ingressgateway -o jsonpath='{.spec.clusterIP}')
+app create secret generic first-admin --from-literal=HEMLOCK_BOOTSTRAP_ADMIN_USERNAME=admin --from-literal=HEMLOCK_BOOTSTRAP_ADMIN_PASSWORD=e2e
 helm dependency update deploy/helm/hemlock
 helm --kube-context kind-hemlock install hemlock deploy/helm/hemlock -n hemlock --values deploy/kind/values.yaml \
-  --set image.tag="${image#*:}",autoscaling.maxReplicas=3 --set-string gateway.host="$gateway"
+  --set image.tag="${image#*:}",autoscaling.maxReplicas=3,extraEnvVarsSecret=first-admin --set-string gateway.host="$gateway"
 ready
 printf '3 replicas ready in %ss from cluster-up\n' "$((SECONDS - start))"
 # Native sidecars start first and stop after all ordinary containers exit.
@@ -71,6 +72,22 @@ expect robots.txt 200
 expect realms/master 200
 expect realms/nobody 404
 for path in health health/started health/ready health/live metrics; do expect "$path" 404; done
+
+# A login takes two requests, and the gateway may give each one to another replica.
+browse() { curl --noproxy '*' --max-time 10 -sS -H "Host: $gateway" -H 'Accept: text/html' -b "$jar" -c "$jar" "$@"; }
+log_in() {
+  local jar action
+  jar=$(mktemp "$scratch/jar.XXXXXX")
+  action=$(browse -G "http://$address/realms/master/protocol/openid-connect/auth" -d client_id=security-admin-console \
+    -d response_type=code -d scope=openid --data-urlencode redirect_uri=http://hemlock.localhost:8080/admin/master/console/ \
+    -d code_challenge_method=S256 -d code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM |
+    grep -o 'action="[^"]*login-actions/authenticate[^"]*' | sed -e 's/^action="//' -e 's/&amp;/\&/g')
+  browse -o /dev/null -w '%{redirect_url}' -d username=admin -d password="$1" "http://$address/realms/${action#*/realms/}"
+  rm -f "$jar"
+}
+for _ in $(seq 5); do [[ $(log_in e2e) == *[?\&]code=* ]]; done
+[[ -z $(log_in wrong) ]]
+echo '5 logins through the gateway went through; a wrong password did not'
 
 k wait --for=condition=Ready pod/outsider --timeout=120s
 k -n monitoring wait --for=condition=Ready pod/scrape --timeout=120s

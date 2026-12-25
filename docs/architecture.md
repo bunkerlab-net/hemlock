@@ -17,7 +17,7 @@ This page describes the target design. It does not report what works today.
 
 ## Databases and availability
 
-PostgreSQL 19 is the production database, and high availability requires it. SQLite is one local file, so it supports exactly one replica and is for development and single-node use. The server keeps its connections to the file open, one for each worker and at most 16, and opens them when a request first needs the database.
+PostgreSQL 19 is the production database, and high availability requires it. SQLite is one local file, so it supports exactly one replica and is for development and single-node use. The server keeps its connections to the file open, one for each worker and at most 16, and opens them when a request first needs the database. The connection that was used last is used next, because it still knows the statements.
 
 Replicas may start, stop and fail in any order:
 
@@ -65,6 +65,17 @@ Anyone can send `X-Forwarded-*` headers, so only `aorta.Caller` may read them. U
 Each route describes itself in its `operation` field: an id, a tag, a summary, the parameters, the body, the answers and what a caller must show. JSON types describe themselves with `@derive(std.Json, aorta.Described)`, which reads the same names as the JSON code and takes the descriptions from the doc comments. A route refers to a type by name, `aorta.Content { schema: .Named("Realm") }`, and the package adds its types in `pub fn describe(mut atlas: aorta.Atlas)`.
 
 `aorta.openapi` makes an OpenAPI 3.1 document from both ports, and `heart.openapi()` returns the one for all endpoints of this version. Tests in `packages/heart/src/atlas_tests.blood` fail if a listener has a route that is in no table, or if a description is missing or refers to an unknown type. See [API description](#api-description) for how people get it.
+
+## Logging in
+
+1. A client sends a browser to the authorization endpoint, `vein.doorstep`. It checks the request, and puts what the client wants into a login in progress (`authentication_session`), one for each tab.
+2. `antigen.desk` runs the flow of the realm or the client. The engine in `antigen.cascade` knows no HTTP: it answers with a screen, or says that the user got through.
+3. The page posts its form to `login-actions/authenticate`, `antigen.counter`. The address holds a code that works once. Whoever stores the login first has the form, whichever replica it is, and a second copy of it goes to the current step.
+4. Required actions and consent come next. Then one transaction ends the login in progress, makes the user session, puts the client into it, stores the code for the client and writes the events.
+
+`antigen` does not know the protocol of the client. It asks the service `antigen.Protocol`, which `vein.Reception` answers for OpenID Connect. A second protocol gets a layer that asks the right one by `tab.state.protocol`.
+
+A browser finds its login by a signed cookie, and its session by a signed token in another one. Both name rows in the database, so any replica can answer the next request. A user session never has the id of the login that led to it.
 
 ## Features
 

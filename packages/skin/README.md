@@ -33,14 +33,11 @@ let body = skin.login_page(frame, skin.LoginView { username: "ada", error: tongu
 
 ### Security keys and passkeys
 
-Browsers offer these to scripts only, so their pages load the one script of this package:
+Browsers offer these to scripts only, so their pages load the one script of this package. `Stay.page_with_script` in `hilum`
+does what this takes:
 
-```html
-<script src="/assets/reflex-….js" defer></script>
-```
-
-- `Asset.script()` has its name, and `Asset.for_name` serves it.
-- Send `SCRIPT_SECURITY_POLICY` with these pages. It adds `script-src 'self'`, and nothing else has to change.
+- Set `script` in the frame to the address of `Asset.script`, which `Asset.for_name` serves. The page then loads it.
+- Send `SCRIPT_SECURITY_POLICY` with the page. It adds `script-src 'self'`, and nothing else has to change.
 - Write the settings from `antigen.passkey` into the attribute `data-webauthn` of the form. `Attr.of` escapes them.
 
 The script finds the elements by the ids of Keycloak's templates, and the fields need these names too:
@@ -70,7 +67,9 @@ No page is drawn for this yet. `mirror.passkey` has small ones for trying the sc
 | `login_page`, `login_username_page`, `login_password_page` | `login`, `login-username`, `login-password` |
 | `select_method_page` | `select-authenticator` |
 | `login_otp_page`, `otp_setup_page` | `login-otp`, `login-config-totp` |
+| `login_recovery_page` | `login-recovery-authn-code-input` |
 | `update_password_page` | `login-update-password` |
+| `relay_page` | The page of `form_post` |
 | `info_page`, `error_page`, `code_page`, `CLI_SPLASH` | `info`, `error`, `code`, `cli_splash` |
 | `expired_page`, `logout_page`, `consent_page` | `login-page-expired`, `logout-confirm`, `login-oauth-grant` |
 
@@ -78,7 +77,7 @@ Not drawn yet, with the unit of [order.md](../../docs/parity/order.md) that need
 
 | Keycloak template | Unit |
 | --- | --- |
-| `login-recovery-authn-code-input`, `login-recovery-authn-code-config` | U19 |
+| `login-recovery-authn-code-config` | U19 |
 | `login-reset-password`, `login-reset-otp`, `login-verify-email`, `update-email` | U20 |
 | `register`, `login-update-profile`, `terms`, `delete-credential`, `delete-account-confirm` | U21 |
 | `webauthn-authenticate`, `webauthn-register`, `webauthn-error`, `passkeys`, `login-passkeys-conditional-authenticate` | U22 |
@@ -148,6 +147,11 @@ So does a message whose pattern Java's `MessageFormat` would refuse. The Georgia
 
 `Tongue.phrases(volume)` lists all messages of a theme type, also those for email, the account console and the admin
 console.
+
+## For the script
+
+`relay_page` holds one form with the attribute `data-relay`. The script sends it as soon as the page is there. Without scripts
+the user presses the button "Continue".
 
 ## Look at the pages and mails
 

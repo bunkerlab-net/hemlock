@@ -1,0 +1,145 @@
+/// The steps that ask for a username, a password, or both.
+namespace antigen.step.form
+
+const FIELD_USERNAME: str = "username"
+const FIELD_PASSWORD: str = "password"
+
+/// What the form shows when it opens, and what it needs to know when it comes back.
+fn open(mut p: antigen.passage.Passage) -> antigen.step.Verdict { .Ask { screen: antigen.screen.page(.Login { form: opened(mut p) }) } }
+
+fn open_username(mut p: antigen.passage.Passage) -> antigen.step.Verdict { .Ask { screen: antigen.screen.page(.Username { form: opened(mut p) }) } }
+
+priv fn opened(mut p: antigen.passage.Passage) -> antigen.screen.Filled {
+    if p.tab.state.authenticated_user_id.is_some() {
+        p.set_note(antigen.passage.USER_CAME_FIRST, "true")
+        return antigen.screen.Filled { hides_username: true }
+    }
+    p.drop_note(antigen.passage.USER_CAME_FIRST)
+    if p.wish("login_hint") is .Some(hint) { return antigen.screen.Filled { username: hint } }
+    if p.remembered is .Some(name) { return antigen.screen.Filled { username: name.clone(), remember_me: true } }
+    antigen.screen.Filled {}
+}
+
+/// Whether the user could also log in at an identity provider.
+fn has_provider(mut p: antigen.passage.Passage) -> bool needs { sql.Db } fails { sql.Error } {
+    let .Some(id) = p.tab.state.authenticated_user_id.clone() else { return false }
+    !marrow.credential.identities(p.rules.realm_id, id)?.is_empty()
+}
+
+/// The same page again, with what the user typed.
+priv fn again(kind: antigen.step.Kind, p: antigen.passage.Passage, field: str, key: str) -> antigen.screen.Screen {
+    let form = antigen.screen.Filled {
+        username: p.request.field(FIELD_USERNAME) ?? "", remember_me: p.request.has("rememberMe"), hides_username: p.has_flag(antigen.passage.USER_CAME_FIRST),
+    }
+    antigen.screen.page(match kind { .Password => .Password, .Username => .Username { form }, _ => .Login { form } }).with_fault(field, key)
+}
+
+/// The words for a wrong answer. A step that only asks for the name has to say that the name is wrong.
+priv fn wrong(kind: antigen.step.Kind, p: antigen.passage.Passage) -> str {
+    match kind {
+        .Password => "invalidPasswordMessage",
+        .Username => if p.realm.login_with_email_allowed ?? false { "invalidUsernameOrEmailMessage" } else { "invalidUsernameMessage" },
+        _ => "invalidUserMessage",
+    }
+}
+
+/// Whether the user is locked now, as the name of the error. Empty if not.
+fn error_of(lock: antigen.guard.Lock) -> str { match lock { .Open => "", .Temporary => "user_temporarily_disabled", .Permanent => "user_disabled" } }
+
+priv enum Who { User { user: plasma.User }, Nobody { name: str }, Refused { verdict: antigen.step.Verdict } }
+
+/// The user that the form is about.
+priv fn who(kind: antigen.step.Kind, mut p: antigen.passage.Passage) -> Who needs { sql.Db } fails { sql.Error, antigen.passage.Stop } {
+    if kind is .Password || p.has_flag(antigen.passage.USER_CAME_FIRST) {
+        let own = p.user()?
+        if own is .Some(user) { return .User { user } }
+        fail antigen.passage.stop(.UnknownUser)
+    }
+    let name = plasma.java.trim(p.request.field(FIELD_USERNAME) ?? "").to_owned()
+    if name.is_empty() || plasma.java.length(name) > antigen.passage.MAX_USERNAME {
+        p.report("user_not_found")
+        return .Refused { verdict: .Ask { screen: again(kind, p, FIELD_USERNAME, wrong(kind, p)) } }
+    }
+    p.event.detail("username", name)
+    p.set_note(antigen.passage.ATTEMPTED_USERNAME, name)
+    match antigen.passage.lookup(p.realm, name)? {
+        .One(user) => {
+            if p.tab.state.authenticated_user_id is .Some(own) && user.id != .Some(own.clone()) { fail antigen.passage.stop(.UserConflict) }
+            .User { user: user.clone() }
+        }
+        .Nobody => .Nobody { name },
+        .Several => {
+            p.report("email_in_use")
+            .Refused { verdict: .Ask { screen: again(kind, p, "", "emailExistsMessage") } }
+        }
+    }
+}
+
+fn send(kind: antigen.step.Kind, mut p: antigen.passage.Passage) -> antigen.step.Verdict
+    needs { sql.Db, antigen.Hemostat, std.sys.Random, std.sys.Clock } fails { sql.Error, clot.Error, antigen.Busy, antigen.passage.Stop }
+{
+    if p.request.has("cancel") {
+        p.report("rejected_by_user")
+        return .Ask { screen: antigen.screen.page(.Cancelled) }
+    }
+    let (user, name): (Option<plasma.User>, str) = match who(kind, mut p)? {
+        .Refused { verdict } => return verdict.clone(),
+        .User { user } => (.Some(user.clone()), ""),
+        .Nobody { name } => (.None, name.clone()),
+    }
+    if kind is .Username { return choose(mut p, user, name)? }
+
+    let password = p.request.field(FIELD_PASSWORD) ?? ""
+    if password.is_empty() && user.is_some() {
+        // Nobody guessed anything, so nothing counts.
+        let _ = antigen.password.check(p.rules, .None, "")?
+        return .Ask { screen: refuse(kind, mut p, user, "invalid_user_credentials", FIELD_PASSWORD, wrong(kind, p)) }
+    }
+    // An unknown user, a locked one and a wrong password take the same work.
+    let lock = antigen.guard.take(mut p, user, name)?
+    let checked = antigen.password.check(p.rules, if lock is .Open { user.clone() } else { .None }, password)?
+    let .Some(own) = user else { return .AskAgain { screen: refuse(kind, mut p, .None, "user_not_found", FIELD_USERNAME, wrong(kind, p)) } }
+    if lock is .Temporary { return .Ask { screen: refuse(kind, mut p, user, error_of(lock), FIELD_USERNAME, "accountTemporarilyDisabledMessage") } }
+    if lock is .Permanent { return .Ask { screen: refuse(kind, mut p, user, error_of(lock), FIELD_USERNAME, "accountPermanentlyDisabledMessage") } }
+    match checked.outcome {
+        .Right => {
+            p.set_note(antigen.passage.PASSWORD_VALIDATED, "true")
+            remember(mut p)
+            p.set_user(own)?
+            p.held = .Some(checked.held.clone())
+            .Done { credential: antigen.PASSWORD.clone() }
+        }
+        .Disabled => .Ask { screen: refuse(kind, mut p, user, "user_disabled", "", "accountDisabledMessage") },
+        .Wrong | .Broken => .AskAgain { screen: refuse(kind, mut p, user, "invalid_user_credentials", FIELD_PASSWORD, wrong(kind, p)) },
+    }
+}
+
+priv fn refuse(kind: antigen.step.Kind, mut p: antigen.passage.Passage, user: Option<plasma.User>, error: str, field: str, key: str) -> antigen.screen.Screen {
+    if user is .Some(own) { p.event.user_id = own.id.clone() ?? "" }
+    p.report(error)
+    again(kind, p, field, key)
+}
+
+/// The step that only asks for the name.
+priv fn choose(mut p: antigen.passage.Passage, user: Option<plasma.User>, name: str) -> antigen.step.Verdict
+    needs { sql.Db, antigen.Hemostat, std.sys.Clock } fails { sql.Error, antigen.Busy, antigen.passage.Stop }
+{
+    let kind: antigen.step.Kind = .Username
+    let lock = antigen.guard.take(mut p, user, name)?
+    let .Some(own) = user else { return .AskAgain { screen: refuse(kind, mut p, .None, "user_not_found", FIELD_USERNAME, wrong(kind, p)) } }
+    if lock is .Temporary { return .Ask { screen: refuse(kind, mut p, user, error_of(lock), FIELD_USERNAME, "accountTemporarilyDisabledMessage") } }
+    if lock is .Permanent { return .Ask { screen: refuse(kind, mut p, user, error_of(lock), FIELD_USERNAME, "accountPermanentlyDisabledMessage") } }
+    if !(own.enabled ?? false) { return .Ask { screen: refuse(kind, mut p, user, "user_disabled", "", "accountDisabledMessage") } }
+    remember(mut p)
+    p.set_user(own)?
+    antigen.step.done()
+}
+
+/// The box that keeps the user logged in when the browser closes.
+priv fn remember(mut p: antigen.passage.Passage) {
+    if p.has_flag(antigen.passage.USER_CAME_FIRST) { return }
+    if (p.realm.remember_me ?? false) && std.text.ascii_lower_str(p.request.field("rememberMe") ?? "") == "on" {
+        p.set_note(antigen.passage.REMEMBER_ME, "true")
+        p.event.detail("remember_me", "true")
+    } else { p.drop_note(antigen.passage.REMEMBER_ME) }
+}

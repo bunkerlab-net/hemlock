@@ -39,6 +39,25 @@ The customer's answers to [conflicts.md](conflicts.md), given on 2026-12-24.
 | CONF-23 | Traces go out over gRPC by default, as in Keycloak, and over HTTP with `http/protobuf`. Blood's official package `pkg/grpc` has the gRPC client. |
 | CONF-25 | `phenotype.pattern` reads Java's syntax, writes the pattern anew for `pkg/regex`, and refuses what it cannot run when the setting is saved. The engine without backtracking runs it where possible, and else the PCRE engine with its work limit. A text that is too hard for a pattern does not match. [The package's page](../../packages/phenotype/README.md#differences-from-keycloak) lists what is refused. Use it for every pattern that an administrator can set. |
 
+## Logging in
+
+The tests take 13 recorded walks through a login of Keycloak 26.8.4 and compare every answer, cookie, page and event. `packages/heart/src/walk_tests.blood` lists where Hemlock differs on purpose. These differences are visible to users, clients or administrators:
+
+| What | Hemlock |
+|---|---|
+| A flow with a step that Hemlock does not have, or with flows that run each other | Nobody gets in with it, wherever the step is. The page names the step, and so does the log. A step that needs settings and has none does the same. |
+| A password in the `Authorization` header (`http-basic-authenticator`) | Answers 401 for an unknown name, as for a wrong password. Failures count towards the lock. |
+| Protection against guessing | One try at a time for each user, across all replicas. Unknown names, locked users and wrong passwords take the same work. A busy server answers 503, and that counts nothing. |
+| An empty username, and the page that asks only for a name | Count no failure, and the name alone is no used password for `conditional-credential`. |
+| Consent | The user agrees to what the page showed. If an administrator changes the scopes meanwhile, the page comes again. |
+| `client_data` that cannot be read | The reason in the event is "Invalid client data", without the words of a Java library. |
+| `AUTH_SESSION_ID` | Has no route suffix, because every replica finds the login in the database. |
+| `KC_RESTART` | Encrypted JSON with Keycloak's field names, without a signed token inside. |
+| `request`, `request_uri` and pushed requests | Refused with a clear reason until the unit that reads them. |
+| Too long parameters | `state`, `login_hint`, `kc_idp_hint`, `kc_action`, `display` and `ui_locales` are ignored, as in Keycloak. A request in which another one is too long is refused. |
+| `form_post` | A page in our own look with a button. The form has the attribute `data-relay`, and the script file sends such a form at once. |
+| A required action that has no page yet | The login stops and the page names the action. |
+
 ## Open
 
 CONF-06, CONF-07, CONF-13, CONF-14, CONF-17 and CONF-24 are not decided. Decide each one in the unit that needs it, and record it here.

@@ -196,12 +196,12 @@ All cookies have the path `/realms/{realm}/`, except `WELCOME_STATE_CHECKER`. `S
 
 | ID | Cookie | SameSite | HttpOnly | Max age | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|---|
-| DEF-COOKIE-01 | `AUTH_SESSION_ID` | None | yes | session | Signed id of the running login | `server-spi-private/src/main/java/org/keycloak/cookie/CookieType.java` | default | antigen | missing |
-| DEF-COOKIE-02 | `KC_AUTH_SESSION_HASH` | None | no | 60 | Lets the login page notice another tab | `server-spi-private/src/main/java/org/keycloak/cookie/CookieType.java` | default | antigen | missing |
-| DEF-COOKIE-03 | `KC_RESTART` | None | yes | session | Encrypted request, to restart an expired login | `server-spi-private/src/main/java/org/keycloak/cookie/CookieType.java`, `services/src/main/java/org/keycloak/protocol/RestartLoginCookie.java` | default | antigen | missing |
-| DEF-COOKIE-04 | `KEYCLOAK_IDENTITY` | None | yes | session, or the session limit with "remember me" | Signed SSO token, type `Serialized-ID` | `server-spi-private/src/main/java/org/keycloak/cookie/CookieType.java` | default | antigen | missing |
-| DEF-COOKIE-05 | `KEYCLOAK_SESSION` | None | no | as the identity cookie | Session hash for the status iframe | `server-spi-private/src/main/java/org/keycloak/cookie/CookieType.java` | default | antigen | missing |
-| DEF-COOKIE-06 | `KEYCLOAK_REMEMBER_ME` | None | yes | 31536000 | User name for the login page | `server-spi-private/src/main/java/org/keycloak/cookie/CookieType.java` | default | antigen | missing |
+| DEF-COOKIE-01 | `AUTH_SESSION_ID` | None | yes | session | Signed id of the running login | `server-spi-private/src/main/java/org/keycloak/cookie/CookieType.java` | default | antigen | done |
+| DEF-COOKIE-02 | `KC_AUTH_SESSION_HASH` | None | no | 60 | Lets the login page notice another tab | `server-spi-private/src/main/java/org/keycloak/cookie/CookieType.java` | default | antigen | done |
+| DEF-COOKIE-03 | `KC_RESTART` | None | yes | session | Encrypted request, to restart an expired login | `server-spi-private/src/main/java/org/keycloak/cookie/CookieType.java`, `services/src/main/java/org/keycloak/protocol/RestartLoginCookie.java` | default | antigen | done |
+| DEF-COOKIE-04 | `KEYCLOAK_IDENTITY` | None | yes | session, or the session limit with "remember me" | Signed SSO token, type `Serialized-ID` | `server-spi-private/src/main/java/org/keycloak/cookie/CookieType.java` | default | antigen | done |
+| DEF-COOKIE-05 | `KEYCLOAK_SESSION` | None | no | as the identity cookie | Session hash for the status iframe | `server-spi-private/src/main/java/org/keycloak/cookie/CookieType.java` | default | antigen | done |
+| DEF-COOKIE-06 | `KEYCLOAK_REMEMBER_ME` | None | yes | 31536000 | User name for the login page | `server-spi-private/src/main/java/org/keycloak/cookie/CookieType.java` | default | antigen | done |
 | DEF-COOKIE-07 | `KEYCLOAK_LOCALE` | None | yes | session | Language choice | `server-spi-private/src/main/java/org/keycloak/cookie/CookieType.java` | default | skin | missing |
 | DEF-COOKIE-08 | `KC_STATE_CHECKER` | Strict | yes | set by the caller | Protects pages without an authentication session | `server-spi-private/src/main/java/org/keycloak/cookie/CookieType.java` | default | antigen | missing |
 | DEF-COOKIE-09 | `WELCOME_STATE_CHECKER` | Strict | yes | 300 | CSRF token of the welcome page | `server-spi-private/src/main/java/org/keycloak/cookie/CookieType.java` | default | skin | missing |

@@ -1,0 +1,209 @@
+/// What the cookies of a login hold. Names, contents and signatures are Keycloak's.
+///
+/// - `AUTH_SESSION_ID` names the logins in progress of a browser: the id and its signature.
+/// - `KEYCLOAK_IDENTITY` is a signed token that names the session of a finished login.
+/// - `KC_RESTART` is an encrypted copy of what the client asked for, for a login that was lost.
+///
+/// All of them come from the browser, so everything here checks them first.
+namespace antigen.identity
+
+/// The realm's keys for its own cookies.
+pub const SIGNATURE: str = "HS512"
+pub const ENCRYPTION: str = "AES"
+
+priv const COOKIE_TYPE: str = "Serialized-ID"
+
+/// A finished login, as the identity cookie names it.
+@derive(Eq)
+pub struct Identity {
+    pub session_id: str,
+    pub user_id: str,
+    /// In seconds.
+    pub issued_at: i64,
+    pub expires_at: Option<i64> = .None,
+    /// A secret that forms of the account and logout pages repeat.
+    pub state_checker: str = "",
+}
+
+priv fn encode(bytes: [u8]) -> str { std.enc.base64_str(bytes, .UrlNoPad) }
+
+/// Signs a text of ours, as `text.signature` in base64.
+pub fn seal_id(ring: stem.key.Ring, id: str, now: i64) -> str fails { clot.Error } {
+    let made: Result<str, clot.Error> = ring.with { keys => try sign_id(keys, id, now) }
+    encode((move made)?)
+}
+
+priv fn sign_id(keys: stem.key.Keyring, id: str, now: i64) -> str fails { clot.Error } {
+    let .Some(key) = keys.active(.Sig, SIGNATURE, now) else { fail clot.Error.Unsupported { what: "signing without a key" } }
+    let .Some(secret) = move key.secret() else { fail clot.Error.Unsupported { what: "signing without a key" } }
+    defer secret.wipe()
+    "$id.${encode(secret.mac(.HS512, id)?)}"
+}
+
+/// The id in a cookie from [[seal_id]], or `.None` if the signature is wrong. A load balancer may have
+/// added its route after a dot.
+pub fn open_id(ring: stem.key.Ring, cookie: str) -> Option<str> {
+    let sealed = if (try std.text.find(cookie, ".")).ok() is .Some(dot) { cookie[0..dot].clone() } else { cookie.clone() }
+    let .Ok(bytes) = try std.enc.base64_decode_vec(sealed, .UrlNoPad) else { return .None }
+    let .Ok(text) = try std.text.from_utf8(bytes) else { return .None }
+    let .Ok(dot) = try std.text.rfind(text, ".") else { return .None }
+    let (id, signature) = (text[0..dot].clone(), text[dot + 1..text.len].clone())
+    let .Ok(tag) = try std.enc.base64_decode_vec(signature, .UrlNoPad) else { return .None }
+    let is_ours = ring.with { keys =>
+        for key in keys.keys() {
+            if key.use != .Sig || key.algorithm != SIGNATURE { continue }
+            let .Some(secret) = move key.secret() else { continue }
+            defer secret.wipe()
+            if (try secret.verify(.HS512, id, tag)) is .Ok(_) { return true }
+        }
+        false
+    }
+    if is_ours { .Some(id) } else { .None }
+}
+
+/// The value of `KC_AUTH_SESSION_HASH`. Scripts of other tabs notice with it that somebody logged in.
+pub fn tab_hash(root_id: str) -> str { std.enc.base64_str(std.crypto.sha384(root_id), .Standard) }
+
+/// The value of `KEYCLOAK_SESSION`.
+pub fn session_hash(session_id: str) -> str { encode(std.crypto.sha384(session_id)) }
+
+/// The value of `KEYCLOAK_IDENTITY`.
+pub fn seal(ring: stem.key.Ring, issuer: str, id: Identity, now: i64) -> str needs { std.sys.Random } fails { clot.Error } {
+    let out = std.json.Writer.new()
+    let token_id = clot.random_uuid()?
+    out.object { mut o =>
+        if id.expires_at is .Some(at) { o.field_i64("exp", at) }
+        o.field_i64("iat", id.issued_at)
+        o.field_str("jti", token_id)
+        o.field_str("iss", issuer)
+        o.field_str("sub", id.user_id)
+        o.field_str("typ", COOKIE_TYPE)
+        o.field_str("sid", id.session_id)
+        o.field_str("state_checker", id.state_checker)
+    }
+    let payload = out.finish()
+    let made: Result<str, clot.Error> = ring.with { keys => try sign_payload(keys, payload, now) }
+    (move made)?
+}
+
+priv fn sign_payload(keys: stem.key.Keyring, payload: str, now: i64) -> str needs { std.sys.Random } fails { clot.Error } {
+    let .Some(key) = keys.active(.Sig, SIGNATURE, now) else { fail clot.Error.Unsupported { what: "signing without a key" } }
+    key.sign(clot.JwsHeader { seal: .HS512, typ: .Some("JWT") }, payload)?
+}
+
+/// The login in an identity cookie, or `.None` if it is not ours, or too old. Whether the session still
+/// exists is for the caller to see.
+pub fn open(ring: stem.key.Ring, issuer: str, cookie: str, now: i64) -> Option<Identity> {
+    let .Ok(token) = try clot.Jws.parse(cookie) else { return .None }
+    // The same key signs nothing else, but other tokens of the realm must not pass here.
+    if token.header.seal.name() != SIGNATURE { return .None }
+    let payload: Option<Vec<u8>> = ring.with { keys => if (try keys.verify(token)) is .Ok(own) { .Some(own.to_vec()) } else { .None } }
+    let .Some(bytes) = payload else { return .None }
+    let .Ok(text) = try std.text.from_utf8(bytes) else { return .None }
+    let .Ok(claims) = try std.json.Value.parse(text) else { return .None }
+    if text_of(claims, "typ") != COOKIE_TYPE || text_of(claims, "iss") != issuer { return .None }
+    let expires_at = number_of(claims, "exp")
+    if expires_at is .Some(at) { if at <= now / 1_000 { return .None } }
+    let id = Identity {
+        session_id: text_of(claims, "sid"), user_id: text_of(claims, "sub"), issued_at: number_of(claims, "iat") ?? 0, expires_at,
+        state_checker: text_of(claims, "state_checker"),
+    }
+    if id.session_id.is_empty() || id.user_id.is_empty() { .None } else { .Some(id) }
+}
+
+priv fn text_of(claims: std.json.Value, name: str) -> str { if claims.get_view(name) is .Some(own) { own.as_str() ?? "" } else { "" } }
+
+priv fn number_of(claims: std.json.Value, name: str) -> Option<i64> { if claims.get_view(name) is .Some(own) { own.as_i64() } else { .None } }
+
+/// What the client asked for, in the restart cookie.
+pub struct Wish {
+    pub client_id: str,
+    pub protocol: Option<str> = .None,
+    pub redirect_uri: Option<str> = .None,
+    pub notes: std.BTreeMap<str, str> = std.BTreeMap.new(),
+}
+
+/// The value of `KC_RESTART`.
+pub fn seal_wish(ring: stem.key.Ring, client_id: str, state: plasma.AuthenticationState, now: i64) -> str needs { std.sys.Random } fails { clot.Error } {
+    let out = std.json.Writer.new()
+    out.object { mut o =>
+        o.field_str("cid", client_id)
+        if state.protocol is .Some(own) { o.field_str("pty", own) }
+        if state.redirect_uri is .Some(own) { o.field_str("ruri", own) }
+        o.field_str("act", state.action ?? antigen.passage.AUTHENTICATE)
+        o.field_object("notes") { mut notes => state.client_notes.for_each { name, value => notes.field_str(name, value) } }
+    }
+    let payload = out.finish()
+    let made: Result<str, clot.Error> = ring.with { keys => try encrypt(keys, payload, now) }
+    (move made)?
+}
+
+priv fn encrypt(keys: stem.key.Keyring, payload: str, now: i64) -> str needs { std.sys.Random } fails { clot.Error } {
+    let .Some(key) = keys.active(.Enc, ENCRYPTION, now) else { fail clot.Error.Unsupported { what: "encrypting without a key" } }
+    let .Some(secret) = move key.secret() else { fail clot.Error.Unsupported { what: "encrypting without a key" } }
+    defer secret.wipe()
+    let head = clot.JweHeader { wrapping: .Dir, cipher: cipher_of(secret.expose().len), kid: .Some(key.kid.clone()) }
+    head.encrypt_shared(payload, secret)?
+}
+
+/// The cipher that fits a key of this many bytes. An administrator can choose the size.
+priv fn cipher_of(bytes: u64) -> clot.Cipher { match bytes { 16 => .A128GCM, 24 => .A192GCM, _ => .A256GCM } }
+
+/// What is in a restart cookie, or `.None` if it is not ours.
+pub fn open_wish(ring: stem.key.Ring, cookie: str) -> Option<Wish> {
+    let .Ok(token) = try clot.Jwe.parse(cookie) else { return .None }
+    let kid = token.header.kid.clone() ?? ""
+    let plain: Option<Vec<u8>> = ring.with { keys =>
+        let .Some(key) = keys.find(kid, .Enc, ENCRYPTION) else { return .None }
+        let .Some(secret) = move key.secret() else { return .None }
+        defer secret.wipe()
+        (try token.decrypt_shared(secret, [.Dir], [cipher_of(secret.expose().len)])).ok()
+    }
+    let .Some(bytes) = plain else { return .None }
+    let .Ok(text) = try std.text.from_utf8(bytes) else { return .None }
+    let .Ok(own) = try std.json.Value.parse(text) else { return .None }
+    let wish = Wish { client_id: text_of(own, "cid"), protocol: maybe(own, "pty"), redirect_uri: maybe(own, "ruri") }
+    if own.get_view("notes") is .Some(.Object { keys, values }) { for i in 0..keys.len() { if values.get(i).as_str() is .Some(value) { wish.notes.insert(keys.get(i).clone(), value) } } }
+    if wish.client_id.is_empty() { .None } else { .Some(wish) }
+}
+
+priv fn maybe(claims: std.json.Value, name: str) -> Option<str> { if claims.get_view(name) is .Some(own) { own.as_str() } else { .None } }
+
+/// What the address of a login says about the client, so that it can be told something when the login is
+/// gone. Anybody can write it, so the redirect URI has to be checked again.
+@derive(Eq, Show)
+pub struct ClientData {
+    pub redirect_uri: str = "",
+    pub response_type: Option<str> = .None,
+    pub response_mode: Option<str> = .None,
+    pub state: Option<str> = .None,
+}
+
+/// The `client_data` of a login. The endpoint of each protocol keeps these three in its notes.
+pub fn ClientData.of(state: plasma.AuthenticationState) -> ClientData {
+    let notes = state.client_notes
+    ClientData {
+        redirect_uri: state.redirect_uri.clone() ?? "", response_type: notes.get_cloned("response_type"), response_mode: notes.get_cloned("response_mode"),
+        state: notes.get_cloned("state"),
+    }
+}
+
+pub fn ClientData.encode(c: ClientData) -> str {
+    let out = std.json.Writer.new()
+    out.object { mut o =>
+        if !c.redirect_uri.is_empty() { o.field_str("ru", c.redirect_uri) }
+        if c.response_type is .Some(own) { o.field_str("rt", own) }
+        if c.response_mode is .Some(own) { o.field_str("rm", own) }
+        if c.state is .Some(own) { o.field_str("st", own) }
+    }
+    encode(out.finish())
+}
+
+/// Reads a `client_data` parameter. `.None` if it is damaged.
+pub fn ClientData.decode(text: str) -> Option<ClientData> {
+    let .Ok(bytes) = try std.enc.base64_decode_vec(text, .UrlNoPad) else { return .None }
+    let .Ok(plain) = try std.text.from_utf8(bytes) else { return .None }
+    let .Ok(own) = try std.json.Value.parse(plain) else { return .None }
+    if !(own is .Object { .. }) { return .None }
+    .Some(ClientData { redirect_uri: text_of(own, "ru"), response_type: maybe(own, "rt"), response_mode: maybe(own, "rm"), state: maybe(own, "st") })
+}

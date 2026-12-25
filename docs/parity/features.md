@@ -53,7 +53,7 @@ How Keycloak decides what is on:
 | FEAT-37 | `device-flow:v1` | `DEVICE_FLOW` | OAuth 2.0 Device Authorization Grant. | DEFAULT | 1 | on |  | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | default | vein | missing |
 | FEAT-38 | `transient-users:v1` | `TRANSIENT_USERS` | Transient users for brokering. | EXPERIMENTAL | 1 | off |  | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | experimental | graft | missing |
 | FEAT-39 | `login-failures:v1` | `LOGIN_FAILURES_V1` | In-memory login failures. | DEPRECATED | 1 | off |  | full stop | `common/src/main/java/org/keycloak/common/Profile.java` | deprecated | marrow | missing |
-| FEAT-40 | `login-failures:v2` | `LOGIN_FAILURES_V2` | Persistent login failures. | DEFAULT | 2 | on |  | full stop | `common/src/main/java/org/keycloak/common/Profile.java` | default | marrow | missing |
+| FEAT-40 | `login-failures:v2` | `LOGIN_FAILURES_V2` | Persistent login failures. | DEFAULT | 2 | on |  | full stop | `common/src/main/java/org/keycloak/common/Profile.java` | default | marrow | done |
 | FEAT-41 | `multi-site:v1` | `MULTI_SITE` | Multi-site support. | DEPRECATED | 1 | off |  | full stop | `common/src/main/java/org/keycloak/common/Profile.java` | deprecated | marrow | missing |
 | FEAT-42 | `stateless:v1` | `STATELESS` | Stateless. | DISABLED_BY_DEFAULT | 1 | off | `login-failures-v2` | full stop | `common/src/main/java/org/keycloak/common/Profile.java` | disabled | marrow | missing |
 | FEAT-43 | `clusterless:v1` | `CLUSTERLESS` | Store all session data, work cache and login failure data in an external Infinispan cluster.. | EXPERIMENTAL | 1 | off |  | full stop | `common/src/main/java/org/keycloak/common/Profile.java` | experimental | marrow | missing |

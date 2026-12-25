@@ -1,0 +1,136 @@
+/// The conditions of a conditional flow.
+namespace antigen.step.condition
+
+/// `conditional-user-configured`: whether the user has what the other steps of the flow check.
+fn configured(mut p: antigen.passage.Passage, step: antigen.pathway.Step) -> bool needs { sql.Db } fails { sql.Error } {
+    let required: Vec<antigen.step.Kind> = []
+    let alternative: Vec<antigen.step.Kind> = []
+    for own in p.ways.steps_of(step.flow) {
+        if own.is_flow() { continue }
+        let .Some(kind) = antigen.step.Kind.of(own.authenticator) else { continue }
+        if kind.is_condition() { continue }
+        if own.is_required() { required.push(kind) } else if own.is_alternative() { alternative.push(kind) }
+    }
+    for kind in required { if !suits(kind, mut p)? { return false } }
+    if !required.is_empty() || alternative.is_empty() { return true }
+    for kind in alternative { if suits(kind, mut p)? { return true } }
+    false
+}
+
+priv fn suits(kind: antigen.step.Kind, mut p: antigen.passage.Passage) -> bool needs { sql.Db } fails { sql.Error } {
+    if kind.requires_user() && p.tab.state.authenticated_user_id.is_none() { false } else { kind.is_configured(mut p)? }
+}
+
+priv fn is_negated(p: antigen.passage.Passage, step: antigen.pathway.Step, name: str) -> bool { antigen.pathway.is_true(p.ways.setting(step, name)) }
+
+/// `conditional-user-role`
+fn role(mut p: antigen.passage.Passage, step: antigen.pathway.Step) -> bool needs { sql.Db } fails { sql.Error } {
+    let .Some(user) = p.user()? else { return false }
+    let .Some(name) = p.ways.setting(step, "condUserRole") else { return false }
+    let .Some(id) = role_named(p.rules.realm_id, name)? else { return false }
+    is_negated(p, step, "negate") != holds(p.rules.realm_id, user, id)?
+}
+
+/// Whether the user has the role with this name. A role that does not exist is nobody's.
+fn has_role(p: antigen.passage.Passage, user: plasma.User, name: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let .Some(id) = role_named(p.rules.realm_id, name)? else { return false }
+    holds(p.rules.realm_id, user, id)?
+}
+
+priv fn holds(realm_id: str, user: plasma.User, id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    marrow.role.effective(realm_id, user.id.clone() ?? "")?.any { own => own.id == .Some(id.clone()) }
+}
+
+/// The id of a role from its name in a setting: `role`, or `client.role`. The id of a client can have dots
+/// too, so the longest one that exists counts.
+fn role_named(realm_id: str, name: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let end = name.len
+    // Each dot costs a query.
+    for _ in 0..25 {
+        let .Ok(dot) = try std.text.rfind(name[0..end], ".") else { break }
+        if marrow.client.find_by_client_id(realm_id, name[0..dot])? is .Some(client) {
+            return id_of(marrow.role.find_by_name(realm_id, client.id.clone(), name[dot + 1..name.len])?)
+        }
+        end = dot
+    }
+    id_of(marrow.role.find_by_name(realm_id, .None, name)?)
+}
+
+priv fn id_of(role: Option<plasma.Role>) -> Option<str> { if role is .Some(own) { own.id.clone() } else { .None } }
+
+/// `conditional-user-attribute`
+fn attribute(mut p: antigen.passage.Passage, step: antigen.pathway.Step) -> bool needs { sql.Db } fails { sql.Error, antigen.passage.Stop } {
+    let .Some(user) = p.user()? else { fail antigen.passage.stop(.UnknownUser) }
+    if p.ways.config_of(step).is_none() { fail antigen.passage.broken("the step ${step.authenticator} has no settings") }
+    let name = p.ways.setting(step, "attribute_name") ?? ""
+    let wanted = p.ways.setting(step, "attribute_expected_value")
+    let is_pattern = is_negated(p, step, "regex")
+    let values = phenotype.profile.values_of(user, name)
+    if is_negated(p, step, "include_group_attributes") { for own in group_values(p.rules.realm_id, user.id ?? "", name)? { values.push(own.clone()) } }
+    let found = false
+    for own in values {
+        found = if is_pattern { matches(wanted ?? "", own)? } else { wanted == .Some(own.clone()) }
+        if found { break }
+    }
+    is_negated(p, step, "not") != found
+}
+
+/// The values that the groups of a user and the groups above them have.
+priv fn group_values(realm_id: str, user_id: str, name: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<str> = []
+    let seen: Vec<str> = []
+    for own in marrow.group.of_user(realm_id, user_id, marrow.Page.all())? {
+        let next: Option<plasma.Group> = .Some(own.clone())
+        while next is .Some(group) {
+            let id = group.id.clone() ?? ""
+            if seen.contains(id) { break }
+            seen.push(id)
+            if group.attributes is .Some(all) { for value in all.get_cloned(name) ?? [] { out.push(value.clone()) } }
+            next = if group.parent_id is .Some(parent) { marrow.group.find(realm_id, parent)? } else { .None }
+        }
+    }
+    out
+}
+
+/// Whether the whole text matches a pattern of an administrator. A login stops at a pattern that this
+/// server cannot use, because nobody can tell which way is the safe one.
+fn matches(source: str, text: str) -> bool fails { antigen.passage.Stop } {
+    let pattern = phenotype.pattern.compile(source) catch { phenotype.pattern.Refused { message } => fail antigen.passage.broken("a pattern of a step cannot be used: $message") }
+    match pattern.matches(text) {
+        .Yes => true,
+        .No => false,
+        .TooHard => fail antigen.passage.broken("a pattern of a step needs too much work"),
+    }
+}
+
+/// `conditional-client-scope`: whether the client asked for a scope, or has it by default.
+fn scope(p: antigen.passage.Passage, step: antigen.pathway.Step) -> bool needs { sql.Db } fails { sql.Error } {
+    let .Some(name) = p.ways.setting(step, "client_scope") else { return false }
+    let .Some(wanted) = marrow.scope.find_by_name(p.rules.realm_id, name)? else { return false }
+    let client_id = p.client.id.clone() ?? ""
+    let has = marrow.client.scopes(p.rules.realm_id, client_id, true)?.any { own => own.id == wanted.id }
+    if !has {
+        let asked = std.text.split(p.wish("scope") ?? "", " ")
+        has = asked.contains(name) && marrow.client.scopes(p.rules.realm_id, client_id, false)?.any { own => own.id == wanted.id }
+    }
+    is_negated(p, step, "negate") != has
+}
+
+/// `conditional-sub-flow-executed`: whether the user got through another flow before.
+fn flow_ran(p: antigen.passage.Passage, step: antigen.pathway.Step) -> bool {
+    if p.ways.config_of(step).is_none() { return false }
+    let is_wanted = p.ways.setting(step, "check_result") != .Some("not-executed")
+    let .Some(flow) = p.ways.flow_named(p.ways.setting(step, "flow_to_check") ?? "") else { return !is_wanted }
+    let .Some(runner) = p.ways.runner_of(flow) else { return !is_wanted }
+    if !p.ways.has(p.flow, runner) { return !is_wanted }
+    (p.status(runner.id) == .Some(.Success)) == is_wanted
+}
+
+/// `conditional-credential`: whether the user has used one of these kinds of credentials in this login.
+/// `none` stands for a login without any.
+fn credential(p: antigen.passage.Passage, step: antigen.pathway.Step) -> bool {
+    let used = p.used()
+    if used.is_empty() { used.push("none") }
+    let listed = (p.ways.setting(step, "credentials") ?? "").split("##").any { own => used.contains(plasma.java.trim(own)) }
+    listed == is_negated(p, step, "included")
+}

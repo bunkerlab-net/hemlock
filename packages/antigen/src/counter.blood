@@ -1,0 +1,316 @@
+/// The endpoints below `/realms/{realm}/login-actions`: where the forms of a login lead.
+///
+/// The endpoints for registration, for forgotten passwords and for links in emails belong here too. They
+/// open an [[antigen.desk.Desk]], find the login with [[verify]], and run a flow of their own.
+namespace antigen.counter
+
+pub const AUTHENTICATE: u32 = 1
+pub const AUTHENTICATE_FORM: u32 = 2
+pub const RESTART: u32 = 3
+pub const DETACHED_INFO: u32 = 4
+pub const REQUIRED_ACTION: u32 = 5
+pub const CONSENT: u32 = 6
+
+priv fn slot(name: str, description: str) -> aorta.Parameter { aorta.Parameter { name: name.clone(), place: .Query, description: description.clone() } }
+
+priv fn realm_slot() -> aorta.Parameter { aorta.Parameter { name: "realm", place: .Path, description: "The name of the realm", required: true } }
+
+/// What every address of a login has.
+priv fn login_slots() -> Vec<aorta.Parameter> {
+    [
+        realm_slot(), slot("client_id", "The `clientId` of the client"), slot("tab_id", "The tab of the browser"),
+        slot("client_data", "What the client asked for, in case that the login is gone"), slot("auth_session_id", "Has to match the cookie `AUTH_SESSION_ID`"),
+    ]
+}
+
+priv fn step_slots() -> Vec<aorta.Parameter> {
+    let all = login_slots()
+    all.push(slot("session_code", "The code of the form, which works once"))
+    all.push(slot("execution", "The step that the form belongs to"))
+    all
+}
+
+priv fn pages() -> Vec<aorta.Response> {
+    let page: Vec<aorta.Content> = [aorta.Content { media: "text/html", schema: .Text }]
+    [
+        aorta.Response { description: "A page of the login", content: page.clone() },
+        aorta.Response { status: 302, description: "On to the client or to the next page" },
+        aorta.Response { status: 400, description: "A page that says why the login ended", content: page },
+    ]
+}
+
+priv fn route(id: u32, method: http.Method, name: str, action: str, summary: str, parameters: Vec<aorta.Parameter>) -> aorta.Route {
+    aorta.Route {
+        id, method, pattern: "/realms/{realm}/login-actions/$action", max_body: 65_536,
+        operation: .Some(aorta.Operation {
+            id: name.clone(), tag: "Login", summary: summary.clone(), access: .Open, parameters: parameters.clone(), responses: pages(),
+        }),
+    }
+}
+
+pub fn routes() -> Vec<aorta.Route> {
+    [
+        route(AUTHENTICATE, .Get, "showLoginStep", "authenticate", "The page of the step where a login is", step_slots()),
+        route(AUTHENTICATE_FORM, .Post, "sendLoginStep", "authenticate", "Takes the form of a step", step_slots()),
+        route(RESTART, .Get, "restartLogin", "restart", "Starts a login again", {
+            let all = login_slots()
+            all.push(slot("skip_logout", "`true` keeps the login that the browser has already"))
+            all
+        }),
+        route(DETACHED_INFO, .Get, "showLastPage", "detached-info", "The last page of a login in another language", [realm_slot(), slot("kc_state_checker", "Has to match a cookie")]),
+        route(REQUIRED_ACTION, .Get, "showRequiredAction", "required-action", "The page of something that the user has to do first", step_slots()),
+        route(CONSENT, .Post, "sendConsent", "consent", "Lets the client in, or not", login_slots()),
+    ]
+}
+
+pub fn answer(visit: aorta.Visit) -> aorta.Reply
+    needs { sql.Db, hilum.Memory, hilum.Trail, antigen.Library, antigen.Hemostat, antigen.Protocol, pulse.Chart, std.Log, std.sys.Clock, std.sys.Random }
+    fails { aorta.Fault }
+{
+    if visit.route == DETACHED_INFO { return hilum.within(visit, { stay => .Ok(antigen.desk.detached_info(stay)) })? }
+    let type = match visit.route { RESTART => "RESTART_AUTHENTICATION", REQUIRED_ACTION => "CUSTOM_REQUIRED_ACTION", _ => "LOGIN" }
+    hilum.within(visit, { stay => try antigen.desk.open(stay, type, { d, mut t => try handle(d, mut t, visit.route) }) })?
+}
+
+priv fn handle(d: antigen.desk.Desk, mut t: antigen.desk.Tray, route: u32) -> aorta.Reply
+    needs { sql.Db, hilum.Trail, antigen.Hemostat, antigen.Protocol, std.Log, std.sys.Clock, std.sys.Random } fails { aorta.Fault }
+{
+    serve(d, mut t, route) catch {
+        aorta.Fault { status, error, description } => fail aorta.Fault { status, error, description },
+        clot.Error.Unsupported { what } => fail antigen.desk.unsealed(d.stay, what),
+        clot.Error.BadKey { why } => fail antigen.desk.unsealed(d.stay, why),
+        clot.Error.NoEntropy | clot.Error.BadSignature | clot.Error.BadToken { .. } | clot.Error.Undecryptable | clot.Error.BadCredential { .. } | clot.Error.Fault =>
+            fail antigen.desk.unsealed(d.stay, "a key does not work"),
+        problem => fail hilum.trouble(d.stay.visit, problem),
+    }
+}
+
+priv fn serve(d: antigen.desk.Desk, mut t: antigen.desk.Tray, route: u32) -> aorta.Reply
+    needs { sql.Db, hilum.Trail, antigen.Hemostat, antigen.Protocol, std.Log, std.sys.Clock, std.sys.Random } fails { sql.Error, clot.Error, aorta.Fault }
+{
+    match route {
+        AUTHENTICATE | AUTHENTICATE_FORM => authenticate(d, mut t)?,
+        RESTART => restart(d, mut t)?,
+        REQUIRED_ACTION => required_action(d, mut t)?,
+        CONSENT => consent(d, mut t)?,
+        _ => fail aorta.Fault.not_found(),
+    }
+}
+
+/// A login that a request leads to.
+pub struct Case {
+    pub tab: plasma.AuthenticationSession,
+    pub client: plasma.Client,
+    /// Whether the request brings the form of a step, with a code that nobody has used.
+    pub is_form: bool = false,
+}
+
+pub enum Checked { Ready { case: Case }, Answered { reply: aorta.Reply } }
+
+/// The login that the address and the cookies name, or the answer if there is none.
+fn find(d: antigen.desk.Desk, mut t: antigen.desk.Tray) -> Checked needs { sql.Db, antigen.Protocol, std.sys.Random } fails { sql.Error, clot.Error, aorta.Fault } {
+    if move d.check_realm(mut t) is .Some(reply) { return .Answered { reply: move reply } }
+    let realm_id = d.volume.rules.realm_id.clone()
+    let client: Option<plasma.Client> = if d.ask.client_id is .Some(id) { antigen.Protocol.client(d.stay, id)? } else { .None }
+    if client is .Some(own) {
+        t.event.client_id = own.client_id.clone() ?? ""
+        if !(own.enabled ?? false) {
+            t.report("client_disabled")
+            return .Answered { reply: d.stop_page(own, skin.TongueWishes {}, 400, "loginRequesterNotEnabledMessage") }
+        }
+    }
+    let root = d.root(t)
+    if d.ask.root is .Some(sent) {
+        if antigen.identity.open_id(d.ring, sent) != root {
+            t.event.detail("reason", "cookie does not match auth_session query parameter")
+            t.report("invalid_code")
+            return .Answered { reply: d.failure_for(client, 400, "invalidCodeMessage", "") }
+        }
+    }
+    if d.ask.client_data is .Some(text) {
+        if antigen.identity.ClientData.decode(text).is_none() {
+            t.event.detail("reason", "Invalid client data")
+            t.report("invalid_request")
+            return .Answered { reply: d.failure_for(client, 400, "invalidRequestMessage", "") }
+        }
+    }
+    if client is .Some(own) && root is .Some(id) && !d.ask.tab_id.is_empty() {
+        let found = marrow.login.find(realm_id, id, d.ask.tab_id, d.now)?
+        if found is .Some(tab) && own.id == .Some(tab.client_id.clone()) {
+            if move check_user(d, mut t, own, tab)? is .Some(reply) { return .Answered { reply: move reply } }
+            if !antigen.Protocol.has_address(d.stay, own, tab.state) { return .Answered { reply: d.address_gone(mut t, own) } }
+            return .Ready { case: Case { tab: tab.clone(), client: own.clone() } }
+        }
+    }
+    .Answered { reply: d.revive(mut t, client)? }
+}
+
+/// An administrator can disable the user of a login at any time.
+priv fn check_user(d: antigen.desk.Desk, mut t: antigen.desk.Tray, client: plasma.Client, tab: plasma.AuthenticationSession) -> Option<aorta.Reply> needs { sql.Db, antigen.Protocol } fails { sql.Error } {
+    let .Some(id) = tab.state.authenticated_user_id else { return .None }
+    let .Some(user) = marrow.user.find(tab.realm_id, id)? else {
+        // An administrator deleted the user while the login was in progress.
+        t.report("user_not_found")
+        return .Some(d.failure_for(.Some(client.clone()), 400, "invalidCodeMessage", ""))
+    }
+    t.person = .Some(user.clone())
+    if user.enabled ?? false { return .None }
+    t.event.user_id = id.clone()
+    t.event.detail("username", user.username ?? "")
+    t.event.detail("code_id", tab.root_id)
+    t.report("user_disabled")
+    .Some(d.stop_page(client, skin.TongueWishes {}, 400, "accountDisabledMessage"))
+}
+
+/// [[find]], and whether the request fits the place where the login is. `path` is the end of the address, and `code`
+/// the code of the form.
+pub fn verify(d: antigen.desk.Desk, mut t: antigen.desk.Tray, path: str, code: Option<str>) -> Checked needs { sql.Db, antigen.Protocol, std.sys.Random } fails { sql.Error, clot.Error, aorta.Fault } {
+    let case = match move find(d, mut t)? {
+        .Ready { case } => move case,
+        .Answered { reply } => return .Answered { reply: move reply },
+    }
+    let notes = case.tab.state.auth_notes
+    let current = notes.get_cloned(antigen.passage.CURRENT_STEP)
+    let .Some(sent) = code.clone() else {
+        if d.ask.step.is_none() && notes.get_cloned(antigen.passage.CURRENT_PATH) != .Some(path.clone()) && case.tab.state.action == .Some(antigen.passage.AUTHENTICATE.clone()) {
+            // The user goes from one flow to another, for example from the login to the registration.
+            case.tab.state.auth_notes.insert(antigen.passage.CURRENT_PATH.clone(), path.clone())
+            let _ = case.tab.state.auth_notes.remove(antigen.passage.CURRENT_STEP)
+            return .Ready { case }
+        }
+        if d.ask.step is .Some(step) {
+            if d.ask.step != current && case.tab.state.execution_status.get_cloned(step) != .Some(.Challenged) { return .Answered { reply: d.expired(case.client, case.tab) } }
+        }
+        return .Ready { case }
+    }
+    if antigen.passage.take_code(mut case.tab, sent) {
+        if d.ask.step is .Some(step) { case.tab.state.auth_notes.insert(antigen.passage.LAST_STEP.clone(), step.clone()) }
+        // Whoever stores this first has the form. Another copy of it finds the code gone.
+        if marrow.login.save(mut case.tab)? {
+            case.is_form = true
+            return .Ready { case }
+        }
+        let again = marrow.login.find(case.tab.realm_id, case.tab.root_id, case.tab.tab_id, d.now)?
+        let .Some(moved) = again else { return .Answered { reply: d.lost(mut t, case.client)? } }
+        case.tab = moved
+    }
+    if d.ask.step != case.tab.state.auth_notes.get_cloned(antigen.passage.CURRENT_STEP) { return .Answered { reply: d.expired(case.client, case.tab) } }
+    case.tab.state.auth_notes.insert(antigen.passage.FORWARDED_ERROR.clone(), "expiredActionMessage")
+    if !d.keep(mut case.tab)? { return .Answered { reply: d.lost(mut t, case.client)? } }
+    .Answered { reply: antigen.desk.go_to(d.current(case.client.client_id ?? "", case.tab)) }
+}
+
+/// Whether the login still waits for the user, or the answer if it has waited for too long.
+priv fn check_age(d: antigen.desk.Desk, mut t: antigen.desk.Tray, mut case: Case, seconds: i32) -> Option<aorta.Reply> needs { sql.Db, antigen.Protocol, std.sys.Random } fails { sql.Error, clot.Error, aorta.Fault } {
+    let since = case.tab.expires_at - d.lifespan()
+    if since + seconds.to_i64() * 1_000 > d.now { return .None }
+    t.report("expired_code")
+    antigen.passage.reset(mut case.tab, "authenticate")
+    if !d.keep(mut case.tab)? { return .Some(d.lost(mut t, case.client)?) }
+    .Some(antigen.desk.go_to(d.address("authenticate", case.client.client_id ?? "", case.tab, .None)))
+}
+
+/// Shows the current step, or takes its form.
+priv fn authenticate(d: antigen.desk.Desk, mut t: antigen.desk.Tray) -> aorta.Reply
+    needs { sql.Db, hilum.Trail, antigen.Hemostat, antigen.Protocol, std.Log, std.sys.Clock, std.sys.Random } fails { sql.Error, clot.Error, aorta.Fault }
+{
+    let case = match move verify(d, mut t, "authenticate", d.ask.code)? {
+        .Ready { case } => move case,
+        .Answered { reply } => return move reply,
+    }
+    if move check_age(d, mut t, mut case, login_seconds(d.stay.realm()))? is .Some(reply) { return move reply }
+    if case.tab.state.action != .Some(antigen.passage.AUTHENTICATE.clone()) { return d.expired(case.client, case.tab) }
+    let step: Option<str> = if case.is_form { d.ask.step.clone() } else { .None }
+    if case.is_form && step != case.tab.state.auth_notes.get_cloned(antigen.passage.CURRENT_STEP) { return d.expired(case.client, case.tab) }
+    d.attend(mut t, case.client, case.tab, step)?
+}
+
+/// How long a user may take for a page of the login.
+priv fn login_seconds(realm: plasma.Realm) -> i32 {
+    let own = realm.access_code_lifespan_login ?? 0
+    if own > 0 { own } else { realm.access_code_lifespan_user_action ?? 0 }
+}
+
+/// Starts the login again, as somebody else if the user wants.
+priv fn restart(d: antigen.desk.Desk, mut t: antigen.desk.Tray) -> aorta.Reply
+    needs { sql.Db, hilum.Trail, antigen.Protocol, std.Log, std.sys.Random } fails { sql.Error, clot.Error, aorta.Fault } {
+    let case = match move find(d, mut t)? {
+        .Ready { case } => move case,
+        .Answered { reply } => return move reply,
+    }
+    let tab = case.tab.clone()
+    t.event.user_id = tab.state.authenticated_user_id.clone() ?? ""
+    t.event.detail("username", tab.state.auth_notes.get_cloned(antigen.passage.ATTEMPTED_USERNAME) ?? "")
+    t.event.detail("auth_method", tab.state.protocol ?? "")
+    let is_kept = antigen.pathway.is_true(d.request.parameter("skip_logout"))
+    let known: Option<antigen.passage.Known> = if is_kept { .None } else { d.known(mut t)? }
+    if known is .Some(own) {
+        // The browser gets new ids for whoever comes next.
+        d.log_out(mut t, own.session.id, tab.root_id)?
+        let fresh = d.new_tab(mut t, case.client)?
+        fresh.state = tab.state.clone()
+        tab = fresh
+        d.set_restart(mut t, case.client, tab)?
+    } else { t.events.push(t.event.clone()) }
+    antigen.passage.reset(mut tab, "authenticate")
+    if !d.keep(mut tab)? { return d.lost(mut t, case.client)? }
+    antigen.desk.go_to(d.address("authenticate", case.client.client_id ?? "", tab, .None))
+}
+
+/// Whether the login is behind its flow, or the answer if it is not.
+priv fn check_duty(d: antigen.desk.Desk, mut t: antigen.desk.Tray, mut case: Case) -> Option<aorta.Reply> needs { sql.Db, antigen.Protocol, std.sys.Random } fails { sql.Error, clot.Error, aorta.Fault } {
+    if case.tab.state.action != .Some(antigen.passage.REQUIRED_ACTIONS.clone()) {
+        t.report("invalid_code")
+        return .Some(d.expired(case.client, case.tab))
+    }
+    check_age(d, mut t, mut case, d.stay.realm().access_code_lifespan_user_action ?? 0)?
+}
+
+/// Takes the form of the consent page. A user who has something else to do first does that.
+priv fn consent(d: antigen.desk.Desk, mut t: antigen.desk.Tray) -> aorta.Reply
+    needs { sql.Db, hilum.Trail, antigen.Protocol, std.Log, std.sys.Random } fails { sql.Error, clot.Error, aorta.Fault }
+{
+    // Older pages call the code `code`.
+    let code = d.request.field(if d.request.has("session_code") { "session_code" } else { "code" })
+    let case = match move verify(d, mut t, "required-action", code)? {
+        .Ready { case } => move case,
+        .Answered { reply } => return move reply,
+    }
+    if move check_duty(d, mut t, mut case)? is .Some(reply) { return move reply }
+    let is_here = case.tab.state.auth_notes.get_cloned(antigen.passage.CURRENT_STEP) == .Some(antigen.desk.CONSENT.clone())
+    if !case.is_form || !is_here { return go_on(d, mut t, case.client, case.tab)? }
+    if d.request.has("cancel") {
+        return d.refuse(mut t, case.client, case.tab)?
+    }
+    d.agree(mut t, case.client, case.tab)?
+}
+
+/// The page of a required action, or the end of the login if nothing is left to do.
+priv fn required_action(d: antigen.desk.Desk, mut t: antigen.desk.Tray) -> aorta.Reply
+    needs { sql.Db, hilum.Trail, antigen.Hemostat, antigen.Protocol, std.Log, std.sys.Clock, std.sys.Random } fails { sql.Error, clot.Error, aorta.Fault }
+{
+    let case = match move verify(d, mut t, "required-action", d.ask.code)? {
+        .Ready { case } => move case,
+        .Answered { reply } => return move reply,
+    }
+    if move check_duty(d, mut t, mut case)? is .Some(reply) { return move reply }
+    go_on(d, mut t, case.client, case.tab)?
+}
+
+/// Shows what the user has to do next, or ends the login.
+priv fn go_on(d: antigen.desk.Desk, mut t: antigen.desk.Tray, client: plasma.Client, tab: plasma.AuthenticationSession) -> aorta.Reply
+    needs { sql.Db, hilum.Trail, antigen.Protocol, std.Log, std.sys.Random } fails { sql.Error, clot.Error, aorta.Fault }
+{
+    let p = d.passage(mut t, client, tab)?
+    match d.duty(mut p)? {
+        .Duty { action } => {
+            if d.ask.step != .Some(action.clone()) { return d.answer(mut t, mut p, .Duty { action })? }
+            d.show_duty(mut t, mut p, action)?
+        }
+        other => {
+            p.event.type = "LOGIN"
+            antigen.desk.tell_all(mut p)
+            d.answer(mut t, mut p, other)?
+        }
+    }
+}

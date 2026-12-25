@@ -1,0 +1,182 @@
+/// The authentication flows of a realm, as the engine in `antigen.cascade` runs them.
+namespace antigen.pathway
+
+/// One place in a flow: a step, or another flow.
+pub struct Step {
+    pub id: str,
+    /// The flow that it belongs to.
+    pub flow: str,
+    /// The flow that it runs, if it runs one.
+    pub runs: Option<str>,
+    /// The provider id of the authenticator. Empty for most of the places that run a flow.
+    pub authenticator: str,
+    pub requirement: plasma.Requirement,
+    /// The id of its settings, or empty. A step can have settings that are gone.
+    priv config: str,
+}
+
+pub fn Step.is_flow(s: Step) -> bool { s.runs.is_some() }
+fn Step.is_required(s: Step) -> bool { s.requirement == .Required }
+fn Step.is_alternative(s: Step) -> bool { s.requirement == .Alternative }
+fn Step.is_conditional(s: Step) -> bool { s.requirement == .Conditional }
+fn Step.is_disabled(s: Step) -> bool { s.requirement == .Disabled }
+
+pub struct Flow { pub id: str, pub alias: str, pub kind: str, pub is_top: bool }
+
+/// All flows of a realm with their steps, their settings, and the required actions.
+pub struct Pathways {
+    pub realm_id: str,
+    pub version: i64,
+    flows: std.BTreeMap<str, Flow>,
+    steps: std.BTreeMap<str, Step>,
+    /// The ids of the steps of each flow, in the order in which they run.
+    order: std.BTreeMap<str, Vec<str>>,
+    /// The step that runs each flow. The top flows have none.
+    runners: std.BTreeMap<str, str>,
+    configs: std.BTreeMap<str, plasma.AuthenticatorConfig>,
+    /// In the order in which a login runs them.
+    pub actions: Vec<plasma.RequiredAction>,
+    /// The flows of the realm for each use, by alias.
+    browser: str,
+    direct_grant: str,
+}
+
+/// Reads the flows of a realm at `version`. Read the version first: see `marrow.realm.version`.
+pub fn load(realm: plasma.Realm, version: i64) -> Pathways needs { sql.Db } fails { sql.Error } {
+    let realm_id = realm.id.clone() ?? ""
+    let flows = std.BTreeMap.new<str, Flow>()
+    for own in marrow.flow.list(realm_id)? {
+        let id = own.id.clone() ?? ""
+        flows.insert(id.clone(), Flow { id, alias: own.alias.clone() ?? "", kind: own.provider_id.clone() ?? "basic-flow", is_top: own.top_level })
+    }
+    let steps = std.BTreeMap.new<str, Step>()
+    let order = std.BTreeMap.new<str, Vec<str>>()
+    let runners = std.BTreeMap.new<str, str>()
+    for own in marrow.flow.all_executions(realm_id)? {
+        let id = own.id.clone() ?? ""
+        let flow = own.parent_flow.clone() ?? ""
+        let list = order.remove(flow) ?? []
+        list.push(id.clone())
+        order.insert(flow.clone(), move list)
+        if own.flow_id is .Some(inner) { if !runners.contains(inner) { runners.insert(inner.clone(), id.clone()) } }
+        steps.insert(id.clone(), Step {
+            id, flow, runs: own.flow_id.clone(), authenticator: own.authenticator.clone() ?? "",
+            requirement: own.requirement ?? .Disabled, config: own.authenticator_config.clone() ?? "",
+        })
+    }
+    let configs = std.BTreeMap.new<str, plasma.AuthenticatorConfig>()
+    for own in move marrow.flow.configs(realm_id)? { configs.insert(own.id.clone() ?? "", move own) }
+    Pathways {
+        realm_id, version, flows, steps, order, runners, configs, actions: marrow.flow.required_actions(realm_id)?,
+        browser: realm.browser_flow.clone() ?? "browser", direct_grant: realm.direct_grant_flow.clone() ?? "direct grant",
+    }
+}
+
+pub fn Pathways.flow(p: Pathways, id: str) -> Option<view Flow> from { p } { p.flows.get_view(id) }
+
+pub fn Pathways.flow_named(p: Pathways, alias: str) -> Option<str> {
+    for id in p.flows.keys_cloned() { if p.flows.get_view(id) is .Some(flow) && flow.alias == alias { return .Some(id.clone()) } }
+    .None
+}
+
+pub fn Pathways.step(p: Pathways, id: str) -> Option<Step> { p.steps.get_cloned(id) }
+
+/// The steps of a flow, in the order in which they run.
+fn Pathways.steps_of(p: Pathways, flow: str) -> Vec<Step> {
+    let out: Vec<Step> = []
+    for id in p.order.get_cloned(flow) ?? [] { if p.steps.get_cloned(id) is .Some(step) { out.push(step.clone()) } }
+    out
+}
+
+/// The step that runs a flow. The top flows have none.
+fn Pathways.runner_of(p: Pathways, flow: str) -> Option<Step> {
+    if p.runners.get_view(flow) is .Some(id) { p.steps.get_cloned(id) } else { .None }
+}
+
+/// The settings of a step, or `.None` if it has none.
+pub fn Pathways.config_of(p: Pathways, step: Step) -> Option<view plasma.AuthenticatorConfig> from { p } { p.configs.get_view(step.config) }
+
+/// One setting of a step.
+pub fn Pathways.setting(p: Pathways, step: Step, name: str) -> Option<str> {
+    let .Some(own) = p.config_of(step) else { return .None }
+    if plasma.entry(own.config, name) is .Some(text) { .Some(text.to_owned()) } else { .None }
+}
+
+pub fn is_true(text: Option<str>) -> bool { std.text.ascii_lower_str(text ?? "") == "true" }
+
+/// Whether a step is in a flow, or in a flow that the flow runs.
+fn Pathways.has(p: Pathways, flow: str, step: Step) -> bool {
+    let own = step.clone()
+    // A realm file could make flows that run each other.
+    for _ in 0..p.steps.len() + 1 {
+        if own.runs == .Some(flow.clone()) || own.flow == flow { return true }
+        let .Some(parent) = p.runner_of(own.flow) else { return false }
+        own = parent
+    }
+    false
+}
+
+/// The steps of one kind in a flow and in the flows that it runs, also those that are disabled.
+fn Pathways.of_kind(p: Pathways, flow: str, authenticator: str) -> Vec<Step> {
+    let flows: Vec<str> = [flow.clone()]
+    let out: Vec<Step> = []
+    let at: u64 = 0
+    while at < flows.len() {
+        for step in p.steps_of(flows[at]) {
+            if step.runs is .Some(inner) { if !flows.contains(inner) { flows.push(inner.clone()) } } else if step.authenticator == authenticator { out.push(step.clone()) }
+        }
+        at += 1
+    }
+    out
+}
+
+/// Why nobody can log in with a flow. An administrator has to change it.
+@derive(Eq, Show)
+pub struct Impassable { pub flow: str, pub reason: str }
+
+/// Fails if this server cannot run the whole flow. A login asks this first, so a flow with a step that is
+/// missing here lets nobody in, wherever the step is.
+pub fn Pathways.check(p: Pathways, flow: str) fails { Impassable } {
+    let .Some(own) = p.flow(flow) else { fail Impassable { flow: flow.clone(), reason: "it does not exist" } }
+    let left = MAX_STEPS
+    p.look_into(own.alias, flow, 1, mut left)?
+}
+
+/// Takes each step as often as a login could, so it also ends for flows that run each other.
+priv fn Pathways.look_into(p: Pathways, alias: str, flow: str, depth: u64, mut left: u64) fails { Impassable } {
+    for step in p.steps_of(flow) {
+        if step.is_disabled() { continue }
+        if left == 0 || depth > MAX_DEPTH { fail Impassable { flow: alias.clone(), reason: "its flows run each other, or have too many steps" } }
+        left -= 1
+        if step.runs is .Some(inner) {
+            let .Some(own) = p.flow(inner) else { fail Impassable { flow: alias.clone(), reason: "a flow that it runs does not exist" } }
+            if own.kind != "basic-flow" { fail Impassable { flow: alias.clone(), reason: "it runs a flow of the kind ${own.kind}" } }
+            p.look_into(alias, inner, depth + 1, mut left)?
+        } else if antigen.step.Kind.of(step.authenticator).is_none() {
+            fail Impassable { flow: alias.clone(), reason: "this server does not have the step ${step.authenticator}" }
+        }
+    }
+}
+
+/// How deep flows may be inside each other. Each level takes stack.
+priv const MAX_DEPTH: u64 = 32
+/// How many steps a flow may have with those of the flows that it runs.
+priv const MAX_STEPS: u64 = 1_000
+
+/// The flow for a login with a browser: the client's own, or the realm's.
+pub fn Pathways.for_browser(p: Pathways, client: plasma.Client) -> str { p.resolve(client, "browser", p.browser) }
+
+/// The flow for a login with the password grant.
+pub fn Pathways.for_direct_grant(p: Pathways, client: plasma.Client) -> str { p.resolve(client, "direct_grant", p.direct_grant) }
+
+/// Empty if the realm has no such flow, which [[Pathways.check]] then refuses.
+priv fn Pathways.resolve(p: Pathways, client: plasma.Client, binding: str, usual: str) -> str {
+    if plasma.entry(client.authentication_flow_binding_overrides, binding) is .Some(id) { if p.flow(id).is_some() { return id.to_owned() } }
+    p.flow_named(usual) ?? ""
+}
+
+/// A required action by alias, if the realm has it and it is on.
+pub fn Pathways.action(p: Pathways, alias: str) -> Option<plasma.RequiredAction> {
+    for own in p.actions { if own.alias == .Some(alias.clone()) { return if own.enabled { .Some(own.clone()) } else { .None } } }
+    .None
+}

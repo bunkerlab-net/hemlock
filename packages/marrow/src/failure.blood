@@ -60,3 +60,60 @@ pub fn clear(realm_id: str, user_id: str) needs { sql.Db } fails { sql.Error } {
 }
 
 pub fn clear_realm(realm_id: str) needs { sql.Db } fails { sql.Error } { let _ = sql"DELETE FROM login_failure WHERE realm_id = $realm_id".exec()? }
+
+/// The right to try to log in as one user. Only one request in all replicas has it, so failures count one
+/// by one and nobody guesses more often than the realm allows.
+pub struct Turn {
+    /// The counters, which nobody else changes now.
+    pub failure: plasma.LoginFailure,
+    /// The database's time when the turn began.
+    pub now: i64,
+    until: i64,
+}
+
+@derive(sql.Row)
+priv struct TurnRow {
+    failures: i64,
+    temporary_lockouts: i64,
+    secondary_failures: i64,
+    last_failure_at: i64,
+    last_ip: str,
+    locked_until: i64,
+    trying_until: i64,
+}
+
+/// Takes the turn if nobody has it. It ends by itself after `ttl` milliseconds, because a replica can
+/// stop at any time.
+pub fn take_turn(realm_id: str, user_id: str, ttl: i64) -> Option<Turn> needs { sql.Db } fails { sql.Error } {
+    let row = sql"""
+        INSERT INTO login_failure (realm_id, user_id, failures, temporary_lockouts, secondary_failures, last_failure_at, last_ip, locked_until, trying_until)
+        VALUES ($realm_id, $user_id, 0, 0, 0, 0, '', 0, ${marrow.clock()} + $ttl)
+        ON CONFLICT (realm_id, user_id) DO UPDATE SET trying_until = excluded.trying_until WHERE login_failure.trying_until <= excluded.trying_until - $ttl
+        RETURNING failures, temporary_lockouts, secondary_failures, last_failure_at, last_ip, locked_until, trying_until
+        """.query_opt<TurnRow>()?
+    let .Some(r) = row else { return .None }
+    let failure = plasma.LoginFailure {
+        realm_id: realm_id.clone(), user_id: user_id.clone(), failures: r.failures, temporary_lockouts: r.temporary_lockouts,
+        secondary_failures: r.secondary_failures, last_failure_at: r.last_failure_at, last_ip: r.last_ip, locked_until: r.locked_until,
+    }
+    .Some(Turn { failure, now: r.trying_until - ttl, until: r.trying_until })
+}
+
+/// Stores the counters and gives the turn back. Returns `false` if the turn was over, or if somebody
+/// cleared the counters in the meantime. Nothing is stored then: count again with [[lock]].
+pub fn end_turn(turn: Turn, f: plasma.LoginFailure) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"""
+        UPDATE login_failure SET failures = ${f.failures}, temporary_lockouts = ${f.temporary_lockouts}, secondary_failures = ${f.secondary_failures},
+        last_failure_at = ${f.last_failure_at}, last_ip = ${f.last_ip}, locked_until = ${f.locked_until}, trying_until = 0
+        WHERE realm_id = ${turn.failure.realm_id} AND user_id = ${turn.failure.user_id} AND trying_until = ${turn.until}
+        AND failures = ${turn.failure.failures} AND secondary_failures = ${turn.failure.secondary_failures}
+        """.exec()? > 0
+}
+
+/// Forgets the failures after a success, and those of a second factor only if there was one.
+pub fn forgive(realm_id: str, user_id: str, with_second: bool) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"""
+        UPDATE login_failure SET failures = 0, temporary_lockouts = 0, last_failure_at = 0, last_ip = '', locked_until = 0,
+        secondary_failures = CASE WHEN $with_second THEN 0 ELSE secondary_failures END WHERE realm_id = $realm_id AND user_id = $user_id
+        """.exec()?
+}

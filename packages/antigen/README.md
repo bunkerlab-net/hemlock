@@ -1,8 +1,53 @@
 # antigen
 
-What proves that people are who they say they are: passwords, one-time codes, recovery codes, security keys and passkeys,
-with the rules of a realm about them. The behaviour is that of Keycloak 26.8.4. The tests take the steps that
-`scripts/record-antigen.sh` took with a real one, and compare every answer.
+What proves that people are who they say they are: passwords, one-time codes, recovery codes, security keys and passkeys
+with the rules of a realm about them, and the flows in which a browser logs somebody in. The behaviour is that of Keycloak
+26.8.4. The tests take the steps that `scripts/record-antigen.sh` and `scripts/record-logins.sh` took with a real one, and compare every answer.
+
+## Logging in
+
+| Part | What it does |
+| --- | --- |
+| `pathway` | The flows of a realm in memory. `Pathways.check` refuses a flow that this server cannot run |
+| `passage` | One request in a login: what is known, who the user is, what happened |
+| `cascade`, `choice`, `level` | The engine: which step is next, which ones the user can choose from, which level is reached |
+| `step`, `step_*` | The steps. Each answers with a verdict: done, not me, or a screen |
+| `guard` | The lock after failed logins |
+| `identity` | The cookies |
+| `library` | Flows, rules and gates of each realm, kept while the version of the realm is current |
+| `desk`, `desk_page` | Runs the engine for a request, stores the login, and draws the screen with `skin` |
+| `counter` | The endpoints below `/realms/{realm}/login-actions` |
+
+The endpoint of a protocol begins a login like this. `vein.doorstep` is the example:
+
+```blood
+antigen.desk.open(stay, "LOGIN", { d, mut t =>
+    let tab = d.new_tab(mut t, client)?
+    tab.state = state           // what the client wants
+    d.set_restart(mut t, client, tab)?
+    d.attend(mut t, client, tab, .None)?
+})
+```
+
+What the next units add, and where:
+
+| Unit | Place |
+| --- | --- |
+| Pages of required actions | An arm in `Desk.show_duty`, and an endpoint next to `counter.consent`. `duty.next` says which one is due, and `kc_action` is in the notes of the client |
+| Registration, password reset | A flow and a route in `counter`. `verify` checks the address for them |
+| Security keys, passkeys, Kerberos | A `Kind` in `step.blood`, its verdict, and a screen |
+| Organizations | The step `organization` lets everybody pass until then |
+| Identity providers | The screen `Broker` sends the browser to `/realms/{realm}/broker/{alias}/login` |
+| Password grant | `Desk.run` with `flow` of the passage from `Pathways.for_direct_grant`. Nobody else may run the engine, because `Desk.run` stores the locks that come of it |
+| Another protocol | A layer for `antigen.Protocol` |
+
+Rules for steps:
+
+- **A flow in which nothing succeeded lets nobody in**, and neither does one without a user.
+- **A step takes the turn of the user with `guard.take` before it checks a secret.** `Desk` counts the failure and gives the turn back.
+- **A change with an event waits in `deeds`**, such as a lock or a login that has to end. `Desk.run` stores both in one transaction.
+- **Unknown names take the work of known ones**, down to the number of queries. `cost_tests.blood` in `heart` compares them.
+- **Every change of a login in progress is stored once**, at the end of the request.
 
 ## Use
 
@@ -49,8 +94,8 @@ provide { antigen.Hemostat.Live(options, places) } {
   same work for everybody. Pass `.None` for users who are locked after too many failures.
 - **Let in only `Right`.** Give one answer for all others. For `Disabled`, Keycloak says that the account is disabled:
   `accountDisabledMessage` on the page, and "Account disabled" for the direct grant.
-- **Count failures.** This package does not count them and locks nobody. Do that for passwords, one-time codes and
-  recovery codes. A code has only six digits.
+- **Count failures.** The functions below count nothing and lock nobody. The steps of a flow do that with `guard`. A code
+  has only six digits.
 - **Answer `Busy` with status 503.** It is no wrong password, so do not count it.
 - **Log `ListMissing` and `Ready.warnings`.** Only an administrator can do something about them.
 - **Stay outside of transactions.** `password.check`, `password.prepare`, `credential.prepare`, `otp.check`,
@@ -153,12 +198,23 @@ A login that waits for a directory or a Kerberos server holds a worker too. It t
 With 16 workers, 2 hashes at once and 200 logins with `pbkdf2`, a request for something else waited 90 seconds when
 every login could wait, and less than a millisecond when only 10 could.
 
-A listener has at most 4 workers unless `HEMLOCK_HTTP_POOL_MAX_THREADS` says otherwise. Then only 3 logins fit in at a time. Set
-it to 32 or more for a server where people log in. A worker that waits costs next to no memory.
+A listener has 128 workers unless `HEMLOCK_HTTP_POOL_MAX_THREADS` says otherwise, so 96 logins fit in at a time, also
+of one realm. Measured with the image, PostgreSQL and one processor for each replica, which is the limit in the Helm chart:
 
-The next turn goes to the realm with the fewest hashes that run, and one realm cannot take the last quarter of the places
-to wait. Nothing here knows the address of a client: limit logins from one address at the gateway, and lock users
-after too many failures.
+| Replicas | Workers | 100 people at once | Logins a second | Logins without a password a second | Peak memory |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 32 | 30 get in, 70 get `Busy` | 40 | 140 | |
+| 1 | 128 | all get in within 1.7 to 3.1 seconds | 32 to 59 | 118 | 70 MB |
+| 2 | 128 | all get in within 1.3 seconds | 75 to 100 | 107 | 63 MB each |
+
+In one of four runs with one replica, one of the 100 got `Busy`. Of 200 people at once, one replica lets some 105 in. The
+Helm chart starts three.
+
+One login alone takes 6 ms for the page and 39 ms for the password. With SQLite it is 1.5 ms and 25 ms.
+
+The next turn goes to the realm with the fewest hashes that run. When all places to wait are taken, a realm with fewer of
+them gets one from the realm that has the most, whose newest login gets `Busy`. Nothing here knows the address of a client:
+limit logins from one address at the gateway, and lock users after too many failures.
 
 ## Hostile credentials
 
@@ -173,6 +229,7 @@ A password of any length is hashed. Limit the size of requests, or use the rule 
 | File | Contents |
 | --- | --- |
 | `antigen.blood` | The rules of a realm, and why something is refused |
+| `pathway.blood` to `counter.blood` | [Logging in](#logging-in) |
 | `hemostat.blood` | How many hashes run at once, and who is next |
 | `policy.blood` | The password policy as text and as rules |
 | `password.blood` | Checking and changing passwords |

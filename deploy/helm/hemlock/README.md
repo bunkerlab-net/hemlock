@@ -118,7 +118,7 @@ Kubernetes allows the shutdown delay, the drain limit, 15 seconds for server cle
 | `containerSecurityContext.capabilities.drop` | Linux capabilities to remove. | `[ALL]` |
 | `containerSecurityContext.seccompProfile.type` | Container seccomp profile. | `RuntimeDefault` |
 | `resources.requests.cpu` | CPU request. | `100m` |
-| `resources.requests.memory` | Memory request. | `64Mi` |
+| `resources.requests.memory` | Memory request. | `128Mi` |
 | `resources.limits.cpu` | CPU limit. | `1` |
 | `resources.limits.memory` | Memory limit. | `256Mi` |
 | `podAffinityPreset` | Pod affinity: `soft`, `hard`, or empty. | `""` |

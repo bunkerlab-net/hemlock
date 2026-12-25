@@ -1,0 +1,299 @@
+/// The authorization endpoint: a client sends a browser here to log somebody in.
+///
+/// It checks the request, remembers what the client wants in a new login in progress, and hands over to
+/// `antigen.desk`. Until the redirect URI is known to be good, a mistake ends on a page. After that, the
+/// client hears of it. Request objects and pushed requests plug in at [[read]].
+namespace vein.doorstep
+
+pub const AUTHORIZE: u32 = 1
+pub const AUTHORIZE_FORM: u32 = 2
+
+priv const PATTERN: str = "/realms/{realm}/protocol/openid-connect/auth"
+
+/// The parameters that the server knows, in the order in which it reads them, and how long each may be.
+priv const KNOWN: [(str, u64); 21] = [
+    ("client_id", 4_000), ("response_type", 4_000), ("response_mode", 4_000), ("redirect_uri", 4_000), ("state", 4_000), ("scope", 4_000), ("resource", 4_000),
+    ("login_hint", 255), ("prompt", 4_000), ("kc_idp_hint", 4_000), ("kc_action", 4_000), ("nonce", 4_000), ("max_age", 4_000), ("claims", 4_000), ("acr_values", 4_000),
+    ("display", 4_000), ("ui_locales", 4_000), ("code_challenge", 4_000), ("code_challenge_method", 4_000), ("dpop_jkt", 4_000), ("request_uri", 512),
+]
+/// The login can do without these if they are too long.
+priv const IGNORED: [str; 6] = ["state", "login_hint", "kc_idp_hint", "kc_action", "display", "ui_locales"]
+/// These are not kept for steps and identity providers either.
+priv const PRIVATE: [str; 4] = ["request", "client_assertion_type", "client_assertion", "client_secret"]
+/// The most parameters that a client can add of its own, and the longest name and value of one.
+priv const MAX_EXTRAS: u64 = 5
+priv const MAX_EXTRA: u64 = 2_000
+
+priv fn slot(name: str, description: str, required: bool) -> aorta.Parameter { aorta.Parameter { name: name.clone(), place: .Query, description: description.clone(), required } }
+
+priv fn slots() -> Vec<aorta.Parameter> {
+    [
+        slot("client_id", "The `clientId` of the client", true), slot("response_type", "`code`, `id_token`, `token`, several of them, or `none`", true),
+        slot("redirect_uri", "Where the answer goes. OpenID Connect requires it", false), slot("scope", "The scopes, with `openid` for OpenID Connect", false),
+        slot("state", "Comes back with the answer", false), slot("nonce", "Comes back in the ID token", false),
+        slot("response_mode", "`query`, `fragment`, `form_post`, or one of them with `.jwt`", false), slot("code_challenge", "PKCE", false),
+        slot("code_challenge_method", "`S256` or `plain`", false), slot("prompt", "`none`, `login`, `consent` or `create`", false),
+        slot("max_age", "How many seconds ago the user may have logged in at most", false), slot("login_hint", "The name to begin with", false),
+        slot("ui_locales", "The languages for the pages", false), slot("acr_values", "The levels of authentication", false), slot("claims", "Claims that the client wants", false),
+        slot("kc_idp_hint", "The alias of the identity provider to use", false),
+    ]
+}
+
+priv fn route(id: u32, method: http.Method, name: str, summary: str) -> aorta.Route {
+    let parameters: Vec<aorta.Parameter> = [aorta.Parameter { name: "realm", place: .Path, description: "The name of the realm", required: true }]
+    if method == .Get { std.Vec.append_move(mut parameters, slots()) }
+    let page: Vec<aorta.Content> = [aorta.Content { media: "text/html", schema: .Text }]
+    aorta.Route {
+        id, method, pattern: PATTERN, max_body: 65_536,
+        operation: .Some(aorta.Operation {
+            id: name.clone(), tag: "OpenID Connect", summary: summary.clone(), access: .Open, parameters,
+            responses: [
+                aorta.Response { description: "The first page of the login", content: page.clone() },
+                aorta.Response { status: 302, description: "The answer to the client, if the user is logged in already or if the client did something wrong" },
+                aorta.Response { status: 400, description: "A page that says what is wrong", content: page },
+            ],
+        }),
+    }
+}
+
+pub fn routes() -> Vec<aorta.Route> {
+    [route(AUTHORIZE, .Get, "authorize", "Logs a user in for a client"), route(AUTHORIZE_FORM, .Post, "authorizeWithForm", "The same, with the parameters in a form")]
+}
+
+pub fn answer(visit: aorta.Visit) -> aorta.Reply
+    needs {
+        sql.Db, hilum.Memory, hilum.Trail, vein.Shelf, antigen.Library, antigen.Hemostat, antigen.Protocol, pulse.Chart, std.Log, std.sys.Clock,
+        std.sys.Random,
+    }
+    fails { aorta.Fault }
+{
+    hilum.within(visit, { stay => try antigen.desk.open(stay, "LOGIN", { d, mut t => try handle(d, mut t) }) })?
+}
+
+priv fn handle(d: antigen.desk.Desk, mut t: antigen.desk.Tray) -> aorta.Reply
+    needs { sql.Db, hilum.Memory, hilum.Trail, vein.Shelf, antigen.Hemostat, antigen.Protocol, std.Log, std.sys.Clock, std.sys.Random } fails { aorta.Fault }
+{
+    serve(d, mut t) catch {
+        aorta.Fault { status, error, description } => fail aorta.Fault { status, error, description },
+        clot.Error.Unsupported { what } => fail antigen.desk.unsealed(d.stay, what),
+        clot.Error.BadKey { why } => fail antigen.desk.unsealed(d.stay, why),
+        clot.Error.NoEntropy | clot.Error.BadSignature | clot.Error.BadToken { .. } | clot.Error.Undecryptable | clot.Error.BadCredential { .. } | clot.Error.Fault =>
+            fail antigen.desk.unsealed(d.stay, "a key does not work"),
+        problem => fail hilum.trouble(d.stay.visit, problem),
+    }
+}
+
+/// The parameters of a request, as far as they can be used.
+priv struct Petition {
+    known: std.BTreeMap<str, str>,
+    /// Parameters of the client's own.
+    extras: std.BTreeMap<str, str>,
+    /// What the client hears once its redirect URI is known to be good.
+    complaint: Option<str> = .None,
+}
+
+priv fn values_of(pairs: Vec<(str, str)>, name: str) -> Vec<str> { [pair.1.clone() for pair in pairs if pair.0 == name] }
+
+priv fn without_control(value: str) -> str {
+    let clean = ""
+    for c in value.chars() { if !(c < 32 || c >= 127 && c < 160) { clean.push_scalar(c) } }
+    clean
+}
+
+/// Reads the parameters. Fails with the reason if the request cannot be used at all.
+priv fn read(pairs: Vec<(str, str)>, client: plasma.Client) -> Petition fails { vein.Refusal } {
+    let p = Petition { known: std.BTreeMap.new(), extras: std.BTreeMap.new() }
+    for (name, longest) in KNOWN {
+        let sent = values_of(pairs, name)
+        if sent.is_empty() { continue }
+        if sent.len() > 1 && p.complaint.is_none() { p.complaint = .Some("duplicated parameter") }
+        let value = without_control(sent[0])
+        let size = plasma.java.length(value)
+        if size <= longest { p.known.insert(name.clone(), value); continue }
+        if !IGNORED.any({ own => own == name }) { fail useless("The size of OIDC parameter '$name' is longer ($size) than allowed ($longest).") }
+    }
+    if p.known.get_cloned("max_age") is .Some(age) { if phenotype.number.parse_int(age).is_none() { fail useless("For input string: \"$age\"") } }
+    // OpenID Connect wants the type here even if a request object has one.
+    if vein.is_oidc(vein.note(p.known, "scope")) && !p.known.contains("response_type") { p.complaint = .Some("Missing parameter: response_type") }
+    for (name, value) in pairs {
+        if KNOWN.any({ own => own.0 == name }) || PRIVATE.any({ own => own == name }) { continue }
+        if values_of(pairs, name).len() > 1 && p.complaint.is_none() { p.complaint = .Some("duplicated parameter") }
+        if p.extras.contains(name) || plasma.java.is_blank(value) || p.extras.len() >= MAX_EXTRAS || plasma.java.length(name) > MAX_EXTRA { continue }
+        let clean = without_control(value)
+        if plasma.java.length(clean) <= MAX_EXTRA { p.extras.insert(name.clone(), clean) }
+    }
+    if p.complaint.is_none() { check_object(pairs, client)? }
+    p
+}
+
+/// A mistake that ends on a page. The reason goes into the event.
+priv fn useless(reason: str) -> vein.Refusal { vein.refuse("invalid_request", reason, "invalid_request") }
+
+/// Request objects. No request that brings one gets through, because this server cannot read them yet.
+priv fn check_object(pairs: Vec<(str, str)>, client: plasma.Client) fails { vein.Refusal } {
+    let (request, uri) = (values_of(pairs, "request"), values_of(pairs, "request_uri"))
+    if !request.is_empty() && !uri.is_empty() { fail useless("Illegal to use both 'request' and 'request_uri' parameters together") }
+    match vein.attribute(client, "request.object.required") {
+        "request or request_uri" => if request.is_empty() && uri.is_empty() { fail useless("Client is required to use 'request' or 'request_uri' parameter.") },
+        "request only" => if request.is_empty() { fail useless("Client is required to use 'request' parameter.") },
+        "request_uri only" => if uri.is_empty() { fail useless("Client is required to use 'request_uri' parameter.") },
+        _ => {}
+    }
+    if !request.is_empty() { fail useless("This server does not read the 'request' parameter yet.") }
+    if uri.is_empty() { return }
+    if std.text.ascii_lower_str(uri[0]).starts_with("urn:ietf:params:oauth:request_uri:") { fail useless("This server has no pushed authorization requests yet.") }
+    if vein.attribute(client, "request.uris").is_empty() { fail useless("Specified 'request_uri' not allowed for this client.") }
+    fail useless("This server does not read the 'request_uri' parameter yet.")
+}
+
+/// What became of a request, before anybody has to log in.
+priv struct Finding {
+    client: plasma.Client,
+    /// What the event says about the request.
+    details: Vec<(str, str)> = [],
+    end: End,
+}
+
+priv enum End {
+    /// It is on a page: the error and the reason in the event, the status, the message, and a word in it.
+    Page { event: str, reason: str, status: u16, key: str, word: str },
+    /// The client hears of it.
+    Refused { redirect_uri: str, mode: vein.answer.Mode, state: Option<str>, why: vein.Refusal, reason: str },
+    /// The login can begin.
+    Sound { state: plasma.AuthenticationState },
+}
+
+priv fn page(event: str, reason: str, status: u16, key: str) -> End { .Page { event: event.clone(), reason: reason.clone(), status, key: key.clone(), word: "" } }
+
+/// Whether the client may ask for a login at all.
+priv fn check_client(client: plasma.Client) -> Option<End> {
+    if !(client.enabled ?? false) { return .Some(page("client_disabled", "", 400, "clientDisabledMessage")) }
+    if client.bearer_only ?? false { return .Some(page("not_allowed", "", 403, "bearerOnlyMessage")) }
+    if (client.protocol ?? vein.PROTOCOL) != vein.PROTOCOL { return .Some(page("invalid_client", "Wrong client protocol.", 400, "Wrong client protocol.")) }
+    .None
+}
+
+/// Whether the request says how the answer comes, in a way that it can.
+priv fn is_clear(response_type: Option<str>, response_mode: Option<str>) -> bool {
+    let .Some(named) = response_type else { return false }
+    let .Some(kind) = vein.answer.Kind.parse(named) else { return false }
+    match vein.answer.Mode.parse(response_mode, kind) { .None => false, .Some(.Query) => !kind.is_direct(), .Some(_) => true }
+}
+
+priv fn examine(stay: hilum.Stay, plan: vein.plan.Plan, pairs: Vec<(str, str)>) -> Finding needs { sql.Db } fails { sql.Error } {
+    let finding = Finding { client: plan.client.clone(), end: page("", "", 400, "") }
+    if check_client(plan.client) is .Some(end) { finding.end = end; return finding }
+    let petition = read(pairs, plan.client) catch { vein.Refusal { description, .. } => { finding.end = page("invalid_request", description, 400, "invalidRequestMessage"); return finding } }
+    let known = petition.known
+    let sent = known.get_cloned("redirect_uri")
+    finding.details.push(("redirect_uri", sent.clone() ?? ""))
+    let .Some(redirect_uri) = vein.redirect.resolve(vein.realm.address_of(stay), plan.client, sent, vein.is_oidc(vein.note(known, "scope"))) else {
+        finding.end = .Page { event: "invalid_redirect_uri", reason: "", status: 400, key: "invalidParameterMessage", word: "redirect_uri" }
+        return finding
+    }
+    let (kind, way) = (known.get_cloned("response_type"), known.get_cloned("response_mode"))
+    let mode = vein.answer.Mode.for_refusal(way, kind)
+    let way_sent = way.clone()
+    finding.details.push(("response_type", kind.clone() ?? ""))
+    let _ = vein.answer.check(plan, vein.answer.Asked {
+        response_type: kind.clone(), response_mode: way, scope: known.get_cloned("scope"), nonce: known.get_cloned("nonce"),
+        code_challenge: known.get_cloned("code_challenge"), code_challenge_method: known.get_cloned("code_challenge_method"), complaint: petition.complaint.clone(),
+    }) catch {
+        vein.Refusal { status, error, description, event } => {
+            let reason = match description { _ if error == "unsupported_response_type" => "Unsupported response_type", "duplicated parameter" => "", _ => description.clone() }
+            if is_clear(kind, way_sent) { finding.details.push(("response_mode", mode.name())) }
+            finding.end = .Refused { redirect_uri, mode, state: known.get_cloned("state"), why: vein.Refusal { status, error, description, event }, reason }
+            return finding
+        }
+        _ => ?
+    }
+    finding.details.push(("response_mode", mode.name()))
+    let goal = vein.acr.goal(plan, vein.note(known, "claims"), vein.note(known, "acr_values")) catch {
+        vein.Refusal { description, event, .. } => {
+            finding.end = .Page { event, reason: description, status: 400, key: "invalidParameterMessage", word: "claims" }
+            return finding
+        }
+    }
+    finding.end = .Sound { state: state_of(stay, petition, redirect_uri, goal) }
+    finding
+}
+
+/// What the login has to remember. The names of the notes are Keycloak's: mappers, steps and tokens read them.
+priv fn state_of(stay: hilum.Stay, petition: Petition, redirect_uri: str, goal: vein.acr.Goal) -> plasma.AuthenticationState {
+    let state = plasma.AuthenticationState { protocol: .Some(vein.PROTOCOL.clone()), redirect_uri: .Some(redirect_uri.clone()), action: .Some(antigen.passage.AUTHENTICATE.clone()) }
+    petition.known.for_each { name, value =>
+        match name {
+            "client_id" | "request_uri" => {}
+            "ui_locales" => { state.client_notes.insert("locale_client_requested", value.clone()) }
+            // `kc_action` can have a parameter of its own behind a colon.
+            "kc_action" => {
+                let parts = std.text.split(value, ":")
+                state.client_notes.insert(name.clone(), parts[0].clone())
+                if parts.len() > 1 { state.client_notes.insert("kc_action_parameter", parts[1].clone()) }
+            }
+            _ => { state.client_notes.insert(name.clone(), value.clone()) }
+        }
+    }
+    petition.extras.for_each { name, value => state.client_notes.insert("client_request_param_$name", value.clone()) }
+    state.client_notes.insert("iss", stay.issuer())
+    if goal.level is .Some(level) { state.client_notes.insert(antigen.level.REQUESTED.clone(), "$level") }
+    if goal.is_essential { state.client_notes.insert(antigen.level.IS_FORCED.clone(), "true") }
+    state.auth_notes.insert("auth_type", "code")
+    state.auth_notes.insert(antigen.passage.CURRENT_PATH.clone(), "authenticate")
+    state
+}
+
+priv fn serve(d: antigen.desk.Desk, mut t: antigen.desk.Tray) -> aorta.Reply
+    needs { sql.Db, hilum.Memory, hilum.Trail, vein.Shelf, antigen.Hemostat, antigen.Protocol, std.Log, std.sys.Clock, std.sys.Random } fails { sql.Error, clot.Error, aorta.Fault }
+{
+    let pairs = if d.request.is_post { d.request.form.clone() } else { d.request.query.clone() }
+    let ids = values_of(pairs, "client_id")
+    if ids.len() != 1 {
+        t.event.detail("reason", "Parameter 'client_id' not present or present multiple times in the HTTP request parameters")
+        t.report("invalid_request")
+        return d.failure(400, "invalidRequestMessage")
+    }
+    if move d.check_realm(mut t) is .Some(reply) { return move reply }
+    t.event.client_id = ids[0].clone()
+    let .Some(plan) = move vein.borrow_plan(d.stay, ids[0])? else {
+        t.report("client_not_found")
+        return d.failure(400, "clientNotFoundMessage")
+    }
+    defer std.sync.Shared.release(move plan)
+    let found: Result<Finding, sql.Error> = std.sync.Shared.with(plan, { own => try examine(d.stay, own, pairs) })
+    let finding = found?
+    for (name, value) in finding.details { t.event.detail(name, value) }
+    match finding.end {
+        .Page { event, reason, status, key, word } => {
+            t.event.detail("reason", reason)
+            t.report(event)
+            d.failure_for(.Some(finding.client.clone()), status, key, word)
+        }
+        .Refused { redirect_uri, mode, state, why, reason } => {
+            t.event.detail("reason", reason)
+            t.report(why.event)
+            let made: Result<aorta.Reply, vein.Trouble> = std.sync.Shared.with(plan, { own => try vein.sent_back(d.stay, own, mode, redirect_uri, state, why, d.now) })
+            vein.settle(d.stay, move made)?.with_header("Cache-Control", antigen.desk.NO_STORE)
+        }
+        .Sound { state } => begin(d, mut t, finding.client, state)?,
+    }
+}
+
+/// Begins the login.
+priv fn begin(d: antigen.desk.Desk, mut t: antigen.desk.Tray, client: plasma.Client, state: plasma.AuthenticationState) -> aorta.Reply
+    needs { sql.Db, hilum.Trail, antigen.Hemostat, antigen.Protocol, std.Log, std.sys.Clock, std.sys.Random } fails { sql.Error, clot.Error, aorta.Fault }
+{
+    let tab = d.new_tab(mut t, client)?
+    tab.state = state.clone()
+    let prompts = vein.prompts(state.client_notes)
+    if vein.note(state.client_notes, vein.PROMPT) == "create" {
+        if !(d.stay.realm().registration_allowed ?? false) { return d.failure_for(.Some(client.clone()), 400, "registrationNotAllowedMessage", "") }
+        // The registration is a flow of its own.
+        d.set_restart(mut t, client, tab)?
+        let _ = d.keep(mut tab)?
+        return antigen.desk.go_to(d.address("registration", client.client_id ?? "", tab, .None))
+    }
+    if prompts.contains("none") { return d.attend_silently(mut t, client, tab)? }
+    d.set_restart(mut t, client, tab)?
+    d.attend(mut t, client, tab, .None)?
+}

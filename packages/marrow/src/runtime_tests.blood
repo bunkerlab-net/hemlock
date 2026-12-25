@@ -136,9 +136,23 @@ priv fn check_logins() needs { sql.Db } fails { sql.Error } {
     let again = marrow.login.find("r1", "root", "t1", 0)?
     let .Some(read) = again else { fail sql.Error.NotFound }
     assert plasma.encode(read.state) == plasma.encode(login.state) && read.version == 1
+    assert login.expires_at == 2_000 && read.expires_at == 2_000
+    let foreign = read.clone()
+    foreign.realm_id = "r2"
+    assert !marrow.login.save_until(mut foreign, 0, 9)?
+    // A login that is over does not come back, and one in time goes on.
+    let next = read.clone()
+    assert marrow.login.save_until(mut next, 2_000, 9_999)? && marrow.login.find("r1", "root", "t1", 2_000)?.is_none()
+    assert marrow.login.save_until(mut next, 1_999, 3_000)? && next.expires_at == 3_000 && next.version == 3
+    assert marrow.login.find("r1", "root", "t1", 2_999)?.is_some() && marrow.login.find("r1", "root", "t1", 3_000)?.is_none()
     // Another realm cannot take over the browser's root.
     assert (try marrow.login.create(plasma.AuthenticationSession { root_id: "root", tab_id: "t3", realm_id: "r2", client_id: "shop", created_at: 0 }, 9_000)) is .Err(.NotFound)
-    assert marrow.login.delete("r1", "root", "t1")? && !marrow.login.delete("r1", "root", "t1")?
+    // The login ends once, and the other tab does not last as long as it could.
+    assert marrow.login.is_open("r1", "root", 2_999)? && !marrow.login.is_open("r1", "root", 3_000)? && !marrow.login.is_open("r2", "root", 0)?
+    assert marrow.login.finish("r2", "root", "t1", 0, 2_500)? == .Gone && marrow.login.finish("r1", "root", "t1", 3_000, 9_000)? == .Gone
+    assert marrow.login.finish("r1", "root", "t1", 0, 2_500)? == .Others && marrow.login.finish("r1", "root", "t1", 0, 2_500)? == .Gone
+    assert marrow.login.is_open("r1", "root", 2_499)? && !marrow.login.is_open("r1", "root", 2_500)?
+    assert marrow.login.finish("r1", "root", "t2", 0, 9_000)? == .Last && sql"SELECT count(*) FROM root_authentication_session".scalar<i64>()? == 0
 
     // A browser that opens tabs without end loses the oldest.
     for i in 0..305i64 { marrow.login.create(tab("root", "many-$i", 10 + i), 9_000)? }
@@ -219,6 +233,28 @@ priv fn check_failures() needs { sql.Db } fails { sql.Error } {
     })
     marrow.failure.clear("r1", "ann")?
     assert marrow.failure.find("r1", "ann")?.is_none()
+
+    // Only one request at a time may try, and whoever stores the counters gives the turn back.
+    let begun = marrow.failure.take_turn("r1", "ann", 60_000)?
+    let .Some(turn) = begun else { fail sql.Error.NotFound }
+    let began = database_time()? - turn.now
+    assert turn.failure == plasma.LoginFailure { realm_id: "r1", user_id: "ann" } && began >= 0 && began < 5_000
+    assert marrow.failure.take_turn("r1", "ann", 60_000)?.is_none() && marrow.failure.take_turn("r1", "bo", 60_000)?.is_some()
+    let counted = turn.failure.clone()
+    counted.failures = 1
+    counted.locked_until = 7
+    assert marrow.failure.end_turn(turn, counted)? && !marrow.failure.end_turn(turn, counted)?
+    assert marrow.failure.find("r1", "ann")? == .Some(counted.clone())
+    // A turn that is over changes nothing.
+    let brief = marrow.failure.take_turn("r1", "ann", 0)?
+    let .Some(over) = brief else { fail sql.Error.NotFound }
+    assert over.failure == counted && marrow.failure.take_turn("r1", "ann", 60_000)?.is_some()
+    assert !marrow.failure.end_turn(over, turn.failure)? && marrow.failure.find("r1", "ann")? == .Some(counted.clone())
+    // Neither does one whose counters somebody has cleared.
+    let again = marrow.failure.take_turn("r1", "cy", 60_000)?
+    let .Some(cleared) = again else { fail sql.Error.NotFound }
+    marrow.failure.clear("r1", "cy")?
+    assert !marrow.failure.end_turn(cleared, counted)? && marrow.failure.find("r1", "cy")?.is_none()
 }
 
 test "failed logins count up until they are cleared" {
@@ -294,16 +330,26 @@ priv fn check_sweep() needs { sql.Db } fails { sql.Error, marrow.lease.Lost } {
     marrow.event.record_admin("r1", "young", plasma.AdminEvent { time: now - 19_000, operation_type: .Some("CREATE") })?
     marrow.login.create(tab("gone", "t", 0), now)?
     marrow.login.create(tab("open", "t", 0), now + 60_000)?
+    // Failures go when the realm has forgotten them, unless the user is still locked.
+    for (user, last, locked) in [("old", now - 43_200_001, 0i64), ("locked", now - 43_200_001, now + 60_000), ("new", now - 43_000_000, 0i64)] {
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            let f = marrow.failure.lock(tx, "r1", user)?
+            f.last_failure_at = last
+            f.locked_until = locked
+            marrow.failure.store(tx, f)?
+        })?
+    }
     let acquired = marrow.lease.acquire("sweep", "a", 60_000)?
     let .Some(lease) = acquired else { fail sql.Error.NotFound }
     assert marrow.sweep.run(lease, 60_000, now, 10, { => false })? == 0
-    assert marrow.sweep.run(lease, 60_000, now, 10, { => true })? == 101
+    assert marrow.sweep.run(lease, 60_000, now, 10, { => true })? == 102
     assert marrow.sweep.run(lease, 60_000, now, 10, { => true })? == 0
     assert session_ids(marrow.session.of_user("r1", "ann", false, marrow.session.Lifetimes { limits: limits(), now })?) == "live"
     assert marrow.session.find("r1", "offline", true, at(now))?.is_some() && marrow.once.consume("r1", "live")?.is_some()
     assert marrow.event.search("r1", marrow.event.Filter {}, Page.all())?.len() == 1 && marrow.event.search("r2", marrow.event.Filter {}, Page.all())?.len() == 1
     assert marrow.event.search_admin("r1", marrow.event.AdminFilter {}, Page.all())?.len() == 1
     assert marrow.login.find("r1", "open", "t", now)?.is_some() && sql"SELECT count(*) FROM root_authentication_session".scalar<i64>()? == 1
+    assert marrow.failure.find("r1", "old")?.is_none() && marrow.failure.find("r1", "locked")?.is_some() && marrow.failure.find("r1", "new")?.is_some()
     // Without the lease nothing is removed.
     marrow.once.put("r1", plasma.SingleUseObject { key: "late", expires_at: now })?
     marrow.lease.release(lease)?

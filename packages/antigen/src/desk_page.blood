@@ -1,0 +1,192 @@
+/// The pages of a login: what the engine wants to show, drawn with `skin`.
+namespace antigen.desk
+
+priv fn web(address: str) -> skin.Url { skin.Url.web(address) ?? skin.Url.nowhere() }
+
+/// The language of the page, as far as the login knows it.
+priv fn wishes_of(tab: plasma.AuthenticationSession, user: Option<plasma.User>) -> skin.TongueWishes {
+    let profile: Option<str> = if user is .Some(own) { first(own.attributes, "locale") } else { .None }
+    skin.TongueWishes { profile, client: tab.state.client_notes.get_cloned("locale_client_requested") }
+}
+
+priv fn first(attributes: Option<std.BTreeMap<str, Vec<str>>>, name: str) -> Option<str> {
+    let .Some(all) = attributes else { return .None }
+    let .Some(values) = all.get_view(name) else { return .None }
+    if values.is_empty() { .None } else { .Some(values[0].clone()) }
+}
+
+priv fn name_kind(realm: plasma.Realm) -> skin.UsernameKind {
+    if !(realm.login_with_email_allowed ?? false) { .Username } else if realm.registration_email_as_username ?? false { .Email } else { .UsernameOrEmail }
+}
+
+/// The address of the application, for a way out of a page that ends the login.
+fn Desk.way_out(d: Desk, client: plasma.Client) -> Option<skin.Url> needs { antigen.Protocol } {
+    if antigen.Protocol.home(d.stay, client) is .Some(own) { skin.Url.app(own) } else { .None }
+}
+
+/// A page that says why the login ended, with a way back to the application.
+pub fn Desk.stop_page(d: Desk, client: plasma.Client, move wishes: skin.TongueWishes, status: u16, key: str) -> aorta.Reply needs { antigen.Protocol } {
+    let back = d.way_out(client)
+    d.stay.page(status, move wishes, { frame => skin.error_page(frame, skin.ErrorView { text: frame.tongue.say(key, []), back: back.clone() }) }).with_header("Cache-Control", NO_STORE)
+}
+
+/// The page of a required action. The unit that draws them adds the others here. An action without a page
+/// lets nobody through.
+pub fn Desk.show_duty(d: Desk, mut t: Tray, mut p: antigen.passage.Passage, action: str) -> aorta.Reply
+    needs { sql.Db, antigen.Protocol, std.Log, std.sys.Random } fails { sql.Error, clot.Error, aorta.Fault }
+{
+    let user = p.user()?
+    if action != CONSENT {
+        std.Log.error("nobody can finish a login because this server has no page for a required action", [.Str("hemlock.realm", d.stay.estate.name), .Str("action", action)])
+        p.report("generic_authentication_error")
+        t.take_events(mut p)
+        return d.stop_page(p.client, wishes_of(p.tab, user), 400, "You have to do something before you can log in, and this server has no page for it: $action. An administrator has to change this.")
+    }
+    let scopes = antigen.Protocol.consent(d.stay, p.tab, p.client, if user is .Some(own) { own.id ?? "" } else { "" })?.missing
+    p.set_note(SHOWN, texts_of(scopes))
+    let code = antigen.passage.code_of(mut p.tab)?
+    if !d.keep(mut p.tab)? { return d.lost(mut t, p.client)? }
+    let client_id = p.client.client_id.clone() ?? ""
+    let to = web(d.address("consent", client_id, p.tab, .None))
+    let (logo, terms, policy) = (web_of(p.client, "logoUri"), web_of(p.client, "tosUri"), web_of(p.client, "policyUri"))
+    let name = p.client.name.clone() ?? ""
+    d.stay.page(200, wishes_of(p.tab, user), { frame =>
+        skin.consent_page(frame, skin.ConsentView {
+            action: to.clone(), code: code.clone(), client_id: client_id.clone(), client_name: name.clone(), logo: logo.clone(), scopes: scopes.clone(), terms: terms.clone(), policy: policy.clone(),
+        })
+    }).with_header("Cache-Control", NO_STORE)
+}
+
+/// What the consent page showed. The user agrees to that and to nothing else.
+const SHOWN: str = "consent.shown"
+
+fn texts_of(scopes: Vec<skin.ScopeLine>) -> str { std.text.join(["${own.text} ${own.parameter ?? ""}" for own in scopes], "\n") }
+
+/// An address in a setting of the client.
+priv fn web_of(client: plasma.Client, name: str) -> Option<skin.Url> { if plasma.entry(client.attributes, name) is .Some(text) { skin.Url.web(text.to_owned()) } else { .None } }
+
+/// The last page of an action that ended without a login, in another language. No page here ends like that
+/// yet: the ones that a link in an email opens will. Until then every address of this kind is too old.
+pub fn detached_info(stay: hilum.Stay) -> aorta.Reply { stay.failure_page(400, "expiredActionTokenNoSessionMessage").with_header("Cache-Control", NO_STORE) }
+
+/// The page that offers to go on or to start again, when an address is older than the login.
+pub fn Desk.expired(d: Desk, client: plasma.Client, tab: plasma.AuthenticationSession) -> aorta.Reply {
+    let client_id = client.client_id ?? ""
+    let (go_on, restart) = (web(d.current(client_id, tab)), web(d.restart_address(client_id, tab)))
+    d.stay.page(200, wishes_of(tab, .None), { frame => skin.expired_page(skin.Frame { action: go_on.clone(), ..frame.clone() }, restart.clone()) }).with_header("Cache-Control", NO_STORE)
+}
+
+priv fn Desk.restart_address(d: Desk, client_id: str, tab: plasma.AuthenticationSession) -> str { "${d.address("restart", client_id, tab, .None)}&skip_logout=false" }
+
+/// Answers with a screen of the engine. `code` goes into the address of the form.
+fn Desk.show(d: Desk, mut p: antigen.passage.Passage, screen: antigen.screen.Screen, code: str) -> aorta.Reply
+    needs { sql.Db, antigen.Protocol } fails { sql.Error, clot.Error, aorta.Fault }
+{
+    let client_id = p.client.client_id.clone() ?? ""
+    match screen.kind {
+        .Basic => return aorta.Reply.empty(401).with_header("WWW-Authenticate", "Basic realm=\"${d.stay.estate.name}\"").with_header("Cache-Control", NO_STORE),
+        .Refusal { status, error, description } => return aorta.Reply.of_fault(aorta.Fault { status, error: error.clone(), description: .Some(description.clone()) }),
+        .Broker { alias, login_hint, .. } => {
+            let to = d.broker_address(alias, client_id, p.tab, code)
+            if login_hint is .Some(hint) { to.push("&login_hint=${escaped(hint)}") }
+            return aorta.Reply.redirect(303, to).with_header("Cache-Control", NO_STORE)
+        }
+        _ => {}
+    }
+    let user = p.user()?
+    if screen.kind is .Failure { status } {
+        let key = if screen.fault is .Some(fault) { fault.key.clone() } else { "unexpectedErrorHandlingRequestMessage" }
+        return d.stop_page(p.client, wishes_of(p.tab, user), status, key)
+    }
+    let here = d.address(p.path, client_id, p.tab, .Some(screen.step.clone()))
+    let ways = d.links(p, client_id, code)
+    let restart = web(d.restart_address(client_id, p.tab))
+    let person: Option<str> = if user is .Some(own) { .Some(p.note(antigen.passage.ATTEMPTED_USERNAME) ?? own.username.clone() ?? "") } else { .None }
+    let kind = name_kind(d.stay.realm())
+    d.stay.page(200, wishes_of(p.tab, user), { base =>
+        let t = base.tongue
+        let frame = skin.Frame {
+            // The code comes first, as in Keycloak.
+            action: web(here.replace("?", "?session_code=$code&")),
+            languages: [skin.LanguageLink { tag: own.tag.clone(), url: web("$here&kc_locale=${escaped(own.tag)}") } for own in base.languages],
+            attempt: if person is .Some(name) { .Some(skin.Attempt { kind, username: name.clone(), restart: restart.clone() }) } else { .None },
+            offers_other_methods: screen.choices.len() > 1 && !(screen.kind is .Choose),
+            notice: notice_of(t, screen), ..base.clone()
+        }
+        draw_kind(frame, screen, ways, kind)
+    }).with_header("Cache-Control", NO_STORE)
+}
+
+/// What the login page offers next to its form.
+priv struct Ways {
+    remember_me: bool,
+    forgot_password: Option<skin.Url>,
+    register: Option<skin.Url>,
+    providers: Vec<skin.Provider>,
+}
+
+priv fn Desk.links(d: Desk, p: antigen.passage.Passage, client_id: str, code: str) -> Ways {
+    let realm = d.stay.realm()
+    Ways {
+        remember_me: realm.remember_me ?? false,
+        forgot_password: if realm.reset_password_allowed ?? false { .Some(web(d.address("reset-credentials", client_id, p.tab, .None))) } else { .None },
+        register: if realm.registration_allowed ?? false { .Some(web(d.address("registration", client_id, p.tab, .None))) } else { .None },
+        providers: [skin.Provider { alias: own.alias.clone(), name: own.name.clone(), url: web(d.broker_address(own.alias, client_id, p.tab, code)) } for own in d.volume.providers],
+    }
+}
+
+priv fn Desk.broker_address(d: Desk, alias: str, client_id: str, tab: plasma.AuthenticationSession, code: str) -> str {
+    let data = antigen.identity.ClientData.of(tab.state).encode()
+    "${d.stay.issuer()}/broker/${escaped(alias)}/login?client_id=${escaped(client_id)}&tab_id=${escaped(tab.tab_id)}&client_data=$data&session_code=$code"
+}
+
+/// The text beside the form field with this name, or empty.
+priv fn beside(t: skin.Tongue, screen: antigen.screen.Screen, fields: [str]) -> str {
+    let .Some(fault) = screen.fault else { return "" }
+    let .Some(field) = fault.field else { return "" }
+    for own in fields { if own == field { return t.say(fault.key, []) } }
+    ""
+}
+
+/// The names of the fields that a page has a place for.
+priv fn fields_of(kind: antigen.screen.Kind) -> Vec<str> {
+    match kind {
+        .Login { .. } => ["username", "password"],
+        .Username { .. } => ["username"],
+        .Password => ["password"],
+        .Code { .. } => ["totp"],
+        .Recovery { .. } => ["recoveryCodeInput"],
+        _ => [],
+    }
+}
+
+/// What stands above the form: a message, or an error that belongs to none of its fields.
+priv fn notice_of(t: skin.Tongue, screen: antigen.screen.Screen) -> Option<skin.Notice> {
+    if screen.fault is .Some(fault) {
+        if fault.field is .Some(field) { if fields_of(screen.kind).contains(field) { return .None } }
+        return .Some(skin.Notice { kind: .Error, text: t.say(fault.key, []) })
+    }
+    if screen.notice is .Some(key) { .Some(skin.Notice { kind: .Info, text: t.say(key, []) }) } else { .None }
+}
+
+priv fn draw_kind(frame: skin.Frame, screen: antigen.screen.Screen, ways: Ways, kind: skin.UsernameKind) -> str {
+    let t = frame.tongue
+    match screen.kind {
+        .Login { form } | .Username { form } => {
+            let names_only = screen.kind is .Username { .. }
+            let view = skin.LoginView {
+                kind, username: form.username.clone(), hides_username: form.hides_username, remember_me: if ways.remember_me { .Some(form.remember_me) } else { .None },
+                forgot_password: if names_only { .None } else { ways.forgot_password.clone() }, register: if form.hides_username { .None } else { ways.register.clone() },
+                error: beside(t, screen, fields_of(screen.kind)), providers: ways.providers.clone(),
+            }
+            if names_only { skin.login_username_page(frame, view) } else { skin.login_page(frame, view) }
+        }
+        .Password => skin.login_password_page(frame, skin.PasswordView { forgot_password: ways.forgot_password.clone(), error: beside(t, screen, ["password"]) }),
+        .Code { devices, selected } => skin.login_otp_page(frame, skin.OtpView {
+            devices: [skin.OtpDevice { id: own.id.clone(), label: own.label.clone() ?? "" } for own in devices], selected: selected.clone(), error: beside(t, screen, ["totp"]),
+        }),
+        .Recovery { number } => skin.login_recovery_page(frame, skin.RecoveryView { number, error: beside(t, screen, ["recoveryCodeInput"]) }),
+        .Choose => skin.select_method_page(frame, [skin.Method { execution: own.step.clone(), name_key: own.name.clone(), help_key: own.help.clone() } for own in screen.choices]),
+        _ => "",
+    }
+}

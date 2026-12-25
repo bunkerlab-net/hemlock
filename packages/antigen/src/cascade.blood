@@ -1,0 +1,342 @@
+/// The engine that takes a user through an authentication flow.
+///
+/// It does what Keycloak's `DefaultAuthenticationFlow` and `AuthenticationProcessor` do, so that a flow
+/// from a realm file runs the same way. The rules that decide who gets in:
+///
+/// - A flow succeeds if all its required steps have succeeded. If it has none, one alternative must. A flow
+///   in which nothing has succeeded never lets anybody in, and neither does one with a step that this
+///   server does not have.
+/// - Alternatives next to a required step do not count.
+/// - A conditional flow runs if it has conditions and all of them hold. Otherwise it is as if it were not
+///   there.
+///
+/// Between two requests, everything is in the login session of the [[antigen.passage.Passage]].
+namespace antigen.cascade
+
+/// How far a login came with this request.
+pub enum End {
+    /// The user has something to do first, or the login is over. See the kind of the screen.
+    Show { screen: antigen.screen.Screen },
+    /// The user got through the flow. Required actions and consent come next.
+    Through,
+}
+
+/// Goes through the flow from where the login is. Fails with `Stop` if nobody gets in this way: see
+/// [[refuse]].
+fn go(mut p: antigen.passage.Passage) -> End
+    needs { sql.Db, antigen.Hemostat, std.sys.Random, std.sys.Clock } fails { sql.Error, clot.Error, antigen.Busy, antigen.passage.Stop }
+{
+    // Whatever came of it, the next one may try now.
+    let end = go_on(mut p) catch { problem => { let _ = try antigen.guard.give_back(mut p); fail problem } }
+    show(mut p, end)?
+}
+
+/// Reads the form of the step that the user had in front of them, and goes on from there.
+fn act(mut p: antigen.passage.Passage, step_id: str) -> End
+    needs { sql.Db, antigen.Hemostat, std.sys.Random, std.sys.Clock } fails { sql.Error, clot.Error, antigen.Busy, antigen.passage.Stop }
+{
+    let end = act_on(mut p, step_id) catch { problem => { let _ = try antigen.guard.give_back(mut p); fail problem } }
+    show(mut p, end)?
+}
+
+/// Adds the message that an earlier request left for this page.
+priv fn show(mut p: antigen.passage.Passage, end: End) -> End needs { sql.Db } fails { sql.Error } {
+    let .Show { screen } = end else { return .Through }
+    antigen.guard.give_back(mut p)?
+    let own = screen.clone()
+    if !screen.is_page() { return .Show { screen: own } }
+    if p.note(antigen.passage.FORWARDED_ERROR) is .Some(key) {
+        p.drop_note(antigen.passage.FORWARDED_ERROR)
+        if own.fault.is_none() { own.fault = .Some(antigen.screen.Fault { key }) }
+    } else if p.note(antigen.passage.FORWARDED_INFO) is .Some(key) {
+        p.drop_note(antigen.passage.FORWARDED_INFO)
+        own.notice = .Some(key)
+    }
+    .Show { screen: own }
+}
+
+priv fn go_on(mut p: antigen.passage.Passage) -> End
+    needs { sql.Db, antigen.Hemostat, std.sys.Random, std.sys.Clock } fails { sql.Error, clot.Error, antigen.Busy, antigen.passage.Stop }
+{
+    p.ways.check(p.flow) catch { antigen.pathway.Impassable { flow, reason } => fail antigen.passage.broken("the flow $flow cannot run: $reason") }
+    p.check_user()?
+    let run = run_flow(mut p, p.flow)?
+    finish(mut p, run)?
+}
+
+/// What is left to decide when the whole flow has run.
+priv fn finish(mut p: antigen.passage.Passage, run: Run) -> End fails { antigen.passage.Stop } {
+    if run.screen is .Some(screen) { return .Show { screen: screen.clone() } }
+    // A flow such as `allow-access-authenticator` succeeds without anybody.
+    if p.tab.state.authenticated_user_id.is_none() { fail antigen.passage.stop(.UnknownUser) }
+    if !run.is_successful { fail antigen.passage.Stop { why: .Nothing, others: run.stops.clone() } }
+    .Through
+}
+
+/// How a flow ended.
+struct Run {
+    screen: Option<antigen.screen.Screen> = .None,
+    is_successful: bool = false,
+    /// Why alternatives failed.
+    stops: Vec<antigen.passage.Why> = [],
+}
+
+/// The steps of a flow that count: the required ones, or the alternatives if there are none.
+fn lists(steps: Vec<antigen.pathway.Step>) -> (Vec<antigen.pathway.Step>, Vec<antigen.pathway.Step>) {
+    let required: Vec<antigen.pathway.Step> = []
+    let alternative: Vec<antigen.pathway.Step> = []
+    for own in steps {
+        if is_condition(own) { continue }
+        if own.is_required() || own.is_conditional() { required.push(own.clone()) } else if own.is_alternative() { alternative.push(own.clone()) }
+    }
+    if !required.is_empty() { alternative = [] }
+    (required, alternative)
+}
+
+priv fn is_condition(step: antigen.pathway.Step) -> bool {
+    if step.is_flow() || step.is_disabled() { return false }
+    if antigen.step.Kind.of(step.authenticator) is .Some(kind) { kind.is_condition() } else { false }
+}
+
+fn is_successful(p: antigen.passage.Passage, step: antigen.pathway.Step) -> bool { p.status(step.id) == .Some(.Success) }
+
+/// A step counts as done when the user will get the credential later in this login.
+priv fn is_settled(p: antigen.passage.Passage, step: antigen.pathway.Step) -> bool { is_successful(p, step) || p.status(step.id) == .Some(.SetupRequired) }
+
+fn is_processed(p: antigen.passage.Passage, step: antigen.pathway.Step) -> bool {
+    if step.is_disabled() { return true }
+    if p.status(step.id) is .Some(status) { status is .Success | .Skipped | .Attempted | .SetupRequired } else { false }
+}
+
+/// Whether a conditional flow does not run now. It looks at the conditions each time, because the steps
+/// before it may have changed what they say.
+fn is_left_out(mut p: antigen.passage.Passage, step: antigen.pathway.Step) -> bool needs { sql.Db } fails { sql.Error, antigen.passage.Stop } {
+    let .Some(flow) = step.runs.clone() else { return false }
+    if !step.is_conditional() { return false }
+    let conditions = p.ways.steps_of(flow).filter { own => is_condition(own) }
+    for own in conditions {
+        let .Some(kind) = antigen.step.Kind.of(own.authenticator) else { return true }
+        let holds = antigen.step.holds(kind, mut p, own)?
+        p.set_status(own.id, if holds { .EvaluatedTrue } else { .EvaluatedFalse })
+        if !holds { return true }
+    }
+    conditions.is_empty()
+}
+
+fn run_flow(mut p: antigen.passage.Passage, flow: str) -> Run
+    needs { sql.Db, antigen.Hemostat, std.sys.Random, std.sys.Clock } fails { sql.Error, clot.Error, antigen.Busy, antigen.passage.Stop }
+{
+    // Whoever loads the list of ways to log in again sees the list again.
+    if p.note(antigen.passage.SELECTOR) is .Some(chosen) {
+        if p.note(antigen.passage.CURRENT_STEP) == .Some(chosen.clone()) {
+            if p.ways.step(chosen) is .Some(step) { return Run { screen: .Some(choices_screen(mut p, step)?) } }
+        } else { p.drop_note(antigen.passage.SELECTOR) }
+    }
+    let (required, alternative) = lists(p.ways.steps_of(flow))
+    let run = Run {}
+    let count: u64 = 0
+    for own in required {
+        if own.is_conditional() && !is_processed(p, own) && is_left_out(mut p, own)? { continue }
+        count += 1
+        run.screen = run_step(mut p, own, true)?
+        if run.screen.is_some() { return run }
+        if !is_settled(p, own) { return run }
+    }
+    if count == 0 {
+        // Without a required step that runs, an alternative has to let the user in.
+        let is_done = alternative.any { own => is_settled(p, own) }
+        for own in alternative {
+            if is_done { break }
+            run.screen = run_step(mut p, own, true) catch {
+                antigen.passage.Stop { why, .. } => {
+                    // Broken settings are for an administrator, and no reason to try something else.
+                    if why is .Broken { .. } { fail antigen.passage.stop(why) }
+                    run.stops.push(why)
+                    p.set_status(own.id, .Attempted)
+                    .None
+                }
+                _ => ?
+            }
+            if run.screen.is_some() { return run }
+            is_done = is_settled(p, own)
+        }
+        if !is_done { return run }
+    }
+    if flow == p.flow { antigen.level.finish(mut p)? }
+    run.is_successful = true
+    run
+}
+
+/// Runs a step, or the flow behind it, and says what the user sees now. `.None` means that the flow goes on.
+/// `may_choose` lets the credentials of the user decide which of the possible steps comes first.
+fn run_step(mut p: antigen.passage.Passage, step: antigen.pathway.Step, may_choose: bool) -> Option<antigen.screen.Screen>
+    needs { sql.Db, antigen.Hemostat, std.sys.Random, std.sys.Clock } fails { sql.Error, clot.Error, antigen.Busy, antigen.passage.Stop }
+{
+    if is_processed(p, step) { return .None }
+    if step.runs is .Some(flow) {
+        let run = run_flow(mut p, flow)?
+        if run.screen is .Some(screen) {
+            p.set_status(step.id, .Challenged)
+            return .Some(screen.clone())
+        }
+        if run.is_successful { succeed(mut p, step) } else { p.set_status(step.id, .Failed) }
+        return .None
+    }
+    let own = step.clone()
+    let options = antigen.choice.options(mut p, step)?
+    if may_choose && !options.is_empty() {
+        let open = options.filter { option => !option.is_flow() && !is_processed(p, option) }
+        if open.is_empty() { return .None }
+        own = open[0].clone()
+        if p.note(antigen.passage.CURRENT_STEP) is .Some(current) { for option in open { if option.id == current { own = option.clone() } } }
+    }
+    let kind = kind_of(own)?
+    let has_user = p.tab.state.authenticated_user_id.is_some()
+    if kind.requires_user() {
+        if !has_user { fail antigen.passage.stop(.UnknownUser) }
+        if !kind.is_configured(mut p)? {
+            let action = kind.setup() ?? ""
+            if !own.is_required() || p.ways.action(action).is_none() { fail antigen.passage.stop(.SetupRequired) }
+            p.set_status(own.id, .SetupRequired)
+            if !(kind is .SometimesCode) || antigen.step.code.is_needed(mut p, own)? { p.require(action) }
+            return .None
+        }
+    }
+    let verdict = antigen.step.begin(kind, mut p, own)?
+    settle(mut p, kind, own, verdict, options)?
+}
+
+priv fn kind_of(step: antigen.pathway.Step) -> antigen.step.Kind fails { antigen.passage.Stop } {
+    if antigen.step.Kind.of(step.authenticator) is .Some(kind) { kind } else { fail antigen.passage.broken("this server does not have the step ${step.authenticator}") }
+}
+
+/// Writes down what came of a step.
+priv fn settle(mut p: antigen.passage.Passage, kind: antigen.step.Kind, step: antigen.pathway.Step, verdict: antigen.step.Verdict, options: Vec<antigen.pathway.Step>) -> Option<antigen.screen.Screen>
+    needs { sql.Db } fails { sql.Error }
+{
+    let (status, screen): (plasma.ExecutionStatus, antigen.screen.Screen) = match verdict {
+        .Done { credential } => {
+            if !credential.is_empty() { p.use(credential) }
+            p.set_status(step.id, .Success)
+            p.complete(step.id, .None)
+            return .None
+        }
+        .Passed => {
+            p.set_status(step.id, .Attempted)
+            return .None
+        }
+        .Ask { screen } => (.Challenged, screen.clone()),
+        .AskAgain { screen } => {
+            antigen.guard.fail_try(mut p, kind.category())?
+            (.Challenged, screen.clone())
+        }
+        .Failed { screen } => {
+            antigen.guard.fail_try(mut p, kind.category())?
+            (.Failed, screen.clone())
+        }
+    }
+    p.set_status(step.id, status)
+    p.set_note(antigen.passage.CURRENT_STEP, step.id)
+    screen.step = step.id.clone()
+    screen.choices = antigen.choice.describe(options)
+    .Some(screen)
+}
+
+/// Marks a flow as done, and with it the levels that its conditions stand for.
+priv fn succeed(mut p: antigen.passage.Passage, step: antigen.pathway.Step) {
+    p.set_status(step.id, .Success)
+    let .Some(flow) = step.runs.clone() else { return }
+    for own in p.ways.steps_of(flow) {
+        let ran = p.status(own.id) is .Some(.Success | .EvaluatedTrue)
+        if ran && !own.is_flow() && antigen.step.Kind.of(own.authenticator) == .Some(.IfLevel) { antigen.level.complete(mut p, own) }
+    }
+}
+
+/// The page with every way to go on from `step`.
+priv fn choices_screen(mut p: antigen.passage.Passage, step: antigen.pathway.Step) -> antigen.screen.Screen needs { sql.Db } fails { sql.Error, antigen.passage.Stop } {
+    let screen = antigen.screen.page(.Choose)
+    screen.step = step.id.clone()
+    screen.choices = antigen.choice.describe(antigen.choice.options(mut p, step)?)
+    screen
+}
+
+priv fn act_on(mut p: antigen.passage.Passage, step_id: str) -> End
+    needs { sql.Db, antigen.Hemostat, std.sys.Random, std.sys.Clock } fails { sql.Error, clot.Error, antigen.Busy, antigen.passage.Stop }
+{
+    p.ways.check(p.flow) catch { antigen.pathway.Impassable { flow, reason } => fail antigen.passage.broken("the flow $flow cannot run: $reason") }
+    p.check_user()?
+    let found = p.ways.step(step_id)
+    let step = if found is .Some(own) && p.ways.has(p.flow, own) && !own.is_flow() { own.clone() } else {
+        // An administrator changed the flow in the middle of the login.
+        p.reset()
+        return go_on(mut p)?
+    }
+    if p.request.has("tryAnotherWay") {
+        p.set_note(antigen.passage.SELECTOR, step.id)
+        return .Show { screen: choices_screen(mut p, step)? }
+    }
+    let options = antigen.choice.options(mut p, step)?
+    let wanted = p.request.field("authenticationExecution") ?? ""
+    if !wanted.is_empty() {
+        p.drop_note(antigen.passage.SELECTOR)
+        let chosen: Option<antigen.pathway.Step> = .None
+        for own in options { if own.id == wanted { chosen = .Some(own.clone()) } }
+        let .Some(own) = chosen else { fail antigen.passage.stop(.Nothing) }
+        if run_step(mut p, own, false)? is .Some(screen) { return .Show { screen: screen.clone() } }
+        return climb(mut p, own)?
+    }
+    let kind = kind_of(step)?
+    let verdict = antigen.step.act(kind, mut p, step)?
+    if settle(mut p, kind, step, verdict, options)? is .Some(screen) { return .Show { screen: screen.clone() } }
+    climb(mut p, step)?
+}
+
+/// Goes on after a step is done: marks the flows around it that are done too, and runs what is left in the
+/// first one that is not.
+priv fn climb(mut p: antigen.passage.Passage, done: antigen.pathway.Step) -> End
+    needs { sql.Db, antigen.Hemostat, std.sys.Random, std.sys.Clock } fails { sql.Error, clot.Error, antigen.Busy, antigen.passage.Stop }
+{
+    let step = done.clone()
+    loop {
+        p.drop_note(antigen.passage.CURRENT_STEP)
+        let open = first_open(mut p, step)
+        let .Some(runner) = open else {
+            let run = run_flow(mut p, p.flow)?
+            return finish(mut p, run)?
+        }
+        if run_step(mut p, runner, false)? is .Some(screen) { return .Show { screen: screen.clone() } }
+        step = runner.clone()
+    }
+}
+
+/// The step that runs the innermost flow around `step` that is not done, or `.None` for the top flow.
+priv fn first_open(mut p: antigen.passage.Passage, step: antigen.pathway.Step) -> Option<antigen.pathway.Step> {
+    let own = step.clone()
+    loop {
+        let .Some(runner) = p.ways.runner_of(own.flow) else { return .None }
+        let (required, alternative) = lists(p.ways.steps_of(own.flow))
+        let is_done = (own.is_required() || own.is_conditional()) && required.all({ other => is_successful(p, other) })
+            || own.is_alternative() && required.is_empty() && alternative.any({ other => is_successful(p, other) })
+        if !is_done { return .Some(runner) }
+        succeed(mut p, runner)
+        own = runner
+    }
+}
+
+/// What the browser and the audit trail hear when a login stops with `Stop`.
+pub fn refuse(mut p: antigen.passage.Passage, stop: antigen.passage.Stop) -> antigen.screen.Screen {
+    if !stop.others.is_empty() {
+        // Every alternative failed in its own way. The page names the first that says something.
+        let key = "unexpectedErrorHandlingRequestMessage"
+        for own in stop.others {
+            let (error, message) = own.words()
+            if own is .Nothing | .UnknownUser | .UserConflict | .LevelMissed { .. } { continue }
+            p.report(error)
+            if key == "unexpectedErrorHandlingRequestMessage" { key = message }
+        }
+        return antigen.screen.failure(400, key)
+    }
+    let (error, message) = stop.why.words()
+    p.report(error)
+    antigen.screen.failure(400, message)
+}

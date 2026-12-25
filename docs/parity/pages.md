@@ -7,11 +7,11 @@ Everything Keycloak shows to people. Templates are FreeMarker files in `themes/s
 | ID | Template | Shows | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | PAGE-LOGIN-01 | `template.ftl` | Page frame: logo, realm name, language menu, messages, "try another way" | `themes/src/main/resources/theme/base/login/template.ftl` | default | skin | done |
-| PAGE-LOGIN-02 | `login.ftl` | User name and password, "remember me", identity providers | `themes/src/main/resources/theme/base/login/login.ftl` | default | skin | missing |
-| PAGE-LOGIN-03 | `login-username.ftl` | User name only | `themes/src/main/resources/theme/base/login/login-username.ftl` | default | skin | missing |
-| PAGE-LOGIN-04 | `login-password.ftl` | Password only | `themes/src/main/resources/theme/base/login/login-password.ftl` | default | skin | missing |
-| PAGE-LOGIN-05 | `login-otp.ftl` | OTP code with a choice of devices | `themes/src/main/resources/theme/base/login/login-otp.ftl` | default | skin | missing |
-| PAGE-LOGIN-06 | `login-recovery-authn-code-input.ftl` | One recovery code | `themes/src/main/resources/theme/base/login/login-recovery-authn-code-input.ftl` | default | skin | missing |
+| PAGE-LOGIN-02 | `login.ftl` | User name and password, "remember me", identity providers | `themes/src/main/resources/theme/base/login/login.ftl` | default | skin | done |
+| PAGE-LOGIN-03 | `login-username.ftl` | User name only | `themes/src/main/resources/theme/base/login/login-username.ftl` | default | skin | done |
+| PAGE-LOGIN-04 | `login-password.ftl` | Password only | `themes/src/main/resources/theme/base/login/login-password.ftl` | default | skin | done |
+| PAGE-LOGIN-05 | `login-otp.ftl` | OTP code with a choice of devices | `themes/src/main/resources/theme/base/login/login-otp.ftl` | default | skin | done |
+| PAGE-LOGIN-06 | `login-recovery-authn-code-input.ftl` | One recovery code | `themes/src/main/resources/theme/base/login/login-recovery-authn-code-input.ftl` | default | skin | done |
 | PAGE-LOGIN-07 | `login-recovery-authn-code-config.ftl` | New recovery codes, with print and download | `themes/src/main/resources/theme/base/login/login-recovery-authn-code-config.ftl` | default | skin | missing |
 | PAGE-LOGIN-08 | `login-config-totp.ftl` | QR code and secret for a new OTP device | `themes/src/main/resources/theme/base/login/login-config-totp.ftl` | default | skin | missing |
 | PAGE-LOGIN-09 | `login-reset-password.ftl` | Ask for the user name to reset the password | `themes/src/main/resources/theme/base/login/login-reset-password.ftl` | default | skin | missing |
@@ -27,10 +27,10 @@ Everything Keycloak shows to people. Templates are FreeMarker files in `themes/s
 | PAGE-LOGIN-19 | `login-idp-link-confirm-override.ftl` | Replace the existing link | `themes/src/main/resources/theme/base/login/login-idp-link-confirm-override.ftl` | default | skin | missing |
 | PAGE-LOGIN-20 | `login-idp-link-email.ftl` | Email for the link was sent | `themes/src/main/resources/theme/base/login/login-idp-link-email.ftl` | default | skin | missing |
 | PAGE-LOGIN-21 | `link-idp-action.ftl` | Confirm a link to an identity provider | `themes/src/main/resources/theme/base/login/link-idp-action.ftl` | default | skin | missing |
-| PAGE-LOGIN-22 | `login-oauth-grant.ftl` | Consent page with scopes | `themes/src/main/resources/theme/base/login/login-oauth-grant.ftl` | default | skin | missing |
+| PAGE-LOGIN-22 | `login-oauth-grant.ftl` | Consent page with scopes | `themes/src/main/resources/theme/base/login/login-oauth-grant.ftl` | default | skin | done |
 | PAGE-LOGIN-23 | `login-oauth2-device-verify-user-code.ftl` | Enter the device code | `themes/src/main/resources/theme/base/login/login-oauth2-device-verify-user-code.ftl` | default | skin | missing |
-| PAGE-LOGIN-24 | `login-page-expired.ftl` | Restart or continue the login | `themes/src/main/resources/theme/base/login/login-page-expired.ftl` | default | skin | missing |
-| PAGE-LOGIN-25 | `select-authenticator.ftl` | Choose another authentication method | `themes/src/main/resources/theme/base/login/select-authenticator.ftl` | default | skin | missing |
+| PAGE-LOGIN-24 | `login-page-expired.ftl` | Restart or continue the login | `themes/src/main/resources/theme/base/login/login-page-expired.ftl` | default | skin | done |
+| PAGE-LOGIN-25 | `select-authenticator.ftl` | Choose another authentication method | `themes/src/main/resources/theme/base/login/select-authenticator.ftl` | default | skin | done |
 | PAGE-LOGIN-26 | `select-organization.ftl` | Choose an organization | `themes/src/main/resources/theme/base/login/select-organization.ftl` | default | skin | missing |
 | PAGE-LOGIN-27 | `login-x509-info.ftl` | Confirm the certificate identity | `themes/src/main/resources/theme/base/login/login-x509-info.ftl` | default | skin | missing |
 | PAGE-LOGIN-28 | `webauthn-authenticate.ftl` | Log in with a security key | `themes/src/main/resources/theme/base/login/webauthn-authenticate.ftl` | default | skin | missing |

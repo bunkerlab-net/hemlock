@@ -1,6 +1,6 @@
 # vein
 
-OpenID Connect and OAuth 2.0: which claims a user has for a client, the tokens that carry them, and the checks when a token comes back. This part knows no HTTP, draws no pages and logs nobody in. A caller does that and hands over what it knows. The endpoints are in namespaces of their own.
+OpenID Connect and OAuth 2.0: which claims a user has for a client, the tokens that carry them, and the checks when a token comes back. This part knows no HTTP, draws no pages and logs nobody in. A caller does that and hands over what it knows. The endpoints are in namespaces of their own, and logging in is the work of [`antigen`](../antigen/README.md#logging-in).
 
 ## Endpoints
 
@@ -12,7 +12,15 @@ OpenID Connect and OAuth 2.0: which claims a user has for a client, the tokens t
 | `GET /realms/{realm}/clients/{client_id}/redirect` | Sends a browser to the address of a client |
 | `GET /realms/{realm}/protocol/openid-connect/certs` | The public keys, as a JSON Web Key Set |
 
-Each needs one database query for a realm in memory, and the redirect one more for the client. Start a new endpoint with [`hilum`](../hilum/README.md), and get the `Address` from `vein.realm.address_of(stay)`.
+`vein.doorstep` is the authorization endpoint:
+
+| Endpoint | Answer |
+|---|---|
+| `GET` and `POST /realms/{realm}/protocol/openid-connect/auth` | The first page of a login, or the answer to the client |
+
+It reads the parameters in `read`, where request objects and pushed requests plug in at `check_object`. `vein.Reception` is the part of OpenID Connect in a login: consent, the answer to the client, and what it hears when nobody logs in. `vein.borrow_plan(stay, client_id)` returns the plan of a client from memory, for every endpoint.
+
+Each endpoint of `vein.realm` needs one database query for a realm in memory, and the redirect one more for the client. Start a new endpoint with [`hilum`](../hilum/README.md), and get the `Address` from `vein.realm.address_of(stay)`.
 
 ## What a caller does
 

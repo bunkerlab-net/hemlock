@@ -1,0 +1,339 @@
+/// One request on its way through a login: what is known before, what the steps find out, and what
+/// happened. The engine in `antigen.cascade` and the steps in `antigen.step` read and change it.
+///
+/// Nothing here writes the login session to the database. Whoever made the [[Passage]] stores its `tab`
+/// when the engine is done.
+namespace antigen.passage
+
+/// What the browser sent.
+pub struct Request {
+    pub is_post: bool = false,
+    pub form: Vec<(str, str)> = [],
+    pub query: Vec<(str, str)> = [],
+    /// Each header line, with its name as it came.
+    pub headers: Vec<(str, str)> = [],
+    /// The address of the client.
+    pub address: str = "",
+    /// Whether a proxy that the server trusts passed the request on.
+    pub is_proxied: bool = false,
+}
+
+priv fn first(pairs: Vec<(str, str)>, name: str) -> Option<str> {
+    for pair in pairs { if pair.0 == name { return .Some(pair.1.clone()) } }
+    .None
+}
+
+/// A form field. Only a request that sends a form has any.
+pub fn Request.field(r: Request, name: str) -> Option<str> { if r.is_post { first(r.form, name) } else { .None } }
+
+pub fn Request.has(r: Request, name: str) -> bool { r.field(name).is_some() }
+
+pub fn Request.parameter(r: Request, name: str) -> Option<str> { first(r.query, name) }
+
+/// Something for the audit trail.
+pub struct Happening {
+    /// The name of the event without `_ERROR`.
+    pub type: str,
+    /// Why it failed, or empty.
+    pub error: str = "",
+    pub client_id: str = "",
+    pub user_id: str = "",
+    pub session: Option<plasma.UserSession> = .None,
+    /// The ids of the login in progress and of its tab, which only the log shows.
+    pub tab: Option<(str, str)> = .None,
+    pub details: std.BTreeMap<str, str> = std.BTreeMap.new(),
+}
+
+pub fn Happening.detail(mut h: Happening, name: str, value: str) { if !value.is_empty() { h.details.insert(name.clone(), value.clone()) } }
+
+/// Names of the notes in a login session. They are Keycloak's where a token, an event or another unit
+/// sees them.
+pub const ATTEMPTED_USERNAME: str = "ATTEMPTED_USERNAME"
+pub const CURRENT_STEP: str = "current.authentication.execution"
+pub const CURRENT_PATH: str = "current.flow.path"
+pub const LAST_STEP: str = "last.processed.execution"
+pub const REMEMBER_ME: str = "remember_me"
+pub const SSO_AUTH: str = "SSO_AUTH"
+pub const PASSWORD_VALIDATED: str = "PASSWORD_VALIDATED"
+/// In the user session: JSON with the id of each step that was completed, and its time in seconds.
+pub const COMPLETED: str = "authenticators-completed"
+/// Shown on the next page: message keys.
+pub const FORWARDED_ERROR: str = "forwardedErrorMessage"
+const FORWARDED_INFO: str = "fwMessageInfo"
+const USED_CREDENTIALS: str = "authn.credentials"
+const FORCED_AGAIN: str = "FORCED_REAUTHENTICATION"
+const SELECTOR: str = "auth.selector.screen.rendered"
+const USER_CAME_FIRST: str = "USER_SET_BEFORE_USERNAME_PASSWORD_AUTH"
+
+/// `state.action` while the flow runs.
+pub const AUTHENTICATE: str = "AUTHENTICATE"
+/// `state.action` after the flow, while the user has something else to do.
+pub const REQUIRED_ACTIONS: str = "REQUIRED_ACTIONS"
+
+/// What the server knows about a login that this browser has already.
+pub struct Known {
+    pub session: plasma.UserSession,
+    pub user: plasma.User,
+    /// The internal ids of the clients in it.
+    pub clients: Vec<str> = [],
+}
+
+pub struct Passage {
+    pub realm: view plasma.Realm,
+    pub rules: view antigen.Rules,
+    pub ways: view antigen.pathway.Pathways,
+    pub profile: view phenotype.plan.Plan,
+    pub client: view plasma.Client,
+    pub request: view Request,
+    pub now: i64,
+    /// The login session, with everything that the login has gathered.
+    pub tab: plasma.AuthenticationSession,
+    /// The login behind the identity cookie, if there is one that still counts.
+    pub known: Option<Known> = .None,
+    /// Whether the client asks for a new proof although there is a login, for example with
+    /// `prompt=login`.
+    pub wants_proof: bool = false,
+    /// The name that this browser remembers.
+    pub remembered: Option<str> = .None,
+    /// The id of the flow that the login goes through, and its place in addresses.
+    pub flow: str,
+    pub path: str = "authenticate",
+    /// The login that a step continues.
+    pub visit: Option<plasma.UserSession> = .None,
+    /// Whether the user has just let the client in, which is stored with the login.
+    pub has_agreed: bool = false,
+    /// What the audit trail gets, oldest first.
+    pub events: Vec<Happening> = [],
+    /// What is known for the next event.
+    pub event: Happening,
+    /// The user and their credentials, once somebody has asked: see [[Passage.user]].
+    person: Option<plasma.User> = .None,
+    held: Option<Vec<plasma.Credential>> = .None,
+    /// The right to try to log in as somebody, while this request has it. See `antigen.guard`.
+    turn: Option<marrow.failure.Turn> = .None,
+    /// Changes that wait for the transaction of their events. `Desk.run` makes them.
+    deeds: Vec<antigen.guard.Deed> = [],
+}
+
+/// Why a flow ended without a page of its own.
+@derive(Eq, Show)
+pub enum Why {
+    /// The flow is over, and nothing let the user in.
+    Nothing,
+    UnknownUser,
+    InvalidUser,
+    UserDisabled,
+    /// A step found another user than the one before it.
+    UserConflict,
+    /// The user would have to set something up first.
+    SetupRequired,
+    /// The client insists on a level that the user did not reach.
+    LevelMissed { wanted: i64, reached: i64 },
+    /// An administrator made a flow or a setting that nobody can get through.
+    Broken { reason: str },
+}
+
+/// The name of the error in the audit trail, and the message for the user: a message key, or a text.
+fn Why.words(w: Why) -> (str, str) {
+    match w {
+        .InvalidUser => ("user_not_found", "invalidUserMessage"),
+        .UserDisabled => ("user_disabled", "accountDisabledMessage"),
+        .SetupRequired => ("invalid_user_credentials", "credentialSetupRequired"),
+        .LevelMissed { .. } => ("generic_authentication_error", "acrNotFulfilled"),
+        .Broken { reason } => ("generic_authentication_error", "Nobody can log in this way: $reason. An administrator has to change this."),
+        .Nothing | .UnknownUser | .UserConflict => ("invalid_user_credentials", "invalidUserMessage"),
+    }
+}
+
+@derive(Eq, Show)
+pub struct Stop {
+    pub why: Why,
+    /// Why each alternative failed, when that is the reason.
+    pub others: Vec<Why> = [],
+}
+
+fn stop(why: Why) -> Stop { Stop { why: why.clone() } }
+
+fn broken(reason: str) -> Stop { Stop { why: .Broken { reason: reason.clone() } } }
+
+pub fn Passage.note(p: Passage, name: str) -> Option<str> { p.tab.state.auth_notes.get_cloned(name) }
+
+pub fn Passage.set_note(mut p: Passage, name: str, value: str) { p.tab.state.auth_notes.insert(name.clone(), value.clone()) }
+
+pub fn Passage.drop_note(mut p: Passage, name: str) { let _ = p.tab.state.auth_notes.remove(name) }
+
+pub fn Passage.has_flag(p: Passage, name: str) -> bool { antigen.pathway.is_true(p.note(name)) }
+
+/// What the client asked for.
+pub fn Passage.wish(p: Passage, name: str) -> Option<str> { p.tab.state.client_notes.get_cloned(name) }
+
+/// Adds an event that failed. What is known about the login stays for the next one.
+pub fn Passage.report(mut p: Passage, error: str) {
+    let own = p.event.clone()
+    own.error = error.clone()
+    p.events.push(move own)
+}
+
+/// The user of the login, if a step has found one.
+pub fn Passage.user(mut p: Passage) -> Option<plasma.User> needs { sql.Db } fails { sql.Error } {
+    let .Some(id) = p.tab.state.authenticated_user_id.clone() else { return .None }
+    if p.person is .Some(own) && own.id == .Some(id.clone()) { return .Some(own.clone()) }
+    p.person = marrow.user.find(p.rules.realm_id, id)?
+    p.held = .None
+    p.person.clone()
+}
+
+/// Whether the user may log in now. A service account never may.
+fn Passage.validate(mut p: Passage, user: plasma.User) fails { Stop } {
+    if !(user.enabled ?? false) {
+        p.event.user_id = user.id.clone() ?? ""
+        p.event.detail("username", user.username.clone() ?? "")
+        fail stop(.UserDisabled)
+    }
+    if user.service_account_client_id.is_some() { fail stop(.UnknownUser) }
+}
+
+/// Says who logs in. Only a login that starts again can become somebody else's.
+pub fn Passage.set_user(mut p: Passage, user: plasma.User) fails { Stop } {
+    if p.tab.state.authenticated_user_id is .Some(own) && user.id != .Some(own.clone()) { fail stop(.UserConflict) }
+    p.validate(user)?
+    if p.tab.state.authenticated_user_id.is_none() { p.held = .None }
+    p.tab.state.authenticated_user_id = user.id.clone()
+    p.person = .Some(user.clone())
+}
+
+/// Checks the user whom an earlier request found. An administrator can disable them at any time.
+fn Passage.check_user(mut p: Passage) needs { sql.Db } fails { sql.Error, Stop } {
+    if p.tab.state.authenticated_user_id.is_none() { return }
+    let .Some(user) = p.user()? else { fail stop(.UnknownUser) }
+    p.validate(user)?
+}
+
+/// Reads the user again when somebody asks next.
+fn Passage.forget_user(mut p: Passage) {
+    p.person = .None
+    p.held = .None
+}
+
+/// Gives the user something to do before this login ends.
+pub fn Passage.require(mut p: Passage, action: str) { if !p.tab.state.required_actions.contains(action) { p.tab.state.required_actions.push(action.clone()) } }
+
+/// Gives the user something to do before any login of theirs ends.
+fn Passage.assign(mut p: Passage, action: str) needs { sql.Db } fails { sql.Error } {
+    let .Some(user) = p.user()? else { return }
+    if (user.required_actions ?? []).contains(action) || p.ways.action(action).is_none() { return }
+    marrow.user.add_required_action(p.rules.realm_id, user.id ?? "", action)?
+    p.forget_user()
+}
+
+/// The credentials of the user, in the order that the user prefers.
+fn Passage.credentials(mut p: Passage) -> Vec<plasma.Credential> needs { sql.Db } fails { sql.Error } {
+    if p.held is .Some(own) { return own.clone() }
+    let .Some(id) = p.tab.state.authenticated_user_id.clone() else { return [] }
+    let all = marrow.credential.list(p.rules.realm_id, id, "")?
+    p.held = .Some(all.clone())
+    all
+}
+
+fn Passage.has_credential(mut p: Passage, type: str) -> bool needs { sql.Db } fails { sql.Error } {
+    for own in p.credentials()? { if antigen.is_type(own, type) { return true } }
+    false
+}
+
+/// The kinds of credentials that this login has used, such as `password`.
+pub fn Passage.used(p: Passage) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Ok(value) = try std.json.Value.parse(p.note(USED_CREDENTIALS) ?? "[]") else { return out }
+    if value is .List { items } { for i in 0..items.len() { if items.get(i).as_str() is .Some(text) { out.push(text) } } }
+    out
+}
+
+fn Passage.use(mut p: Passage, credential: str) {
+    let all = p.used()
+    all.push(credential.clone())
+    p.set_note(USED_CREDENTIALS, std.json.encode(all))
+}
+
+/// The steps in [[COMPLETED]], with the time in seconds.
+fn completed(text: Option<str>) -> std.BTreeMap<str, i64> { read_numbers(text ?? "{}") }
+
+/// A JSON object whose values are whole numbers. What is no number is left out.
+fn read_numbers(text: str) -> std.BTreeMap<str, i64> {
+    let out = std.BTreeMap.new<str, i64>()
+    let .Ok(value) = try std.json.Value.parse(text) else { return out }
+    if value is .Object { keys, values } { for i in 0..keys.len() { if values.get(i).as_i64() is .Some(n) { out.insert(keys.get(i).clone(), n) } } }
+    out
+}
+
+fn write_numbers(own: std.BTreeMap<str, i64>) -> str {
+    let out = std.json.Writer.new()
+    out.object { mut o => own.for_each { key, n => o.field_i64(key, n) } }
+    out.finish()
+}
+
+/// Remembers when a step was completed. The steps of the login that goes on count too.
+fn Passage.complete(mut p: Passage, step: str, visit: Option<view plasma.UserSession>) {
+    let all = completed(p.tab.state.user_session_notes.get_cloned(COMPLETED))
+    if visit is .Some(own) { completed(own.notes.get_cloned(COMPLETED)).for_each { id, at => all.insert(id.clone(), at) } }
+    all.insert(step.clone(), p.now / 1_000)
+    p.tab.state.user_session_notes.insert(COMPLETED.clone(), write_numbers(all))
+}
+
+pub fn Passage.status(p: Passage, step: str) -> Option<plasma.ExecutionStatus> { p.tab.state.execution_status.get_cloned(step) }
+
+fn Passage.set_status(mut p: Passage, step: str, status: plasma.ExecutionStatus) { p.tab.state.execution_status.insert(step.clone(), status) }
+
+/// Starts the login again. Only what the client asked for stays.
+pub fn reset(mut tab: plasma.AuthenticationSession, path: str) {
+    let state = tab.state
+    let fresh = plasma.AuthenticationState {
+        protocol: state.protocol.clone(), redirect_uri: state.redirect_uri.clone(), action: .Some(AUTHENTICATE.clone()), client_scopes: state.client_scopes.clone(),
+        client_notes: state.client_notes.clone(),
+    }
+    fresh.auth_notes.insert(CURRENT_PATH.clone(), path.clone())
+    tab.state = move fresh
+}
+
+pub fn Passage.reset(mut p: Passage) {
+    let path = p.path.clone()
+    reset(mut p.tab, path)
+    p.visit = .None
+    p.person = .None
+    p.held = .None
+}
+
+/// The code in the address of the form. It works once. A page that is only shown again keeps its code, so
+/// that another copy of it still works.
+pub fn code_of(mut tab: plasma.AuthenticationSession) -> str needs { std.sys.Random } fails { clot.Error } {
+    if tab.state.auth_notes.get_cloned(ACTIVE_CODE) is .Some(own) { return own }
+    let fresh = clot.random_token(32)?
+    tab.state.auth_notes.insert(ACTIVE_CODE.clone(), fresh.clone())
+    fresh
+}
+
+priv const ACTIVE_CODE: str = "active_code"
+
+/// Uses up the code of the form. Returns whether `code` is the right one. A wrong one uses it up too.
+pub fn take_code(mut tab: plasma.AuthenticationSession, code: str) -> bool {
+    let .Some(own) = tab.state.auth_notes.remove(ACTIVE_CODE) else { return false }
+    std.crypto.ct_eq(own, code)
+}
+
+/// Users who log in with a name: who it is, or that several have it.
+pub enum Found { One(plasma.User), Nobody, Several }
+
+/// The user with a name that somebody typed (`findUserByNameOrEmail`). The queries do not depend on who is
+/// found.
+pub fn lookup(realm: plasma.Realm, name: str) -> Found needs { sql.Db } fails { sql.Error } {
+    let realm_id = realm.id.clone() ?? ""
+    let twins: Vec<plasma.User> = []
+    if (realm.login_with_email_allowed ?? false) && name.contains("@") { twins = marrow.user.find_by_email(realm_id, name)? }
+    let own = marrow.user.find_by_username(realm_id, name)?
+    if twins.len() > 1 { return .Several }
+    if twins.len() == 1 { return .One(twins[0].clone()) }
+    if own is .Some(user) { return .One(user) }
+    .Nobody
+}
+
+/// The longest username, as Java counts.
+const MAX_USERNAME: u64 = 255

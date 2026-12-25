@@ -1,0 +1,130 @@
+/// The steps for programs that send a name and a password: the password grant, and a header.
+namespace antigen.step.grant
+
+priv fn refusal(status: u16, error: str, description: str) -> antigen.screen.Screen { antigen.screen.page(.Refusal { status, error: error.clone(), description: description.clone() }) }
+
+priv fn wrong() -> antigen.screen.Screen { refusal(400, "invalid_grant", "Invalid user credentials") }
+
+/// `direct-grant-validate-username`. The password is checked here when it cannot let anybody in, so that
+/// it takes the same time.
+fn username(mut p: antigen.passage.Passage) -> antigen.step.Verdict
+    needs { sql.Db, antigen.Hemostat, std.sys.Random, std.sys.Clock } fails { sql.Error, clot.Error, antigen.Busy, antigen.passage.Stop }
+{
+    let name = plasma.java.trim(p.request.field("username") ?? "").to_owned()
+    if name.is_empty() {
+        p.report("user_not_found")
+        return .Ask { screen: refusal(401, "invalid_request", "Missing parameter: username") }
+    }
+    if plasma.java.length(name) > antigen.passage.MAX_USERNAME {
+        p.report("user_not_found")
+        return .Ask { screen: wrong() }
+    }
+    p.event.detail("username", name)
+    p.set_note(antigen.passage.ATTEMPTED_USERNAME, name)
+    let user: Option<plasma.User> = match antigen.passage.lookup(p.realm, name)? {
+        .One(own) => .Some(own.clone()),
+        .Nobody => .None,
+        .Several => return .Ask { screen: refusal(401, "invalid_request", "Invalid user credentials") },
+    }
+    let password = p.request.field("password") ?? ""
+    let lock = antigen.guard.take(mut p, user, name)?
+    let .Some(own) = user else {
+        let _ = antigen.password.check(p.rules, .None, password)?
+        p.report("user_not_found")
+        return .Ask { screen: wrong() }
+    }
+    if own.service_account_client_id.is_some() {
+        let _ = antigen.password.check(p.rules, .None, password)?
+        p.event.detail("reason", "User is a service account")
+        p.report("invalid_user")
+        return .Ask { screen: wrong() }
+    }
+    if !(lock is .Open) {
+        let _ = antigen.password.check(p.rules, .None, password)?
+        p.event.user_id = own.id.clone() ?? ""
+        p.report(antigen.step.form.error_of(lock))
+        return .Ask { screen: wrong() }
+    }
+    if !(own.enabled ?? false) {
+        p.event.user_id = own.id.clone() ?? ""
+        p.report("user_disabled")
+        let is_right = antigen.password.check(p.rules, user, password)?.outcome is .Disabled
+        return .Ask { screen: if is_right { refusal(400, "invalid_grant", "Account disabled") } else { wrong() } }
+    }
+    p.set_user(own)?
+    antigen.step.done()
+}
+
+/// `direct-grant-validate-password`
+fn password(mut p: antigen.passage.Passage) -> antigen.step.Verdict
+    needs { sql.Db, antigen.Hemostat, std.sys.Random, std.sys.Clock } fails { sql.Error, clot.Error, antigen.Busy, antigen.passage.Stop }
+{
+    let user = p.user()?
+    let lock = antigen.guard.take(mut p, user, "")?
+    let checked = antigen.password.check(p.rules, if lock is .Open { user.clone() } else { .None }, p.request.field("password") ?? "")?
+    if checked.is_right() {
+        p.set_note(antigen.passage.PASSWORD_VALIDATED, "true")
+        return .Done { credential: antigen.PASSWORD.clone() }
+    }
+    p.event.user_id = p.tab.state.authenticated_user_id.clone() ?? ""
+    p.report(if lock is .Open { "invalid_user_credentials" } else { antigen.step.form.error_of(lock) })
+    if lock is .Open { .Failed { screen: wrong() } } else { .Ask { screen: wrong() } }
+}
+
+/// `direct-grant-validate-otp`
+fn code(mut p: antigen.passage.Passage, step: antigen.pathway.Step) -> antigen.step.Verdict
+    needs { sql.Db, antigen.Hemostat, std.sys.Clock } fails { sql.Error, antigen.Busy, antigen.passage.Stop }
+{
+    let user = p.user()?
+    let .Some(own) = user else { fail antigen.passage.stop(.UnknownUser) }
+    let user_id = own.id.clone() ?? ""
+    let given = p.request.field("otp")
+    if given.is_none() { given = p.request.field("totp") }
+    let lock = antigen.guard.take(mut p, user, "")?
+    let device = antigen.step.code.page(mut p, "")?
+    if lock is .Open && device.kind is .Code { selected, .. } && given is .Some(text) {
+        if antigen.otp.check(p.rules, user_id, selected, text)? { return .Done { credential: antigen.OTP.clone() } }
+    }
+    p.event.user_id = user_id
+    p.report(if lock is .Open { "invalid_user_credentials" } else { antigen.step.form.error_of(lock) })
+    if lock is .Open { .Failed { screen: wrong() } } else { .Ask { screen: wrong() } }
+}
+
+/// `http-basic-authenticator`: a name and a password in the `Authorization` header. Without them it has
+/// nothing to say.
+fn basic(mut p: antigen.passage.Passage) -> antigen.step.Verdict
+    needs { sql.Db, antigen.Hemostat, std.sys.Random, std.sys.Clock } fails { sql.Error, clot.Error, antigen.Busy, antigen.passage.Stop }
+{
+    let .Some((name, password)) = given(p.request) else { return .Passed }
+    p.event.detail("username", name)
+    p.set_note(antigen.passage.ATTEMPTED_USERNAME, name)
+    let user = marrow.user.find_by_username(p.rules.realm_id, name)?
+    let lock = antigen.guard.take(mut p, user, name)?
+    let checked = antigen.password.check(p.rules, if lock is .Open { user.clone() } else { .None }, password)?
+    let refused = antigen.screen.page(.Basic)
+    let .Some(own) = user else {
+        p.report("user_not_found")
+        return .Failed { screen: refused }
+    }
+    if checked.is_right() {
+        p.set_user(own)?
+        return .Done { credential: antigen.PASSWORD.clone() }
+    }
+    p.event.user_id = own.id.clone() ?? ""
+    let is_wrong = lock is .Open && !(checked.outcome is .Disabled)
+    p.report(if !(lock is .Open) { antigen.step.form.error_of(lock) } else if is_wrong { "invalid_user_credentials" } else { "user_disabled" })
+    if is_wrong { .Failed { screen: refused } } else { .Ask { screen: refused } }
+}
+
+/// The name and the password in the last `Basic` header that has both.
+priv fn given(request: antigen.passage.Request) -> Option<(str, str)> {
+    let found: Option<(str, str)> = .None
+    for (name, value) in request.headers {
+        if std.text.ascii_lower_str(name) != "authorization" || !value.starts_with("Basic ") { continue }
+        let bytes = std.enc.base64_decode_vec(std.text.trim(value[6..value.len]), .Standard) catch { _ => continue }
+        let plain = std.text.from_utf8(bytes) catch { _ => continue }
+        let .Ok(colon) = try std.text.find(plain, ":") else { continue }
+        found = .Some((plain[0..colon].clone(), plain[colon + 1..plain.len].clone()))
+    }
+    found
+}

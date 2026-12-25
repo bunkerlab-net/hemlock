@@ -10,7 +10,7 @@
 namespace heart
 
 /// How long to wait for a connection, as long as SQLite waits for a lock.
-priv const BORROW_NS: u64 = sql.sqlite.DEFAULT_BUSY_TIMEOUT_MS * 1_000_000
+priv const BORROW: std.time.Duration = std.time.Duration { ns: sql.sqlite.DEFAULT_BUSY_TIMEOUT_MS.to_i64() * 1_000_000 }
 
 /// What a connection can do: the operations of `sql.Db`.
 priv enum Errand {
@@ -36,29 +36,32 @@ priv struct Line { errands: std.sync.Channel<Errand>, findings: std.sync.Channel
 /// The connections. [[Ventricle.run]] keeps them open.
 pub struct Ventricle {
     priv lines: Vec<Line>,
-    /// The numbers of the lines that nobody uses.
-    priv idle: std.sync.Channel<u64>,
+    /// The numbers of the lines that nobody uses. The last one is next, because it still knows the
+    /// statements and the pages of a moment ago.
+    priv idle: std.sync.Shared<std.sync.Mutex<Vec<u64>>>,
+    /// One permit for each number in `idle`. Who waits here sleeps, where a channel would keep a processor busy.
+    priv free: std.sync.Shared<std.sync.Semaphore>,
 }
 
 pub fn Ventricle.new(count: u64) -> Ventricle {
     let lines = Vec.new_linear<Line>()
-    let idle = std.sync.Channel.new<u64>(count)
+    let idle: Vec<u64> = []
     for i in 0..count {
         lines.push_linear(Line { errands: std.sync.Channel.new<Errand>(1), findings: std.sync.Channel.new<Finding>(1) })
-        let _ = idle.try_send(i)
+        idle.push(count - 1 - i)
     }
-    Ventricle { lines: move lines, idle: move idle }
+    Ventricle { lines: move lines, idle: std.sync.Shared.new_mutex(move idle), free: std.sync.Shared.new(std.sync.Semaphore.new(count)) }
 }
 
 /// Lets [[Ventricle.run]] return. Call it when nobody needs the database any more.
 pub fn Ventricle.close(v: Ventricle) {
-    std.sync.Channel.close(v.idle)
     for line in v.lines { std.sync.Channel.close(line.errands) }
 }
 
 pub fn Ventricle.release(move v: Ventricle) {
-    let Ventricle { lines, idle } = move v
-    std.sync.Channel.release(move idle)
+    let Ventricle { lines, idle, free } = move v
+    std.sync.Shared.release(move free)
+    std.sync.Shared.release_mutex(move idle)
     Vec.drain_with(move lines) { move line =>
         let Line { errands, findings } = move line
         std.sync.Channel.release(move errands)
@@ -122,14 +125,16 @@ priv fn Errand.perform(e: Errand) -> Finding needs { sql.Db } {
 priv struct Hold { line: u64, id: u64 }
 
 priv fn Ventricle.borrow(v: Ventricle) -> u64 fails { sql.Error } {
-    match std.sync.Channel.recv_timeout(v.idle, BORROW_NS) {
-        .Ok(line) => line,
-        .Err(.Timeout) => fail sql.Error.Busy,
-        .Err(.Closed) => fail sql.Error.Connection,
-    }
+    if !std.sync.Shared.with(v.free, { own => own.acquire_timeout(1, BORROW) }) { fail sql.Error.Busy }
+    let last = std.sync.Shared.with_mutex(v.idle, |mut idle: Vec<u64>| -> Option<u64> { (try idle.pop()).ok() })
+    let .Some(line) = last else { fail sql.Error.Internal }
+    line
 }
 
-priv fn Ventricle.give_back(v: Ventricle, line: u64) { let _ = v.idle.try_send(line) }
+priv fn Ventricle.give_back(v: Ventricle, line: u64) {
+    std.sync.Shared.with_mutex(v.idle, { mut idle => idle.push(line) })
+    std.sync.Shared.with(v.free, { own => own.release(1) })
+}
 
 priv fn Ventricle.ask(v: Ventricle, line: u64, move errand: Errand) -> Finding {
     if move v.lines[line].errands.try_send(move errand) is .Err(_) { return .Failed { problem: .Connection } }

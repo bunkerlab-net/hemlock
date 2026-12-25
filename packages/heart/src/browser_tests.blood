@@ -1,0 +1,303 @@
+/// A browser for tests, and a realm for it. Requests go to the endpoints without a network.
+namespace heart
+
+/// A clock that a test can put forward.
+layer LateClock(ahead: std.sync.Shared<std.sync.Atomic<i64>>): std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 { std.sys.Clock.now() }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: std.sys.Clock.wall().ns + std.sync.Shared.with(ahead, { own => own.load(.Acquire) }) * 1_000_000 } }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { std.sys.Clock.zone_offset(t)? }
+    fn sleep(d: std.time.Duration) { std.sys.Clock.sleep(d) }
+}
+
+fn part(value: std.json.Value, name: str) -> std.json.Value { value.get(name) ?? std.json.Value.Null }
+
+fn text_at(value: std.json.Value, name: str) -> str { part(value, name).as_str() ?? "" }
+
+fn parts(value: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if value is .List { items } { for i in 0..items.len() { out.push(items.get(i).clone()) } }
+    out
+}
+
+/// A member of a list of texts, which is how a recording writes a pair.
+fn text_in(value: std.json.Value, at: u64) -> str { if value.at_view(at) is .Some(own) { own.as_str() ?? "" } else { "" } }
+
+// ---------------------------------------------------------------- the realm
+
+/// What a test needs to know about a realm that [[plant_realm]] made.
+struct Bed {
+    realm_id: str,
+    /// Ids and what they stand for.
+    names: Vec<(str, str)> = [],
+}
+
+/// Stores a flow in the short form of `scripts/record-logins.sh`, with the flows inside it, and returns
+/// its id.
+priv fn plant_flow(mut bed: Bed, alias: str, flow: std.json.Value, is_top: bool) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, clot.Error } {
+    let id = clot.random_uuid()?
+    marrow.flow.create(bed.realm_id, id, plasma.AuthenticationFlow { alias: .Some(alias.clone()), provider_id: .Some("basic-flow"), top_level: is_top })?
+    let at: i64 = 0
+    for own in parts(part(flow, "steps")) {
+        at += 1
+        let step = plasma.Execution {
+            id: .Some(clot.random_uuid()?), parent_flow: .Some(id.clone()), priority: .Some((part(own, "at").as_i64() ?? at * 10).to_i32()),
+            requirement: .Some(match text_at(own, "is") { "ALTERNATIVE" => .Alternative, "CONDITIONAL" => .Conditional, "DISABLED" => .Disabled, _ => .Required }),
+        }
+        let config = part(own, "config")
+        if !config.is_null() {
+            let settings = std.BTreeMap.new<str, Option<str>>()
+            if config is .Object { keys, .. } {
+                for i in 0..keys.len() { let key = keys.get(i).clone(); if key != "alias" { let value = part(config, key); settings.insert(key.clone(), .Some(value.as_str() ?? value.encode())) } }
+            }
+            let config_id = clot.random_uuid()?
+            marrow.flow.put_config(bed.realm_id, config_id, plasma.AuthenticatorConfig { alias: .Some(text_at(config, "alias")), config: .Some(settings) })?
+            step.authenticator_config = .Some(config_id)
+        }
+        if text_at(own, "flow").is_empty() {
+            step.authenticator = .Some(text_at(own, "step"))
+            bed.names.push((step.id.clone() ?? "", text_at(own, "step")))
+        } else {
+            step.authenticator_flow = true
+            step.flow_id = .Some(plant_flow(mut bed, text_at(own, "flow"), own, false)?)
+        }
+        marrow.flow.add_execution(bed.realm_id, step.id.clone() ?? "", step)?
+    }
+    id
+}
+
+priv fn plant_person(mut bed: Bed, rules: antigen.Rules, own: std.json.Value) needs { sql.Db, antigen.Hemostat, std.sys.Random, std.sys.Clock }
+    fails { sql.Error, clot.Error, plasma.Rejected, antigen.Busy, antigen.credential.Unfit, antigen.Refused }
+{
+    let user: plasma.User = plasma.decode_stored(own.encode())?
+    let name = user.username.clone() ?? ""
+    let id = "id-${name.replace("@", "-").replace(".", "-")}"
+    let now = std.sys.Clock.wall().ns / 1_000_000
+    marrow.user.create(bed.realm_id, id, user, now)?
+    let given: Vec<plasma.Credential> = []
+    for credential in user.credentials ?? [] {
+        let one = credential.clone()
+        one.id = .Some(clot.random_uuid()?)
+        bed.names.push((one.id.clone() ?? "", "credential-${given.len()}"))
+        given.push(one)
+    }
+    let ready = antigen.credential.prepare(rules, antigen.password.Person { username: .Some(name) }, [], given, .File, now)?
+    antigen.credential.store(rules, id, ready, now)?
+    for role in user.realm_roles ?? [] {
+        if marrow.role.find_by_name(bed.realm_id, .None, role)? is .Some(found) { marrow.user.add_role(bed.realm_id, id, found.id ?? "")? }
+    }
+    for path in user.groups ?? [] {
+        if marrow.group.find_by_path(bed.realm_id, path)? is .Some(found) { marrow.user.join_group(bed.realm_id, id, found.id ?? "", .Unmanaged)? }
+    }
+}
+
+/// Keys that are quick to make and to use in a test build.
+priv fn quick_keys() -> Vec<plasma.Component> {
+    let secret = std.BTreeMap.new<str, Vec<str>>()
+    secret.insert("algorithm", ["HS512"])
+    [
+        plasma.Component { name: .Some("signature"), provider_id: .Some("ecdsa-generated") },
+        plasma.Component { name: .Some("cookies"), provider_id: .Some("hmac-generated"), config: .Some(move secret) },
+        plasma.Component { name: .Some("restart"), provider_id: .Some("aes-generated") },
+    ]
+}
+
+/// Makes the realm that a walk describes: that of a new server, with the clients, flows and users of
+/// the walk. Its keys and its password hashes cost next to nothing.
+fn plant_realm(name: str, own: std.json.Value) -> Bed needs { sql.Db, antigen.Hemostat, std.sys.Random, std.sys.Clock }
+    fails { sql.Error, clot.Error, plasma.Rejected, antigen.Busy, antigen.credential.Unfit, antigen.Refused, antigen.policy.Rejected, stem.Refused, marrow.client.Unsupported }
+{
+    if marrow.realm.mark("master")?.is_none() { stem.transplant("master", plasma.Realm { realm: .Some("master") }, stem.Features {}, .None, quick_keys())? }
+    let bed = Bed { realm_id: name.clone() }
+    let settings: plasma.Realm = plasma.decode_stored(own.encode())?
+    settings.realm = .Some(name.clone())
+    settings.default_signature_algorithm = .Some("ES256")
+    settings.password_policy = .Some("hashAlgorithm(pbkdf2-sha256) and hashIterations(1)")
+    let browser_flow = settings.browser_flow.take()
+    settings.browser_flow = .None
+    stem.transplant(name, settings.clone(), stem.Features {}, .None, quick_keys())?
+    for action in marrow.flow.required_actions(name)? {
+        if action.alias == .Some("VERIFY_PROFILE") { let quiet = action.clone(); quiet.enabled = false; marrow.flow.put_required_action(name, quiet)? }
+    }
+    for step in marrow.flow.all_executions(name)? { if step.authenticator is .Some(kind) { bed.names.push((step.id.clone() ?? "", kind.clone())) } }
+    let flows = std.BTreeMap.new<str, str>()
+    for flow in parts(part(own, "flows")) { flows.insert(text_at(flow, "alias"), plant_flow(mut bed, text_at(flow, "alias"), flow, true)?) }
+    if browser_flow is .Some(alias) { marrow.realm.bind_flow(name, .Browser, flows.get_cloned(alias) ?? "")? }
+    let roles: Vec<plasma.Role> = if settings.roles is .Some(all) { all.realm.clone() ?? [] } else { [] }
+    for role in roles { marrow.role.create(name, .None, clot.random_uuid()?, plasma.Role { name: role.name.clone() })? }
+    for role in roles {
+        let .Some(inside) = role.composites else { continue }
+        for child in inside.realm ?? [] {
+            let above = marrow.role.find_by_name(name, .None, role.name ?? "")?
+            let below = marrow.role.find_by_name(name, .None, child)?
+            if above is .Some(parent) && below is .Some(own) { marrow.role.add_child(name, parent.id ?? "", own.id ?? "")? }
+        }
+    }
+    for group in settings.groups ?? [] { marrow.group.create(name, .None, clot.random_uuid()?, group)? }
+    for given in parts(part(own, "clients")) {
+        let client: plasma.Client = plasma.decode_stored(given.encode())?
+        let id = clot.random_uuid()?
+        client.enabled = .Some(client.enabled ?? true)
+        client.protocol = .Some(client.protocol ?? "openid-connect")
+        client.standard_flow_enabled = .Some(client.standard_flow_enabled ?? true)
+        client.full_scope_allowed = .Some(true)
+        if flows.get_cloned(text_at(given, "flow")) is .Some(flow) {
+            let bound = std.BTreeMap.new<str, Option<str>>()
+            bound.insert("browser", .Some(flow))
+            client.authentication_flow_binding_overrides = .Some(bound)
+        }
+        marrow.client.create(name, id, client.clone())?
+        for is_default in [true, false] {
+            for scope in marrow.realm.default_scopes(name, is_default)? { if scope.protocol == client.protocol { marrow.client.add_scope(name, id, scope.id ?? "", is_default)? } }
+        }
+    }
+    let realm = marrow.realm.settings(name)?
+    let rules = antigen.Rules.of_realm(realm ?? plasma.Realm {}, antigen.policy.Hashing.default())?
+    let people = parts(part(own, "users"))
+    people.sort_by_key({ person => text_at(person, "username") })
+    for person in people { plant_person(mut bed, rules, person)? }
+    marrow.realm.touch(name)?
+    bed
+}
+
+// ---------------------------------------------------------------- the browser
+
+/// What a server answered.
+struct Heard {
+    /// 0 if there was no address to go to.
+    status: u16 = 0,
+    headers: Vec<(str, str)> = [],
+    body: str = "",
+}
+
+/// The value of the first header with this name in lower case.
+fn Heard.header(h: Heard, name: str) -> str { for own in h.headers { if own.0 == name { return own.1.clone() } }; "" }
+
+/// Sends one request to the endpoints of the server.
+fn call(method: str, target: str, headers: str, body: str) -> Heard
+    needs { sql.Db, aorta.Genome, hilum.Memory, hilum.Trail, vein.Shelf, antigen.Library, antigen.Hemostat, std.Log, std.sys.Clock, std.sys.Random }
+    fails { http.Rejected, aorta.Fault }
+{
+    provide { pulse.Chart.Blank, cannula.Cannula.Off, spleen.Vault.Empty } { route_to(method, target, headers, body)? }
+}
+
+priv fn route_to(method: str, target: str, headers: str, body: str) -> Heard
+    needs {
+        sql.Db, aorta.Genome, hilum.Memory, hilum.Trail, vein.Shelf, antigen.Library, antigen.Hemostat, pulse.Chart, cannula.Cannula, spleen.Vault,
+        std.Log, std.sys.Clock, std.sys.Random,
+    }
+    fails { http.Rejected, aorta.Fault }
+{
+    let path = target[..target.find("?") ?? target.len()].clone().split("/")
+    for tap in taps() {
+        let pattern = tap.route.pattern.split("/")
+        if tap.vessel == DEBUG || tap.route.method.name() != method || pattern.len() != path.len() { continue }
+        let fits = true
+        for i in 0..path.len() { if !pattern[i].starts_with("{") && pattern[i] != path[i] { fits = false } }
+        if fits { return heard(reply_to(tap.vessel, vial.visit(vial.site(), vial.request(method, tap.route.pattern, target, headers, body)?, tap.route.id)?, Workings {})) }
+    }
+    for route in stray_routes([]) {
+        if route.method.name() != method { continue }
+        return heard(reply_to(STRAY, vial.visit(vial.site(), vial.request(method, route.pattern, target, headers, body)?, route.id)?, Workings {}))
+    }
+    Heard { status: 404 }
+}
+
+priv fn heard(move reply: aorta.Reply) -> Heard {
+    let response = reply.seal("")
+    let headers: Vec<(str, str)> = [("content-type", response.content_type.clone())]
+    for line in response.headers.split("\r\n") {
+        if line.is_empty() { continue }
+        let (name, value) = halves(line, ": ")
+        headers.push((name.lower(), value))
+    }
+    Heard { status: response.status, headers, body: std.text.from_utf8_lossy(response.body.as_bytes()) }
+}
+
+/// What is before and after the first `mark`.
+fn halves(text: str, mark: str) -> (str, str) {
+    let at = text.find(mark) ?? text.len()
+    (text[..at].clone(), text[std.num.min(at + mark.len(), text.len())..].clone())
+}
+
+/// Enough workers for all logins of a test.
+fn places() -> std.sync.Semaphore { std.sync.Semaphore.new(128) }
+
+/// The cookies of one browser.
+struct Jar { cookies: std.BTreeMap<str, str> = std.BTreeMap.new() }
+
+fn Jar.header(j: Jar) -> str { std.text.join(["$name=${j.cookies.get_cloned(name) ?? ""}" for name in j.cookies.keys_cloned()], "; ") }
+
+fn Jar.take(mut j: Jar, heard: Heard) {
+    for own in heard.headers {
+        if own.0 != "set-cookie" { continue }
+        let pair = own.1.split(";")[0]
+        let (name, value) = halves(pair, "=")
+        if own.1.contains("Max-Age=0") { let _ = j.cookies.remove(name) } else { j.cookies.insert(name, value) }
+    }
+}
+
+/// An element of a page.
+struct Tag { name: str, attributes: std.BTreeMap<str, str> = std.BTreeMap.new() }
+
+fn Tag.at(t: Tag, name: str) -> str { t.attributes.get_cloned(name) ?? "" }
+
+fn Tag.has(t: Tag, name: str) -> bool { t.attributes.contains(name) }
+
+fn unescaped(text: str) -> str {
+    text.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&nbsp;", " ").replace("&amp;", "&")
+}
+
+/// The opening tags of a page, in order.
+fn tags_of(html: str) -> Vec<Tag> {
+    let out: Vec<Tag> = []
+    for piece in html.split("<") {
+        let end = piece.find(">") ?? 0
+        if end == 0 || piece.starts_with("/") || piece.starts_with("!") { continue }
+        let inside = piece[..end].clone()
+        let stop = inside.find(" ") ?? end
+        let tag = Tag { name: inside[..stop].clone() }
+        let rest = inside[stop..].clone().trim()
+        while !rest.is_empty() {
+            let gap = rest.find(" ") ?? rest.len()
+            let equal = rest.find("=\"") ?? rest.len()
+            if equal < gap {
+                let after = rest[equal + 2..].clone()
+                let close = after.find("\"") ?? after.len()
+                tag.attributes.insert(rest[..equal].clone(), unescaped(after[..close].clone()))
+                rest = after[std.num.min(close + 1, after.len())..].clone().trim()
+            } else {
+                tag.attributes.insert(rest[..gap].clone(), "")
+                rest = rest[gap..].clone().trim()
+            }
+        }
+        out.push(tag)
+    }
+    out
+}
+
+/// The text of a page without its tags and spaces.
+fn text_of(html: str) -> str {
+    let out: Vec<str> = []
+    for piece in html.split("<") { out.push(piece[std.num.min((piece.find(">") ?? 0) + 1, piece.len())..].clone()) }
+    squeezed(unescaped(std.text.join(out, "")))
+}
+
+fn squeezed(text: str) -> str { text.replace(" ", "").replace("\n", "").replace("\t", "").replace("\u{a0}", "") }
+
+fn wired(text: str) -> str { let out = ""; std.enc.push_percent(mut out, text, .Component); out }
+
+/// `name=value` for each pair, as a form sends it.
+fn form_of(fields: [(str, str)]) -> str { std.text.join(["${wired(own.0)}=${wired(own.1)}" for own in fields], "&") }
+
+fn unwired(text: str) -> str { let out = ""; std.enc.push_percent_decode_form_lossy(mut out, text); out }
+
+/// The parts of a query, decoded.
+fn pairs_of(query: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for pair in query.split("&") {
+        if pair.is_empty() { continue }
+        let at = pair.find("=") ?? pair.len()
+        out.push((unwired(pair[..at].clone()), unwired(pair[std.num.min(at + 1, pair.len())..].clone())))
+    }
+    out
+}

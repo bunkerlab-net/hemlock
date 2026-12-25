@@ -15,6 +15,8 @@ pub struct HemostatOptions {
     pub memory_kib: u64 = 131_072,
     /// How long a request waits for its turn.
     pub wait_ms: i64 = 10_000,
+    /// How many requests may wait for another one that tries to log in as the same user.
+    pub standing: u64 = 8,
 }
 
 /// The options for a replica with this many processors, and with `workers` for each listener. Passwords
@@ -22,7 +24,7 @@ pub struct HemostatOptions {
 pub fn HemostatOptions.fit(processors: u64, workers: u64) -> HemostatOptions {
     let most = std.num.max(workers.saturating_sub(std.num.max(workers / 4, 1)), 1)
     let at_once = std.num.clamp(processors, 1, most)
-    HemostatOptions { at_once, waiting: most - at_once }
+    HemostatOptions { at_once, waiting: most - at_once, standing: workers / 8 }
 }
 
 /// How many workers logins may hold together, with those that wait for other servers.
@@ -34,14 +36,18 @@ pub struct Busy {}
 
 /// Every password hash goes through here. Give all listeners of a replica the same one.
 ///
-/// `realm_id` says who asks. The next turn goes to the realm with the fewest hashes that run, and one
-/// realm cannot take the last quarter of the places to wait. So a realm where everybody logs in at once
-/// does not keep the others out.
+/// `realm_id` says who asks. The next turn goes to the realm with the fewest hashes that run. When all places
+/// to wait are taken, a realm with fewer of them gets one from the realm that has the most. So a realm where
+/// everybody logs in at once does not keep the others out.
 pub shareable service Hemostat {
     fn hash(realm_id: str, password: [u8], policy: clot.ScarPolicy) -> clot.Scar fails { clot.Error, Busy }
     fn verify(realm_id: str, scar: clot.Scar, password: [u8]) -> bool fails { clot.Error, Busy }
     /// Fails if a password with these settings could never be checked here.
     fn check(policy: clot.ScarPolicy) fails { clot.Error }
+    /// Takes a place for a request that waits until another one has tried to log in as the same user. It
+    /// holds a worker too, so the places are few.
+    fn stand_by() fails { Busy }
+    fn step_away()
 }
 
 /// A request that waits at a gate.
@@ -57,6 +63,8 @@ priv struct Stream {
     waiting: Vec<Drop> = [],
     /// The gates where nobody stands.
     free: Vec<u64>,
+    /// The gates of those who gave their place to another realm and have not noticed yet.
+    ousted: Vec<u64> = [],
 }
 
 priv fn Stream.can_run(s: Stream, options: HemostatOptions, memory: u64) -> bool { s.running.len() < options.at_once && s.memory >= memory }
@@ -75,6 +83,29 @@ fn next_turn(s: Stream) -> Option<u64> {
         if count < fewest { best = .Some(i); fewest = count }
     }
     best
+}
+
+/// Whether a request of this realm finds a place to wait. If there is none, somebody else can lose theirs.
+fn make_room(mut s: Stream, options: HemostatOptions, gates: Vec<std.sync.Semaphore>, realm_id: str) -> bool {
+    s.waiting.len() < options.waiting || oust(mut s, gates, realm_id)
+}
+
+/// Sends away the newest request of the realm with the most places, if that realm still has as many as this one
+/// afterwards.
+priv fn oust(mut s: Stream, gates: Vec<std.sync.Semaphore>, realm_id: str) -> bool {
+    let counts = std.BTreeMap.new<str, u64>()
+    for own in s.waiting { counts.insert(own.realm_id.clone(), (counts.get_cloned(own.realm_id) ?? 0) + 1) }
+    let least = (counts.get_cloned(realm_id) ?? 0) + 1
+    let newest: Option<u64> = .None
+    for i in 0..s.waiting.len() {
+        let count = counts.get_cloned(s.waiting[i].realm_id) ?? 0
+        if count > least || newest.is_some() && count == least { newest = .Some(i); least = count }
+    }
+    let .Some(at) = newest else { return false }
+    let .Ok(own) = try s.waiting.remove(at) else { return false }
+    s.ousted.push(own.gate)
+    gates[own.gate].release(1)
+    true
 }
 
 /// How a request goes on.
@@ -113,13 +144,12 @@ fn advance(mut s: Stream, options: HemostatOptions, gates: Vec<std.sync.Semaphor
 
 /// Takes a turn, or waits for one.
 priv fn enter(options: HemostatOptions, stream: std.sync.Mutex<Stream>, gates: Vec<std.sync.Semaphore>, realm_id: str, memory: u64) fails { Busy } {
-    let most = options.waiting - options.waiting / 4
     let fate = stream.with(|mut s: Stream| -> Fate {
         if s.waiting.is_empty() && s.can_run(options, memory) {
             s.run(realm_id, memory)
             return Fate.Run
         }
-        if s.waiting.len() >= options.waiting || s.waiting.filter({ own => own.realm_id == realm_id }).len() >= most { return Fate.Leave }
+        if s.free.is_empty() || !make_room(mut s, options, gates, realm_id) { return Fate.Leave }
         let .Ok(gate) = try s.free.pop() else { return Fate.Leave }
         s.waiting.push(Drop { realm_id: realm_id.clone(), memory, gate })
         advance(mut s, options, gates)
@@ -138,7 +168,9 @@ priv fn enter(options: HemostatOptions, stream: std.sync.Mutex<Stream>, gates: V
             let _ = gates[gate].try_acquire(1)
         }
         s.free.push(gate)
-        place.is_none()
+        let loss = s.ousted.find_index { own => own == gate }
+        if loss is .Some(at) { let _ = try s.ousted.remove(at) }
+        place.is_none() && loss.is_none()
     })
     if !may_run { fail Busy {} }
 }
@@ -151,6 +183,21 @@ priv fn leave(options: HemostatOptions, stream: std.sync.Mutex<Stream>, gates: V
     })
 }
 
+/// [[enter]] for a request that has no worker of the shared places yet.
+priv fn admit(options: HemostatOptions, places: std.sync.Semaphore, stream: std.sync.Mutex<Stream>, gates: Vec<std.sync.Semaphore>, realm_id: str, memory: u64) fails { Busy } {
+    if !places.try_acquire_one() {
+        // Who is sent away gives the place back at once.
+        let has_room = stream.with(|mut s: Stream| -> bool { oust(mut s, gates, realm_id) })
+        if !has_room || !places.acquire_timeout(1, std.time.seconds(1)) { fail Busy {} }
+    }
+    enter(options, stream, gates, realm_id, memory) catch { Busy {} => { places.release(1); fail Busy {} } }
+}
+
+priv fn depart(options: HemostatOptions, places: std.sync.Semaphore, stream: std.sync.Mutex<Stream>, gates: Vec<std.sync.Semaphore>, realm_id: str, memory: u64) {
+    leave(options, stream, gates, realm_id, memory)
+    places.release(1)
+}
+
 /// `places` has a permit for each worker that logins may hold, [[HemostatOptions.places]] in all. A login
 /// that waits for a directory takes its place from there too (`graft.Clamp`), so that both together leave
 /// some workers free.
@@ -158,24 +205,30 @@ pub layer Hemostat.Live(options: HemostatOptions, places: std.sync.Semaphore): H
     let stream: std.sync.Mutex<Stream> = new_stream(options)
     defer dismiss(move stream)
     let gates: Vec<std.sync.Semaphore> = new_gates(options)
+    let standing: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
 
     fn hash(realm_id: str, password: [u8], policy: clot.ScarPolicy) -> clot.Scar fails { clot.Error, Busy } {
         check_cost(options, policy)?
-        if !places.try_acquire_one() { fail Busy {} }
-        defer places.release(1)
-        enter(options, stream, gates, realm_id, policy.memory())?
-        defer leave(options, stream, gates, realm_id, policy.memory())
+        admit(options, places, stream, gates, realm_id, policy.memory())?
+        defer depart(options, places, stream, gates, realm_id, policy.memory())
         clot.Scar.hash(password, policy)?
     }
 
     fn verify(realm_id: str, scar: clot.Scar, password: [u8]) -> bool fails { clot.Error, Busy } {
         check_cost(options, scar.policy())?
-        if !places.try_acquire_one() { fail Busy {} }
-        defer places.release(1)
-        enter(options, stream, gates, realm_id, scar.policy().memory())?
-        defer leave(options, stream, gates, realm_id, scar.policy().memory())
+        admit(options, places, stream, gates, realm_id, scar.policy().memory())?
+        defer depart(options, places, stream, gates, realm_id, scar.policy().memory())
         scar.verify(password)?
     }
 
     fn check(policy: clot.ScarPolicy) fails { clot.Error } { check_cost(options, policy)? }
+
+    fn stand_by() fails { Busy } {
+        if standing.fetch_add(1, .AcqRel) >= options.standing {
+            let _ = standing.fetch_sub(1, .AcqRel)
+            fail Busy {}
+        }
+    }
+
+    fn step_away() { let _ = standing.fetch_sub(1, .AcqRel) }
 }

@@ -1,0 +1,747 @@
+/// One request of a login, from its cookies to the answer: everything around the engine that a browser
+/// sees. `antigen.counter` has the endpoints, and the authorization endpoint of each protocol opens a
+/// [[Desk]] too.
+///
+/// A login is a row in the database, and each request reads and writes it as a whole. The code in the
+/// address of a form is used up before anything else happens, so a form that comes twice does nothing the
+/// second time, on whatever replica.
+namespace antigen.desk
+
+/// What the address of a request says about the login.
+pub struct Ask {
+    pub code: Option<str> = .None,
+    pub step: Option<str> = .None,
+    pub client_id: Option<str> = .None,
+    pub tab_id: str = "",
+    pub client_data: Option<str> = .None,
+    /// `auth_session_id`, which has to match the cookie.
+    pub root: Option<str> = .None,
+}
+
+pub fn Ask.of(query: Vec<(str, str)>) -> Ask {
+    let ask = Ask {}
+    // Of a parameter that comes twice, the first counts.
+    for i in 0..query.len() {
+        let (name, value) = query[query.len() - 1 - i].clone()
+        match name {
+            "session_code" => { ask.code = .Some(value) }
+            "execution" => { ask.step = .Some(value) }
+            "client_id" => { ask.client_id = .Some(value) }
+            "tab_id" => { ask.tab_id = value }
+            // An empty one is none, as in Keycloak.
+            "client_data" => { ask.client_data = if plasma.java.is_blank(value) { .None } else { .Some(value) } }
+            "auth_session_id" => { ask.root = .Some(value) }
+            _ => {}
+        }
+    }
+    ask
+}
+
+/// A request, as everything that belongs to it sees it. Nothing here changes.
+pub struct Desk {
+    pub stay: view hilum.Stay,
+    pub volume: view antigen.Volume,
+    pub ring: view stem.key.Ring,
+    pub request: view antigen.passage.Request,
+    pub ask: Ask,
+    pub now: i64,
+}
+
+/// What a request gathers for its answer.
+pub struct Tray {
+    pub crumbs: aorta.Crumbs,
+    /// What is known for the next event, and the events so far.
+    pub event: antigen.passage.Happening,
+    pub events: Vec<antigen.passage.Happening> = [],
+    /// The login behind the identity cookie, once somebody has asked.
+    priv known: Option<antigen.passage.Known> = .None,
+    priv has_looked: bool = false,
+    /// The user of the login in progress, if this request has read them already.
+    person: Option<plasma.User> = .None,
+}
+
+/// A database that is away, or somebody else who tries to log in for too long.
+fn busy() -> aorta.Fault { aorta.Fault { status: 503, error: "temporarily_unavailable", description: .Some("The server is busy. Please try again.") } }
+
+/// The browser forgets its login.
+pub fn Tray.forget(mut t: Tray) {
+    t.known = .None
+    t.crumbs.expire(.Identity)
+    t.crumbs.expire(.Session)
+}
+
+pub fn Tray.report(mut t: Tray, error: str) {
+    let own = t.event.clone()
+    own.error = error.clone()
+    t.events.push(move own)
+}
+
+/// Opens a desk for a request, runs `body`, and sends the events and the cookies. An event is stored before
+/// the answer goes out.
+pub fn open(stay: hilum.Stay, type: str, body: |Desk, mut Tray| -> Result<aorta.Reply, aorta.Fault> from { body }) -> aorta.Reply
+    needs { sql.Db, hilum.Memory, hilum.Trail, antigen.Library, std.Log, std.sys.Clock, std.sys.Random } fails { aorta.Fault }
+{
+    let volume = antigen.open(stay.realm(), stay.estate.version) catch {
+        antigen.Unreadable { what } => {
+            std.Log.error("nobody can log in because a setting cannot be read: $what", [.Str("hemlock.realm", stay.estate.name), .Str("http.request.id", stay.visit.request_id)])
+            fail aorta.Fault.internal()
+        }
+        problem => fail hilum.trouble(stay.visit, problem),
+    }
+    defer std.sync.Shared.release(move volume)
+    let ring = ring_of(stay)?
+    defer ring.release()
+    let is_post = stay.visit.request.method() == .Post
+    let request = antigen.passage.Request {
+        is_post, form: if is_post { stay.visit.form()? } else { [] }, query: stay.visit.query(), headers: stay.visit.headers(),
+        address: stay.visit.caller.address.clone(), is_proxied: stay.visit.caller.via_proxy,
+    }
+    let outcome: Result<aorta.Reply, aorta.Fault> = std.sync.Shared.with(volume, { own => try sit(stay, own, ring, request, type, body) })
+    match move outcome { .Ok(reply) => move reply, .Err(fault) => fail fault }
+}
+
+priv fn sit(
+    stay: hilum.Stay, volume: antigen.Volume, ring: stem.key.Ring, request: antigen.passage.Request, type: str, body: |Desk, mut Tray| -> Result<aorta.Reply, aorta.Fault> from { body },
+) -> aorta.Reply
+    needs { sql.Db, hilum.Trail, std.Log, std.sys.Clock } fails { aorta.Fault }
+{
+    let d = Desk { stay, volume, ring, request, ask: Ask.of(request.query), now: stem.key.wall_ms() }
+    let t = Tray { crumbs: stay.crumbs(), event: antigen.passage.Happening { type: type.clone() } }
+    let reply = body(d, mut t)
+    // A failure is an answer too, and what led to it has happened.
+    for own in t.events {
+        let .Some(report) = report_of(stay, own) else { continue }
+        if own.error.is_empty() { stay.record(report)? } else { stay.record_error(report, own.error)? }
+    }
+    match move reply { .Ok(own) => own.with_crumbs(t.crumbs), .Err(fault) => fail fault }
+}
+
+/// The answer when a cookie or a token cannot be made.
+pub fn unsealed(stay: hilum.Stay, reason: str) -> aorta.Fault needs { std.Log } {
+    std.Log.error("could not sign or encrypt with the keys of a realm: $reason", [.Str("hemlock.realm", stay.estate.name), .Str("http.request.id", stay.visit.request_id)])
+    aorta.Fault.internal()
+}
+
+/// The keys of the realm with those for our cookies. A realm that came from a file may lack them, so this
+/// makes what is missing.
+priv fn ring_of(stay: hilum.Stay) -> stem.key.Ring needs { sql.Db, hilum.Memory, std.Log, std.sys.Clock, std.sys.Random } fails { aorta.Fault } {
+    let ring = stay.ring()?
+    let now = stem.key.wall_ms()
+    let is_complete = ring.with { keys => keys.active(.Sig, antigen.identity.SIGNATURE, now).is_some() && keys.active(.Enc, antigen.identity.ENCRYPTION, now).is_some() }
+    if is_complete { return move ring }
+    ring.release()
+    let niche = hilum.Memory.niche()
+    defer niche.close()
+    try {
+        niche.ring_for(stay.estate.id, .Sig, antigen.identity.SIGNATURE)?.release()
+        niche.ring_for(stay.estate.id, .Enc, antigen.identity.ENCRYPTION)?
+    } catch {
+        stem.Refused { message } => fail unsealed(stay, message),
+        clot.Error.NoEntropy | clot.Error.BadKey { .. } | clot.Error.BadSignature | clot.Error.BadToken { .. } | clot.Error.Undecryptable | clot.Error.Unsupported { .. }
+            | clot.Error.BadCredential { .. } | clot.Error.Fault => fail unsealed(stay, "a new key could not be made"),
+        problem => fail hilum.trouble(stay.visit, problem),
+    }
+}
+
+/// The event for the audit trail.
+priv fn report_of(stay: hilum.Stay, own: antigen.passage.Happening) -> Option<hilum.Report> {
+    let .Some((type, _)) = plasma.EventType.from_wire(own.type) else { return .None }
+    let report = stay.event(type)
+    if !own.client_id.is_empty() { report.client(own.client_id) }
+    if !own.user_id.is_empty() { report.user(own.user_id) }
+    if own.session is .Some(session) { report.session(session) }
+    if own.tab is .Some(tab) { report.tab(tab.0, tab.1) }
+    own.details.for_each { name, value => report.detail(name, value) }
+    .Some(report)
+}
+
+priv fn write(mut diary: hilum.Diary, stay: hilum.Stay, own: antigen.passage.Happening) needs { hilum.Trail } {
+    let .Some(report) = report_of(stay, own) else { return }
+    if own.error.is_empty() { diary.record(stay, report) } else { diary.record_error(stay, report, own.error) }
+}
+
+/// A page that says why the login ended. `key` is a message key, or a text.
+pub fn Desk.failure(d: Desk, status: u16, key: str) -> aorta.Reply { d.stay.failure_page(status, key).with_header("Cache-Control", NO_STORE) }
+
+/// The same, with a way back to the application. `word` fills a gap in the message.
+pub fn Desk.failure_for(d: Desk, client: Option<plasma.Client>, status: u16, key: str, word: str) -> aorta.Reply needs { antigen.Protocol } {
+    let back: Option<skin.Url> = if client is .Some(own) { d.way_out(own) } else { .None }
+    d.stay.page(status, skin.TongueWishes {}, { frame =>
+        skin.error_page(frame, skin.ErrorView { text: frame.tongue.say(key, [skin.Word.of(word)]), back: back.clone() })
+    }).with_header("Cache-Control", NO_STORE)
+}
+
+pub const NO_STORE: str = "no-store, must-revalidate, max-age=0"
+
+/// Whether the realm lets anybody in, or the page that says why not.
+pub fn Desk.check_realm(d: Desk, mut t: Tray) -> Option<aorta.Reply> {
+    if d.stay.lacks_https() {
+        t.report("ssl_required")
+        return .Some(d.failure(400, "httpsRequiredMessage"))
+    }
+    if !d.stay.is_enabled() {
+        t.report("realm_disabled")
+        return .Some(d.failure(400, "realmNotEnabledMessage"))
+    }
+    .None
+}
+
+// The browser's logins in progress.
+
+/// How long a login in progress lives after its last request, in milliseconds.
+pub fn Desk.lifespan(d: Desk) -> i64 {
+    let realm = d.stay.realm()
+    let longest = std.num.max(realm.access_code_lifespan_login ?? 0, std.num.max(realm.access_code_lifespan_user_action ?? 0, realm.access_code_lifespan ?? 0))
+    std.num.max(longest.to_i64(), 1) * 1_000
+}
+
+/// The id in `AUTH_SESSION_ID`, if it is ours.
+pub fn Desk.root(d: Desk, t: Tray) -> Option<str> { if t.crumbs.get(.AuthSessionId) is .Some(cookie) { antigen.identity.open_id(d.ring, cookie) } else { .None } }
+
+/// A login in a new tab, which nobody has stored yet. A browser without logins in progress gets a new id, so
+/// nobody can choose it for somebody else.
+pub fn Desk.new_tab(d: Desk, mut t: Tray, client: plasma.Client) -> plasma.AuthenticationSession needs { sql.Db, std.sys.Random } fails { sql.Error, clot.Error } {
+    let known = d.root(t)
+    let root = if known is .Some(own) && marrow.login.is_open(d.volume.rules.realm_id, own, d.now)? { own.clone() } else {
+        let fresh = clot.random_uuid()?
+        t.set(.AuthSessionId, antigen.identity.seal_id(d.ring, fresh, d.now)?, .BrowserSession)
+        t.set(.AuthSessionIdHash, antigen.identity.tab_hash(fresh), .Seconds(60))
+        fresh
+    }
+    plasma.AuthenticationSession {
+        root_id: root, tab_id: clot.random_token(16)?, realm_id: d.volume.rules.realm_id.clone(), client_id: client.id.clone() ?? "", created_at: d.now, version: -1,
+        state: plasma.AuthenticationState { action: .Some(antigen.passage.AUTHENTICATE.clone()) },
+    }
+}
+
+/// Sets a cookie whose value is ours, so it has no character that a cookie cannot hold.
+pub fn Tray.set(mut t: Tray, crumb: aorta.Crumb, value: str, lifetime: aorta.Lifetime) { t.crumbs.set(crumb, value, lifetime) ?? () }
+
+/// Remembers what the client asked for, in case that the login gets lost.
+pub fn Desk.set_restart(d: Desk, mut t: Tray, client: plasma.Client, tab: plasma.AuthenticationSession) needs { std.sys.Random } fails { clot.Error } {
+    t.set(.AuthRestart, antigen.identity.seal_wish(d.ring, client.client_id ?? "", tab.state, d.now)?, .BrowserSession)
+}
+
+/// Stores a login. Returns `false` if it is over in the meantime: another tab or another copy of the form
+/// has finished it.
+pub fn Desk.keep(d: Desk, mut tab: plasma.AuthenticationSession) -> bool needs { sql.Db } fails { sql.Error } {
+    let until = d.now + d.lifespan()
+    if tab.version < 0 {
+        marrow.login.create(tab, until)?
+        tab.version = 0
+        return true
+    }
+    loop {
+        if marrow.login.save_until(mut tab, d.now, until)? { return true }
+        // Somebody loaded the page in the meantime. What this request found out counts more.
+        let .Some(other) = marrow.login.find(tab.realm_id, tab.root_id, tab.tab_id, d.now)? else { return false }
+        tab.version = other.version
+    }
+}
+
+/// Addresses of a login. They lead back to its state, and have no code in them.
+pub fn Desk.address(d: Desk, path: str, client_id: str, tab: plasma.AuthenticationSession, step: Option<str>) -> str {
+    d.address_of(path, client_id, tab.tab_id, .Some(antigen.identity.ClientData.of(tab.state).encode()), step)
+}
+
+priv fn Desk.address_of(d: Desk, path: str, client_id: str, tab_id: str, client_data: Option<str>, step: Option<str>) -> str {
+    let out = "${d.stay.issuer()}/login-actions/$path?"
+    if step is .Some(own) { out.push("execution=${escaped(own)}&") }
+    out.push("client_id=${escaped(client_id)}&tab_id=${escaped(tab_id)}")
+    if client_data is .Some(own) { out.push("&client_data=${escaped(own)}") }
+    out
+}
+
+fn escaped(text: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, text, .Component)
+    out
+}
+
+/// Sends the browser on.
+pub fn go_to(url: str) -> aorta.Reply { aorta.Reply.redirect(302, url).with_header("Cache-Control", NO_STORE) }
+
+/// Where the login is now.
+pub fn Desk.current(d: Desk, client_id: str, tab: plasma.AuthenticationSession) -> str {
+    let path = tab.state.auth_notes.get_cloned(antigen.passage.CURRENT_PATH) ?? "authenticate"
+    d.address(path, client_id, tab, tab.state.auth_notes.get_cloned(antigen.passage.CURRENT_STEP))
+}
+
+// The login that this browser has finished before.
+
+/// The session behind the identity cookie with its user, if both still count. A cookie that leads nowhere
+/// goes.
+pub fn Desk.known(d: Desk, mut t: Tray) -> Option<antigen.passage.Known> needs { sql.Db } fails { sql.Error } {
+    if t.has_looked { return t.known.clone() }
+    t.has_looked = true
+    let .Some(cookie) = t.crumbs.get(.Identity) else { return .None }
+    t.known = d.known_by(cookie)?
+    if t.known.is_none() {
+        t.crumbs.expire(.Identity)
+        t.crumbs.expire(.Session)
+    }
+    t.known.clone()
+}
+
+priv fn Desk.known_by(d: Desk, cookie: str) -> Option<antigen.passage.Known> needs { sql.Db } fails { sql.Error } {
+    let realm = d.stay.realm()
+    let realm_id = d.volume.rules.realm_id
+    let .Some(id) = antigen.identity.open(d.ring, d.stay.issuer(), cookie, d.now) else { return .None }
+    if id.issued_at < (realm.not_before ?? 0).to_i64() { return .None }
+    let life = marrow.session.Lifetimes { limits: realm.session_limits(), now: d.now }
+    let .Some(session) = marrow.session.find(realm_id, id.session_id, false, life)? else { return .None }
+    // A login through a provider that is gone does not count any more.
+    if session.notes.get_cloned("identity_provider") is .Some(alias) { if marrow.broker.find_by_alias(realm_id, alias)?.is_none() { return .None } }
+    if session.user_id != id.user_id || session.state != .LoggedIn { return .None }
+    let .Some(user) = marrow.user.find(realm_id, session.user_id)? else { return .None }
+    if !(user.enabled ?? false) || id.issued_at < (user.not_before ?? 0).to_i64() { return .None }
+    let clients = [own.client_id.clone() for own in marrow.session.clients(session)?]
+    .Some(antigen.passage.Known { session, user, clients })
+}
+
+/// Sets the cookies of a finished login.
+fn Desk.set_identity(d: Desk, mut t: Tray, session: plasma.UserSession) needs { std.sys.Random } fails { clot.Error } {
+    let limits = d.stay.realm().session_limits()
+    let most = if session.remember_me && limits.remember_me_max > 0 { limits.remember_me_max } else { limits.max }
+    let id = antigen.identity.Identity {
+        session_id: session.id.clone(), user_id: session.user_id.clone(), issued_at: d.now / 1_000, expires_at: if most > 0 { .Some(d.now / 1_000 + most) } else { .None },
+        state_checker: clot.random_token(16)?,
+    }
+    let seconds: aorta.Lifetime = .Seconds(std.num.max(most, 0).to_u64())
+    t.set(.Identity, antigen.identity.seal(d.ring, d.stay.issuer(), id, d.now)?, if session.remember_me { seconds } else { .BrowserSession })
+    t.set(.Session, antigen.identity.session_hash(session.id), seconds)
+    if session.remember_me {
+        t.set(.LoginHint, "username:${escaped(session.login_username)}", .Seconds(31_536_000))
+    } else { t.crumbs.expire(.LoginHint) }
+}
+
+/// The name that the browser remembers, if the realm offers that.
+priv fn Desk.remembered(d: Desk, t: Tray) -> Option<str> {
+    if !(d.stay.realm().remember_me ?? false) { return .None }
+    let .Some(cookie) = t.crumbs.get(.LoginHint) else { return .None }
+    if !cookie.starts_with("username:") { return .None }
+    let name = ""
+    std.url.decode_component(cookie[9..], mut name) ?? return .None
+    if name.is_empty() { .None } else { .Some(name) }
+}
+
+// The flow.
+
+/// Everything that the engine needs for this login.
+pub fn Desk.passage(d: Desk, mut t: Tray, client: view plasma.Client, tab: plasma.AuthenticationSession) -> antigen.passage.Passage from { d, client }
+    needs { sql.Db, antigen.Protocol } fails { sql.Error }
+{
+    let known = d.known(mut t)?
+    let wants_proof = if known is .Some(own) { antigen.Protocol.wants_proof(tab, own.session, d.now) } else { false }
+    let remembered = d.remembered(t)
+    let event = t.event.clone()
+    event.client_id = client.client_id.clone() ?? ""
+    event.detail("auth_method", tab.state.protocol ?? "")
+    // A login that began again no longer has one.
+    if tab.state.auth_notes.get_cloned("auth_type") is .Some(type) { event.detail("auth_type", type) }
+    event.detail("redirect_uri", tab.state.redirect_uri ?? "")
+    event.detail("code_id", tab.root_id)
+    event.tab = .Some((tab.root_id.clone(), tab.tab_id.clone()))
+    antigen.passage.Passage {
+        realm: d.stay.estate.realm, rules: d.volume.rules, ways: d.volume.ways, profile: d.volume.profile, client, request: d.request, now: d.now, tab: tab.clone(), known, wants_proof,
+        remembered, flow: d.volume.ways.for_browser(client), event, person: t.person.clone(),
+    }
+}
+
+/// How the flow of one request ended.
+pub enum Outcome {
+    /// The login goes on, or ended with a page. `stop` says why, if nobody can get in this way.
+    Page { screen: antigen.screen.Screen, stop: Option<antigen.passage.Why> },
+    /// The user got through, and has something to do before the client lets them in: a required action, or
+    /// `OAUTH_GRANT` for the consent.
+    Duty { action: str },
+    Through,
+}
+
+/// Goes on with a login, and answers.
+pub fn Desk.attend(d: Desk, mut t: Tray, client: plasma.Client, tab: plasma.AuthenticationSession, step: Option<str>) -> aorta.Reply
+    needs { sql.Db, hilum.Trail, antigen.Hemostat, antigen.Protocol, std.Log, std.sys.Clock, std.sys.Random } fails { sql.Error, clot.Error, aorta.Fault }
+{
+    let p = d.passage(mut t, client, tab)?
+    d.carry(mut t, mut p, step, false) catch { problem => { let _ = try antigen.guard.give_back(mut p); fail problem } }
+}
+
+/// The same for a client that wants no page.
+pub fn Desk.attend_silently(d: Desk, mut t: Tray, client: plasma.Client, tab: plasma.AuthenticationSession) -> aorta.Reply
+    needs { sql.Db, hilum.Trail, antigen.Hemostat, antigen.Protocol, std.Log, std.sys.Clock, std.sys.Random } fails { sql.Error, clot.Error, aorta.Fault }
+{
+    let p = d.passage(mut t, client, tab)?
+    d.carry(mut t, mut p, .None, true) catch { problem => { let _ = try antigen.guard.give_back(mut p); fail problem } }
+}
+
+/// Runs the engine and answers. Whoever calls this gives the turn back if it fails.
+priv fn Desk.carry(d: Desk, mut t: Tray, mut p: antigen.passage.Passage, step: Option<str>, is_silent: bool) -> aorta.Reply
+    needs { sql.Db, hilum.Trail, antigen.Hemostat, antigen.Protocol, std.Log, std.sys.Clock, std.sys.Random } fails { sql.Error, clot.Error, aorta.Fault }
+{
+    let outcome = d.run(mut t, mut p, step)?
+    if is_silent { d.answer_silently(mut t, mut p, outcome)? } else { d.answer(mut t, mut p, outcome)? }
+}
+
+/// Runs the engine: from the start of the flow, or with the form of `step`. A lock that came of it is stored
+/// before this returns.
+pub fn Desk.run(d: Desk, mut t: Tray, mut p: antigen.passage.Passage, step: Option<str>) -> Outcome
+    needs { sql.Db, hilum.Trail, antigen.Hemostat, antigen.Protocol, std.Log, std.sys.Random, std.sys.Clock } fails { sql.Error, clot.Error, aorta.Fault }
+{
+    let stopped: Option<antigen.passage.Why> = .None
+    let end = engine(mut p, step) catch {
+        antigen.passage.Stop { why, others } => {
+            if why is .Broken { reason } { std.Log.error("nobody can log in with a flow", [.Str("hemlock.realm", d.stay.estate.name), .Str("reason", reason)]) }
+            stopped = .Some(why.clone())
+            let stop = antigen.passage.Stop { why, others }
+            antigen.cascade.End.Show { screen: antigen.cascade.refuse(mut p, stop) }
+        }
+        antigen.Busy {} => fail busy(),
+        _ => ?
+    }
+    if !p.deeds.is_empty() { d.carry_out(mut p)? }
+    if end is .Show { screen } { return .Page { screen: screen.clone(), stop: stopped } }
+    d.duty(mut p)?
+}
+
+/// Makes the changes that the engine asked for, in one transaction with all events so far.
+priv fn Desk.carry_out(d: Desk, mut p: antigen.passage.Passage) needs { sql.Db, hilum.Trail, std.Log } fails { sql.Error, aorta.Fault } {
+    let deeds = std.mem.take(mut p.deeds)
+    let before = std.mem.take(mut p.events)
+    d.stay.transact({ mut diary =>
+        let tx = diary.tx()
+        for own in before { write(mut diary, d.stay, own) }
+        for deed in deeds { for own in provide { sql.InTx(tx) } { antigen.guard.carry_out(p, deed)? } { write(mut diary, d.stay, own) } }
+    })?
+}
+
+/// What a user who got through the flow has to do before the client lets them in.
+pub fn Desk.duty(d: Desk, mut p: antigen.passage.Passage) -> Outcome needs { sql.Db, antigen.Protocol } fails { sql.Error, aorta.Fault } {
+    let user = p.user()?
+    let .Some(own) = user else { fail aorta.Fault.internal() }
+    if antigen.duty.next(mut p)? is .Some(action) { return .Duty { action } }
+    let consent = antigen.Protocol.consent(d.stay, p.tab, p.client, own.id ?? "")?
+    if !consent.missing.is_empty() { return .Duty { action: CONSENT.clone() } }
+    p.event.detail("consent", if consent.is_kept { "persistent_consent" } else { "no_consent_required" })
+    .Through
+}
+
+priv fn engine(mut p: antigen.passage.Passage, step: Option<str>) -> antigen.cascade.End
+    needs { sql.Db, antigen.Hemostat, std.sys.Random, std.sys.Clock } fails { sql.Error, clot.Error, antigen.Busy, antigen.passage.Stop }
+{
+    if step is .Some(id) { antigen.cascade.act(mut p, id)? } else { antigen.cascade.go(mut p)? }
+}
+
+pub const CONSENT: str = "OAUTH_GRANT"
+
+/// Answers after [[Desk.run]], and stores the login or ends it.
+pub fn Desk.answer(d: Desk, mut t: Tray, mut p: antigen.passage.Passage, outcome: Outcome) -> aorta.Reply
+    needs { sql.Db, hilum.Trail, antigen.Protocol, std.Log, std.sys.Random } fails { sql.Error, clot.Error, aorta.Fault }
+{
+    let client_id = p.client.client_id.clone() ?? ""
+    match outcome {
+        .Page { screen, .. } => {
+            if screen.kind is .Cancelled {
+                antigen.guard.give_back(mut p)?
+                t.take_events(mut p)
+                return d.leave(mut t, p.client, p.tab, .Cancelled)?
+            }
+            let code = antigen.passage.code_of(mut p.tab)?
+            let is_kept = d.keep(mut p.tab)?
+            antigen.guard.give_back(mut p)?
+            t.take_events(mut p)
+            if !is_kept { return d.lost(mut t, p.client)? }
+            d.show(mut p, screen, code)?
+        }
+        .Duty { action } => {
+            p.tab.state.action = .Some(antigen.passage.REQUIRED_ACTIONS.clone())
+            p.set_note(antigen.passage.CURRENT_PATH, "required-action")
+            p.set_note(antigen.passage.CURRENT_STEP, action)
+            let is_kept = d.keep(mut p.tab)?
+            antigen.guard.give_back(mut p)?
+            t.take_events(mut p)
+            if !is_kept { return d.lost(mut t, p.client)? }
+            go_to(d.address("required-action", client_id, p.tab, .Some(action.clone())))
+        }
+        .Through => d.finish(mut t, mut p)?,
+    }
+}
+
+/// The answer when the client does not want any page: the login goes through, or the client hears why not.
+/// Nothing is stored then.
+priv fn Desk.answer_silently(d: Desk, mut t: Tray, mut p: antigen.passage.Passage, outcome: Outcome) -> aorta.Reply
+    needs { sql.Db, hilum.Trail, antigen.Protocol, std.Log, std.sys.Random } fails { sql.Error, clot.Error, aorta.Fault }
+{
+    let why: antigen.Farewell = match outcome {
+        .Through => return d.finish(mut t, mut p)?,
+        .Duty { .. } => .InteractionRequired,
+        .Page { screen, stop } => {
+            // An identity provider can answer without a page too.
+            if screen.kind is .Broker { is_silent: true, .. } {
+                d.set_restart(mut t, p.client, p.tab)?
+                return d.answer(mut t, mut p, outcome)?
+            }
+            match stop {
+                .None => .LoginRequired,
+                .Some(.LevelMissed { .. }) => .LevelMissed,
+                .Some(_) => {
+                    antigen.guard.give_back(mut p)?
+                    t.take_events(mut p)
+                    return d.show(mut p, screen, "")?
+                }
+            }
+        }
+    }
+    antigen.guard.give_back(mut p)?
+    t.take_events(mut p)
+    antigen.Protocol.turn_away(d.stay, p.client, antigen.identity.ClientData.of(p.tab.state), why, d.now)?.with_header("Cache-Control", NO_STORE)
+}
+
+/// Behind the flow, an event says what came of it.
+fn tell_all(mut p: antigen.passage.Passage) {
+    let _ = p.event.details.remove("auth_type")
+    p.event.detail("remember_me", if p.has_flag(antigen.passage.REMEMBER_ME) { "true" } else { "false" })
+}
+
+/// Lets the client in, as the user has just allowed on the consent page.
+pub fn Desk.agree(d: Desk, mut t: Tray, client: plasma.Client, tab: plasma.AuthenticationSession) -> aorta.Reply
+    needs { sql.Db, hilum.Trail, antigen.Protocol, std.Log, std.sys.Random } fails { sql.Error, clot.Error, aorta.Fault }
+{
+    let p = d.passage(mut t, client, tab)?
+    tell_all(mut p)
+    let user = p.user()?
+    let .Some(own) = user else { fail aorta.Fault.internal() }
+    // An administrator can change the scopes while the page is open.
+    let consent = antigen.Protocol.consent(d.stay, p.tab, client, own.id ?? "")?
+    if p.note(SHOWN) != .Some(texts_of(consent.missing)) { return d.show_duty(mut t, mut p, CONSENT)? }
+    if antigen.duty.next(mut p)? is .Some(action) { return d.answer(mut t, mut p, .Duty { action })? }
+    p.has_agreed = true
+    p.event.detail("consent", "consent_granted")
+    d.finish(mut t, mut p)?
+}
+
+/// Tells the client that the user does not let it in.
+pub fn Desk.refuse(d: Desk, mut t: Tray, client: plasma.Client, tab: plasma.AuthenticationSession) -> aorta.Reply
+    needs { sql.Db, antigen.Protocol, std.sys.Random } fails { sql.Error, clot.Error, aorta.Fault }
+{
+    let p = d.passage(mut t, client, tab)?
+    tell_all(mut p)
+    if p.user()? is .Some(own) {
+        p.event.user_id = own.id.clone() ?? ""
+        p.event.detail("username", p.note(antigen.passage.ATTEMPTED_USERNAME) ?? own.username.clone() ?? "")
+    }
+    let data = antigen.identity.ClientData.of(tab.state)
+    p.event.detail("response_type", data.response_type ?? "code")
+    p.event.detail("response_mode", data.response_mode ?? "query")
+    let reply = d.leave(mut t, client, tab, .ConsentDenied)?
+    p.report("rejected_by_user")
+    t.take_events(mut p)
+    reply
+}
+
+/// Ends the login in progress without a user, and tells the client why.
+pub fn Desk.leave(d: Desk, mut t: Tray, client: plasma.Client, tab: plasma.AuthenticationSession, why: antigen.Farewell) -> aorta.Reply
+    needs { sql.Db, antigen.Protocol, std.sys.Random } fails { sql.Error, clot.Error, aorta.Fault }
+{
+    match marrow.login.finish(tab.realm_id, tab.root_id, tab.tab_id, d.now, tab.expires_at)? {
+        .Gone => return d.lost(mut t, client)?,
+        .Last => t.crumbs.expire(.AuthRestart),
+        .Others => {}
+    }
+    antigen.Protocol.turn_away(d.stay, client, antigen.identity.ClientData.of(tab.state), why, d.now)?.with_header("Cache-Control", NO_STORE)
+}
+
+fn Tray.take_events(mut t: Tray, mut p: antigen.passage.Passage) {
+    for own in p.events { t.events.push(own.clone()) }
+    p.events = []
+    t.event = p.event.clone()
+}
+
+/// Ends the login: the user has a session, the browser its cookies, and the client its answer.
+pub fn Desk.finish(d: Desk, mut t: Tray, mut p: antigen.passage.Passage) -> aorta.Reply
+    needs { sql.Db, hilum.Trail, antigen.Protocol, std.Log, std.sys.Random } fails { sql.Error, clot.Error, aorta.Fault }
+{
+    let user = p.user()?
+    let .Some(own) = user else { fail aorta.Fault.internal() }
+    let user_id = own.id.clone() ?? ""
+    t.take_events(mut p)
+    // A browser has one login. Who wants to be somebody else logs out first.
+    if p.visit.is_none() { if d.known(mut t)? is .Some(known) { p.visit = .Some(known.session.clone()) } }
+    let is_other = if p.visit is .Some(session) { session.user_id != user_id } else { p.note(antigen.passage.SSO_AUTH).is_some() }
+    if is_other {
+        antigen.guard.give_back(mut p)?
+        if p.visit is .Some(session) { t.event.detail("existing_user", session.user_id) }
+        t.report("different_user_authenticated")
+        return d.failure_for(.Some(p.client.to_owned()), 400, "differentUserAuthenticated", "")
+    }
+    let is_remembered = p.has_flag(antigen.passage.REMEMBER_ME)
+    t.event.user_id = user_id
+    t.event.detail("username", p.note(antigen.passage.ATTEMPTED_USERNAME) ?? own.username.clone() ?? "")
+    if is_remembered { t.event.detail("remember_me", "true") }
+    let .Some(end) = move d.settle(t, p, own, is_remembered)? else {
+        antigen.guard.give_back(mut p)?
+        return d.lost(mut t, p.client)?
+    }
+    let Ending { reply, session, is_last } = move end
+    p.turn = .None
+    t.events = []
+    if is_last { t.crumbs.expire(.AuthRestart) }
+    d.set_identity(mut t, session)?
+    reply.with_header("Cache-Control", NO_STORE)
+}
+
+priv struct Ending {
+    reply: aorta.Reply,
+    session: plasma.UserSession,
+    /// Whether the browser has no other login in progress.
+    is_last: bool,
+}
+
+/// Turns the login in progress into a session, in one transaction with its events and with whatever the
+/// protocol stores. `.None` if another request has done it before.
+priv fn Desk.settle(d: Desk, t: Tray, p: antigen.passage.Passage, user: plasma.User, is_remembered: bool) -> Option<Ending>
+    needs { sql.Db, hilum.Trail, antigen.Protocol, std.Log, std.sys.Random } fails { sql.Error, clot.Error, aorta.Fault }
+{
+    let stay = d.stay
+    stay.transact({ mut diary =>
+        let tx = diary.tx()
+        let entered: Option<(plasma.UserSession, bool)> = provide { sql.InTx(tx) } { d.enter(p, user, is_remembered)? }
+        let .Some((session, is_last)) = entered else { return .None }
+        let event = t.event.clone()
+        event.session = .Some(session.clone())
+        event.detail("code_id", session.id)
+        if p.has_agreed { antigen.Protocol.agree(stay, tx, p.tab, p.client, user.id ?? "", d.now)? }
+        let reply = antigen.Protocol.welcome(stay, tx, p.tab, p.client, session, mut event, d.now)?
+        for own in t.events { write(mut diary, stay, own) }
+        write(mut diary, stay, event)
+        .Some(Ending { reply: move reply, session, is_last })
+    })?
+}
+
+/// Ends the login in progress and gives the user a session, or `.None` if the login is over. Also says
+/// whether the browser has no other login in progress.
+priv fn Desk.enter(d: Desk, p: antigen.passage.Passage, user: plasma.User, is_remembered: bool) -> Option<(plasma.UserSession, bool)>
+    needs { sql.Db, std.sys.Random } fails { sql.Error, clot.Error }
+{
+    // Only one request can take the login away, so a form that comes twice makes one session. A login that
+    // went through at once was never stored.
+    let is_last = false
+    if p.tab.version >= 0 {
+        let grace = std.num.max((d.stay.realm().access_code_lifespan ?? 0).to_i64(), 1) * 1_000
+        match marrow.login.finish(p.tab.realm_id, p.tab.root_id, p.tab.tab_id, d.now, d.now + grace)? {
+            .Gone => return .None,
+            .Last => { is_last = true }
+            .Others => {}
+        }
+    }
+    let session = d.session_of(p, user, is_remembered)?
+    antigen.guard.forgive(p, user.id ?? "")?
+    .Some((session, is_last))
+}
+
+/// The session of the user: the one that the browser has, or a new one with a new id.
+priv fn Desk.session_of(d: Desk, p: antigen.passage.Passage, user: plasma.User, is_remembered: bool) -> plasma.UserSession needs { sql.Db, std.sys.Random } fails { sql.Error, clot.Error } {
+    let notes = p.tab.state.user_session_notes.clone()
+    // An earlier login is as old as it was.
+    if p.note(antigen.passage.SSO_AUTH).is_none() { notes.insert("AUTH_TIME", "${d.now / 1_000}") }
+    if p.visit is .Some(old) {
+        let session = old.clone()
+        loop {
+            notes.for_each { name, value => session.notes.insert(name.clone(), value.clone()) }
+            session.last_seen_at = d.now
+            if marrow.session.save(mut session)? { return session }
+            let life = marrow.session.Lifetimes { limits: d.stay.realm().session_limits(), now: d.now }
+            // Somebody logged out in the meantime. This login is a new one.
+            let .Some(again) = marrow.session.find(session.realm_id, session.id, false, life)? else { break }
+            session = again
+        }
+    }
+    let session = plasma.UserSession {
+        id: clot.random_uuid()?, realm_id: p.tab.realm_id.clone(), user_id: user.id.clone() ?? "",
+        login_username: p.note(antigen.passage.ATTEMPTED_USERNAME) ?? user.username.clone() ?? "", ip_address: d.request.address.clone(),
+        auth_method: p.tab.state.protocol.clone() ?? "", remember_me: is_remembered, started_at: d.now, last_seen_at: d.now, notes,
+    }
+    marrow.session.create(session)?
+    session
+}
+
+/// The answer when the login of this address is over. The browser can have finished it a moment ago, in
+/// another tab or with the same form.
+pub fn Desk.lost(d: Desk, mut t: Tray, client: plasma.Client) -> aorta.Reply needs { sql.Db, antigen.Protocol, std.sys.Random } fails { sql.Error, clot.Error, aorta.Fault } {
+    d.revive(mut t, .Some(client.clone()))?
+}
+
+/// Starts a lost login again from the restart cookie, or says that it cannot.
+pub fn Desk.revive(d: Desk, mut t: Tray, client: Option<plasma.Client>) -> aorta.Reply needs { sql.Db, antigen.Protocol, std.sys.Random } fails { sql.Error, clot.Error, aorta.Fault } {
+    let data: Option<antigen.identity.ClientData> = if d.ask.client_data is .Some(text) { antigen.identity.ClientData.decode(text) } else { .None }
+    let cookie = t.crumbs.get(.AuthRestart)
+    if cookie is .Some(sealed) {
+        let wish = antigen.identity.open_wish(d.ring, sealed)
+        if client is .Some(own) && wish is .Some(asked) && own.client_id == .Some(asked.client_id.clone()) {
+            let tab = d.new_tab(mut t, own)?
+            tab.state.protocol = asked.protocol.clone()
+            tab.state.redirect_uri = asked.redirect_uri.clone()
+            tab.state.client_notes = asked.notes.clone()
+            tab.state.auth_notes.insert(antigen.passage.CURRENT_PATH.clone(), "authenticate")
+            tab.state.auth_notes.insert(antigen.passage.FORWARDED_ERROR.clone(), "loginTimeout")
+            // Another tab can have asked for another address, which then is the one that the client sent.
+            if data is .Some(sent) && asked.redirect_uri != .Some(sent.redirect_uri.clone()) && antigen.Protocol.may_return(d.stay, own, sent.redirect_uri) {
+                tab.state.redirect_uri = .Some(sent.redirect_uri.clone())
+                tab.state.client_notes.insert("redirect_uri", sent.redirect_uri.clone())
+            }
+            if !antigen.Protocol.has_address(d.stay, own, tab.state) { return d.address_gone(mut t, own) }
+            let _ = d.keep(mut tab)?
+            t.event.detail("restart_after_timeout", "true")
+            t.report("expired_code")
+            return go_to(d.address("authenticate", asked.client_id, tab, .None))
+        }
+    }
+    if d.known(mut t)?.is_some() { return d.already_in(mut t, client, data)? }
+    // The cookie was damaged or belongs to another client.
+    if cookie.is_some() { t.report("invalid_code") }
+    t.report("cookie_not_found")
+    d.failure_for(client, 400, if cookie.is_some() { "invalidCodeMessage" } else { "cookieNotFoundMessage" }, "")
+}
+
+/// The page for a login whose client no longer has the address for the answer.
+pub fn Desk.address_gone(d: Desk, mut t: Tray, client: plasma.Client) -> aorta.Reply needs { antigen.Protocol } {
+    t.report("invalid_redirect_uri")
+    d.failure_for(.Some(client.clone()), 400, "invalidParameterMessage", "redirect_uri")
+}
+
+/// Ends the login that the browser has already, and everything that is in progress beside it, together with the
+/// event so far.
+pub fn Desk.log_out(d: Desk, mut t: Tray, session_id: str, root_id: str) needs { sql.Db, hilum.Trail, std.Log } fails { sql.Error, aorta.Fault } {
+    let realm_id = d.volume.rules.realm_id
+    d.stay.transact({ mut diary =>
+        provide { sql.InTx(diary.tx()) } {
+            let _ = marrow.session.delete(realm_id, session_id, false)?
+            let _ = marrow.login.delete_root(realm_id, root_id)?
+        }
+        write(mut diary, d.stay, t.event)
+    })?
+    t.forget()
+}
+
+/// Somebody who is logged in comes back to an old address.
+priv fn Desk.already_in(d: Desk, mut t: Tray, client: Option<plasma.Client>, data: Option<antigen.identity.ClientData>) -> aorta.Reply
+    needs { sql.Db, antigen.Protocol, std.sys.Random } fails { sql.Error, clot.Error, aorta.Fault }
+{
+    if client is .Some(own) && data is .Some(sent) {
+        if antigen.Protocol.may_return(d.stay, own, sent.redirect_uri) {
+            let reply = antigen.Protocol.turn_away(d.stay, own, sent, .LoggedInAlready, d.now)?
+            t.event.detail("redirected_to_client", "true")
+            t.event.detail("redirect_uri", sent.redirect_uri)
+            t.event.detail("response_type", sent.response_type ?? "code")
+            t.event.detail("response_mode", sent.response_mode ?? "query")
+            t.report("already_logged_in")
+            return reply.with_header("Cache-Control", NO_STORE)
+        }
+    }
+    t.event.detail("redirected_to_client", "false")
+    t.report("already_logged_in")
+    let onward: Option<skin.Onward> = .None
+    if client is .Some(own) { if d.way_out(own) is .Some(url) { onward = .Some(.Application { url }) } }
+    d.stay.page(400, skin.TongueWishes {}, { frame =>
+        skin.info_page(frame, skin.InfoView { text: frame.tongue.say("alreadyLoggedIn", []), onward: onward.clone() })
+    }).with_header("Cache-Control", NO_STORE)
+}

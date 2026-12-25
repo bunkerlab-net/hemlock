@@ -1,0 +1,251 @@
+/// Protection against guessing passwords and codes, by the realm's settings.
+///
+/// Every try to log in as somebody first takes a turn, which only one request in all replicas has. So the
+/// lock is looked at before the password, and a failure counts before the next try begins. A user who does
+/// not exist gets the same work and the same waiting, in a row that only stands for them.
+namespace antigen.guard
+
+/// Whether a user may try to log in.
+@derive(Copy, Eq, Show)
+pub enum Lock { Open, Temporary, Permanent }
+
+/// How long a turn lasts when its replica dies. A password check waits 10 seconds at most and hashes for
+/// less than one.
+priv const TURN_MS: i64 = 30_000
+/// How long a request waits for its turn.
+priv const WAIT_MS: i64 = 10_000
+
+pub const DISABLED_REASON: str = "disabledReason"
+pub const PERMANENT_LOCKOUT: str = "permanentLockout"
+
+/// The credentials whose failures count.
+priv fn counts(category: str) -> bool { category == antigen.PASSWORD || category == antigen.OTP || category == antigen.RECOVERY_CODES }
+
+/// The row for a user that does not exist. There are 1024 in each realm, so two names rarely wait for each
+/// other.
+priv fn decoy(name: str) -> str { "nobody-${std.bytes.load_u64_be(std.crypto.sha256(plasma.java.lower(name)), 0) % 1024}" }
+
+fn is_on(realm: plasma.Realm) -> bool { realm.brute_force_protected ?? false }
+
+/// Takes the turn of this user, or of who has this name if nobody does. Fails with `Busy` if others are in
+/// front for too long, or if too many wait here.
+fn take(mut p: antigen.passage.Passage, user: Option<plasma.User>, name: str) -> Lock
+    needs { sql.Db, antigen.Hemostat, std.sys.Clock } fails { sql.Error, antigen.Busy }
+{
+    if !is_on(p.realm) { return .Open }
+    let id = if user is .Some(own) { own.id.clone() ?? "" } else { decoy(name) }
+    if p.turn is .Some(own) { if own.failure.user_id == id { return look(p.realm, user, own) } }
+    give_back(mut p)?
+    p.turn = marrow.failure.take_turn(p.rules.realm_id, id, TURN_MS)?
+    if p.turn.is_none() {
+        antigen.Hemostat.stand_by()?
+        defer antigen.Hemostat.step_away()
+        p.turn = wait(p.rules.realm_id, id)?
+    }
+    let .Some(own) = p.turn else { fail antigen.Busy {} }
+    look(p.realm, user, own)
+}
+
+priv fn wait(realm_id: str, user_id: str) -> Option<marrow.failure.Turn> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let waited: i64 = 0
+    let pause: i64 = 5
+    while waited < WAIT_MS {
+        std.time.sleep(std.time.millis(pause))
+        waited += pause
+        if marrow.failure.take_turn(realm_id, user_id, TURN_MS)? is .Some(turn) { return .Some(turn) }
+        pause = std.num.min(pause * 2, 100)
+    }
+    .None
+}
+
+/// The lock of a user whose turn it is.
+priv fn look(realm: plasma.Realm, user: Option<plasma.User>, turn: marrow.failure.Turn) -> Lock {
+    if user is .Some(own) {
+        if !(own.enabled ?? false) && is_locked_out(own) { return .Permanent }
+        if (realm.permanent_lockout ?? false) && turn.failure.temporary_lockouts > (realm.max_temporary_lockouts ?? 0).to_i64() { return .Permanent }
+    }
+    // Keycloak counts whole seconds.
+    if turn.now / 1_000 < turn.failure.locked_until / 1_000 { .Temporary } else { .Open }
+}
+
+/// Whether too many failures disabled the user, and no administrator.
+pub fn is_locked_out(user: plasma.User) -> bool {
+    let .Some(attributes) = user.attributes else { return false }
+    let .Some(values) = attributes.get_view(DISABLED_REASON) else { return false }
+    values.len() > 0 && values[0] == PERMANENT_LOCKOUT
+}
+
+/// Lets the next one try, if this request has a turn. Nothing counts.
+pub fn give_back(mut p: antigen.passage.Passage) needs { sql.Db } fails { sql.Error } {
+    let held = p.turn.take()
+    if held is .Some(turn) { let _ = marrow.failure.end_turn(turn, turn.failure)? }
+}
+
+/// What a failure does.
+struct Verdict {
+    failure: plasma.LoginFailure,
+    is_locked: bool = false,
+    is_locked_out: bool = false,
+}
+
+priv fn whole(value: Option<i32>) -> i64 { (value ?? 0).to_i64() }
+
+/// Counts one failure, as `DefaultBruteForceProtector` does. `now` is in milliseconds.
+fn count(realm: plasma.Realm, before: plasma.LoginFailure, address: str, is_second: bool, now: i64) -> Verdict {
+    let own = before.clone()
+    // The database can read its clock before it waits for the one in front.
+    let now = std.num.max(now, before.last_failure_at)
+    let (lasts, lockouts) = (realm.permanent_lockout ?? false, whole(realm.max_temporary_lockouts))
+    // Without temporary locks, nothing is ever forgotten.
+    let at_once = lasts && lockouts == 0
+    let since = if before.last_failure_at > 0 { now.saturating_sub(before.last_failure_at) } else { 0 }
+    if !at_once && since > whole(realm.max_delta_time_seconds) * 1_000 {
+        own.failures = 0
+        own.temporary_lockouts = 0
+        own.locked_until = 0
+    }
+    own.last_ip = address.clone()
+    own.last_failure_at = now
+    own.failures = own.failures.saturating_add(1)
+    let factor = whole(realm.failure_factor)
+    let step = whole(realm.wait_increment_seconds)
+    let wait: i64 = if at_once { 0 } else if (realm.brute_force_strategy ?? .Multiple) is .Linear {
+        step.saturating_mul(own.failures.saturating_sub(factor).saturating_add(1))
+    } else if factor > 0 { step.saturating_mul(own.failures / factor) } else { 0 }
+    let is_quick = wait <= 0 && before.last_failure_at > 0 && since < (realm.quick_login_check_milli_seconds ?? 0)
+    if is_quick { wait = whole(realm.minimum_quick_login_wait_seconds) }
+    let is_locked = false
+    if wait > 0 {
+        if !at_once { wait = std.num.min(wait, whole(realm.max_failure_wait_seconds)) }
+        if !is_quick { own.temporary_lockouts = own.temporary_lockouts.saturating_add(1) }
+        if is_quick || !lasts || own.temporary_lockouts <= lockouts {
+            own.locked_until = (now / 1_000).saturating_add(wait).saturating_mul(1_000)
+            is_locked = true
+        }
+    }
+    if is_second { own.secondary_failures = own.secondary_failures.saturating_add(1) }
+    let seconds = whole(realm.max_secondary_auth_failures)
+    let is_locked_out = is_second && seconds > 0 && own.secondary_failures > seconds
+        || lasts && (own.temporary_lockouts > lockouts || lockouts == 0 && own.failures >= factor)
+    Verdict { failure: own, is_locked, is_locked_out }
+}
+
+/// Counts a failed try of the user of this login. `category` is the kind of credential that failed, and
+/// unset for steps that check none. A failure that locks the user waits for [[carry_out]], because its event
+/// belongs to it.
+fn fail_try(mut p: antigen.passage.Passage, category: Option<str>) needs { sql.Db } fails { sql.Error } {
+    if !is_on(p.realm) || !counts(category ?? antigen.PASSWORD) { return }
+    // The step has said in the event who it was. For a name that nobody has, the turn goes back as it was.
+    let user_id = p.event.user_id.clone()
+    if user_id.is_empty() { if p.user()? is .Some(user) { user_id = user.id.clone() ?? "" } }
+    if user_id.is_empty() { return }
+    let is_second = category == .Some(antigen.OTP.clone())
+    let own: Option<marrow.failure.Turn> = .None
+    let held = p.turn.take()
+    if held is .Some(turn) {
+        if turn.failure.user_id == user_id {
+            let counted = count(p.realm, turn.failure, p.request.address, is_second, turn.now)
+            let is_change = counted.is_locked || counted.is_locked_out
+            if !is_change && marrow.failure.end_turn(turn, counted.failure)? { return }
+            if is_change { own = .Some(turn) }
+        } else { let _ = marrow.failure.end_turn(turn, turn.failure)? }
+    }
+    p.deeds.push(.Failure { user_id, is_second, turn: own })
+}
+
+/// A change that the audit trail tells about. Both are stored in one transaction.
+enum Deed {
+    /// A failed try. `turn` is still taken.
+    Failure { user_id: str, is_second: bool, turn: Option<marrow.failure.Turn> },
+    /// A login that has to end, for example because the user has too many.
+    Logout { session: plasma.UserSession },
+}
+
+/// Makes a change inside the transaction of the caller, and returns its events.
+fn carry_out(p: antigen.passage.Passage, deed: Deed) -> Vec<antigen.passage.Happening> needs { sql.Db } fails { sql.Error } {
+    match deed {
+        .Failure { user_id, is_second, turn } => tell(p, count_now(p, user_id, is_second, turn)?)?,
+        .Logout { session } => {
+            if !marrow.session.delete(p.rules.realm_id, session.id, false)? { return [] }
+            let own = p.event.clone()
+            own.type = "LOGOUT"
+            own.user_id = session.user_id.clone()
+            own.session = .Some(session.clone())
+            [own]
+        }
+    }
+}
+
+priv fn count_now(p: antigen.passage.Passage, user_id: str, is_second: bool, turn: Option<marrow.failure.Turn>) -> Verdict needs { sql.Db } fails { sql.Error } {
+    if turn is .Some(own) {
+        let counted = count(p.realm, own.failure, p.request.address, is_second, own.now)
+        if marrow.failure.end_turn(own, counted.failure)? { return counted }
+    }
+    // The turn was over, or there was none.
+    let now = marrow.database_time()?
+    sql.tx_write(|mut tx: sql.Tx| -> Verdict {
+        let own = count(p.realm, marrow.failure.lock(tx, p.rules.realm_id, user_id)?, p.request.address, is_second, now)
+        marrow.failure.store(tx, own.failure)?
+        own
+    })?
+}
+
+/// Locks the user as far as the failure asks for it, and returns the events.
+priv fn tell(p: antigen.passage.Passage, counted: Verdict) -> Vec<antigen.passage.Happening> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<antigen.passage.Happening> = []
+    if counted.is_locked { out.push(lock_event("USER_DISABLED_BY_TEMPORARY_LOCKOUT", counted.failure)) }
+    if counted.is_locked_out {
+        lock_out(p.rules.realm_id, counted.failure.user_id)?
+        out.push(lock_event("USER_DISABLED_BY_PERMANENT_LOCKOUT", counted.failure))
+    }
+    out
+}
+
+priv fn lock_event(type: str, failure: plasma.LoginFailure) -> antigen.passage.Happening {
+    let own = antigen.passage.Happening { type: type.clone(), user_id: failure.user_id.clone() }
+    own.detail("reason", "brute_force_attack detected")
+    own.detail("num_failures", "${failure.failures}")
+    if type == "USER_DISABLED_BY_TEMPORARY_LOCKOUT" { own.detail("not_before", local_time(failure.locked_until)) }
+    own
+}
+
+/// A time as Java's `LocalDateTime` writes it, in UTC.
+fn local_time(at: i64) -> str {
+    let seconds = at / 1_000
+    let day = std.time.civil_from_days(std.num.clamp(seconds / 86_400, std.time.CIVIL_MIN_DAY, std.time.CIVIL_MAX_DAY))
+    let rest = seconds % 86_400
+    let out = "${day.year}-${two(day.month.to_i64())}-${two(day.day.to_i64())}T${two(rest / 3_600)}:${two(rest / 60 % 60)}"
+    if rest % 60 != 0 { out.push(":${two(rest % 60)}") }
+    out
+}
+
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+priv fn lock_out(realm_id: str, user_id: str) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            if marrow.user.lock(realm_id, user_id)? is .Some(user) {
+                let attributes = user.attributes.clone() ?? std.BTreeMap.new()
+                attributes.insert(DISABLED_REASON.clone(), [PERMANENT_LOCKOUT.clone()])
+                marrow.user.update(realm_id, user_id, plasma.User { enabled: .Some(false), attributes: .Some(attributes) })?
+            }
+        }
+    })?
+}
+
+/// Forgets the failures of a user who has logged in, and ends the turn. Failures of a second factor stay
+/// until the user gets through one.
+fn forgive(p: antigen.passage.Passage, user_id: str) needs { sql.Db } fails { sql.Error } {
+    let used = p.used()
+    let is_clean = is_on(p.realm) && used.any({ own => counts(own) })
+    let with_second = used.contains(antigen.OTP)
+    if p.turn is .Some(turn) {
+        if is_clean && turn.failure.user_id == user_id {
+            let fresh = plasma.LoginFailure {
+                realm_id: turn.failure.realm_id.clone(), user_id: turn.failure.user_id.clone(), secondary_failures: if with_second { 0 } else { turn.failure.secondary_failures },
+            }
+            if marrow.failure.end_turn(turn, fresh)? { return }
+        } else { let _ = marrow.failure.end_turn(turn, turn.failure)? }
+    }
+    if is_clean { marrow.failure.forgive(p.rules.realm_id, user_id, with_second)? }
+}
