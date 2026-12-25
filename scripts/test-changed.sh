@@ -30,13 +30,15 @@ for file in "$@" "${deleted[@]}"; do
     esac
 done
 if $compile; then blood check; fi
-if $all; then exec blood test; fi
+# As in CI, where machines are slow. Here, others may use the processor at the same time.
+limit=(--timeout 120)
+if $all; then exec blood test "${limit[@]}"; fi
 if [ "${#targets[@]}" -eq 0 ]; then exit 0; fi
 
 # `blood test` exits with 2 when no test reaches the files, which is fine, but also when code does not
 # compile. Only its message tells the two apart.
 code=0
-output=$(blood test --all-reaching "${targets[@]}" 2>&1) || code=$?
+output=$(blood test --all-reaching "${targets[@]}" "${limit[@]}" 2>&1) || code=$?
 printf '%s\n' "$output"
 if [ "$code" -eq 2 ] && [[ $output == *"refused : no matching tests"* ]]; then exit 0; fi
 exit "$code"
