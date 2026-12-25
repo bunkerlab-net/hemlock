@@ -88,23 +88,23 @@ policies that name roles, groups or users.
 
 ## What it costs
 
-A server with 10,000 resources and 1,000 policies, and a realm with 100,000 users in 100 groups and 600 admin permissions and
-policies, on a busy machine with 12 cores and a release build:
+`scripts/bench-lymph.sh` measures a server with 10,000 resources and 1,000 policies, and a realm with 100,000 users in 100 groups
+and 600 admin permissions and policies. This is the shortest of three times on a busy machine with 12 cores:
 
 | What | PostgreSQL 19 | SQLite |
 | --- | --- | --- |
-| Decide one resource | 19 ms | 39 ms |
-| Decide 2,000 resources in one request | 150 ms | 73 ms |
-| All permissions of a user | 130 ms | 62 ms |
-| Find a resource by its path | 160 ms | 22 ms |
-| Find 2,000 resources by their paths in one request | 1.4 s | 40 ms |
-| Import, export | 1.8 s, 390 ms | 870 ms, 160 ms |
-| A page of 20 users without a limit | 1 ms | 16 ms |
-| A page of 20 users, with the rights for each, for somebody who may see 10 groups and 5 users | 29 ms | 47 ms |
-| The number of these 10,005 users | 35 ms | 42 ms |
-| The same page for somebody who may see everybody but 10 groups | 23 ms | 49 ms |
-| The same page for somebody with a permission for 20,000 single users | 460 ms | 410 ms |
-| Save such a permission | 6.4 s | 2.2 s |
+| Decide one resource | 6 ms | 7 ms |
+| Decide 2,000 resources in one request | 70 ms | 56 ms |
+| All permissions of a user | 62 ms | 64 ms |
+| Find a resource by its path | 15 ms | 26 ms |
+| Find 2,000 resources by their paths in one request | 23 ms | 43 ms |
+| Import, export | 2.3 s, 120 ms | 660 ms, 180 ms |
+| A page of 20 users without a limit | 1 ms | 17 ms |
+| A page of 20 users, with the rights for each, for somebody who may see 10 groups and 5 users | 20 ms | 59 ms |
+| The number of these 10,005 users | 28 ms | 46 ms |
+| The same page for somebody who may see everybody but 10 groups | 24 ms | 58 ms |
+| The same page for somebody with a permission for 20,000 single users | 340 ms | 500 ms |
+| Save such a permission | 4.7 s | 3.3 s |
 
 That is quick enough without a cache. Give permissions for groups where there are thousands of users.
 

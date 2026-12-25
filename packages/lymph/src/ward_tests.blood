@@ -9,7 +9,8 @@ priv const GUARD: str = "client-permissions"
 priv const USUAL_CLIENTS: str = "account account-console admin-cli broker security-admin-console"
 priv const USUAL_ROLES: str = "default-roles-wards offline_access uma_authorization"
 
-priv fn build() -> plasma.Realm needs { sql.Db, std.sys.Fs, std.sys.Random } fails { sql.Error, std.os.Errno, std.sys.IoError, std.Malformed, std.json.Bad, plasma.Rejected, Refused, marrow.client.Unsupported } {
+/// Without `wanted` it has all policies of the recording.
+priv fn build(wanted: str = "") -> plasma.Realm needs { sql.Db, std.sys.Fs, std.sys.Random } fails { sql.Error, std.os.Errno, std.sys.IoError, std.Malformed, std.json.Bad, plasma.Rejected, Refused, marrow.client.Unsupported } {
     let realm: plasma.Realm = plasma.decode(std.sys.Fs.read_text("packages/lymph/testdata/wards.json")?)?
     plant(realm)?
     for name in USUAL_CLIENTS.split(" ") { marrow.client.create(WARDS, "client-$name", plasma.Client { client_id: .Some(name.clone()) })? }
@@ -20,23 +21,27 @@ priv fn build() -> plasma.Realm needs { sql.Db, std.sys.Fs, std.sys.Random } fai
     marrow.client.create(WARDS, GUARD, plasma.Client { client_id: .Some(lymph.schema.CLIENT) })?
     lymph.schema.plant(WARDS, GUARD)?
     marrow.realm.set_admin_client(WARDS, .Some(GUARD))?
-    for policy in items(recorded("wards-policies")?) { let _ = lymph.server.add_policy(WARDS, GUARD, text_of(part(policy, "type")), plasma.decode(policy.encode())?)? }
+    for policy in items(recorded("wards-policies")?) { if wanted.is_empty() || " $wanted ".contains(" ${text_of(part(policy, "name"))} ") { let _ = lymph.server.add_policy(WARDS, GUARD, text_of(part(policy, "type")), plasma.decode(policy.encode())?)? } }
     realm
 }
 
-/// Adds the permissions of a scenario, each a list of name, type, scopes, resources and policies.
-priv fn permit(own: std.json.Value) needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, Refused } {
-    let name = text_of(item(own, 0))
+/// A permission of a scenario, which is a list of name, type, scopes, resources and policies.
+priv fn form_of(own: std.json.Value) -> plasma.PolicyForm {
     let resources = text_of(item(own, 3))
-    let _ = lymph.server.add_policy(WARDS, GUARD, "scope", plasma.PolicyForm {
-        id: .Some("permission-$name"),
-        name: .Some(name),
+    plasma.PolicyForm {
+        id: .Some("permission-${text_of(item(own, 0))}"),
+        name: .Some(text_of(item(own, 0))),
         resource_type: .Some(text_of(item(own, 1))),
         scopes: .Some([part.clone() for part in text_of(item(own, 2)).split(",")]),
         resources: if resources == "-" { .None } else { .Some([part.clone() for part in resources.split(",")]) },
         policies: .Some([part.clone() for part in text_of(item(own, 4)).split(",")]),
-    })?
+    }
 }
+
+/// What a permission says, without its number in the scenario.
+priv fn line_of(own: std.json.Value) -> str { std.text.join([text_of(item(own, i)) for i in 1..5], " ") }
+
+priv fn permit(own: std.json.Value) needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, Refused } { let _ = lymph.server.add_policy(WARDS, GUARD, "scope", form_of(own))? }
 
 /// Opens the realm for a person, or for a person with another client: `rex@gate`.
 priv fn enter(realm: plasma.Realm, who: str) -> lymph.ward.Ward needs { sql.Db } fails { sql.Error, std.json.Bad } {
@@ -69,12 +74,12 @@ priv fn given(mut ward: lymph.ward.Ward, client: Option<str>, receiver: lymph.wa
 }
 
 /// Answers a request of the admin API as its route will. The text is the status and what is in the
-/// body.
-priv fn answer(mut ward: lymph.ward.Ward, path: str) -> str needs { sql.Db } fails { sql.Error, Undecided, std.json.Bad } {
-    reply(mut ward, path) catch { Refused { status, .. } => "$status ", _ => ? }
+/// body. `known` has the rights for the users of this scenario, which are asked for together.
+priv fn answer(mut ward: lymph.ward.Ward, known: std.BTreeMap<str, lymph.ward.UserRights>, path: str) -> str needs { sql.Db } fails { sql.Error, Undecided, std.json.Bad } {
+    reply(mut ward, known, path) catch { Refused { status, .. } => "$status ", _ => ? }
 }
 
-priv fn reply(mut ward: lymph.ward.Ward, path: str) -> str needs { sql.Db } fails { sql.Error, Undecided, Refused, std.json.Bad } {
+priv fn reply(mut ward: lymph.ward.Ward, known: std.BTreeMap<str, lymph.ward.UserRights>, path: str) -> str needs { sql.Db } fails { sql.Error, Undecided, Refused, std.json.Bad } {
     let refused = "403 "
     let steps = [step.clone() for step in path.split("/")]
     if path.starts_with("evaluate ") {
@@ -97,7 +102,7 @@ priv fn reply(mut ward: lymph.ward.Ward, path: str) -> str needs { sql.Db } fail
         return names(usernames(ward.find_users(filter, false, page)?))
     }
     if path.starts_with("/users/") && steps.len() == 3 {
-        let own = ward.users([steps[2].clone()])?[0]
+        let own = known.get_cloned(steps[2]) ?? ward.users([steps[2].clone()])?[0]
         if !own.view { return refused }
         return "200 view ${own.view} manage ${own.manage} roles ${own.map_roles} groups ${own.manage_group_membership} impersonate ${own.impersonate} delegate ${own.delegate} password ${own.reset_password}"
     }
@@ -171,39 +176,91 @@ priv fn theirs(path: str, row: std.json.Value) -> str {
     "$status view ${text_of(part(body, "view"))} configure ${text_of(part(body, "configure"))} manage ${text_of(part(body, "manage"))}"
 }
 
-/// Plays every scenario, or with a bigger step only some of them. The queries are the same for all, so
-/// PostgreSQL gets a part.
-priv fn replay_wards(name: str, step: u64) -> Vec<str> needs { sql.Db, std.sys.Fs, std.sys.Random } fails { sql.Error, std.os.Errno, std.sys.IoError, std.Malformed, std.json.Bad, plasma.Rejected, Refused, Undecided, marrow.client.Unsupported } {
+/// Plays every scenario from one number up to another, or with a bigger step only some of them. The queries
+/// are the same for all, so PostgreSQL gets a part. The first ones go through the forms, and the others are
+/// stored in one step.
+priv fn replay_wards(from: u64, to: u64, step: u64) -> Vec<str> needs { sql.Db, std.sys.Fs, std.sys.Random } fails { sql.Error, std.os.Errno, std.sys.IoError, std.Malformed, std.json.Bad, plasma.Rejected, Refused, Undecided, marrow.client.Unsupported } {
     let realm = build()?
     let wrong: Vec<str> = []
-    let count: u64 = 0
-    let scenarios = items(recorded(name)?)
-    for place in 0..scenarios.len() {
-        if place % step != 0 { continue }
+    let scenarios = items(recorded("wards-answers")?)
+    assert from < scenarios.len()
+    let has_forms = from == 0
+    let board = Board { realm_id: WARDS, server: GUARD }
+    if !has_forms {
+        let objects = std.BTreeMap.new<str, lymph.schema.Kind>()
+        for place in from..std.num.min(to, scenarios.len()) {
+            for own in items(part(scenarios[place], "permissions")) { for id in form_of(own).resources ?? [] { objects.insert(id.clone(), lymph.schema.kind_of(text_of(item(own, 1))) ?? .Users) } }
+        }
+        board = set_board(WARDS, GUARD, [(objects.get_cloned(id) ?? .Users, id.clone()) for id in objects.keys_cloned()])?
+    }
+    for place in from..std.num.min(to, scenarios.len()) {
+        if (place - from) % step != 0 { continue }
         let scenario = scenarios[place]
         let title = text_of(part(scenario, "name"))
         let own_realm = realm.clone()
         own_realm.admin_permissions_enabled = .Some(title != "switched-off")
-        for own in items(part(scenario, "permissions")) { permit(own)? }
-        let current = "una"
-        let ward = enter(own_realm, current)?
-        for row in items(part(scenario, "asked")) {
+        let permissions = items(part(scenario, "permissions"))
+        if has_forms { for own in permissions { permit(own)? } } else { board.permit([form_of(own) for own in permissions])? }
+        let current = ""
+        let ward = enter(own_realm, "una")?
+        let known = std.BTreeMap.new<str, lymph.ward.UserRights>()
+        let asked = items(part(scenario, "asked"))
+        for row in asked {
             let who = text_of(item(row, 0))
             let path = text_of(item(row, 1))
             if who != current {
-                ward = enter(own_realm, who)?
+                if who != "una" || !current.is_empty() { ward = enter(own_realm, who)? }
                 current = who.clone()
+                let users = [text_of(item(own, 1))[7..].clone() for own in asked if text_of(item(own, 0)) == who && text_of(item(own, 1)).starts_with("/users/user-") && !text_of(item(own, 1))[7..].contains("/")]
+                let rights = ward.users(users)?
+                known.clear()
+                for i in 0..users.len() { known.insert(users[i].clone(), rights[i]) }
             }
-            let ours = answer(mut ward, path)?
+            let ours = answer(mut ward, known, path)?
             let expected = theirs(path, row)
-            count += 1
-            // Only the view was recorded in the matrix, because nothing else can differ.
-            if name == "matrix-answers" && ours.starts_with("200") { ours = "200 true" }
             if ours != expected { wrong.push("$title $who $path\n  ours   $ours\n  theirs $expected\n  permissions ${part(scenario, "permissions").encode()}") }
         }
-        for own in items(part(scenario, "permissions")) { lymph.server.delete_policy(WARDS, GUARD, "permission-${text_of(item(own, 0))}")? }
+        if has_forms { for own in permissions { lymph.server.delete_policy(WARDS, GUARD, "permission-${text_of(item(own, 0))}")? } }
     }
-    assert count * step > 1000
+    wrong
+}
+
+/// Every combination of permissions for `ann`, her group, all groups and all users. Only whether each user
+/// can be viewed was recorded, because nothing else can differ.
+priv fn replay_matrix(step: u64) -> Vec<str> needs { sql.Db, std.sys.Fs, std.sys.Random } fails { sql.Error, std.os.Errno, std.sys.IoError, std.Malformed, std.json.Bad, plasma.Rejected, Refused, Undecided, marrow.client.Unsupported } {
+    let realm = build("una not-una rex")?
+    realm.admin_permissions_enabled = .Some(true)
+    let board = set_board(WARDS, GUARD, [(lymph.schema.Kind.Users, "user-ann"), (.Groups, "group-a")])?
+    // All permissions are there at once, and each scenario leaves some out.
+    let scenarios = items(recorded("matrix-answers")?)
+    let all = std.BTreeMap.new<str, plasma.PolicyForm>()
+    for scenario in scenarios { for own in items(part(scenario, "permissions")) { all.insert(line_of(own), form_of(own)) } }
+    let forms: Vec<plasma.PolicyForm> = []
+    all.for_each { line, form =>
+        let own = form.clone()
+        own.name = .Some(line.clone())
+        forms.push(own)
+    }
+    assert forms.len() == 12
+    board.permit(forms)?
+    let chart = marrow.authorization.chart(WARDS, GUARD, .All)? ?? fail sql.Error.NotFound
+    let ward = enter(realm, "una")?
+    ward.load()?
+    let wrong: Vec<str> = []
+    assert scenarios.len() == 256
+    for place in 0..scenarios.len() {
+        if place % step != 0 { continue }
+        let scenario = scenarios[place]
+        let lines = [line_of(own) for own in items(part(scenario, "permissions"))]
+        let own_chart = chart.clone()
+        own_chart.rules.retain { rule => rule.type != "scope" || holds(lines, rule.name) }
+        ward.adopt(GUARD, own_chart)?
+        let asked = items(part(scenario, "asked"))
+        let rights = ward.users([text_of(item(row, 1))[7..].clone() for row in asked])?
+        for i in 0..asked.len() {
+            if rights[i].view != (item(asked[i], 2).as_i64() == .Some(200)) { wrong.push("${text_of(part(scenario, "name"))}: ${asked[i].encode()}") }
+        }
+    }
     wrong
 }
 
@@ -351,24 +408,50 @@ test "no administrator raises himself" {
     }
 }
 
-test "limited administrators see and do what they do in Keycloak" {
+/// The scenarios in the order of the script: what one permission of each kind gives, whom each policy
+/// means, and how permissions meet.
+test "limited administrators see and do what one permission gives in Keycloak" {
     provide { std.sys.Host } {
-        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } { expect_none(replay_wards("wards-answers", 1)?) }
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } { expect_none(replay_wards(0, 30, 1)?) }
         if postgres_url() is .Some(url) {
             let pool = postgres_specimen(url)?
             defer pool.close()
-            provide { sql.pg.Pooled(pool) } { expect_none(replay_wards("wards-answers", 9)?) }
+            provide { sql.pg.Pooled(pool) } { expect_none(replay_wards(0, u64.MAX, 9)?) }
         }
+    }
+}
+
+test "limited administrators are meant by the same policies as in Keycloak" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } { expect_none(replay_wards(30, 45, 1)?) }
+    }
+}
+
+test "limited administrators are meant by policies about more than their account as in Keycloak" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } { expect_none(replay_wards(45, 60, 1)?) }
+    }
+}
+
+test "limited administrators see and do what several permissions leave in Keycloak" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } { expect_none(replay_wards(60, 78, 1)?) }
+    }
+}
+
+test "limited administrators see and do what the last scenarios leave in Keycloak" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } { expect_none(replay_wards(78, u64.MAX, 1)?) }
     }
 }
 
 test "permissions for a user, his group, all groups and all users meet as in Keycloak" {
     provide { std.sys.Host } {
-        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } { expect_none(replay_wards("matrix-answers", 1)?) }
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } { expect_none(replay_matrix(1)?) }
         if postgres_url() is .Some(url) {
             let pool = postgres_specimen(url)?
             defer pool.close()
-            provide { sql.pg.Pooled(pool) } { expect_none(replay_wards("matrix-answers", 9)?) }
+            provide { sql.pg.Pooled(pool) } { expect_none(replay_matrix(9)?) }
         }
     }
 }

@@ -1,0 +1,209 @@
+/// Measures `lymph` on a server with 10,000 resources and 1,000 policies, and in a realm with 100,000 users in
+/// 100 groups and 600 admin permissions and policies. `scripts/bench-lymph.sh` runs it on both databases.
+namespace treadmill.authorization
+
+priv const REALM: str = "bench"
+priv const SERVER: str = "server"
+priv const RESOURCES: u64 = 10_000
+priv const POLICIES: u64 = 1_000
+priv const USERS: u64 = 100_000
+priv const GROUPS: u64 = 100
+priv const ROUNDS: u64 = 3
+
+/// The shortest time for each thing, in the order in which they came first.
+priv struct Clipboard {
+    names: Vec<str>,
+    best_ns: Vec<u64>,
+}
+
+priv fn Clipboard.note(mut c: Clipboard, name: str, began: u64) needs { std.sys.Clock } {
+    let took = std.sys.Clock.now().saturating_sub(began)
+    for i in 0..c.names.len() {
+        if c.names[i] == name {
+            c.best_ns[i] = std.num.min(c.best_ns[i], took)
+            return
+        }
+    }
+    c.names.push(name.clone())
+    c.best_ns.push(took)
+}
+
+priv fn config_of(name: str, value: str) -> std.BTreeMap<str, Option<str>> {
+    let config = std.BTreeMap.new<str, Option<str>>()
+    config.insert(name.clone(), .Some(value.clone()))
+    config
+}
+
+/// A third of the policies are by role, by user, and either of both. There is one permission for each, for a
+/// type, for ten resources, or for a scope of ten resources.
+priv fn settings() -> plasma.ResourceServer {
+    let half = POLICIES / 2
+    let policies: Vec<plasma.Policy> = []
+    for i in 0..half {
+        let name = Option<str>.Some("p$i")
+        policies.push(match i % 3 {
+            0 => plasma.Policy { name, type: .Some("role"), config: .Some(config_of("roles", "[{\"id\":\"role${i % 50}\",\"required\":false}]")) },
+            1 => plasma.Policy { name, type: .Some("user"), config: .Some(config_of("users", if i % 2 == 0 { "[\"una\"]" } else { "[\"rex\"]" })) },
+            _ => plasma.Policy { name, type: .Some("aggregate"), config: .Some(config_of("applyPolicies", "[\"p${i - 1}\",\"p${i - 2}\"]")), decision_strategy: .Some(.Affirmative) },
+        })
+    }
+    for i in 0..half {
+        let config = config_of("applyPolicies", "[\"p$i\"]")
+        let kind = i % 10
+        if kind == 0 { config.insert("defaultResourceType", .Some("t${i / 10}")) } else { config.insert("resources", .Some(plasma.encode(["r${i * 20 + n}" for n in 0..10u64]))) }
+        if kind > 5 { config.insert("scopes", .Some("[\"s${i % 20}\"]")) }
+        policies.push(plasma.Policy { name: .Some("m$i"), type: .Some(if kind > 5 { "scope" } else { "resource" }), config: .Some(config) })
+    }
+    let resources = [plasma.Resource {
+        name: .Some("r$i"),
+        type: .Some("t${i % 50}"),
+        uris: .Some(["/api/$i/*"]),
+        scopes: [plasma.AuthorizationScope { name: .Some("s${i % 20}") }, plasma.AuthorizationScope { name: .Some("s${(i + 1) % 20}") }],
+    } for i in 0..RESOURCES]
+    plasma.ResourceServer { scopes: .Some([plasma.AuthorizationScope { name: .Some("s$i") } for i in 0..20u64]), resources: .Some(resources), policies: .Some(policies) }
+}
+
+priv fn build() needs { sql.Db } fails { sql.Error, marrow.client.Unsupported } {
+    let _ = marrow.migrate()?
+    marrow.realm.create(REALM, plasma.Realm { id: .Some(REALM), realm: .Some(REALM) })?
+    marrow.client.create(REALM, SERVER, plasma.Client { client_id: .Some(SERVER) })?
+    marrow.authorization.create_server(REALM, SERVER, plasma.ResourceServer {})?
+    for i in 0..50u64 { marrow.role.create(REALM, .None, "role$i", plasma.Role { name: .Some("role$i") })? }
+    for i in 0..GROUPS { marrow.group.create(REALM, .None, "g$i", plasma.Group { name: .Some("g$i") })? }
+    for id in ["una", "rex", "max"] { marrow.user.create(REALM, id, plasma.User { username: .Some(id.clone()) }, 0)? }
+    let from: u64 = 0
+    while from < USERS {
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            provide { sql.InTx(tx.id()) } {
+                for i in from..from + 1_000 {
+                    marrow.user.create(REALM, "u$i", plasma.User { username: .Some("u${1_000_000 + i}") }, 0)?
+                    marrow.user.join_group(REALM, "u$i", "g${i % GROUPS}", .Unmanaged)?
+                }
+            }
+        })?
+        from += 1_000
+    }
+}
+
+priv fn measure_server(mut board: Clipboard) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, lymph.Refused, lymph.Undecided } {
+    let own = settings()
+    let who = lymph.Identity { id: "una", user_id: "una" }.with_roles(["role3", "role7"])
+    let one = lymph.wishes(["r4242"])?
+    let many = lymph.wishes(["r${i * 5}" for i in 0..2_000u64])?
+    let paths = ["/api/${i * 5}/x" for i in 0..2_000u64]
+    for _ in 0..ROUNDS {
+        let began = std.sys.Clock.now()
+        lymph.server.restore(REALM, SERVER, own)?
+        board.note("import", began)
+        began = std.sys.Clock.now()
+        let _ = lymph.server.export(REALM, SERVER)?
+        board.note("export", began)
+        began = std.sys.Clock.now()
+        let _ = lymph.decide(REALM, SERVER, who.clone(), std.BTreeMap.new(), one, [], .None)?
+        board.note("decide one resource", began)
+        began = std.sys.Clock.now()
+        let _ = lymph.decide(REALM, SERVER, who.clone(), std.BTreeMap.new(), many, [], .None)?
+        board.note("decide 2,000 resources", began)
+        began = std.sys.Clock.now()
+        let _ = lymph.decide_all(REALM, SERVER, who.clone(), std.BTreeMap.new(), .None)?
+        board.note("all permissions of a user", began)
+        began = std.sys.Clock.now()
+        let _ = lymph.locate(REALM, SERVER, "/api/4242/x", true, .None)?
+        board.note("find a resource by its path", began)
+        began = std.sys.Clock.now()
+        let _ = lymph.wishes_by_uri(REALM, SERVER, paths, true, .None)?
+        board.note("find 2,000 resources by their paths", began)
+    }
+}
+
+priv fn add(guard: str, name: str, type: str, scope: str, objects: Vec<str>, policy: str) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, lymph.Refused } {
+    let form = plasma.PolicyForm { name: .Some(name.clone()), resource_type: .Some(type.clone()), scopes: .Some([scope.clone()]), policies: .Some([policy.clone()]) }
+    if !objects.is_empty() { form.resources = .Some(objects.clone()) }
+    lymph.server.add_policy(REALM, guard, "scope", form)?.id ?? ""
+}
+
+/// 300 policies and as many permissions, all for somebody else.
+priv fn permit_others(guard: str) needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, lymph.Refused } {
+    for i in 0..300u64 {
+        let _ = lymph.server.add_policy(REALM, guard, "user", plasma.PolicyForm { name: .Some("for $i"), users: .Some(["u$i"]) })?
+        if i % 2 == 0 { let _ = add(guard, "other $i", "Groups", "view", ["g${i % GROUPS}"], "for $i")? } else { let _ = add(guard, "other $i", "Users", "view", ["u${i * 7}"], "for $i")? }
+    }
+    let _ = lymph.server.add_policy(REALM, guard, "user", plasma.PolicyForm { name: .Some("una"), users: .Some(["una"]) })?
+    let _ = lymph.server.add_policy(REALM, guard, "user", plasma.PolicyForm { name: .Some("not una"), users: .Some(["una"]), logic: .Some(.Negative) })?
+}
+
+priv fn measure_lists(mut board: Clipboard) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, lymph.Refused, lymph.Undecided } {
+    let guard = lymph.schema.enable(REALM)?
+    permit_others(guard)?
+    let realm = plasma.Realm { id: .Some(REALM), realm: .Some(REALM), admin_permissions_enabled: .Some(true) }
+    let page = marrow.Page { first: .Some(20), max: .Some(20) }
+    for _ in 0..ROUNDS {
+        let began = std.sys.Clock.now()
+        let _ = marrow.user.search(REALM, marrow.user.Filter {}, true, page)?
+        board.note("a page of 20 users without a limit", began)
+    }
+    for what in ["ten groups and five users", "everybody but ten groups", "20,000 single users"] {
+        let own: Vec<str> = []
+        if what.starts_with("ten") {
+            own.push(add(guard, "groups", "Groups", "view-members", ["g$i" for i in 0..10u64], "una")?)
+            own.push(add(guard, "users", "Users", "view", ["u${i * 100 + 50}" for i in 0..5u64], "una")?)
+        } else if what.starts_with("everybody") {
+            own.push(add(guard, "groups", "Groups", "view-members", ["g$i" for i in 0..10u64], "not una")?)
+            own.push(add(guard, "users", "Users", "view", [], "una")?)
+        } else {
+            let began = std.sys.Clock.now()
+            own.push(add(guard, "users", "Users", "view", ["u${i * 5 + 1}" for i in 0..20_000u64], "una")?)
+            board.note("save a permission for 20,000 single users", began)
+        }
+        for _ in 0..ROUNDS {
+            let ward = lymph.ward.open(realm, lymph.ward.Administrator {
+                realm_id: REALM,
+                realm_name: REALM,
+                user_id: "una",
+                claims: .Null,
+                request: lymph.Request { realm: REALM, address: "127.0.0.1", now: 0 },
+            })?
+            let _ = ward.roles.insert("query-users")
+            let began = std.sys.Clock.now()
+            let found = ward.find_users(marrow.user.Filter {}, true, page)?
+            let _ = ward.users([user.id.clone() ?? "" for user in found])?
+            board.note("a page of 20 users with their rights, for $what", began)
+            assert found.len() == 20
+            began = std.sys.Clock.now()
+            let _ = ward.count_users(marrow.user.Filter {})?
+            board.note("the number of users, for $what", began)
+        }
+        for id in own { lymph.server.delete_policy(REALM, guard, id)? }
+    }
+}
+
+priv fn run() -> Clipboard needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, lymph.Refused, lymph.Undecided, marrow.client.Unsupported } {
+    let board = Clipboard { names: [], best_ns: [] }
+    build()?
+    measure_server(mut board)?
+    measure_lists(mut board)?
+    board
+}
+
+/// Takes an empty database: a PostgreSQL URL, or the path of a new SQLite file.
+pub fn main() -> u8 fails { sql.Error, pg.Error, std.os.Errno, lymph.Refused, lymph.Undecided, marrow.client.Unsupported } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 1 {
+            std.sys.Stdio.eprintln("usage: bench-lymph DATABASE")
+            return 2
+        }
+        let board = if args[0].starts_with("postgresql://") {
+            let pool = sql.pg.Pool.open_url(args[0])?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { run()? }
+        } else {
+            provide { sql.sqlite.Open(args[0], trusted: true) } { run()? }
+        }
+        for i in 0..board.names.len() {
+            let tenths = board.best_ns[i] / 100_000
+            std.sys.Stdio.write_out("  ${board.names[i]}: ${tenths / 10}.${tenths % 10} ms\n") ?? ()
+        }
+        0
+    }
+}

@@ -120,52 +120,61 @@ priv fn draw_some(server: str, wanted: Vec<str>, scopes: Vec<str>) -> (Chart, bo
             """.query_as<Holding>()? { if known.insert(holding.id.clone()) { found.holdings.push(move holding) } }
     }
     let ids = [holding.id.clone() for holding in found.holdings]
-    let direct = sql"""
-        SELECT policy_id FROM policy_resource WHERE ${marrow.among(sql.frag("resource_id"), ids)}
-        UNION SELECT id FROM policy WHERE server_id = $server AND ${marrow.among(sql.frag("resource_type"), types.to_vec_cloned())}
-        UNION SELECT p.id FROM policy_scope l JOIN policy p ON p.id = l.policy_id WHERE l.scope_id IN (
-                SELECT scope_id FROM resource_scope WHERE ${marrow.among(sql.frag("resource_id"), ids)}
-                UNION SELECT id FROM authorization_scope WHERE server_id = $server AND ${marrow.among(sql.frag("name"), scopes)}
-            ) AND p.type = 'scope' AND p.resource_type IS NULL AND NOT EXISTS (SELECT 1 FROM policy_resource b WHERE b.policy_id = p.id)
-        """
-    let batch = sql.Batch.with_capacity(6)
-    let holding_scopes = batch.query_all<Link>(sql"""
-        SELECT l.resource_id AS source, s.name AS target FROM resource_scope l JOIN authorization_scope s ON s.id = l.scope_id WHERE ${marrow.among(sql.frag("l.resource_id"), ids)} ORDER BY 1, 2
+    // Each of these starts with a list and finds the rest by an index. One statement for all policies
+    // would have to be repeated for every table that belongs to them.
+    let search = sql.Batch.with_capacity(5)
+    let holding_scopes = search.query_all<Link>(sql"""
+        SELECT l.resource_id AS source, s.name AS target FROM ${marrow.given(ids)} CROSS JOIN resource_scope l CROSS JOIN authorization_scope s
+        WHERE l.resource_id = w.value AND s.id = l.scope_id ORDER BY 1, 2
         """)
-    let rules = batch.query_all<Rule>(sql"SELECT ${sql.frag(RULE)} FROM policy p WHERE p.id IN ($direct) ORDER BY p.name")
-    let rule_holdings = batch.query_all<Link>(sql"SELECT policy_id AS source, resource_id AS target FROM policy_resource WHERE ${marrow.among(sql.frag("resource_id"), ids)} ORDER BY 1, 2")
-    let rule_scopes = batch.query_all<Link>(sql"""
-        SELECT l.policy_id AS source, s.name AS target FROM policy_scope l JOIN authorization_scope s ON s.id = l.scope_id WHERE l.policy_id IN ($direct) ORDER BY 1, 2
+    let rule_holdings = search.query_all<Link>(sql"""
+        SELECT l.policy_id AS source, l.resource_id AS target FROM ${marrow.given(ids)} CROSS JOIN policy_resource l WHERE l.resource_id = w.value ORDER BY 1, 2
         """)
-    let children = batch.query_all<Link>(sql"SELECT parent_id AS source, child_id AS target FROM policy_child WHERE parent_id IN ($direct) ORDER BY 1, 2")
-    let after = batch.query_one<StateRow>(state(server))
-    let done = batch.run()?
-    let latest = done.one(after)?.version
-    found.holding_scopes = done.rows(holding_scopes)?
-    found.rules = done.rows(rules)?
-    found.rule_holdings = done.rows(rule_holdings)?
-    found.rule_scopes = done.rows(rule_scopes)?
+    let of_types = search.query_all<Link>(sql"""
+        SELECT p.id AS source, p.id AS target FROM ${marrow.given(types.to_vec_cloned())} CROSS JOIN policy p WHERE p.server_id = $server AND p.resource_type = w.value
+        """)
+    // Permissions for scopes of any resource.
+    let of_scopes = search.query_all<Link>(sql"""
+        SELECT DISTINCT p.id AS source, p.id AS target FROM (
+            SELECT l.scope_id AS id FROM ${marrow.given(ids)} CROSS JOIN resource_scope l WHERE l.resource_id = w.value
+            UNION SELECT s.id FROM authorization_scope s WHERE s.server_id = $server AND ${marrow.among(sql.frag("s.name"), scopes)}
+        ) x CROSS JOIN policy_scope t CROSS JOIN policy p
+        WHERE t.scope_id = x.id AND p.id = t.policy_id AND p.type = 'scope' AND p.resource_type IS NULL AND NOT EXISTS (SELECT 1 FROM policy_resource b WHERE b.policy_id = p.id)
+        """)
+    let middle = search.query_one<StateRow>(state(server))
+    let searched = search.run()?
+    found.holding_scopes = searched.rows(holding_scopes)?
+    found.rule_holdings = searched.rows(rule_holdings)?
     let known = std.BTreeSet.new<str>()
-    for rule in found.rules { let _ = known.insert(rule.id.clone()) }
-    let level = done.rows(children)?
+    for link in found.rule_holdings { let _ = known.insert(link.source.clone()) }
+    for link in move searched.rows(of_types)? { let _ = known.insert(link.source) }
+    for link in move searched.rows(of_scopes)? { let _ = known.insert(link.source) }
+    let latest = searched.one(middle)?.version
+    let level = known.to_vec_cloned()
     // One round trip for each level of policies in policies.
     for depth in 0..u64.MAX {
+        if level.is_empty() { break }
         // One look at everything is quicker than a long way down.
-        if depth == MAX_LEVELS && !level.is_empty() { return draw_all(server)? }
-        let ids: Vec<str> = []
-        for link in move level {
-            if known.insert(link.target.clone()) { ids.push(link.target.clone()) }
+        if depth > MAX_LEVELS { return draw_all(server)? }
+        let batch = sql.Batch.with_capacity(4)
+        let rules = batch.query_all<Rule>(sql"SELECT ${sql.frag(RULE)} FROM ${marrow.given(level)} CROSS JOIN policy p WHERE p.id = w.value ORDER BY p.name")
+        let children = batch.query_all<Link>(sql"SELECT l.parent_id AS source, l.child_id AS target FROM ${marrow.given(level)} CROSS JOIN policy_child l WHERE l.parent_id = w.value ORDER BY 1, 2")
+        // The scopes of a permission count only for itself, so nobody needs those of a policy inside one.
+        let above = if depth == 0 { level.clone() } else { [] }
+        let rule_scopes = batch.query_all<Link>(sql"""
+            SELECT l.policy_id AS source, s.name AS target FROM ${marrow.given(above)} CROSS JOIN policy_scope l CROSS JOIN authorization_scope s
+            WHERE l.policy_id = w.value AND s.id = l.scope_id ORDER BY 1, 2
+            """)
+        let after = batch.query_one<StateRow>(state(server))
+        let read = batch.run()?
+        std.Vec.append_move(mut found.rules, read.rows(rules)?)
+        if depth == 0 { found.rule_scopes = read.rows(rule_scopes)? }
+        latest = read.one(after)?.version
+        level.clear()
+        for link in move read.rows(children)? {
+            if known.insert(link.target.clone()) { level.push(link.target.clone()) }
             found.rule_children.push(move link)
         }
-        if ids.is_empty() { break }
-        let deeper = sql.Batch.with_capacity(3)
-        let more = deeper.query_all<Rule>(sql"SELECT ${sql.frag(RULE)} FROM policy p WHERE ${marrow.among(sql.frag("p.id"), ids)} ORDER BY p.name")
-        let below = deeper.query_all<Link>(sql"SELECT parent_id AS source, child_id AS target FROM policy_child WHERE ${marrow.among(sql.frag("parent_id"), ids)} ORDER BY 1, 2")
-        let last = deeper.query_one<StateRow>(state(server))
-        let read = deeper.run()?
-        std.Vec.append_move(mut found.rules, read.rows(more)?)
-        level = read.rows(below)?
-        latest = read.one(last)?.version
     }
     (move found, latest == first.version)
 }

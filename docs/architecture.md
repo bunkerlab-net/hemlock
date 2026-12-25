@@ -219,7 +219,7 @@ Each package is laid out like a Rust crate: `packages/<name>/package.blood`, `sr
 | `cannula` | Calls to other servers: HTTP client, proxies, trusted certificates, and the sender of traces | It is a thin tube into another body |
 | `lumen` | One plain or TLS connection with a limit on every wait, below `cannula` and `graft` | It is the inside of a vessel |
 | `spleen` | The vault: secrets that realm settings name as `${vault.key}` | It keeps a reserve until the body needs it |
-| `treadmill` | HTTP load tester behind `scripts/bench.sh` | It puts the heart under stress |
+| `treadmill` | HTTP load tester behind `scripts/bench.sh`, and the measurement of large authorization services behind `scripts/bench-lymph.sh` | It puts the heart under stress |
 | `assay` | Comparison with a real Keycloak, behind `scripts/conformance.sh` | It tests a sample against a known one |
 | `mirror` | Developer tools for `skin` and `antigen`: a preview of every page and mail, pages for trying security keys, and the generators of the tables | It shows the skin |
 | `vial` | Prepared databases and requests for tests, used in `test_deps` only | It holds a sample ready to use |
