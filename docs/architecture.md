@@ -199,7 +199,8 @@ Each package is laid out like a Rust crate: `packages/<name>/package.blood`, `sr
 | `lymph` | Authorization services, UMA, admin permissions | It decides what is allowed |
 | `graft` | Identity brokering, LDAP and Kerberos federation | It joins foreign tissue |
 | `serum` | Admin REST API, realm import and export | It is what you test and inject |
-| `skin` | Login, account and admin pages, email | It is what people see |
+| `skin` | Login, account and admin pages, and the text and look of mails | It is what people see |
+| `syringe` | Sending mails: SMTP client, mail format, settings of the mail server and their test | It gives one dose to one person |
 | `scalpel` | Admin commands: import, export, first administrator, `kcadm` and `kcreg` equivalents, and the copy of a Keycloak database | It operates |
 | `suture` | Configuration as code behind `hemlock apply`, compatible with keycloak-config-cli 6.6.0 | It closes the gap between a file and a realm |
 | `surgeon` | Kubernetes operator | It holds the scalpel |
@@ -208,7 +209,7 @@ Each package is laid out like a Rust crate: `packages/<name>/package.blood`, `sr
 | `spleen` | The vault: secrets that realm settings name as `${vault.key}` | It keeps a reserve until the body needs it |
 | `treadmill` | HTTP load tester behind `scripts/bench.sh` | It puts the heart under stress |
 | `assay` | Comparison with a real Keycloak, behind `scripts/conformance.sh` | It tests a sample against a known one |
-| `mirror` | Developer tools for `skin` and `antigen`: a preview of every page, pages for trying security keys, and the generators of the tables | It shows the skin |
+| `mirror` | Developer tools for `skin` and `antigen`: a preview of every page and mail, pages for trying security keys, and the generators of the tables | It shows the skin |
 | `vial` | Prepared databases and requests for tests, used in `test_deps` only | It holds a sample ready to use |
 
 ## Cryptography

@@ -1,7 +1,7 @@
 # skin
 
-The sign-in pages of Hemlock. This package turns small view types into finished HTML. It has no routes, sessions or storage,
-and it needs no capabilities.
+The sign-in pages and the mails of Hemlock. This package turns small view types into finished HTML. It has no routes,
+sessions or storage, and it needs no capabilities.
 
 ## How to use it
 
@@ -91,10 +91,26 @@ Not drawn yet, with the unit of [order.md](../../docs/parity/order.md) that need
 | `oid4vc-credential-offer` | U59 |
 | `login-oid4vp` | U60 |
 
+## Mails
+
+`Mail` has one case for each of Keycloak's email templates. `Mail.write` gives the subject, the plain text and the HTML.
+`packages/syringe` sends them, so only that package and the preview call this.
+
+- A name in a mail comes from somebody. It is one line, it is escaped, and it cannot become a link: an invisible character
+  stands in every address, also in `ward.example`. The message texts and those of a realm may hold the markup that
+  `sanitize` allows, and also harmless styles.
+- The paragraph with nothing but the link of the mail becomes the button. If its text is the address itself, the button
+  says the subject. A translation without the link gets a button too.
+- A mail loads nothing by itself. Only a text of the realm can have a picture. The layout is a table with the styles in the
+  elements, because mail programs ignore the rest. Programs that know `prefers-color-scheme` get the dark colours.
+- Dates look the same in every language, such as `2026-12-24 10:15 UTC`.
+- `workflow-notification` has no version for HTML in Keycloak's messages, so its plain text follows from its HTML.
+
 ## Design
 
 One line, the vessel, runs from the top of the window to the main button. It is full beside everything that is done, pale
 beside an empty field, and cut on the error page. Whatever acts has one square corner, where the vessel enters.
+In a mail the same line runs from a drop beside the realm's name to the button.
 
 `Pigment.of(theme, accent)` makes all colours from one accent. `Pigment.spec` is a `ui.tokens.ThemeSpec`, so a console
 built with `ui` takes the same values. Spaces and radii are the constants of `ui.tokens`.
@@ -133,7 +149,7 @@ So does a message whose pattern Java's `MessageFormat` would refuse. The Georgia
 `Tongue.phrases(volume)` lists all messages of a theme type, also those for email, the account console and the admin
 console.
 
-## Look at the pages
+## Look at the pages and mails
 
 ```sh
 blood run mirror.main -- 8090

@@ -1,0 +1,143 @@
+/// Makes a mail, RFC 5322, with a text and an HTML part. Everything in it is ASCII, except for addresses
+/// that need SMTPUTF8.
+///
+/// No value can add a header: a name or a subject with anything but plain letters is encoded, and
+/// addresses are checked before.
+namespace syringe
+
+/// The bytes in one encoded word. With its frame it has 64 characters, so it fits on a line of 76 beside
+/// the name of a header.
+priv const WORD_BYTES: u64 = 39
+/// The longest plain header value.
+priv const MAX_PLAIN: u64 = 60
+
+/// `text` on one line.
+priv fn one_line(text: str) -> str {
+    let out = ""
+    for own in text.chars() {
+        let c: u32 = own
+        out.push_scalar(if c < 0x20 || (c >= 0x7f && c < 0xa0) || c == 0x2028 || c == 0x2029 { ' ' } else { c })
+    }
+    out.trim()
+}
+
+/// `text` as encoded words, RFC 2047, each on a line of its own.
+priv fn encoded_words(text: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let end = text.floor_char_boundary(std.num.min(at + WORD_BYTES, text.len()))
+        if at > 0 { out.push("\r\n ") }
+        out.push("=?UTF-8?B?${std.enc.base64_str(std.bytes.of_str(text[at..end]), .Standard)}?=")
+        at = end
+    }
+    out
+}
+
+/// Whether a value can stand in a header as it is.
+priv fn is_plain(text: str) -> bool { text.is_ascii() && text.len() <= MAX_PLAIN && !text.contains("=?") }
+
+/// A mailbox with a display name.
+priv fn mailbox(address: str, name: str) -> str {
+    let shown = one_line(name)
+    if shown.is_empty() { return address.clone() }
+    let label = if is_plain(shown) { "\"${shown.replace("\\", "\\\\").replace("\"", "\\\"")}\"" } else { encoded_words(shown) }
+    "$label\r\n <$address>"
+}
+
+/// `text` with the line ends of the network. Any of the three usual ones counts.
+priv fn network_lines(text: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(text.len() + text.len() / 16)
+    for i in 0..text.len() {
+        let b = text[i]
+        if b == '\n' || b == '\r' {
+            if b == '\n' && i > 0 && text[i - 1] == '\r' { continue }
+            out.push_str("\r\n")
+        } else { out.push_byte(b) }
+    }
+    if !out.is_empty() && out.byte(out.len() - 1) != '\n' { out.push_str("\r\n") }
+    out
+}
+
+/// The longest line of an encoded body.
+priv const BODY_LINE: u64 = 76
+
+/// Quoted-printable, RFC 2045 section 6.7.
+priv fn push_quoted(mut out: std.bytes.Bytes, body: [u8]) {
+    let column: u64 = 0
+    for i in 0..body.len() {
+        let b = body[i]
+        if b == '\r' { continue }
+        if b == '\n' { out.push_str("\r\n"); column = 0; continue }
+        let ends_line = i + 1 == body.len() || body[i + 1] == '\r'
+        let is_plain = (b > ' ' && b < 0x7f && b != '=') || (b == ' ' && !ends_line)
+        let width: u64 = if is_plain { 1 } else { 3 }
+        // The last place of a line is for the sign that it goes on.
+        if column + width > BODY_LINE - 1 { out.push_str("=\r\n"); column = 0 }
+        if is_plain { out.push_byte(b) } else {
+            out.push_byte('=')
+            out.push_hex(b.to_u64(), 2, .Upper)
+        }
+        column += width
+    }
+}
+
+priv fn push_base64(mut out: std.bytes.Bytes, body: [u8]) {
+    // 57 bytes are one line.
+    let at: u64 = 0
+    while at < body.len() {
+        let end = std.num.min(at + BODY_LINE / 4 * 3, body.len())
+        out.push_str(std.enc.base64_str(body[at..end], .Standard))
+        out.push_str("\r\n")
+        at = end
+    }
+}
+
+priv fn push_part(mut out: std.bytes.Bytes, boundary: str, media: str, text: str) {
+    let body = network_lines(text)
+    let foreign: u64 = 0
+    for b in body.view_of() { if b >= 0x80 { foreign += 1 } }
+    // Quoted-printable stays readable, but three characters for each byte are too many for most scripts.
+    let is_quoted = foreign * 6 < body.len() || body.is_empty()
+    out.push_str("--$boundary\r\nContent-Type: $media; charset=UTF-8\r\nContent-Transfer-Encoding: ${if is_quoted { "quoted-printable" } else { "base64" }}\r\n\r\n")
+    if is_quoted { push_quoted(mut out, body) } else { push_base64(mut out, body) }
+    out.push_str("\r\n")
+}
+
+/// The whole mail. `mark` is random and makes its id and boundary unique.
+fn compose(s: Settings, to: str, letter: skin.Letter, mark: str, now: std.time.Timestamp) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(letter.html.len() * 2 + letter.text.len() * 2 + 1_024)
+    let subject = one_line(letter.subject)
+    let from = mailbox(s.from, s.from_name)
+    let reply_to = match s.reply_to { .Some(address) => mailbox(address, s.reply_to_name), .None => from.clone() }
+    let date = std.time.format_civil(std.time.utc(now), "%a, %d %b %Y %H:%M:%S +0000")
+    let boundary = "=_$mark"
+    let head = [
+        "Date: $date", "From: $from", "Reply-To: $reply_to", "To: $to", "Subject: ${if is_plain(subject) { subject.clone() } else { encoded_words(subject) }}",
+        "Message-ID: <$mark@${domain_of(s.from)}>",
+        // Keeps out-of-office replies from answering, RFC 3834.
+        "Auto-Submitted: auto-generated", "MIME-Version: 1.0", "Content-Type: multipart/alternative;\r\n boundary=\"$boundary\"",
+    ]
+    for line in head { out.push_str(line); out.push_str("\r\n") }
+    out.push_str("\r\n")
+    // A mail program shows the last part that it understands.
+    push_part(mut out, boundary, "text/plain", letter.text)
+    push_part(mut out, boundary, "text/html", letter.html)
+    out.push_str("--$boundary--\r\n")
+    out
+}
+
+/// The mail as it follows `DATA`: a line that starts with a dot gets another one, and a single dot ends
+/// it. Every line ends the same way, so no server can see an end earlier than another.
+fn stuffed(mail: [u8]) -> std.bytes.Bytes {
+    let lines = network_lines(mail)
+    let out = std.bytes.Bytes.with_capacity(lines.len() + 64)
+    let starts_line = true
+    for b in lines.view_of() {
+        if starts_line && b == '.' { out.push_byte('.') }
+        out.push_byte(b)
+        starts_line = b == '\n'
+    }
+    out.push_str(".\r\n")
+    out
+}

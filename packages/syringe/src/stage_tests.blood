@@ -1,0 +1,295 @@
+/// A scripted mail server for the tests of this package. It does what a real one never should.
+namespace syringe
+
+priv const PATIENCE_NS: u64 = 4_000_000_000
+
+/// What the server needs from the machine.
+bundle Props = { std.sys.Net, std.sys.Poll, std.sys.Clock }
+
+enum Act {
+    /// Sends the text with a line end.
+    Say(str),
+    /// Sends one byte after the other, with a pause after each.
+    Drip(str, i64),
+    /// Reads one line.
+    Hear,
+    /// Reads a line and answers it.
+    Answer(str),
+    /// Reads a mail to its end and answers.
+    TakeMail(str),
+    /// Starts TLS 1.3 with a certificate for `localhost`.
+    Seal,
+    /// Answers the start of TLS with raw bytes.
+    Blurt(Vec<u8>),
+    Pause(i64),
+    /// Reads an HTTP request and answers it with JSON.
+    Serve(str),
+}
+
+priv enum Wire { Clear { fd: std.os.Fd }, Sealed { stream: tls.io.Stream }, Gone }
+
+priv struct Actor { wire: Wire, rx: std.bytes.Bytes }
+
+/// What the server got. A line starts with the number of its connection, and with `*` if it came under TLS.
+struct Heard { lines: Vec<str>, mails: Vec<str> }
+
+struct Bench {
+    listener: std.os.Fd,
+    port: u16,
+    heard: std.sync.Mutex<Heard>,
+    over: std.sync.Atomic<bool>,
+}
+
+priv const CA_SCALAR: [u8; 32] = [1; 32]
+priv const LEAF_SCALAR: [u8; 32] = [2; 32]
+
+/// 2020 to 2050.
+priv fn validity() -> tls.CertValidity {
+    tls.CertValidity { not_before: std.time.Timestamp { ns: 1_577_836_800i64 * 1_000_000_000 }, not_after: std.time.Timestamp { ns: 2_524_608_000i64 * 1_000_000_000 } }
+}
+
+priv fn authority() -> Vec<u8> {
+    tls.cert_ca_p256(tls.CertAuthority { common_name: "Hemlock test authority", key: CA_SCALAR, serial: [3; 16], validity: validity() }) ?? []
+}
+
+/// Trust in the scripted server.
+fn stage_roots() -> tls.TrustStore {
+    let roots = tls.TrustStore.new()
+    roots.insert_der(authority().view_of()) catch { tls.CertRejected { .. } => {} }
+    roots
+}
+
+fn Bench.open() -> Bench needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    errdefer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    Bench { listener: move listener, port, heard: std.sync.Mutex.new(Heard { lines: [], mails: [] }), over: std.sync.Atomic.new(false) }
+}
+
+fn Bench.close(move s: Bench) -> Heard needs { std.sys.Net } {
+    let Bench { listener, heard, .. } = move s
+    std.sys.Net.close_quiet(move listener)
+    std.sync.Mutex.into_inner(move heard)
+}
+
+/// Whether the test goes on and nobody has waited too long.
+priv fn Bench.waits(s: Bench, since: u64) -> bool needs { std.sys.Clock } {
+    if s.over.load(.Acquire) || std.sys.Clock.now() - since > PATIENCE_NS { return false }
+    std.sys.Clock.sleep(std.time.millis(1))
+    true
+}
+
+/// Follows one script for each connection, one after the other.
+fn Bench.play(s: Bench, scripts: Vec<Vec<Act>>) needs { Props } {
+    for i in 0..scripts.len() {
+        let .Some(fd) = s.accept_soon() else { return }
+        std.sys.Net.set_nonblocking(fd, true) ?? ()
+        let actor = Actor { wire: .Clear { fd: move fd }, rx: std.bytes.Bytes.new() }
+        for act in scripts[i] { if !s.perform(mut actor, act, i) { break } }
+        actor.leave()
+    }
+}
+
+priv fn Bench.accept_soon(s: Bench) -> Option<std.os.Fd> needs { Props } {
+    let poller = std.sys.Poll.open() ?? return .None
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register_fd(mut poller, s.listener.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) ?? return .None
+    let events: Vec<std.sys.PollEvent> = []
+    while !s.over.load(.Acquire) {
+        if (std.sys.Poll.wait(mut poller, mut events, .Some(20_000_000)) ?? 0) > 0 {
+            return match move try std.sys.Net.accept(s.listener) { .Ok(fd) => .Some(move fd), .Err(_) => .None }
+        }
+    }
+    .None
+}
+
+priv fn Actor.leave(move a: Actor) needs { std.sys.Net } {
+    let Actor { wire, .. } = move a
+    match move wire {
+        .Clear { fd } => std.sys.Net.close_quiet(move fd),
+        .Sealed { stream } => { let _ = stream.shutdown_write().close() }
+        .Gone => {}
+    }
+}
+
+/// Reads what is there. Returns false at the end of the connection.
+priv fn Actor.read(mut a: Actor) -> bool needs { std.sys.Net } {
+    match move a.wire {
+        .Clear { fd } => {
+            let got = try std.sys.Net.recv_upto(fd, mut a.rx, 65_536)
+            a.wire = .Clear { fd: move fd }
+            match got { .Ok(n) => n > 0, .Err(fault) => fault.kind is .WouldBlock }
+        }
+        .Sealed { stream } => {
+            let (next, flow) = stream.read(mut a.rx)
+            a.wire = .Sealed { stream: move next }
+            flow is .Moved { .. } | .Blocked
+        }
+        .Gone => {
+            a.wire = .Gone
+            false
+        }
+    }
+}
+
+priv fn Bench.tell(s: Bench, mut a: Actor, bytes: std.bytes.Bytes) -> bool needs { Props } {
+    let since = std.sys.Clock.now()
+    let at: u64 = 0
+    while at < bytes.len() {
+        match move a.wire {
+            .Clear { fd } => {
+                let sent = try std.sys.Net.send_from(fd, bytes, at)
+                a.wire = .Clear { fd: move fd }
+                match sent { .Ok(n) => at += n, .Err(fault) => if !(fault.kind is .WouldBlock) { return false } }
+            }
+            .Sealed { stream } => {
+                let (next, flow) = stream.write(bytes.view_range(at, std.num.min(at + 16_000, bytes.len())))
+                a.wire = .Sealed { stream: move next }
+                match flow { .Moved { n } => at += n, .Blocked => {}, _ => return false }
+            }
+            .Gone => { a.wire = .Gone; return false }
+        }
+        if at < bytes.len() && !s.waits(since) { return false }
+    }
+    true
+}
+
+/// Reads up to `end` and takes it out of the buffer.
+priv fn Bench.hear(s: Bench, mut a: Actor, end: str) -> Option<str> needs { Props } {
+    let since = std.sys.Clock.now()
+    loop {
+        let at = std.bytes.find(a.rx, 0, a.rx.len(), end)
+        if at < a.rx.len() || (a.rx.len() == 0 && end.is_empty()) {
+            let text = std.text.from_utf8_lossy(a.rx.view_range(0, at))
+            a.rx.consume(at + end.len())
+            return .Some(text)
+        }
+        if !a.read() || !s.waits(since) { return .None }
+    }
+}
+
+priv fn stage_identity() -> Option<tls.TlsServer> {
+    try {
+        let leaf = tls.cert_leaf_p256("localhost", validity(), authority().view_of(), CA_SCALAR, LEAF_SCALAR, [4; 16])?
+        let identity = tls.ServerIdentity { chain: [leaf], key: tls.ServerKey.p256(LEAF_SCALAR)?, names: [] }
+        .Some(tls.TlsServer.from_config(tls.ServerConfig { identities: [identity], fallback: .Some(0) })?)
+    } catch { _ => .None }
+}
+
+priv fn Bench.seal(s: Bench, mut a: Actor) -> bool needs { Props } {
+    match move a.wire {
+        .Clear { fd } => {
+            let opened = s.shake_hands(move fd)
+            let is_open = opened.is_some()
+            a.wire = match move opened { .Some(stream) => .Sealed { stream: move stream }, .None => .Gone }
+            is_open
+        }
+        .Sealed { stream } => { a.wire = .Sealed { stream: move stream }; false }
+        .Gone => { a.wire = .Gone; false }
+    }
+}
+
+priv fn Bench.shake_hands(s: Bench, move fd: std.os.Fd) -> Option<tls.io.Stream> needs { Props } {
+    let .Some(server) = stage_identity() else {
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+    defer server.close()
+    let since = std.sys.Clock.now()
+    loop (hs: tls.io.Handshake = tls.io.Handshake.server_manual(server, move fd, [5; 32])) {
+        match move try hs.advance() {
+            .Err(_) => break .None,
+            .Ok(.Open { stream }) => break .Some(move stream),
+            .Ok(.Waiting { hs: next }) => {
+                if !s.waits(since) { next.close(); break .None }
+                continue(move next)
+            }
+        }
+    }
+}
+
+/// Returns false when the connection is over.
+priv fn Bench.perform(s: Bench, mut a: Actor, act: Act, connection: u64) -> bool needs { Props } {
+    match act {
+        .Say(text) => s.tell(mut a, line_of(text)),
+        .Blurt(raw) => {
+            // The client speaks first in TLS.
+            let since = std.sys.Clock.now()
+            while a.rx.is_empty() { if !a.read() || !s.waits(since) { return false } }
+            s.tell(mut a, std.bytes.Bytes.from_vec(raw.clone()))
+        }
+        .Drip(text, pause_ms) => {
+            for i in 0..text.len() {
+                let one = std.bytes.Bytes.new()
+                one.push_byte(text.byte(i))
+                if s.over.load(.Acquire) || !s.tell(mut a, one) { return false }
+                std.sys.Clock.sleep(std.time.millis(pause_ms))
+            }
+            true
+        }
+        .Hear => s.note(mut a, connection),
+        .Answer(text) => s.note(mut a, connection) && s.tell(mut a, line_of(text)),
+        .TakeMail(text) => {
+            let .Some(mail) = s.hear(mut a, "\r\n.\r\n") else { return false }
+            s.heard.with { mut all => all.mails.push("$mail\r\n") }
+            s.tell(mut a, line_of(text))
+        }
+        .Seal => s.seal(mut a),
+        .Serve(json) => {
+            let .Some(head) = s.hear(mut a, "\r\n\r\n") else { return false }
+            let digits = head[(head.find("Content-Length: ") ?? return false) + 16..].clone()
+            let size = std.text.parse_u64(digits[..digits.find("\r\n") ?? digits.len()]) ?? 0
+            let since = std.sys.Clock.now()
+            while a.rx.len() < size { if !a.read() || !s.waits(since) { return false } }
+            let body = std.text.from_utf8_lossy(a.rx.view_range(0, size))
+            a.rx.consume(size)
+            s.heard.with { mut all => all.lines.push(body.clone()) }
+            s.tell(mut a, line_of("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: ${json.len() + 2}\r\n\r\n$json"))
+        }
+        .Pause(ms) => {
+            let since = std.sys.Clock.now()
+            while std.sys.Clock.now() - since < ms.to_u64() * 1_000_000 { if !s.waits(since) { return false } }
+            true
+        }
+    }
+}
+
+priv fn Bench.note(s: Bench, mut a: Actor, connection: u64) -> bool needs { Props } {
+    let .Some(line) = s.hear(mut a, "\r\n") else { return false }
+    let mark = if a.wire is .Sealed { .. } { "*" } else { "" }
+    s.heard.with { mut all => all.lines.push("$connection$mark $line") }
+    true
+}
+
+priv fn line_of(text: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str(text)
+    out.push_str("\r\n")
+    out
+}
+
+/// Runs `body` with the port of a server that follows `scripts`. Returns its result and what the server
+/// heard.
+fn staged<T>(scripts: Vec<Vec<Act>>, body: |u16| -> T) -> (T, Heard) needs { Props, std.tasks.Tasks } fails { std.sys.IoError } {
+    let stage = Bench.open()?
+    let result = scope {
+        let playing = fork { stage.play(scripts) }
+        let result = body(stage.port)
+        stage.over.store(true, .Release)
+        playing.join_ok()
+        result
+    }
+    (result, stage.close())
+}
+
+/// Keeps what is logged.
+layer Ledger(lines: std.sync.Shared<std.sync.Mutex<Vec<str>>>): std.Log {
+    fn enabled(_level: std.log.Level, _target: str) -> bool { true }
+    fn emit(_level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let line = msg.clone()
+        for f in fields { if f is .Str(name, value) { line.push(" $name=$value") } }
+        std.sync.Shared.with_mutex(lines) { mut all => all.push(line.clone()) }
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = std.log.SpanOpen.into_parts(move open) }
+}

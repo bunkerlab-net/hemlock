@@ -97,25 +97,25 @@ Each has an HTML and a text form and a subject message.
 
 | ID | Template | Sent | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
-| PAGE-MAIL-01 | `template.ftl` | HTML frame for the others | `themes/src/main/resources/theme/base/email/html/template.ftl` | default | skin | missing |
-| PAGE-MAIL-02 | `email-verification.ftl` | Link to verify the email address | `themes/src/main/resources/theme/base/email/html/email-verification.ftl` | default | skin | missing |
-| PAGE-MAIL-03 | `email-verification-with-code.ftl` | Code to verify the email address | `themes/src/main/resources/theme/base/email/html/email-verification-with-code.ftl` | default | skin | missing |
-| PAGE-MAIL-04 | `email-update-confirmation.ftl` | Link to confirm a new address | `themes/src/main/resources/theme/base/email/html/email-update-confirmation.ftl` | default | skin | missing |
-| PAGE-MAIL-05 | `password-reset.ftl` | Link to reset the password | `themes/src/main/resources/theme/base/email/html/password-reset.ftl` | default | skin | missing |
-| PAGE-MAIL-06 | `executeActions.ftl` | Link to required actions, sent by an administrator | `themes/src/main/resources/theme/base/email/html/executeActions.ftl` | default | skin | missing |
-| PAGE-MAIL-07 | `identity-provider-link.ftl` | Link to confirm an identity provider | `themes/src/main/resources/theme/base/email/html/identity-provider-link.ftl` | default | skin | missing |
-| PAGE-MAIL-08 | `org-invite.ftl` | Invitation to an organization | `themes/src/main/resources/theme/base/email/html/org-invite.ftl` | default | skin | missing |
-| PAGE-MAIL-09 | `email-test.ftl` | Test of the mail server settings | `themes/src/main/resources/theme/base/email/html/email-test.ftl` | default | skin | missing |
-| PAGE-MAIL-10 | `workflow-notification.ftl` | Message of a workflow step | `themes/src/main/resources/theme/base/email/html/workflow-notification.ftl` | default | skin | missing |
-| PAGE-MAIL-11 | `verifiable-credential-offer.ftl` | Link to a credential offer | `themes/src/main/resources/theme/base/email/html/verifiable-credential-offer.ftl` | preview | skin | missing |
-| PAGE-MAIL-12 | `event-login_error.ftl` | Failed login | `themes/src/main/resources/theme/base/email/html/event-login_error.ftl` | default | skin | missing |
-| PAGE-MAIL-13 | `event-update_password.ftl` | Password was changed | `themes/src/main/resources/theme/base/email/html/event-update_password.ftl` | default | skin | missing |
-| PAGE-MAIL-14 | `event-update_totp.ftl` | OTP device was added | `themes/src/main/resources/theme/base/email/html/event-update_totp.ftl` | default | skin | missing |
-| PAGE-MAIL-15 | `event-remove_totp.ftl` | OTP device was removed | `themes/src/main/resources/theme/base/email/html/event-remove_totp.ftl` | default | skin | missing |
-| PAGE-MAIL-16 | `event-update_credential.ftl` | Credential was changed | `themes/src/main/resources/theme/base/email/html/event-update_credential.ftl` | default | skin | missing |
-| PAGE-MAIL-17 | `event-remove_credential.ftl` | Credential was removed | `themes/src/main/resources/theme/base/email/html/event-remove_credential.ftl` | default | skin | missing |
-| PAGE-MAIL-18 | `event-user_disabled_by_permanent_lockout.ftl` | Account is locked | `themes/src/main/resources/theme/base/email/html/event-user_disabled_by_permanent_lockout.ftl` | default | skin | missing |
-| PAGE-MAIL-19 | `event-user_disabled_by_temporary_lockout.ftl` | Account is locked for a time | `themes/src/main/resources/theme/base/email/html/event-user_disabled_by_temporary_lockout.ftl` | default | skin | missing |
+| PAGE-MAIL-01 | `template.ftl` | HTML frame for the others | `themes/src/main/resources/theme/base/email/html/template.ftl` | default | skin | done |
+| PAGE-MAIL-02 | `email-verification.ftl` | Link to verify the email address | `themes/src/main/resources/theme/base/email/html/email-verification.ftl` | default | skin | done |
+| PAGE-MAIL-03 | `email-verification-with-code.ftl` | Code to verify the email address | `themes/src/main/resources/theme/base/email/html/email-verification-with-code.ftl` | default | skin | done |
+| PAGE-MAIL-04 | `email-update-confirmation.ftl` | Link to confirm a new address | `themes/src/main/resources/theme/base/email/html/email-update-confirmation.ftl` | default | skin | done |
+| PAGE-MAIL-05 | `password-reset.ftl` | Link to reset the password | `themes/src/main/resources/theme/base/email/html/password-reset.ftl` | default | skin | done |
+| PAGE-MAIL-06 | `executeActions.ftl` | Link to required actions, sent by an administrator | `themes/src/main/resources/theme/base/email/html/executeActions.ftl` | default | skin | done |
+| PAGE-MAIL-07 | `identity-provider-link.ftl` | Link to confirm an identity provider | `themes/src/main/resources/theme/base/email/html/identity-provider-link.ftl` | default | skin | done |
+| PAGE-MAIL-08 | `org-invite.ftl` | Invitation to an organization | `themes/src/main/resources/theme/base/email/html/org-invite.ftl` | default | skin | done |
+| PAGE-MAIL-09 | `email-test.ftl` | Test of the mail server settings | `themes/src/main/resources/theme/base/email/html/email-test.ftl` | default | skin | done |
+| PAGE-MAIL-10 | `workflow-notification.ftl` | Message of a workflow step | `themes/src/main/resources/theme/base/email/html/workflow-notification.ftl` | default | skin | done |
+| PAGE-MAIL-11 | `verifiable-credential-offer.ftl` | Link to a credential offer | `themes/src/main/resources/theme/base/email/html/verifiable-credential-offer.ftl` | preview | skin | done |
+| PAGE-MAIL-12 | `event-login_error.ftl` | Failed login | `themes/src/main/resources/theme/base/email/html/event-login_error.ftl` | default | skin | done |
+| PAGE-MAIL-13 | `event-update_password.ftl` | Password was changed | `themes/src/main/resources/theme/base/email/html/event-update_password.ftl` | default | skin | done |
+| PAGE-MAIL-14 | `event-update_totp.ftl` | OTP device was added | `themes/src/main/resources/theme/base/email/html/event-update_totp.ftl` | default | skin | done |
+| PAGE-MAIL-15 | `event-remove_totp.ftl` | OTP device was removed | `themes/src/main/resources/theme/base/email/html/event-remove_totp.ftl` | default | skin | done |
+| PAGE-MAIL-16 | `event-update_credential.ftl` | Credential was changed | `themes/src/main/resources/theme/base/email/html/event-update_credential.ftl` | default | skin | done |
+| PAGE-MAIL-17 | `event-remove_credential.ftl` | Credential was removed | `themes/src/main/resources/theme/base/email/html/event-remove_credential.ftl` | default | skin | done |
+| PAGE-MAIL-18 | `event-user_disabled_by_permanent_lockout.ftl` | Account is locked | `themes/src/main/resources/theme/base/email/html/event-user_disabled_by_permanent_lockout.ftl` | default | skin | done |
+| PAGE-MAIL-19 | `event-user_disabled_by_temporary_lockout.ftl` | Account is locked for a time | `themes/src/main/resources/theme/base/email/html/event-user_disabled_by_temporary_lockout.ftl` | default | skin | done |
 
 ## Themes and messages
 

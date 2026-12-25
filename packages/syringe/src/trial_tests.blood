@@ -1,0 +1,158 @@
+/// What administrators type, test and save.
+namespace syringe
+
+priv fn map_of(lines: [str]) -> std.BTreeMap<str, Option<str>> {
+    let out = std.BTreeMap.new<str, Option<str>>()
+    for line in lines { set_line(mut out, line) }
+    out
+}
+
+priv const STORED: [str; 7] = ["host=mail.example", "port=587", "starttls=true", "from=$FROM", "auth=true", "user=u", "password=right"]
+
+/// The stored settings with some changed, and the password masked.
+priv fn posted(changes: [str]) -> std.BTreeMap<str, Option<str>> {
+    let out = map_of(STORED)
+    set_line(mut out, "password=${plasma.MASK}")
+    for line in changes { set_line(mut out, line) }
+    out
+}
+
+test "the test uses the stored password only for the same place" {
+    let stored = map_of(STORED)
+    for same in ["timeout=5", "fromDisplayName=x", "authType=basic", "debug=true"] { std.r#test.assert_eq(same, setting(unmasked(posted([same.clone()]), stored), "password"), "right") }
+    for other in ["host=evil.example", "port=25", "starttls=false", "ssl=true", "from=x@y.example", "user=v", "replyTo=a@b.example", "envelopeFrom=a@b.example", "auth=false", "authType=token", "authTokenUrl=https://evil.example"] {
+        std.r#test.assert_eq(other, setting(unmasked(posted([other.clone()]), stored), "password"), plasma.MASK)
+    }
+    // A missing setting is the same as its usual value.
+    let bare = map_of(["host=h", "auth=true", "password=right"])
+    assert setting(unmasked(map_of(["host=h", "port=25", "ssl=false", "user=", "auth=true", "authType=BASIC", "password=${plasma.MASK}"]), bare), "password") == "right"
+    let token = map_of(["host=h", "auth=true", "authType=token", "authTokenUrl=https://a.example", "authTokenClientSecret=right"])
+    let again = token.clone()
+    set_line(mut again, "authTokenClientSecret=${plasma.MASK}")
+    assert setting(unmasked(again, token), "authTokenClientSecret") == "right"
+    set_line(mut again, "authTokenUrl=https://evil.example")
+    assert setting(unmasked(again, token), "authTokenClientSecret") == plasma.MASK
+}
+
+test "an update keeps a masked secret for the same place and drops what is not used" {
+    let stored = map_of(STORED)
+    assert setting(stored_settings(posted(["replyTo=a@b.example"]), stored), "password") == "right"
+    assert !stored_settings(posted(["host=evil.example"]), stored).contains("password")
+    assert !stored_settings(posted([]), map_of(["host=mail.example"])).contains("password")
+    assert setting(stored_settings(posted(["host=new.example", "password=typed"]), stored), "password") == "typed"
+    assert stored_settings(posted(["auth=false", "authTokenUrl=x"]), stored).keys_cloned() == ["auth", "from", "host", "port", "starttls"]
+    let changed = stored_settings(posted(["authType=token", "authTokenClientSecret=s"]), stored)
+    assert !changed.contains("password") && setting(changed, "authTokenClientSecret") == "s"
+    // The type counts in any case, as at the login.
+    assert setting(stored_settings(posted(["authType=BASIC"]), stored), "password") == "right"
+    let without = stored_settings(posted(["authType=none"]), stored)
+    assert setting(without, "authType") == "none" && !without.contains("password") && !without.contains("user")
+}
+
+/// What the administrator hears, the mails, and the log.
+priv fn tried(administrator: plasma.User, server: std.BTreeMap<str, Option<str>>) -> (str, Vec<Dose>, str) needs { spleen.Vault, std.sys.Clock, std.sys.Random } {
+    let tray = std.sync.Shared.new_mutex(Vec.new<Dose>())
+    defer std.sync.Shared.release_mutex(move tray)
+    let lines = std.sync.Shared.new_mutex(Vec.new<str>())
+    defer std.sync.Shared.release_mutex(move lines)
+    let said = provide { Syringe.Tray(tray), Ledger(lines) } {
+        try { try_settings(ward(map_of(STORED)), server, administrator, Occasion {})?; "sent" } catch { mishap => "${mishap.status} ${mishap.message}" }
+    }
+    (said, std.sync.Shared.with_mutex(tray) { mut all => all.clone() }, std.sync.Shared.with_mutex(lines) { mut all => std.text.join(all, "\n") })
+}
+
+test "a test of settings answers like Keycloak" {
+    provide { std.sys.Host, spleen.Vault.Empty } {
+        let (sent, doses, _) = tried(ada(), posted(["allowutf8=true"]))
+        assert sent == "sent" && doses.len() == 1 && doses[0].recipient == "ada@example.org"
+        assert doses[0].settings.login is .Password { password, .. } && password == "right"
+        // The test finds out whether the server really has what the setting needs.
+        assert doses[0].needs_utf8
+        assert std.text.from_utf8_lossy(doses[0].mail.view_of()).contains("\r\nSubject: [HEMLOCK] - SMTP test message\r\n")
+        assert !tried(ada(), posted([])).1[0].needs_utf8
+        assert tried(plasma.User { username: .Some("admin") }, posted([])).0 == "500 Logged in user does not have an e-mail."
+        // The administrator learns that it failed, and the log why.
+        for (server, why) in [
+            (posted(["host=new.example"]), "the setting password has to be entered again, because other settings of the mail server changed"),
+            (posted(["from=nobody"]), "Invalid sender address 'nobody'"), (map_of([]), "the realm has no mail server"),
+        ] {
+            let (said, _, log) = tried(ada(), server)
+            assert said == "500 Failed to send email" && log.ends_with("error.message=$why")
+        }
+    }
+}
+
+test "settings come from JSON with any simple values" {
+    let .Some(read) = posted_settings("{\"host\":\"h\",\"port\":587,\"auth\":true,\"password\":null}") else { assert false; return }
+    assert setting(read, "port") == "587" && setting(read, "auth") == "true" && setting(read, "password") == ""
+    for bad in ["", "[]", "{\"host\":{}}", "{"] { assert posted_settings(bad).is_none() }
+}
+
+priv fn checked(lines: [str]) -> str { try { check(map_of(lines))?; "ok" } catch { fault => fault.reason() } }
+
+test "saved settings need valid addresses" {
+    assert checked([]) == "ok" && checked(["from=$FROM"]) == "ok" && checked(["from=$FROM", "replyTo=desk@ward.example"]) == "ok"
+    assert checked(["host=h"]) == "Invalid sender address ''"
+    assert checked(["from=$FROM", "replyTo=desk"]) == "Invalid reply-to address 'desk'"
+    assert checked(["from=ada@köln.example"]).starts_with("Email domain in sender address") && checked(["from=ada@köln.example", "allowutf8=true"]) == "ok"
+}
+
+priv fn read(lines: [str]) -> str needs { spleen.Vault } {
+    try {
+        let s = Settings.read("ward", server_at(25, lines))?
+        "${s.host}:${s.port} ${s.cover} ${s.read_limit_ms} <${s.envelope_from}>"
+    } catch { fault => fault.reason() }
+}
+
+test "settings have Keycloak's names and defaults" {
+    provide { spleen.Vault.Empty } {
+        assert read(["host=", "port=", "timeout="]) == "localhost:25 Cover.None 10000 <$FROM>"
+        assert read(["port=", "ssl=true", "starttls=true", "envelopeFrom=<>"]) == "localhost:465 Cover.Tls 1500 <>"
+        assert read(["starttls=true", "envelopeFrom=bounce@ward.example"]) == "localhost:25 Cover.StartTls 1500 <bounce@ward.example>"
+        // Whoever writes `TRUE` asks for TLS too.
+        assert read(["starttls=TRUE", "ssl=yes", "auth=1"]) == "localhost:25 Cover.StartTls 1500 <$FROM>"
+        for host in ["mail example", "mail.example\nerror: all is lost", "a.".repeat(200)] { assert read(["host=$host"]) == "the host of the mail server is not a host name" }
+        for port in ["0", "65536", "x", "-1"] { assert read(["port=$port"]).contains("the port") }
+        let missing: [(Vec<str>, str); 3] = [(["auth=true"], "user"), (["auth=true", "user=u"], "password"), (["auth=true", "authType=token", "user=u"], "authTokenUrl")]
+        for (lines, name) in missing { assert read(lines) == "the mail server of the realm needs the setting $name" }
+        assert read(["auth=true", "user=u", "authType=ntlm"]) == "the setting authType must be basic or token"
+    }
+}
+
+test "a mail goes to the right address in the language of its reader" {
+    provide { std.sys.Host, spleen.Vault.Empty, std.Log.Null } {
+        let tray = std.sync.Shared.new_mutex(Vec.new<Dose>())
+        defer std.sync.Shared.release_mutex(move tray)
+        let realm = ward(map_of(STORED))
+        realm.internationalization_enabled = .Some(true)
+        realm.supported_locales = .Some(["en", "de", "fr"])
+        realm.default_locale = .Some("fr")
+        realm.display_name = .None
+        let user = ada()
+        let own = std.BTreeMap.new<str, Vec<str>>()
+        own.insert("locale", ["de"])
+        provide { Syringe.Tray(tray) } {
+            send(realm, user, .SettingsTest, Occasion {})?
+            user.attributes = .Some(own)
+            send(realm, user, reset(), Occasion { wishes: skin.TongueWishes { accept_language: .Some("en") } })?
+            let link = skin.MailLink { url: skin.Url.web("https://id.example.org") ?? skin.Url.nowhere(), minutes: 5 }
+            send(realm, user, .ConfirmNewEmail { link, new_email: "new@example.org" }, Occasion {})?
+            user.email = .Some(" ")
+            assert (try send(realm, user, .SettingsTest, Occasion {})) is .Err(.NoAddress)
+            send(realm, user, .SettingsTest, Occasion { to: .Some("boss@example.org") })?
+        }
+        let doses = std.sync.Shared.with_mutex(tray) { mut all => all.clone() }
+        assert [d.recipient.clone() for d in doses] == ["ada@example.org", "ada@example.org", "new@example.org", "boss@example.org"]
+        let mails = [open_mail(std.text.from_utf8_lossy(d.mail.view_of())) for d in doses]
+        assert mails[0].text.contains("message de test") && mails[0].html.contains("lang=\"fr\"")
+        assert mails[1].html.contains("lang=\"de\"") && mails[1].text.contains("Ward")
+    }
+}
+
+test "only some events have a mail" {
+    let at = std.time.Timestamp { ns: 0 }
+    assert event_mail(.Login, true, at, "", "") is .Some(mail) && mail.name() == "event-login_error"
+    assert event_mail(.RemoveCredential, false, at, "", "otp") is .Some(mail) && mail.name() == "event-remove_credential"
+    assert event_mail(.UserDisabledByPermanentLockout, false, at, "", "") is .Some(_)
+    assert event_mail(.Login, false, at, "", "") is .None && event_mail(.UpdatePassword, true, at, "", "") is .None && event_mail(.Logout, false, at, "", "") is .None
+}

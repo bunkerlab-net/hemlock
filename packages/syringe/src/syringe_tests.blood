@@ -1,0 +1,308 @@
+/// Whole mails against a server that refuses, stalls and cheats.
+namespace syringe
+
+priv const FROM: str = "noreply@ward.example"
+priv const PASSWORD: str = "p$$ss wörd/+="
+
+/// The settings for a server on this machine, with lines such as `auth=true`.
+priv fn server_at(port: u16, lines: [str]) -> std.BTreeMap<str, Option<str>> {
+    let out = std.BTreeMap.new<str, Option<str>>()
+    for line in ["host=localhost", "port=$port", "from=$FROM", "timeout=1500", "connectionTimeout=1500", "writeTimeout=1500"] { set_line(mut out, line) }
+    for line in lines { set_line(mut out, line) }
+    out
+}
+
+priv fn set_line(mut server: std.BTreeMap<str, Option<str>>, line: str) {
+    let at = line.find("=") ?? 0
+    server.insert(line[..at].clone(), .Some(line[at + 1..].clone()))
+}
+
+priv fn login_lines() -> Vec<str> { ["auth=true", "user=mailer", "password=$PASSWORD"] }
+
+priv fn ada() -> plasma.User { plasma.User { username: .Some("ada"), email: .Some("ada@example.org") } }
+
+priv fn ward(server: std.BTreeMap<str, Option<str>>) -> plasma.Realm { plasma.Realm { realm: .Some("ward"), display_name: .Some("Ward 7"), smtp_server: .Some(server.clone()) } }
+
+priv const SECRET_LINK: str = "https://id.example.org/realms/ward/login-actions/action-token?key=only.for.ada"
+
+priv fn reset() -> skin.Mail { .ResetPassword { link: skin.MailLink { url: skin.Url.web(SECRET_LINK) ?? skin.Url.nowhere(), minutes: 5 } } }
+
+/// Sends a mail and tells how it went: `taken`, or the name of the fault, `later` or `never`, and the reason.
+priv fn outcome(port: u16, lines: [str], limit_ms: u64 = 5_000) -> str needs { Syringe, spleen.Vault, std.sys.Clock, std.sys.Random, std.Log } {
+    match try send(ward(server_at(port, lines)), ada(), reset(), Occasion { limit_ms }) {
+        .Ok(_) => "taken",
+        .Err(fault) => "${fault.name()} ${if fault.may_work_later() { "later" } else { "never" }}${if fault.is_unsure() { " unsure" } else { "" }}: ${fault.reason()}",
+    }
+}
+
+/// The steps of a server that takes one mail, after its greeting and `EHLO`.
+priv fn taking() -> Vec<Act> { [.Answer("250 ok"), .Answer("250 ok"), .Answer("354 go"), .TakeMail("250 taken"), .Answer("221 bye")] }
+
+priv fn script(first: Vec<Act>, rest: Vec<Act>) -> Vec<Act> {
+    let out = first.clone()
+    for act in rest { out.push(act.clone()) }
+    out
+}
+
+/// Plays `scripts` for one mail with these settings.
+priv fn once(scripts: Vec<Vec<Act>>, lines: [str], limit_ms: u64 = 5_000) -> (str, Heard) needs { Props, std.sys.Dns, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } {
+    provide { cannula.Cannula.Live(cannula.Settings {}, tls.TrustStore.new()), Syringe.Live(stage_roots(), 1), std.Log.Null, spleen.Vault.Empty } {
+        staged(scripts, { port => outcome(port, lines, limit_ms) })?
+    }
+}
+
+test "a server takes a mail in clear text" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // A greeting and an answer with many lines, and a line end without a carriage return.
+        let long = "250-mail.example\r\n250-PIPELINING\r\n250-SIZE 10240000\r\n250-8BITMIME\n${"250-X-NOTHING ${"x".repeat(400)}\r\n".repeat(100)}250 HELP"
+        let (seen, heard) = once([script([.Say("220-mail.example\r\n220-hello\r\n220 ready"), .Answer(long)], taking())], [])?
+        assert seen == "taken"
+        assert heard.lines == ["0 EHLO ward.example", "0 MAIL FROM:<$FROM>", "0 RCPT TO:<ada@example.org>", "0 DATA", "0 QUIT"]
+        assert heard.mails.len() == 1 && heard.mails[0].contains("\r\nTo: ada@example.org\r\nSubject: Reset password\r\n") && heard.mails[0].contains("action-token")
+    }
+}
+
+test "STARTTLS protects the login and the mail" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let hello = "250-mail.example\r\n250-STARTTLS\r\n250 AUTH PLAIN"
+        let steps: Vec<Act> = [.Say("220 ready"), .Answer(hello), .Answer("220 go"), .Seal, .Answer("250-mail.example\r\n250 AUTH LOGIN PLAIN"), .Answer("235 welcome")]
+        let lines = login_lines()
+        lines.push("starttls=true")
+        let (seen, heard) = once([script(steps, taking())], lines)?
+        assert seen == "taken"
+        assert heard.lines[..5] == ["0 EHLO ward.example", "0 STARTTLS", "0* EHLO ward.example", "0* AUTH PLAIN ${plain_login("mailer", PASSWORD)}", "0* MAIL FROM:<$FROM>"]
+        assert heard.mails.len() == 1
+    }
+}
+
+test "TLS from the start, with the older way to log in" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let steps: Vec<Act> = [.Seal, .Say("220 ready"), .Answer("250-mail.example\r\n250 AUTH=LOGIN"), .Answer("334 VXNlcm5hbWU6"), .Answer("334 UGFzc3dvcmQ6"), .Answer("235 welcome")]
+        let lines = login_lines()
+        // With both, the connection is protected already.
+        for line in ["ssl=true", "starttls=true"] { lines.push(line.clone()) }
+        let (seen, heard) = once([script(steps, taking())], lines)?
+        assert seen == "taken"
+        assert heard.lines[..4] == ["0* EHLO ward.example", "0* AUTH LOGIN", "0* ${base64("mailer")}", "0* ${base64(PASSWORD)}"]
+    }
+}
+
+test "nothing leaves in clear text when STARTTLS is asked for" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let lines = login_lines()
+        lines.push("starttls=true")
+        let offer = "250-mail.example\r\n250-STARTTLS\r\n250 AUTH PLAIN"
+        // Not offered, refused, more than the reply, more in a later packet, and no TLS after it.
+        let (missing, heard_missing) = once([[.Say("220 ready"), .Answer("250-mail.example\r\n250 AUTH PLAIN"), .Hear]], lines)?
+        assert missing == "no_starttls never: the mail server does not offer STARTTLS, which the realm asks for. Nothing was sent"
+        let (refused, heard_refused) = once([[.Say("220 ready"), .Answer(offer.clone()), .Answer("454 not now"), .Hear]], lines)?
+        assert refused == "refused later: the mail server refused at STARTTLS: 454 not now"
+        let (early, heard_early) = once([[.Say("220 ready"), .Answer(offer.clone()), .Answer("220 go\r\n250-mail.example\r\n250 AUTH PLAIN\r\n235 welcome"), .Hear]], lines)?
+        assert early.starts_with("garbled never: the mail server broke the protocol at STARTTLS")
+        let (forged, heard_forged) = once([[.Say("220 ready"), .Answer(offer.clone()), .Answer("220 go"), .Pause(30), .Say("250-mail.example\r\n250 AUTH PLAIN\r\n235 welcome"), .Hear]], lines)?
+        assert forged.starts_with("tls ") || forged.starts_with("dropped ")
+        for heard in [heard_missing, heard_refused, heard_early, heard_forged] {
+            assert heard.mails.is_empty()
+            for line in heard.lines { assert !line.contains("AUTH") && !line.contains("MAIL") }
+        }
+    }
+}
+
+test "a server is believed only with the right certificate and TLS 1.3" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (seen, _) = once([[.Seal, .Say("220 ready")]], ["ssl=true", "host=127.0.0.1"])?
+        assert seen.starts_with("untrusted_certificate never: the certificate of 127.0.0.1 is not trusted")
+        // The alert for a wrong version, a refusal without a reason, and an answer in clear text.
+        let (old, _) = once([[.Blurt([0x15, 3, 1, 0, 2, 2, 70])]], ["ssl=true"])?
+        assert old == "tls never: no TLS with localhost: the server does not support TLS 1.3"
+        let (vague, _) = once([[.Blurt([0x15, 3, 1, 0, 2, 2, 40])]], ["ssl=true"])?
+        assert vague.contains("the server does not support TLS 1.3, or it needs a cipher")
+        let (clear, _) = once([[.Blurt(std.bytes.of_str("500 what is this?\r\n"))]], ["ssl=true"])?
+        assert clear.contains("the server did not answer with TLS")
+        let stranger = provide { cannula.Cannula.Live(cannula.Settings {}, tls.TrustStore.new()), Syringe.Live(tls.TrustStore.new(), 1), std.Log.Null, spleen.Vault.Empty } {
+            staged([[.Seal, .Say("220 ready")]], { port => outcome(port, ["ssl=true"]) })?
+        }
+        assert stranger.0.starts_with("untrusted_certificate never")
+    }
+}
+
+test "a refusal says why, without the secret that the server repeats" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let hello: Vec<Act> = [.Say("220 ready"), .Answer("250-mail.example\r\n250 AUTH PLAIN")]
+        let answers = [
+            ("535-5.7.8 Wrong name or password.\r\n535 5.7.8 See https://help.example/x", "refused never: the mail server refused at the login: 535 5.7.8 Wrong name or password. 5.7.8 See (...)"),
+            ("535 unknown password $PASSWORD", "refused never: the mail server refused at the login: 535 (the text repeats a secret)"),
+            ("501 cannot decode ${plain_login("mailer", PASSWORD)}", "refused never: the mail server refused at the login: 501 (the text repeats a secret)"),
+            ("454 4.7.0 Temporary failure", "refused later: the mail server refused at the login: 454 4.7.0 Temporary failure"),
+        ]
+        for (answer, want) in answers {
+            let (seen, heard) = once([script(hello, [.Answer(answer.clone()), .Hear])], login_lines())?
+            std.r#test.assert_eq(answer, seen, want)
+            assert heard.lines.len() == 2 && heard.mails.is_empty()
+        }
+        let (none, _) = once([[.Say("220 ready"), .Answer("250-mail.example\r\n250 AUTH CRAM-MD5 NTLM\u{1b}[31m ${"X".repeat(5_000)}"), .Hear]], login_lines())?
+        assert none == "no_login_method never: the mail server offers only these logins: CRAM-MD5 NTLM [31M (...)"
+    }
+}
+
+test "every step of a mail can fail" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let start: Vec<Act> = [.Say("220 ready"), .Answer("250 mail.example")]
+        let cases: [(Vec<Act>, str); 13] = [
+            ([.Say("554 no service here")], "refused never: the mail server refused at its greeting: 554 no service here"),
+            ([.Say("421 too busy")], "refused later: "),
+            ([.Say("220 ready"), .Answer("421 too busy")], "refused later: the mail server refused at the start: 421 too busy"),
+            (script(start, [.Answer("550 not from there")]), "refused never: the mail server refused at the sender address: 550 not from there"),
+            (script(start, [.Answer("250 ok"), .Answer("550 5.1.1 <ada@example.org>: no such user")]), "refused never: the mail server refused at the address of the recipient: 550 5.1.1 <ada@example.org>: no such user"),
+            (script(start, [.Answer("250 ok"), .Answer("451 greylisted")]), "refused later: the mail server refused at the address of the recipient"),
+            (script(start, [.Answer("250 ok"), .Answer("250 ok"), .Answer("554 no")]), "refused never: the mail server refused before the mail"),
+            (script(start, [.Answer("250 ok"), .Answer("250 ok"), .Answer("354 go"), .TakeMail("554 blocked because of $SECRET_LINK")]), "refused never: the mail server refused after the mail: 554 blocked because of (...)"),
+            // Such a server is broken, and the next mail finds it so again.
+            (script(start, [.Answer("what?")]), "garbled never: the mail server broke the protocol at the sender address: a line has no reply code"),
+            (script(start, [.Answer("250-${"x".repeat(70_000)}")]), "garbled never: the mail server broke the protocol at the sender address: a reply is too long"),
+            (script(start, [.Answer("354 go")]), "garbled never: the mail server broke the protocol at the sender address: the reply 354 does not belong here"),
+            (script(start, [.Answer("250 ok"), .Answer("250 ok"), .Answer("250 ok")]), "garbled never: the mail server broke the protocol before the mail: the reply 250 does not belong here"),
+            (script(start, [.Answer("250 ok"), .Answer("250 ok"), .Answer("354 go"), .TakeMail("354 go on")]), "garbled never unsure: the mail server broke the protocol after the mail: the reply 354 does not belong here"),
+        ]
+        for (steps, want) in cases {
+            let (seen, _) = once([steps.clone()], [])?
+            if !seen.starts_with(want) { std.r#test.assert_eq("outcome", seen, want) }
+        }
+    }
+}
+
+test "a connection that ends early is a failure, and an unsure one only after the mail" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let all: Vec<Act> = [.Say("220 ready"), .Answer("250 mail.example"), .Answer("250 ok"), .Answer("250 ok"), .Answer("354 go")]
+        for n in 0..all.len() {
+            let steps: Vec<Act> = []
+            for i in 0..n { steps.push(all[i].clone()) }
+            let (seen, _) = once([steps], [])?
+            assert seen.starts_with("dropped later: ")
+        }
+        let (lost, _) = once([script(all, [.TakeMail("")])], [])?
+        assert lost.starts_with("garbled never unsure: the mail server broke the protocol after the mail")
+        // A receipt is a receipt, whatever comes behind it.
+        let (done, _) = once([script(all, [.TakeMail("250 taken\r\n421 and now I leave")])], [])?
+        assert done == "taken"
+    }
+}
+
+test "a slow server costs no more than the limits" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let from = std.sys.Clock.now()
+        let (silent, _) = once([[.Pause(3_000)]], ["timeout=100"])?
+        assert silent == "timeout later: the mail server did not answer in time at its greeting"
+        assert (std.sys.Clock.now() - from) / 1_000_000 < 1_500
+        // Every byte comes in time, and together they never end.
+        from = std.sys.Clock.now()
+        let (slow, _) = once([[.Drip("220 ${"x".repeat(500)}", 20)]], ["timeout=100000"], 200)?
+        assert slow.starts_with("timeout later: ")
+        assert (std.sys.Clock.now() - from) / 1_000_000 < 1_500
+        let (hung, _) = once([[.Hear, .Pause(3_000)]], ["ssl=true", "timeout=100"])?
+        assert hung == "timeout later: the mail server did not answer in time while starting TLS"
+    }
+}
+
+test "a server that is not there is unreachable" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let gone = Bench.open()?
+        let port = gone.port
+        let _ = gone.close()
+        provide { cannula.Cannula.Live(cannula.Settings {}, tls.TrustStore.new()), Syringe.Live(tls.TrustStore.new(), 1), std.Log.Null, spleen.Vault.Empty } {
+            assert outcome(port, []).starts_with("unreachable later: could not connect to localhost: ")
+            assert outcome(port, ["host=no-such-host.invalid"]) == "unreachable later: could not connect to no-such-host.invalid: the name has no address"
+        }
+    }
+}
+
+test "an old server that knows no EHLO still gets a mail" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (seen, heard) = once([script([.Say("220 ready"), .Answer("500 what?"), .Answer("250 hello")], taking())], ["envelopeFrom=<>"])?
+        assert seen == "taken" && heard.lines[..3] == ["0 EHLO ward.example", "0 HELO ward.example", "0 MAIL FROM:<>"]
+    }
+}
+
+test "an address beyond ASCII needs a server that can take it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let able: Vec<Act> = [.Say("220 ready"), .Answer("250-mail.example\r\n250 SMTPUTF8")]
+        let lines = ["allowutf8=true", "from=pförtner@krankenhaus-köln.example", "fromDisplayName=Pförtner"]
+        let (seen, heard) = once([script(able, taking())], lines)?
+        assert seen == "taken"
+        assert heard.lines[0] == "0 EHLO xn--krankenhaus-kln-ltb.example" && heard.lines[1] == "0 MAIL FROM:<pförtner@krankenhaus-köln.example> SMTPUTF8"
+        assert heard.mails[0].contains("\r\n <pförtner@krankenhaus-köln.example>\r\n")
+        let (unable, refused) = once([[.Say("220 ready"), .Answer("250 mail.example"), .Hear]], lines)?
+        assert unable == "no_smtputf8 never: the mail server does not offer SMTPUTF8, which this mail needs" && refused.lines.len() == 1
+        // A name is encoded, so it needs nothing from the server.
+        let (named, _) = once([script([.Say("220 ready"), .Answer("250 mail.example")], taking())], ["allowutf8=true", "fromDisplayName=Pförtner"])?
+        assert named == "taken"
+    }
+}
+
+priv fn token_line(connection: u64, token: str) -> str { "$connection AUTH XOAUTH2 ${base64("user=mailer@ward.example\u{1}auth=Bearer $token\u{1}\u{1}")}" }
+
+test "a token is fetched, kept, and fetched again when it is refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let hello: Vec<Act> = [.Say("220 ready"), .Answer("250-mail.example\r\n250 AUTH LOGIN XOAUTH2")]
+        let welcome = script(script(hello, [.Answer("235 welcome")]), taking())
+        let expired = script(hello, [.Answer("334 eyJzdGF0dXMiOiI0MDAifQ=="), .Answer("535 expired")])
+        let unread = script(hello, [.Answer("535 cannot read ${token_line(5, "third").split(" ")[3]}")])
+        let ((seen, granted), heard) = provide { cannula.Cannula.Live(cannula.Settings {}, tls.TrustStore.new()), Syringe.Live(tls.TrustStore.new(), 1), std.Log.Null, spleen.Vault.Empty } {
+            staged([welcome.clone(), welcome.clone(), expired.clone(), welcome.clone(), expired.clone(), unread.clone()], { mail_port =>
+                let answers: Vec<Vec<Act>> = [[.Serve("{\"access_token\":\"first\",\"expires_in\":3600}")], [.Serve("{\"access_token\":\"second\",\"expires_in\":\"3600\"}")], [.Serve("{\"access_token\":\"third\"}")], [.Serve("{\"error\":\"no\"}")]]
+                let run = try staged(answers, { port =>
+                    let lines = ["auth=true", "authType=token", "user=mailer@ward.example", "authTokenUrl=http://127.0.0.1:$port/token", "authTokenClientId=hem lock", "authTokenClientSecret=s&cret", "authTokenScope=mail.send"]
+                    let first: Vec<str> = [outcome(mail_port, lines), outcome(mail_port, lines), outcome(mail_port, lines), outcome(mail_port, lines)]
+                    lines[5] = "authTokenClientSecret=other"
+                    first.push(outcome(mail_port, lines))
+                    first
+                })
+                match run { .Ok((seen, tokens)) => (seen, tokens.lines), .Err(_) => (Vec.new<str>(), Vec.new<str>()) }
+            })?
+        }
+        assert seen[..3] == ["taken", "taken", "taken"]
+        // The answer repeats the whole login of the third token.
+        assert seen[3] == "refused never: the mail server refused at the login: 535 (the text repeats a secret)"
+        assert seen[4] == "no_token never: no token for the mail server: the answer of the authorization server has no access_token"
+        assert granted.len() == 4 && granted[0] == "client_id=hem+lock&client_secret=s%26cret&scope=mail.send&grant_type=client_credentials"
+        let logins = [line.clone() for line in heard.lines if line.contains("AUTH")]
+        assert logins == [token_line(0, "first"), token_line(1, "first"), token_line(2, "first"), token_line(3, "second"), token_line(4, "second"), token_line(5, "third")]
+    }
+}
+
+/// Sends one mail and returns the log.
+priv fn log_of(steps: Vec<Act>, settings: [str]) -> Vec<str> needs { Props, std.sys.Dns, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } {
+    let lines = std.sync.Shared.new_mutex(Vec.new<str>())
+    defer std.sync.Shared.release_mutex(move lines)
+    provide { cannula.Cannula.Live(cannula.Settings {}, tls.TrustStore.new()), Syringe.Live(tls.TrustStore.new(), 1), Ledger(lines), spleen.Vault.Empty } {
+        let _ = staged([steps.clone()], { port => outcome(port, settings) })?
+    }
+    std.sync.Shared.with_mutex(lines) { mut own => own.clone() }
+}
+
+test "the log says what happened and holds no secret" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let hello: Vec<Act> = [.Say("220 ready"), .Answer("250-mail.example\r\n250 AUTH PLAIN"), .Answer("235 hi $PASSWORD"), .Answer("250 ok"), .Answer("250 ok"), .Answer("354 go")]
+        let settings = login_lines()
+        settings.push("debug=true")
+        let all = log_of(script(hello, [.TakeMail("550 no $SECRET_LINK")]), settings)?
+        let text = std.text.join(all, "\n")
+        assert text.contains("mail server: > AUTH PLAIN (secret)") && text.contains("mail server: < 354 go") && text.contains("mail server: > RCPT TO:<ada@example.org>")
+        assert all[all.len() - 1] == "could not send a mail hemlock.mail=password-reset hemlock.realm=ward error.type=refused error.message=the mail server refused after the mail: 550 no (...)"
+        text.push(std.text.join(log_of(script(hello, [.TakeMail("250 taken"), .Answer("221 bye $PASSWORD")]), settings)?, "\n"))
+        assert text.contains("mail server: < (the text repeats a secret)")
+        for secret in [PASSWORD, plain_login("mailer", PASSWORD), "only.for.ada"] { assert !text.contains(secret) }
+    }
+}
+
+test "a password can come from the vault" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("syringe")?
+        defer folder.close_quiet()
+        std.sys.write_text("${folder.path()}/ward_smtp", "from the vault")?
+        provide { std.Log.Null, spleen.Vault.Files(folder.path(), [.RealmUnderscoreKey]) } {
+            let settings = Settings.read("ward", server_at(25, ["auth=true", "user=u", "password=$${vault.smtp}"]))?
+            assert settings.login is .Password { password, .. } && password == "from the vault"
+        }
+    }
+}

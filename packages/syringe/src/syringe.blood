@@ -1,0 +1,180 @@
+/// Sends the mails of a realm.
+///
+///     syringe.send(realm, user, skin.Mail.ResetPassword { link }, syringe.Occasion { wishes })?
+///
+/// It returns when the mail server has taken the mail, and fails with a [[Fault]] otherwise. A mail is
+/// never sent later: whoever calls decides what a failure means for the person who waits.
+namespace syringe
+
+/// The time for one mail with everything in it. Slow servers wait up to ten seconds before they greet.
+pub const TOTAL_LIMIT_MS: u64 = 20_000
+
+pub shareable service Syringe {
+    /// Gives a mail to the server of its settings.
+    fn give(dose: Dose) fails { Fault }
+}
+
+/// How many mails a server may send at the same moment, with `workers` for each listener. A mail holds its
+/// worker for as long as the mail server takes. Passwords leave a quarter of the workers alone
+/// (`antigen.HemostatOptions.fit`), and mails take no more than half of that.
+pub fn at_once(workers: u64) -> u64 { std.num.max(workers / 8, 1) }
+
+/// Finds a place for a mail of `realm` among those on their way. One realm cannot take the last quarter
+/// of the places, so a realm with a slow mail server does not keep out the others.
+fn admit(mut sending: Vec<str>, realm: str, at_once: u64) -> bool {
+    let own: u64 = 0
+    for other in sending { if other == realm { own += 1 } }
+    if sending.len() >= at_once || own >= at_once - at_once / 4 { return false }
+    sending.push(realm.clone())
+    true
+}
+
+fn dismiss(mut sending: Vec<str>, realm: str) { if sending.find_index({ own => own == realm }) is .Some(at) { let _ = try sending.remove(at) } }
+
+/// What one process keeps between two mails. The tokens are safe to lose.
+priv struct Kit {
+    roots: std.sync.Shared<tls.TrustStore>,
+    tokens: std.sync.Mutex<Map<str, Token>>,
+    /// The realms of the mails that are on their way.
+    sending: std.sync.Mutex<Vec<str>>,
+}
+
+priv fn Kit.open(roots: tls.TrustStore) -> Kit {
+    Kit { roots: std.sync.Shared.new(roots.clone()), tokens: std.sync.Mutex.new(Map.new<str, Token>()), sending: std.sync.Mutex.new(Vec.new<str>()) }
+}
+
+priv fn Kit.close(move k: Kit) {
+    let Kit { roots, tokens, sending } = move k
+    std.sync.Shared.release(move roots)
+    let _ = std.sync.Mutex.into_inner(move tokens)
+    let _ = std.sync.Mutex.into_inner(move sending)
+}
+
+/// The token that is still good for this grant, or `""`.
+priv fn Kit.token(k: Kit, key: str, now: u64) -> str {
+    k.tokens.with { mut all => if all.get_view(key) is .Some(own) && now < own.until_ns { own.text.clone() } else { "" } }
+}
+
+priv fn Kit.give(k: Kit, dose: Dose) needs { cannula.Cannula, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.Log } fails { Fault } {
+    let until = lumen.deadline_in(dose.limit_ms)
+    let .Token { grant, .. } = dose.settings.login else { return inject(dose, k.roots, "", until)? }
+    let key = grant.key()
+    let kept = k.token(key, lumen.now_ns())
+    if !kept.is_empty() {
+        // The authorization server may have taken it back, so a refusal only means that it is old.
+        match try inject(dose, k.roots, kept, until) {
+            .Ok(_) => return,
+            .Err(fault) => if !(fault is .Refused { stage: .Login, .. }) { fail fault },
+        }
+    }
+    let fresh = fetch(grant, until.saturating_sub(lumen.now_ns()) / 1_000_000)?
+    k.tokens.with { mut all =>
+        if all.len() >= MAX_TOKENS { all.clear() }
+        all.insert(key.clone(), Token { text: fresh.text.clone(), until_ns: fresh.until_ns })
+    }
+    inject(dose, k.roots, fresh.text, until)?
+}
+
+/// Talks to real servers. `roots` are the authorities that the server trusts. `at_once` mails can be on
+/// their way at the same moment, see [[at_once]], and the next one fails with [[Fault.Busy]].
+pub layer Syringe.Live(roots: tls.TrustStore, at_once: u64): Syringe needs { cannula.Cannula, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.Log } {
+    let kit: Kit = Kit.open(roots)
+    defer Kit.close(move kit)
+
+    fn give(dose: Dose) fails { Fault } {
+        let has_place = kit.sending.with { mut all => admit(mut all, dose.realm, at_once) }
+        if !has_place { fail Fault.Busy }
+        defer kit.sending.with { mut all => dismiss(mut all, dose.realm) }
+        kit.give(dose)?
+    }
+}
+
+/// Keeps mails in `tray` for a test. It takes every mail.
+pub layer Syringe.Tray(tray: std.sync.Shared<std.sync.Mutex<Vec<Dose>>>): Syringe {
+    fn give(dose: Dose) fails { Fault } { std.sync.Shared.with_mutex(tray) { mut all => all.push(dose.clone()) } }
+}
+
+/// What a caller knows beyond the mail and the user.
+pub struct Occasion {
+    /// What the request says about the language. The user's own choice is added here. Leave it empty for
+    /// a mail that somebody else causes, such as an administrator.
+    pub wishes: skin.TongueWishes = skin.TongueWishes {},
+    /// Another address than that of the user. A new address that has to be confirmed needs no such hint.
+    pub to: Option<str> = .None,
+    pub limit_ms: u64 = TOTAL_LIMIT_MS,
+    /// The deprecated option `allow-legacy-idn-conversion` of the server.
+    pub converts_domains: bool = false,
+}
+
+/// Sends a mail to a user of a realm. A failure is in the log with its reason, so the caller does not
+/// have to write it there.
+pub fn send(realm: plasma.Realm, user: plasma.User, mail: skin.Mail, occasion: Occasion) needs { Syringe, spleen.Vault, std.sys.Clock, std.sys.Random, std.Log } fails { Fault } {
+    send_with(realm, realm.smtp_server.clone() ?? std.BTreeMap.new(), user, mail, occasion, false)?
+}
+
+/// [[send]] with other settings than those of the realm. With `tries_utf8` the server must have
+/// SMTPUTF8 if the settings ask for it, whether this mail needs it or not.
+fn send_with(realm: plasma.Realm, server: std.BTreeMap<str, Option<str>>, user: plasma.User, mail: skin.Mail, occasion: Occasion, tries_utf8: bool)
+    needs { Syringe, spleen.Vault, std.sys.Clock, std.sys.Random, std.Log } fails { Fault }
+{
+    let done = try {
+        let dose = draw_up(realm, server, user, mail, occasion, tries_utf8)?
+        Syringe.give(dose)?
+    }
+    if done is .Err(fault) {
+        std.Log.warn("could not send a mail", [
+            .Str("hemlock.mail", mail.name()), .Str("hemlock.realm", realm.realm ?? ""), .Str("error.type", fault.name()), .Str("error.message", fault.reason()),
+        ])
+        fail fault
+    }
+}
+
+/// The name that a realm shows to people (`FreeMarkerEmailTemplateProvider.getRealmName`).
+priv fn shown_name(realm: plasma.Realm) -> str {
+    let shown = realm.display_name.clone() ?? ""
+    if !shown.trim().is_empty() { return shown }
+    let name = realm.realm ?? ""
+    if name.is_empty() { return "" }
+    let first = name.floor_char_boundary(std.num.min(name.len(), 1))
+    "${std.text.ascii_upper_str(name[..first].clone())}${name[first..].clone()}"
+}
+
+/// Writes the mail and puts everything together that the server needs.
+priv fn draw_up(realm: plasma.Realm, server: std.BTreeMap<str, Option<str>>, user: plasma.User, mail: skin.Mail, occasion: Occasion, tries_utf8: bool) -> Dose
+    needs { spleen.Vault, std.sys.Clock, std.sys.Random } fails { Fault }
+{
+    let settings = Settings.read(realm.realm ?? "", server, occasion.converts_domains)?
+    let own = if mail is .ConfirmNewEmail { new_email, .. } { new_email.clone() } else { occasion.to.clone() ?? user.email.clone() ?? "" }
+    if own.trim().is_empty() { fail Fault.NoAddress }
+    let recipient = sendable(own, .User, AddressRule { utf8: settings.allow_utf8, converts_domains: settings.converts_domains })?
+
+    let (offered, usual) = hilum.tongues_of(realm)
+    let wishes = occasion.wishes.clone()
+    if wishes.profile is .None && user.attributes is .Some(all) && all.get_view("locale") is .Some(own_locale) { wishes.profile = own_locale.get_cloned(0) }
+    let tongue = skin.Tongue.for_mail(skin.choose_tongue(offered, usual, wishes), usual, realm.localization_texts)
+    let letter = mail.write(skin.Letterhead { tongue, realm: shown_name(realm), look: hilum.look_of(realm) })
+
+    let random = std.sys.Random.bytes(16) catch { _ => fail Fault.NoEntropy }
+    if random.len() != 16 { fail Fault.NoEntropy }
+    let is_foreign = !recipient.is_ascii() || !settings.from.is_ascii() || !settings.envelope_from.is_ascii() || (settings.reply_to is .Some(address) && !address.is_ascii())
+    let text = compose(settings, recipient, letter, std.enc.hex_str(random), std.sys.Clock.wall())
+    Dose { realm: realm.realm.clone() ?? "", mail: text.into_vec(), needs_utf8: is_foreign || (tries_utf8 && settings.allow_utf8), limit_ms: occasion.limit_ms, recipient, settings }
+}
+
+/// The mail about an event, if there is one for its type. `failed` tells an event such as `LOGIN_ERROR`
+/// from `LOGIN`. `EmailEventListenerProvider` sends no other mails.
+pub fn event_mail(event: plasma.EventType, failed: bool, at: std.time.Timestamp, address: str, credential: str) -> Option<skin.Mail> {
+    if failed != (event == .Login) { return .None }
+    let own: skin.MailEvent = match event {
+        .Login => .LoginError,
+        .UpdatePassword => .UpdatePassword,
+        .UpdateTotp => .UpdateTotp,
+        .RemoveTotp => .RemoveTotp,
+        .UpdateCredential => .UpdateCredential,
+        .RemoveCredential => .RemoveCredential,
+        .UserDisabledByTemporaryLockout => .DisabledByTemporaryLockout,
+        .UserDisabledByPermanentLockout => .DisabledByPermanentLockout,
+        _ => return .None,
+    }
+    .Some(.Event { event: own, at, address: address.clone(), credential: credential.clone() })
+}

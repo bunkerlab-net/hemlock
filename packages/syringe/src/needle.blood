@@ -1,0 +1,248 @@
+/// One conversation with a mail server, from the greeting to the receipt for one mail. RFC 5321.
+namespace syringe
+
+/// How long a goodbye may take. The mail is delivered by then.
+priv const GOODBYE_MS: u64 = 1_000
+
+/// One mail for one person.
+pub struct Dose {
+    realm: str,
+    settings: Settings,
+    pub recipient: str,
+    /// The finished mail, headers and all.
+    pub mail: Vec<u8>,
+    /// Whether an address in it needs SMTPUTF8.
+    needs_utf8: bool = false,
+    /// The time for everything.
+    limit_ms: u64,
+}
+
+priv struct Needle {
+    line: lumen.Lumen,
+    rx: std.bytes.Bytes,
+    offers: Offers,
+}
+
+/// What every step needs to know.
+priv struct Case {
+    dose: view Dose,
+    /// The moment when everything has to be over.
+    until: u64,
+    secrets: Vec<str>,
+}
+
+priv fn Case.within(c: Case, limit_ms: u64) -> u64 needs { std.sys.Clock } { std.num.min(lumen.deadline_in(limit_ms), c.until) }
+
+/// Shows a line of the conversation to an administrator who asked for it.
+priv fn Case.note(c: Case, side: str, text: str) needs { std.Log } {
+    if c.dose.settings.debug { std.Log.info("mail server: $side ${quotable(text, c.secrets)}") }
+}
+
+priv fn Case.fault(c: Case, fault: lumen.Fault, stage: Stage) -> Fault {
+    let host = c.dose.settings.host
+    match fault {
+        .Unreachable { why, .. } => Fault.Unreachable { host: host.clone(), why: why.clone() },
+        .TimedOut { .. } => Fault.TimedOut { stage },
+        .Untrusted { why } => Fault.Untrusted { host: host.clone(), why: why.clone() },
+        .Tls { why } => Fault.Tls { host: host.clone(), why: why.clone() },
+        .Dropped { why } => Fault.Dropped { stage, why: why.clone() },
+        .NoEntropy => Fault.NoEntropy,
+    }
+}
+
+/// Why the conversation ends with this reply.
+priv fn Case.refusal(c: Case, reply: Reply, stage: Stage) -> Fault {
+    if reply.code < 400 { return Fault.Garbled { stage, why: "the reply ${reply.code} does not belong here" } }
+    Fault.Refused { stage, code: reply.code, text: quotable(std.text.join(reply.lines, " "), c.secrets) }
+}
+
+priv fn Case.no_login(c: Case, offers: Offers) -> Fault { Fault.NoLogin { offered: quotable(std.text.join(offers.logins, " "), c.secrets) } }
+
+/// Connects to the first address of the server that answers.
+priv fn connect(c: Case) -> lumen.Lumen needs { cannula.Cannula, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fault } {
+    let host = c.dose.settings.host
+    let deadline = c.within(c.dose.settings.connect_limit_ms)
+    let left = deadline.saturating_sub(lumen.now_ns()) / 1_000_000
+    let found = cannula.Cannula.find(host, left) catch {
+        cannula.Fault.TimedOut { .. } => fail Fault.TimedOut { stage: .Connect },
+        _ => fail Fault.Unreachable { host: host.clone(), why: "the name has no address" },
+    }
+    let addresses = std.sys.SocketAddr.from_dns(found, c.dose.settings.port) catch { std.Malformed { .. } => fail Fault.Unreachable { host: host.clone(), why: "the name has no usable address" } }
+    let last = Fault.Unreachable { host: host.clone(), why: "the name has no address" }
+    for i in 0..addresses.len() {
+        // An address that does not answer leaves time for the ones after it.
+        let now = lumen.now_ns()
+        let share = deadline.saturating_sub(now) / (addresses.len() - i)
+        match move try lumen.Lumen.open(addresses[i], host, now + share) {
+            .Ok(line) => return move line,
+            .Err(fault) => last = c.fault(fault, .Connect),
+        }
+    }
+    fail last
+}
+
+/// Reads one reply.
+priv fn Needle.listen(mut n: Needle, c: Case, stage: Stage) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.Log } fails { Fault } {
+    let deadline = c.within(c.dose.settings.read_limit_ms)
+    let half = Half {}
+    loop {
+        let taken = half.take(mut n.rx) catch {
+            Noise.NoCode => fail Fault.Garbled { stage, why: "a line has no reply code" },
+            Noise.TooLong => fail Fault.Garbled { stage, why: "a reply is too long" },
+        }
+        if taken is .Some(reply) {
+            for text in reply.lines { c.note("<", "${reply.code} $text") }
+            return reply.clone()
+        }
+        let open = n.line.read(mut n.rx, deadline) catch { fault => fail c.fault(fault, stage) }
+        if !open { fail Fault.Dropped { stage, why: "no reply" } }
+    }
+}
+
+/// Fails if there is more than the last reply. The server speaks only when asked, so somebody else may
+/// have written the rest.
+priv fn Needle.expect_silence(n: Needle, stage: Stage) fails { Fault } {
+    if !n.rx.is_empty() { fail Fault.Garbled { stage, why: "the server sent more than its reply" } }
+}
+
+/// Sends one line and reads the reply. The log shows `shown`.
+priv fn Needle.ask(mut n: Needle, c: Case, line: str, shown: str, stage: Stage) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.Log } fails { Fault } {
+    n.expect_silence(stage)?
+    c.note(">", shown)
+    let bytes = std.bytes.Bytes.with_capacity(line.len() + 2)
+    bytes.push_str(line)
+    bytes.push_str("\r\n")
+    let sent = try n.line.write(bytes, c.within(c.dose.settings.write_limit_ms))
+    // It may hold a password.
+    bytes.zeroize()
+    if sent is .Err(fault) { fail c.fault(fault, stage) }
+    n.listen(c, stage)?
+}
+
+/// Introduces us and learns what the server offers.
+priv fn Needle.greet(mut n: Needle, c: Case) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.Log } fails { Fault } {
+    // The domain of the sender, because servers refuse names that are not complete, and the name of a
+    // replica is nobody's business.
+    let name = domain_of(c.dose.settings.from)
+    let reply = n.ask(c, "EHLO $name", "EHLO $name", .Hello)?
+    if reply.is_ok() { n.offers = Offers.of(reply); return }
+    if reply.code < 500 { fail c.refusal(reply, .Hello) }
+    n.offers = Offers {}
+    // A server from before 1995 knows only this, and offers nothing.
+    let old = n.ask(c, "HELO $name", "HELO $name", .Hello)?
+    if !old.is_ok() { fail c.refusal(old, .Hello) }
+}
+
+priv fn seal(move n: Needle, c: Case, roots: std.sync.Shared<tls.TrustStore>) -> Needle needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Fault } {
+    let Needle { line, .. } = move n
+    let sealed = line.seal(c.dose.settings.host, roots, c.within(c.dose.settings.read_limit_ms)) catch { fault => fail c.fault(fault, .Handshake) }
+    // Whatever the server said before counts for nothing.
+    Needle { line: move sealed, rx: std.bytes.Bytes.new(), offers: Offers {} }
+}
+
+/// Greets, and protects the connection as the realm asks.
+priv fn open(c: Case, roots: std.sync.Shared<tls.TrustStore>) -> Needle needs { cannula.Cannula, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.Log } fails { Fault } {
+    let n = Needle { line: connect(c)?, rx: std.bytes.Bytes.new(), offers: Offers {} }
+    let cover = c.dose.settings.cover
+    if cover == .Tls { n = seal(move n, c, roots)? }
+    let begun = try n.begin(c, cover == .StartTls)
+    if begun is .Err(fault) { n.line.close(); fail fault }
+    if cover == .StartTls {
+        n = seal(move n, c, roots)?
+        let again = try n.greet(c)
+        if again is .Err(fault) { n.line.close(); fail fault }
+    }
+    n
+}
+
+priv fn Needle.begin(mut n: Needle, c: Case, starts_tls: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.Log } fails { Fault } {
+    let greeting = n.listen(c, .Greeting)?
+    if !greeting.is_ok() { fail c.refusal(greeting, .Greeting) }
+    n.greet(c)?
+    if !starts_tls { return }
+    if !n.offers.start_tls { fail Fault.NoStartTls }
+    let reply = n.ask(c, "STARTTLS", "STARTTLS", .StartTls)?
+    if !reply.is_ok() { fail c.refusal(reply, .StartTls) }
+    // Bytes that came before the handshake are not protected by it.
+    n.expect_silence(.StartTls)?
+}
+
+/// The answer to `AUTH PLAIN`, RFC 4616.
+fn plain_login(user: str, password: str) -> str {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_byte(0)
+    bytes.push_str(user)
+    bytes.push_byte(0)
+    bytes.push_str(password)
+    let out = std.enc.base64_str(bytes, .Standard)
+    bytes.zeroize()
+    out
+}
+
+priv fn base64(text: str) -> str { std.enc.base64_str(std.bytes.of_str(text), .Standard) }
+
+/// The answer to `AUTH XOAUTH2`.
+priv fn token_login(user: str, token: str) -> str { base64("user=$user\u{1}auth=Bearer $token\u{1}\u{1}") }
+
+/// The longest command line. A longer login waits for the server to ask.
+priv const MAX_COMMAND: u64 = 510
+
+priv fn Needle.log_in(mut n: Needle, c: Case, token: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.Log } fails { Fault } {
+    let reply = match c.dose.settings.login {
+        .None => return,
+        .Password { user, password } => if n.offers.logins.contains("PLAIN") {
+            let answer = plain_login(user, password)
+            if answer.len() + 11 <= MAX_COMMAND { n.ask(c, "AUTH PLAIN $answer", "AUTH PLAIN (secret)", .Login)? } else {
+                let asked = n.ask(c, "AUTH PLAIN", "AUTH PLAIN", .Login)?
+                if asked.code == 334 { n.ask(c, answer, "(secret)", .Login)? } else { asked }
+            }
+        } else if n.offers.logins.contains("LOGIN") {
+            let reply = n.ask(c, "AUTH LOGIN", "AUTH LOGIN", .Login)?
+            for part in [base64(user), base64(password)] { if reply.code == 334 { reply = n.ask(c, part, "(secret)", .Login)? } }
+            reply
+        } else { fail c.no_login(n.offers) },
+        .Token { user, .. } => {
+            if !n.offers.logins.contains("XOAUTH2") { fail c.no_login(n.offers) }
+            // The large providers take a token on the same line, however long it is.
+            let reply = n.ask(c, "AUTH XOAUTH2 ${token_login(user, token)}", "AUTH XOAUTH2 (secret)", .Login)?
+            // After a refusal the server explains itself, and an empty line ends the login.
+            if reply.code == 334 { n.ask(c, "", "", .Login)? } else { reply }
+        }
+    }
+    if !reply.is_ok() { fail c.refusal(reply, .Login) }
+}
+
+/// Gives the mail to the server.
+priv fn Needle.push(mut n: Needle, c: Case) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.Log } fails { Fault } {
+    if c.dose.needs_utf8 && !n.offers.utf8 { fail Fault.NoUtf8 }
+    let extra = if c.dose.needs_utf8 { " SMTPUTF8" } else { "" }
+    let from = "MAIL FROM:<${c.dose.settings.envelope_from}>$extra"
+    let sender = n.ask(c, from, from, .Sender)?
+    if !sender.is_ok() { fail c.refusal(sender, .Sender) }
+    let to = "RCPT TO:<${c.dose.recipient}>"
+    let recipient = n.ask(c, to, to, .Recipient)?
+    if !recipient.is_ok() { fail c.refusal(recipient, .Recipient) }
+    let ready = n.ask(c, "DATA", "DATA", .Data)?
+    if ready.code != 354 { fail c.refusal(ready, .Data) }
+    c.note(">", "(the mail, ${c.dose.mail.len()} bytes)")
+    n.line.write(stuffed(c.dose.mail), c.within(c.dose.settings.write_limit_ms)) catch { fault => fail c.fault(fault, .Data) }
+    let receipt = n.listen(c, .Receipt)?
+    if !receipt.is_ok() { fail c.refusal(receipt, .Receipt) }
+}
+
+/// Sends one mail. `token` is for a login with one. Only a receipt of the server is a success.
+fn inject(dose: Dose, roots: std.sync.Shared<tls.TrustStore>, token: str, until: u64)
+    needs { cannula.Cannula, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.Log } fails { Fault }
+{
+    let secrets = dose.settings.secrets()
+    if dose.settings.login is .Token { user, .. } { secrets.push(token.clone()); secrets.push(token_login(user, token)) }
+    let c = Case { dose, until, secrets }
+    let n = open(c, roots)?
+    let done = try { n.log_in(c, token)?; n.push(c)? }
+    if done is .Ok(_) {
+        c.until = c.within(GOODBYE_MS)
+        let _ = try n.ask(c, "QUIT", "QUIT", .Receipt)
+    }
+    n.line.close()
+    if done is .Err(fault) { fail fault }
+}
