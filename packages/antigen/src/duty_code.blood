@@ -1,0 +1,103 @@
+/// `CONFIGURE_TOTP` and `CONFIGURE_RECOVERY_AUTHN_CODES`: connect an authenticator app, and keep recovery codes.
+namespace antigen.duty.code
+
+/// The secret of the new device, until its first code was right. It never comes from the browser.
+priv const SECRET: str = "TOTP_SECRET_KEY"
+priv const CODES: str = "RecoveryAuthnCodes.generatedRecoveryAuthnCodes"
+priv const MADE_AT: str = "RecoveryAuthnCodes.generatedAt"
+
+fn device_page(mut p: antigen.passage.Passage) -> antigen.screen.Screen needs { sql.Db, std.sys.Random } fails { sql.Error, clot.Error } {
+    let secret = p.note(SECRET) ?? antigen.otp.new_secret()?
+    p.set_note(SECRET, secret)
+    antigen.screen.page(.NewDevice { secret, needs_label: p.has_credential(antigen.OTP)? }).because("configureTotpMessage")
+}
+
+priv fn refuse(mut p: antigen.passage.Passage, field: str, key: str) -> antigen.duty.Verdict needs { sql.Db, std.sys.Random } fails { sql.Error, clot.Error } {
+    .Ask { screen: device_page(mut p)?.with_faults([antigen.screen.Fault { field: .Some(field.clone()), key: key.clone() }]) }
+}
+
+fn send_device(d: antigen.desk.Desk, mut p: antigen.passage.Passage) -> antigen.duty.Verdict needs { sql.Db, hilum.Trail, std.Log, std.sys.Random } fails { sql.Error, clot.Error, aorta.Fault } {
+    p.event.type = "UPDATE_CREDENTIAL"
+    p.event.detail("credential_type", antigen.OTP)
+    let secret = p.note(SECRET) ?? ""
+    // The form of another page has another secret, and the code of another device.
+    let is_same = p.request.field("totpSecret") == .Some(secret.clone())
+    let code = p.request.field("totp") ?? ""
+    if !plasma.java.is_blank(code) && (secret.is_empty() || !is_same) { return refuse(mut p, "totp", "invalidTotpMessage")? }
+    store_device(d, mut p, secret, code) catch {
+        antigen.Refused.CodeMissing => return refuse(mut p, "totp", "missingTotpMessage")?,
+        antigen.Refused.CodeWrong => return refuse(mut p, "totp", "invalidTotpMessage")?,
+        antigen.Refused.LabelMissing => return refuse(mut p, "userLabel", "missingTotpDeviceNameMessage")?,
+        antigen.Refused.LabelTaken => return refuse(mut p, "userLabel", antigen.LABEL_TAKEN)?,
+        antigen.Refused.Unusable { .. } => return refuse(mut p, "userLabel", "error-invalid-value")?,
+        antigen.Refused.Policy { .. } | antigen.Refused.ListMissing { .. } => fail aorta.Fault.internal(),
+        _ => ?
+    }
+    p.drop_note(SECRET)
+    p.forget_user()
+    .Done
+}
+
+priv fn store_device(d: antigen.desk.Desk, mut p: antigen.passage.Passage, secret: str, code: str) needs { sql.Db, hilum.Trail, std.Log, std.sys.Random } fails { sql.Error, clot.Error, aorta.Fault, antigen.Refused } {
+    let wants_codes = asks_for_codes(mut p)?
+    let label = p.request.field("userLabel") ?? ""
+    d.stay.transact({ mut diary =>
+        provide { sql.InTx(diary.tx()) } {
+            let user = antigen.duty.claim(p)?
+            let _ = antigen.otp.enrol(p.rules, user.id ?? "", secret, label, code)?
+            if wants_codes { marrow.user.add_required_action(p.rules.realm_id, user.id ?? "", antigen.CONFIGURE_RECOVERY_CODES)? }
+            if antigen.duty.logs_out(p) { antigen.duty.log_out_others(mut diary, d, p, (antigen.duty.BY_ACTION, "CONFIGURE_TOTP"))? }
+        }
+        antigen.desk.write(mut diary, d.stay, antigen.duty.happening(p, "UPDATE_CREDENTIAL"))
+        antigen.desk.write(mut diary, d.stay, antigen.duty.happening(p, "UPDATE_TOTP"))
+    })?
+}
+
+/// Whether somebody who sets up a device has to make recovery codes too: the setting `add-recovery-codes`. That
+/// needs a flow that takes such codes.
+priv fn asks_for_codes(mut p: antigen.passage.Passage) -> bool needs { sql.Db } fails { sql.Error } {
+    if !antigen.pathway.is_true(p.ways.action_setting("CONFIGURE_TOTP", "add-recovery-codes")) { return false }
+    p.ways.action(antigen.CONFIGURE_RECOVERY_CODES).is_some() && p.ways.runs_anywhere("auth-recovery-authn-code-form") && !p.has_credential(antigen.RECOVERY_CODES)?
+}
+
+/// New codes each time, because nobody knows whether the ones before were written down.
+fn codes_page(mut p: antigen.passage.Passage) -> antigen.screen.Screen needs { std.sys.Random } fails { clot.Error } {
+    let codes = antigen.recovery.new_codes()?
+    p.set_note(CODES, std.text.join(codes, ","))
+    p.set_note(MADE_AT, "${p.now}")
+    antigen.screen.page(.NewCodes { codes, made_at: p.now }).because("configureBackupCodesMessage")
+}
+
+/// How long a label may be, as the database of Keycloak keeps it.
+priv const MAX_LABEL: u64 = 255
+
+fn send_codes(d: antigen.desk.Desk, mut p: antigen.passage.Passage) -> antigen.duty.Verdict needs { sql.Db, hilum.Trail, std.Log, std.sys.Random } fails { sql.Error, clot.Error, aorta.Fault } {
+    p.event.type = "UPDATE_CREDENTIAL"
+    p.event.detail("credential_type", antigen.RECOVERY_CODES)
+    let codes = p.note(CODES)
+    let label = p.request.field("userLabel")
+    let is_same = codes.is_some() && p.request.field("generatedRecoveryAuthnCodes") == codes && p.request.field("generatedAt") == p.note(MADE_AT)
+    let is_fit = if label is .Some(text) { plasma.java.length(text) <= MAX_LABEL && !text.contains("\u{0}") } else { true }
+    if !is_same || !is_fit { return .Ask { screen: codes_page(mut p)? } }
+    store_codes(d, p, std.text.split(codes ?? "", ","), label) catch {
+        antigen.Refused.LabelTaken | antigen.Refused.LabelMissing | antigen.Refused.CodeMissing | antigen.Refused.CodeWrong | antigen.Refused.Unusable { .. } | antigen.Refused.Policy { .. }
+            | antigen.Refused.ListMissing { .. } => fail aorta.Fault.internal(),
+        _ => ?
+    }
+    p.drop_note(CODES)
+    p.drop_note(MADE_AT)
+    p.forget_user()
+    .Done
+}
+
+priv fn store_codes(d: antigen.desk.Desk, p: antigen.passage.Passage, codes: Vec<str>, label: Option<str>) needs { sql.Db, hilum.Trail, std.Log, std.sys.Random } fails { sql.Error, clot.Error, aorta.Fault, antigen.Refused } {
+    let made_at = p.note(MADE_AT) ?? ""
+    d.stay.transact({ mut diary =>
+        provide { sql.InTx(diary.tx()) } {
+            let user = antigen.duty.claim(p)?
+            antigen.recovery.store(p.rules, user.id ?? "", codes, label, made_at.parse_i64() ?? p.now)?
+            if antigen.duty.logs_out(p) { antigen.duty.log_out_others(mut diary, d, p, (antigen.duty.BY_ACTION, antigen.CONFIGURE_RECOVERY_CODES))? }
+        }
+        antigen.desk.write(mut diary, d.stay, antigen.duty.happening(p, "UPDATE_CREDENTIAL"))
+    })?
+}

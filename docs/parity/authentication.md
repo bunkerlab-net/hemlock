@@ -15,11 +15,11 @@ Authenticators, form actions, required actions, flows, credentials and password 
 | AUTH-ENG-06 | Restart and expiry | An expired login restarts from the `KC_RESTART` cookie; a stale page answers with "page has expired" | `services/src/main/java/org/keycloak/services/util/AuthenticationFlowURLHelper.java`, `services/src/main/java/org/keycloak/protocol/RestartLoginCookie.java` | default | antigen | done |
 | AUTH-ENG-07 | Several browser tabs | One root authentication session holds one session for each tab, found by `tab_id`; when one tab logs in, the others continue | `services/src/main/java/org/keycloak/services/managers/AuthenticationSessionManager.java` | default | antigen | done |
 | AUTH-ENG-08 | Level of authentication | `acr_values`, `claims` and the client default select the level; the reached level goes into `acr` | `services/src/main/java/org/keycloak/authentication/authenticators/util/AcrStore.java` | default | antigen | done |
-| AUTH-ENG-09 | Application-initiated actions | `kc_action` runs a required action for a logged-in user, and `kc_action_status` reports `success`, `cancelled` or `error` | `services/src/main/java/org/keycloak/services/managers/AuthenticationManager.java` | default | antigen | missing |
+| AUTH-ENG-09 | Application-initiated actions | `kc_action` runs a required action for a logged-in user, and `kc_action_status` reports `success`, `cancelled` or `error` | `services/src/main/java/org/keycloak/services/managers/AuthenticationManager.java` | default | antigen | done |
 | AUTH-ENG-10 | Re-authentication | `prompt=login`, `max_age` and the action age limit force a new credential | `services/src/main/java/org/keycloak/services/managers/AuthenticationManager.java` | default | antigen | missing |
 | AUTH-ENG-11 | Remember me | A persistent identity cookie and longer session lifespans | `services/src/main/java/org/keycloak/services/managers/AuthenticationManager.java` | default | antigen | done |
 | AUTH-ENG-12 | Brute force protection | Temporary, permanent, or permanent after temporary lockouts, by user; `linear` or `multiple` wait strategy | `services/src/main/java/org/keycloak/services/managers/DefaultBruteForceProtector.java` | default | antigen | done |
-| AUTH-ENG-13 | Action tokens | Signed, single-use, expiring links in emails, bound to an authentication session where one exists | `services/src/main/java/org/keycloak/authentication/actiontoken/ActionTokenHandler.java` | default | antigen | missing |
+| AUTH-ENG-13 | Action tokens | Signed, single-use, expiring links in emails, bound to an authentication session where one exists | `services/src/main/java/org/keycloak/authentication/actiontoken/ActionTokenHandler.java` | default | antigen | done |
 
 ## Authenticators
 
@@ -43,10 +43,10 @@ Authenticators, form actions, required actions, flows, credentials and password 
 | AUTH-EXE-15 | `direct-grant-validate-otp` | Check the `totp` form field |  | `services/src/main/java/org/keycloak/authentication/authenticators/directgrant/ValidateOTP.java` | default | antigen | done |
 | AUTH-EXE-16 | `direct-grant-validate-password` | Check the `password` form field |  | `services/src/main/java/org/keycloak/authentication/authenticators/directgrant/ValidatePassword.java` | default | antigen | done |
 | AUTH-EXE-17 | `direct-grant-validate-username` | Check the `username` form field |  | `services/src/main/java/org/keycloak/authentication/authenticators/directgrant/ValidateUsername.java` | default | antigen | done |
-| AUTH-EXE-18 | `reset-credentials-choose-user` | Ask for a user name or email |  | `services/src/main/java/org/keycloak/authentication/authenticators/resetcred/ResetCredentialChooseUser.java` | default | antigen | missing |
-| AUTH-EXE-19 | `reset-credential-email` | Send the reset email and wait | `force-login` (`only-federated`), `emailResendCooldownSeconds` | `services/src/main/java/org/keycloak/authentication/authenticators/resetcred/ResetCredentialEmail.java` | default | antigen | missing |
-| AUTH-EXE-20 | `reset-otp` | Remove OTP devices and require a new one | `action_on_otp_reset_flag`: `Remove none`, `Remove one`, `Remove all` | `services/src/main/java/org/keycloak/authentication/authenticators/resetcred/ResetOTP.java` | default | antigen | missing |
-| AUTH-EXE-21 | `reset-password` | Require a new password |  | `services/src/main/java/org/keycloak/authentication/authenticators/resetcred/ResetPassword.java` | default | antigen | missing |
+| AUTH-EXE-18 | `reset-credentials-choose-user` | Ask for a user name or email |  | `services/src/main/java/org/keycloak/authentication/authenticators/resetcred/ResetCredentialChooseUser.java` | default | antigen | done |
+| AUTH-EXE-19 | `reset-credential-email` | Send the reset email and wait | `force-login` (`only-federated`), `emailResendCooldownSeconds` | `services/src/main/java/org/keycloak/authentication/authenticators/resetcred/ResetCredentialEmail.java` | default | antigen | done |
+| AUTH-EXE-20 | `reset-otp` | Remove OTP devices and require a new one | `action_on_otp_reset_flag`: `Remove none`, `Remove one`, `Remove all` | `services/src/main/java/org/keycloak/authentication/authenticators/resetcred/ResetOTP.java` | default | antigen | done |
+| AUTH-EXE-21 | `reset-password` | Require a new password |  | `services/src/main/java/org/keycloak/authentication/authenticators/resetcred/ResetPassword.java` | default | antigen | done |
 | AUTH-EXE-22 | `idp-review-profile` | First broker login: review the profile | `update.profile.on.first.login`: `on`, `off`, `missing` | `services/src/main/java/org/keycloak/authentication/authenticators/broker/IdpReviewProfileAuthenticatorFactory.java` | default | graft | missing |
 | AUTH-EXE-23 | `idp-create-user-if-unique` | First broker login: create the user if email and user name are free | `require.password.update.after.registration` | `services/src/main/java/org/keycloak/authentication/authenticators/broker/IdpCreateUserIfUniqueAuthenticatorFactory.java` | default | graft | missing |
 | AUTH-EXE-24 | `idp-detect-existing-broker-user` | First broker login: continue only if the user exists |  | `services/src/main/java/org/keycloak/authentication/authenticators/broker/IdpDetectExistingBrokerUserAuthenticatorFactory.java` | default | graft | missing |
@@ -77,12 +77,12 @@ The client authenticators are in [oidc.md](oidc.md). Script authenticators from 
 
 | ID | Provider id | Does | Configuration | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|
-| AUTH-FORM-01 | `registration-page-form` | The registration page, which runs the form actions below |  | `services/src/main/java/org/keycloak/authentication/forms/RegistrationPage.java` | default | antigen | missing |
-| AUTH-FORM-02 | `registration-user-creation` | Validate the user profile and create the user; must be first |  | `services/src/main/java/org/keycloak/authentication/forms/RegistrationUserCreation.java` | default | antigen | missing |
-| AUTH-FORM-03 | `registration-password-action` | Validate and store the password | `always_set_password_on_register_form` | `services/src/main/java/org/keycloak/authentication/forms/RegistrationPassword.java` | default | antigen | missing |
-| AUTH-FORM-04 | `registration-recaptcha-action` | Google reCAPTCHA v2 and v3 | `site.key`, `secret.key`, `action`, `recaptcha.v3`, `useRecaptchaNet` | `services/src/main/java/org/keycloak/authentication/forms/RegistrationRecaptcha.java` | default | antigen | missing |
-| AUTH-FORM-05 | `registration-recaptcha-enterprise` | Google reCAPTCHA Enterprise | `project.id`, `site.key`, `api.key`, `action`, `score.threshold`, `recaptcha.v3`, `useRecaptchaNet` | `services/src/main/java/org/keycloak/authentication/forms/RegistrationRecaptchaEnterprise.java` | default | antigen | missing |
-| AUTH-FORM-06 | `registration-terms-and-conditions` | Ask to accept the terms |  | `services/src/main/java/org/keycloak/authentication/forms/RegistrationTermsAndConditions.java` | default | antigen | missing |
+| AUTH-FORM-01 | `registration-page-form` | The registration page, which runs the form actions below |  | `services/src/main/java/org/keycloak/authentication/forms/RegistrationPage.java` | default | antigen | done |
+| AUTH-FORM-02 | `registration-user-creation` | Validate the user profile and create the user; must be first |  | `services/src/main/java/org/keycloak/authentication/forms/RegistrationUserCreation.java` | default | antigen | done |
+| AUTH-FORM-03 | `registration-password-action` | Validate and store the password | `always_set_password_on_register_form` | `services/src/main/java/org/keycloak/authentication/forms/RegistrationPassword.java` | default | antigen | done |
+| AUTH-FORM-04 | `registration-recaptcha-action` | Google reCAPTCHA v2 and v3 | `site.key`, `secret.key`, `action`, `recaptcha.v3`, `useRecaptchaNet` | `services/src/main/java/org/keycloak/authentication/forms/RegistrationRecaptcha.java` | default | antigen | done |
+| AUTH-FORM-05 | `registration-recaptcha-enterprise` | Google reCAPTCHA Enterprise | `project.id`, `site.key`, `api.key`, `action`, `score.threshold`, `recaptcha.v3`, `useRecaptchaNet` | `services/src/main/java/org/keycloak/authentication/forms/RegistrationRecaptchaEnterprise.java` | default | antigen | done |
+| AUTH-FORM-06 | `registration-terms-and-conditions` | Ask to accept the terms |  | `services/src/main/java/org/keycloak/authentication/forms/RegistrationTermsAndConditions.java` | default | antigen | done |
 
 ## Required actions
 
@@ -91,19 +91,19 @@ The defaults in a new realm are in [defaults.md](defaults.md). "AIA" means that 
 
 | ID | Alias | Does | AIA | Configuration | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|
-| AUTH-REQ-01 | `UPDATE_PASSWORD` | Set a new password | yes |  | `services/src/main/java/org/keycloak/authentication/requiredactions/UpdatePassword.java` | default | antigen | missing |
-| AUTH-REQ-02 | `UPDATE_PROFILE` | Edit the profile | yes |  | `services/src/main/java/org/keycloak/authentication/requiredactions/UpdateProfile.java` | default | antigen | missing |
-| AUTH-REQ-03 | `CONFIGURE_TOTP` | Set up an authenticator app, with a QR code or a text key | yes | `add-recovery-codes` | `services/src/main/java/org/keycloak/authentication/requiredactions/UpdateTotp.java` | default | antigen | missing |
-| AUTH-REQ-04 | `VERIFY_EMAIL` | Confirm the email address through a link | yes | `emailResendCooldownSeconds` | `services/src/main/java/org/keycloak/authentication/requiredactions/VerifyEmail.java` | default | antigen | missing |
-| AUTH-REQ-05 | `TERMS_AND_CONDITIONS` | Accept the terms; the time goes into the user attribute `terms_and_conditions` | no |  | `services/src/main/java/org/keycloak/authentication/requiredactions/TermsAndConditions.java` | default | antigen | missing |
+| AUTH-REQ-01 | `UPDATE_PASSWORD` | Set a new password | yes |  | `services/src/main/java/org/keycloak/authentication/requiredactions/UpdatePassword.java` | default | antigen | done |
+| AUTH-REQ-02 | `UPDATE_PROFILE` | Edit the profile | yes |  | `services/src/main/java/org/keycloak/authentication/requiredactions/UpdateProfile.java` | default | antigen | done |
+| AUTH-REQ-03 | `CONFIGURE_TOTP` | Set up an authenticator app, with a QR code or a text key | yes | `add-recovery-codes` | `services/src/main/java/org/keycloak/authentication/requiredactions/UpdateTotp.java` | default | antigen | done |
+| AUTH-REQ-04 | `VERIFY_EMAIL` | Confirm the email address through a link | yes | `emailResendCooldownSeconds` | `services/src/main/java/org/keycloak/authentication/requiredactions/VerifyEmail.java` | default | antigen | done |
+| AUTH-REQ-05 | `TERMS_AND_CONDITIONS` | Accept the terms; the time goes into the user attribute `terms_and_conditions` | no |  | `services/src/main/java/org/keycloak/authentication/requiredactions/TermsAndConditions.java` | default | antigen | done |
 | AUTH-REQ-06 | `webauthn-register` | Register a second-factor security key | yes |  | `services/src/main/java/org/keycloak/authentication/requiredactions/WebAuthnRegisterFactory.java` | default | antigen | missing |
 | AUTH-REQ-07 | `webauthn-register-passwordless` | Register a passkey | yes |  | `services/src/main/java/org/keycloak/authentication/requiredactions/WebAuthnPasswordlessRegisterFactory.java` | default | antigen | missing |
-| AUTH-REQ-08 | `update_user_locale` | Store the locale that the user chose; has no page | no |  | `services/src/main/java/org/keycloak/authentication/requiredactions/UpdateUserLocaleAction.java` | default | antigen | missing |
-| AUTH-REQ-09 | `delete_account` | Delete the user's own account; needs client role `delete-account` | yes |  | `services/src/main/java/org/keycloak/authentication/requiredactions/DeleteAccount.java` | default | antigen | missing |
-| AUTH-REQ-10 | `delete_credential` | Delete a credential, named as `delete_credential:<id>` | yes |  | `services/src/main/java/org/keycloak/authentication/requiredactions/DeleteCredentialAction.java` | default | antigen | missing |
-| AUTH-REQ-11 | `VERIFY_PROFILE` | Ask for missing or invalid profile attributes | no |  | `services/src/main/java/org/keycloak/authentication/requiredactions/VerifyUserProfile.java` | default | antigen | missing |
-| AUTH-REQ-12 | `CONFIGURE_RECOVERY_AUTHN_CODES` | Create recovery codes | yes | `warning_threshold` | `services/src/main/java/org/keycloak/authentication/requiredactions/RecoveryAuthnCodesAction.java` | default | antigen | missing |
-| AUTH-REQ-13 | `UPDATE_EMAIL` | Change the email address and verify the new one | yes | `verifyEmail`, `emailResendCooldownSeconds` | `services/src/main/java/org/keycloak/authentication/requiredactions/UpdateEmail.java` | default | antigen | missing |
+| AUTH-REQ-08 | `update_user_locale` | Store the locale that the user chose; has no page | no |  | `services/src/main/java/org/keycloak/authentication/requiredactions/UpdateUserLocaleAction.java` | default | antigen | done |
+| AUTH-REQ-09 | `delete_account` | Delete the user's own account; needs client role `delete-account` | yes |  | `services/src/main/java/org/keycloak/authentication/requiredactions/DeleteAccount.java` | default | antigen | done |
+| AUTH-REQ-10 | `delete_credential` | Delete a credential, named as `delete_credential:<id>` | yes |  | `services/src/main/java/org/keycloak/authentication/requiredactions/DeleteCredentialAction.java` | default | antigen | done |
+| AUTH-REQ-11 | `VERIFY_PROFILE` | Ask for missing or invalid profile attributes | no |  | `services/src/main/java/org/keycloak/authentication/requiredactions/VerifyUserProfile.java` | default | antigen | done |
+| AUTH-REQ-12 | `CONFIGURE_RECOVERY_AUTHN_CODES` | Create recovery codes | yes | `warning_threshold` | `services/src/main/java/org/keycloak/authentication/requiredactions/RecoveryAuthnCodesAction.java` | default | antigen | done |
+| AUTH-REQ-13 | `UPDATE_EMAIL` | Change the email address and verify the new one | yes | `verifyEmail`, `emailResendCooldownSeconds` | `services/src/main/java/org/keycloak/authentication/requiredactions/UpdateEmail.java` | default | antigen | done |
 | AUTH-REQ-14 | `idp_link` | Link an identity provider, named as `idp_link:<alias>` | yes |  | `services/src/main/java/org/keycloak/broker/provider/IdpLinkAction.java` | default | graft | missing |
 | AUTH-REQ-15 | `verifiable_credential_offer` | Show a credential offer for a wallet | yes |  | `services/src/main/java/org/keycloak/protocol/oid4vc/issuance/requiredactions/VerifiableCredentialOfferAction.java` | preview | capillary | missing |
 
@@ -114,11 +114,11 @@ The defaults in a new realm are in [defaults.md](defaults.md). "AIA" means that 
 
 | ID | `typ` | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
-| AUTH-TOK-01 | `reset-credentials` | Continue the reset credentials flow | `services/src/main/java/org/keycloak/authentication/actiontoken/resetcred/ResetCredentialsActionTokenHandler.java` | default | antigen | missing |
-| AUTH-TOK-02 | `execute-actions` | Run the required actions that an administrator sent by email | `services/src/main/java/org/keycloak/authentication/actiontoken/execactions/ExecuteActionsActionTokenHandler.java` | default | antigen | missing |
-| AUTH-TOK-03 | `verify-email` | Confirm an email address | `services/src/main/java/org/keycloak/authentication/actiontoken/verifyemail/VerifyEmailActionTokenHandler.java` | default | antigen | missing |
+| AUTH-TOK-01 | `reset-credentials` | Continue the reset credentials flow | `services/src/main/java/org/keycloak/authentication/actiontoken/resetcred/ResetCredentialsActionTokenHandler.java` | default | antigen | done |
+| AUTH-TOK-02 | `execute-actions` | Run the required actions that an administrator sent by email | `services/src/main/java/org/keycloak/authentication/actiontoken/execactions/ExecuteActionsActionTokenHandler.java` | default | antigen | done |
+| AUTH-TOK-03 | `verify-email` | Confirm an email address | `services/src/main/java/org/keycloak/authentication/actiontoken/verifyemail/VerifyEmailActionTokenHandler.java` | default | antigen | done |
 | AUTH-TOK-04 | `idp-verify-account-via-email` | Confirm the link to an identity provider | `services/src/main/java/org/keycloak/authentication/actiontoken/idpverifyemail/IdpVerifyAccountLinkActionTokenHandler.java` | default | graft | missing |
-| AUTH-TOK-05 | `update-email` | Confirm a new email address | `services/src/main/java/org/keycloak/authentication/actiontoken/updateemail/UpdateEmailActionTokenHandler.java` | default | antigen | missing |
+| AUTH-TOK-05 | `update-email` | Confirm a new email address | `services/src/main/java/org/keycloak/authentication/actiontoken/updateemail/UpdateEmailActionTokenHandler.java` | default | antigen | done |
 | AUTH-TOK-06 | `ORGIVT` | Accept an organization invitation | `services/src/main/java/org/keycloak/authentication/actiontoken/inviteorg/InviteOrgActionTokenHandler.java` | default | antigen | missing |
 | AUTH-TOK-07 | `credential-offer` | Open a credential offer from an email | `services/src/main/java/org/keycloak/protocol/oid4vc/issuance/requiredactions/CredentialOfferActionTokenHandler.java` | preview | capillary | missing |
 

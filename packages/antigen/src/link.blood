@@ -1,0 +1,136 @@
+/// The signed links in mails, Keycloak's action tokens. A link says who may do what in which realm, and until
+/// when. Names and signature are Keycloak's.
+///
+/// A link that is good for one login only is used up when that login ends. Until then, somebody can open it
+/// again in another browser, because the first one may have been a program that looks at mails.
+namespace antigen.link
+
+/// What a link is for. A link for one thing does nothing else.
+pub const RESET: str = "reset-credentials"
+pub const EXECUTE: str = "execute-actions"
+pub const VERIFY: str = "verify-email"
+pub const UPDATE: str = "update-email"
+
+@derive(Eq, Show)
+pub struct Link {
+    /// One of the four above.
+    pub kind: str,
+    pub user_id: str,
+    /// In seconds.
+    pub expires_at: i64,
+    /// Makes it unlike every other link.
+    pub nonce: str = "",
+    /// The id of this copy. A page can hand on a link as another copy.
+    pub id: str = "",
+    /// When it was made, in seconds. 0 for one that is made now.
+    pub made_at: i64 = 0,
+    /// The `clientId` of the application that it leads back to.
+    pub client_id: Option<str> = .None,
+    /// The login in which somebody asked for it: see [[address_of]].
+    pub login: Option<str> = .None,
+    /// The login in which somebody asked first, if the link goes on in another browser.
+    pub first_login: Option<str> = .None,
+    /// The address of the user when the link was made. The link is void once it changes.
+    pub email: Option<str> = .None,
+    /// The required actions that it starts.
+    pub actions: Vec<str> = [],
+    /// Where the application wants the user in the end.
+    pub redirect_uri: Option<str> = .None,
+    /// Only for [[UPDATE]].
+    pub old_email: Option<str> = .None,
+    pub new_email: Option<str> = .None,
+    pub logs_out: bool = false,
+}
+
+/// A login in progress, as a link names it.
+pub fn address_of(tab: plasma.AuthenticationSession) -> str { "${tab.root_id}.${tab.tab_id}.${tab.client_id}" }
+
+/// The root and the tab in such a text.
+pub fn parts_of(address: str) -> Option<(str, str)> {
+    let parts = address.split(".")
+    if parts.len() != 3 { return .None }
+    .Some((parts[0].clone(), parts[1].clone()))
+}
+
+/// The name under which a used link is remembered.
+pub fn Link.key(l: Link) -> str { "action-token ${l.user_id} ${l.expires_at} ${l.nonce} ${l.kind}" }
+
+/// How long a used link is remembered beyond its end, in milliseconds. The clocks of the replicas differ.
+priv const SLACK_MS: i64 = 60_000
+
+/// Until when [[Link.key]] is remembered.
+pub fn until_of(expires_at: i64) -> i64 { expires_at * 1_000 + SLACK_MS }
+
+/// Signs the link with the key of the realm for its own use.
+pub fn Link.seal(l: Link, ring: stem.key.Ring, issuer: str, now: i64) -> str needs { std.sys.Random } fails { clot.Error } {
+    let id = clot.random_uuid()?
+    let nonce = if l.nonce.is_empty() { clot.random_uuid()? } else { l.nonce.clone() }
+    let out = std.json.Writer.new()
+    out.object { mut o =>
+        o.field_i64("exp", l.expires_at)
+        o.field_i64("iat", if l.made_at == 0 { now / 1_000 } else { l.made_at })
+        o.field_str("jti", if l.id.is_empty() { id } else { l.id })
+        o.field_str("iss", issuer)
+        o.field_str("aud", issuer)
+        o.field_str("sub", l.user_id)
+        o.field_str("typ", l.kind)
+        for (name, value) in [
+            ("azp", l.client_id.clone()), ("asid", l.login.clone()), ("oasid", l.first_login.clone()), ("eml", l.email.clone()), ("reduri", l.redirect_uri.clone()),
+            ("oldEmail", l.old_email.clone()), ("newEmail", l.new_email.clone()),
+        ] { if value is .Some(own) { o.field_str(name, own) } }
+        o.field_str("nonce", nonce)
+        if l.kind == EXECUTE { o.field_array("rqac") { mut list => for own in l.actions { list.str(own) } } }
+        if l.logs_out { o.field_bool("logoutSessions", true) }
+    }
+    antigen.identity.sign(ring, out.finish(), now)?
+}
+
+pub enum Read {
+    Good { link: Link },
+    /// It is ours, and its time is over.
+    Expired { link: Link },
+    /// It is not ours, or damaged.
+    Unknown { reason: str },
+}
+
+/// Reads the text of a link. `issuer` is the address of the realm, so that a link of another realm or host
+/// does nothing.
+pub fn read(ring: stem.key.Ring, issuer: str, text: str, now: i64) -> Read {
+    let .Some(claims) = antigen.identity.claims_of(ring, text) else { return .Unknown { reason: if text.split(".").len() == 3 { "Invalid token signature" } else { "Failed to parse JWT" } } }
+    let kind = word(claims, "typ") ?? ""
+    if kind != RESET && kind != EXECUTE && kind != VERIFY && kind != UPDATE { return .Unknown { reason: "Invalid action token operation" } }
+    if word(claims, "iss") != .Some(issuer.clone()) { return .Unknown { reason: "Invalid token issuer" } }
+    let .Some(expires_at) = whole(claims, "exp") else { return .Unknown { reason: "The token has no end" } }
+    let link = Link {
+        kind, user_id: word(claims, "sub") ?? "", expires_at, nonce: word(claims, "nonce") ?? "", id: word(claims, "jti") ?? "", made_at: whole(claims, "iat") ?? 0, client_id: word(claims, "azp"),
+        login: word(claims, "asid"), first_login: word(claims, "oasid"), email: word(claims, "eml"), redirect_uri: word(claims, "reduri"),
+        old_email: word(claims, "oldEmail"), new_email: word(claims, "newEmail"),
+        logs_out: if claims.get_view("logoutSessions") is .Some(own) { own.as_bool() ?? false } else { false },
+    }
+    if claims.get_view("rqac") is .Some(.List { items }) { for i in 0..items.len() { if items.get(i).as_str() is .Some(own) { link.actions.push(own) } } }
+    if link.user_id.is_empty() || link.nonce.is_empty() { return .Unknown { reason: "Nonce not set." } }
+    if expires_at <= now / 1_000 { .Expired { link } } else { .Good { link } }
+}
+
+priv fn word(claims: std.json.Value, name: str) -> Option<str> { if claims.get_view(name) is .Some(own) { own.as_str() } else { .None } }
+
+priv fn whole(claims: std.json.Value, name: str) -> Option<i64> { if claims.get_view(name) is .Some(own) { own.as_i64() } else { .None } }
+
+/// The address that a mail has. `query` says where the login is, and can be empty.
+pub fn address(issuer: str, sealed: str, query: Vec<(str, str)>) -> str {
+    let out = "$issuer/login-actions/action-token?key=$sealed"
+    for (name, value) in query { out.push("&$name=${antigen.desk.escaped(value)}") }
+    out
+}
+
+/// How long the links live that a user asks for, in seconds (`actionTokenGeneratedByUserLifespan`).
+pub fn seconds_for_user(realm: plasma.Realm, kind: str) -> i64 {
+    let usual = realm.action_token_generated_by_user_lifespan ?? realm.access_code_lifespan_user_action ?? 300
+    let own: Option<i64> = if realm.attributes is .Some(all) { antigen.level.number(all.get_cloned("actionTokenGeneratedByUserLifespan.$kind") ?? .None) } else { .None }
+    own ?? usual.to_i64()
+}
+
+/// The words of a mail about a link that lives for `seconds`. As in Keycloak, a mail counts whole minutes.
+pub fn mail_link(url: str, seconds: i64) -> Option<skin.MailLink> {
+    if skin.Url.web(url) is .Some(own) { .Some(skin.MailLink { url: own, minutes: seconds / 60 }) } else { .None }
+}

@@ -75,8 +75,11 @@ application in a frame and then goes on. Without the script it has a link.
 | `login_page`, `login_username_page`, `login_password_page` | `login`, `login-username`, `login-password` |
 | `select_method_page` | `select-authenticator` |
 | `login_otp_page`, `otp_setup_page` | `login-otp`, `login-config-totp` |
-| `login_recovery_page` | `login-recovery-authn-code-input` |
+| `login_recovery_page`, `recovery_setup_page` | `login-recovery-authn-code-input`, `login-recovery-authn-code-config` |
 | `update_password_page` | `login-update-password` |
+| `register_page`, `update_profile_page`, `update_email_page` | `register`, `login-update-profile`, `update-email` |
+| `forgotten_page`, `otp_reset_page`, `confirm_address_page` | `login-reset-password`, `login-reset-otp`, `login-verify-email` |
+| `terms_page`, `delete_credential_page`, `delete_account_page` | `terms`, `delete-credential`, `delete-account-confirm` |
 | `relay_page` | The page of `form_post` |
 | `info_page`, `error_page`, `code_page`, `CLI_SPLASH` | `info`, `error`, `code`, `cli_splash` |
 | `expired_page`, `logout_page`, `consent_page` | `login-page-expired`, `logout-confirm`, `login-oauth-grant` |
@@ -86,9 +89,6 @@ Not drawn yet, with the unit of [order.md](../../docs/parity/order.md) that need
 
 | Keycloak template | Unit |
 | --- | --- |
-| `login-recovery-authn-code-config` | U19 |
-| `login-reset-password`, `login-reset-otp`, `login-verify-email`, `update-email` | U20 |
-| `register`, `login-update-profile`, `terms`, `delete-credential`, `delete-account-confirm` | U21 |
 | `webauthn-authenticate`, `webauthn-register`, `webauthn-error`, `passkeys`, `login-passkeys-conditional-authenticate` | U22 |
 | `login-x509-info` | U26 |
 | `login-oauth2-device-verify-user-code` | U30 |
@@ -140,6 +140,9 @@ which the policy above blocks.
 | Block a second click on a submit button or a provider | The server must accept the first request and ignore the second. |
 | Check a new password while typing | The server checks it. |
 | Copy the code of `code.ftl` with a button | The code is in a read-only field. |
+| Print, download or copy new recovery codes | The browser can print the page, which has a layout for paper, and copy the list. |
+| Format a number while the user types (`kcNumberFormat`) | The field takes the number as it is typed. |
+| Add a value to an attribute with several | A page has one empty line more than there are values. |
 
 ## Languages
 

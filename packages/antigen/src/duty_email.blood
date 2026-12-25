@@ -1,0 +1,227 @@
+/// `VERIFY_EMAIL` and `UPDATE_EMAIL`: a link in a mail shows that an address is the user's. `antigen.desk` has
+/// what the links do.
+namespace antigen.duty.email
+
+/// The note with the address that got a mail in this login, so that a page that is loaded again sends none.
+const SENT_TO: str = "VERIFY_EMAIL_KEY"
+
+/// The user registered in this login.
+const IS_NEW: str = "newUserRegistered"
+
+const COOLDOWN: str = "emailResendCooldownSeconds"
+/// How many seconds somebody waits before the next mail.
+const USUAL_COOLDOWN: i64 = 30
+
+/// Keeps the user from asking for mails without end. Returns how many seconds are left, or 0 if a mail may go
+/// out now, which then starts a new time.
+priv fn wait_for(p: antigen.passage.Passage, action: str, what: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    let seconds = antigen.level.number(p.ways.action_setting(action, COOLDOWN)) ?? USUAL_COOLDOWN
+    cool_down(p.rules.realm_id, "$what-cooldown-${p.tab.state.authenticated_user_id ?? ""}", if seconds < 0 { USUAL_COOLDOWN } else { seconds })?
+}
+
+/// Starts a time of `seconds` in which nothing else may happen under this key. Returns 0, or how many seconds
+/// are left of the time that somebody else has started.
+fn cool_down(realm_id: str, key: str, seconds: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    if seconds == 0 { return 0 }
+    // The clock of the database, so that the replicas agree.
+    let now = marrow.database_time()?
+    if marrow.once.put(realm_id, plasma.SingleUseObject { key: key.clone(), expires_at: now + seconds * 1_000 })? { return 0 }
+    let other = marrow.once.peek(realm_id, key)?
+    if other is .Some(own) { std.num.max((own.expires_at - now + 999) / 1_000, 1) } else { 0 }
+}
+
+fn stop_cooling(realm_id: str, key: str) needs { sql.Db } fails { sql.Error } { let _ = marrow.once.consume(realm_id, key)? }
+
+priv fn too_soon(kind: antigen.screen.Kind, seconds: i64) -> antigen.duty.Verdict {
+    .Ask { screen: antigen.screen.page(kind).with_faults([antigen.screen.Fault { key: "emailVerifySendCooldown", words: [.Count { n: seconds }] }]) }
+}
+
+fn begin(d: antigen.desk.Desk, mut p: antigen.passage.Passage) -> antigen.duty.Verdict needs { antigen.duty.Tools } fails { sql.Error, clot.Error, aorta.Fault } {
+    let user = antigen.duty.user_of(mut p)?
+    if user.email_verified ?? false {
+        // Somebody else may have confirmed the address, so whoever registered here logs in first.
+        if p.has_flag(IS_NEW) { return .Restart }
+        p.drop_note(SENT_TO)
+        return .Needless
+    }
+    if p.has_flag(IS_NEW) { p.require("VERIFY_EMAIL") }
+    let address = user.email ?? ""
+    if plasma.java.is_blank(address) { return .Ignore }
+    let is_wanted = p.wish(antigen.duty.WANTED) == .Some("VERIFY_EMAIL")
+    if is_wanted && p.note(SENT_TO).is_none() { return antigen.duty.ask(.ConfirmAddress { address: address.clone(), is_sent: false }) }
+    if is_wanted || p.note(SENT_TO) == .Some(address.clone()) { return page(address) }
+    // Another tab may have sent one a moment ago.
+    if wait_for(p, "VERIFY_EMAIL", "verify-email")? > 0 {
+        p.set_note(SENT_TO, address)
+        return page(address)
+    }
+    send(d, mut p, user, address)?
+}
+
+priv fn page(address: str) -> antigen.duty.Verdict { .Ask { screen: antigen.screen.page(.ConfirmAddress { address: address.clone(), is_sent: true }).because("verifyEmailMessage") } }
+
+/// The user wants another mail, or the first one.
+fn send_again(d: antigen.desk.Desk, mut p: antigen.passage.Passage) -> antigen.duty.Verdict needs { antigen.duty.Tools } fails { sql.Error, clot.Error, aorta.Fault } {
+    let user = antigen.duty.user_of(mut p)?
+    let address = user.email ?? ""
+    if (user.email_verified ?? false) || plasma.java.is_blank(address) { return begin(d, mut p)? }
+    let seconds = wait_for(p, "VERIFY_EMAIL", "verify-email")?
+    if seconds > 0 { return too_soon(.ConfirmAddress { address: address.clone(), is_sent: true }, seconds) }
+    send(d, mut p, user, address)?
+}
+
+priv fn send(d: antigen.desk.Desk, mut p: antigen.passage.Passage, user: plasma.User, address: str) -> antigen.duty.Verdict needs { antigen.duty.Tools } fails { sql.Error, clot.Error, aorta.Fault } {
+    p.set_note(SENT_TO, address)
+    let seconds = antigen.link.seconds_for_user(p.realm, antigen.link.VERIFY)
+    let own = antigen.link.Link {
+        kind: antigen.link.VERIFY.clone(), user_id: user.id.clone() ?? "", expires_at: p.now / 1_000 + seconds, client_id: p.client.client_id.clone(),
+        login: .Some(antigen.link.address_of(p.tab)), email: .Some(address.clone()),
+    }
+    let link = d.link_in(p, own, seconds)?
+    let reason = antigen.letter.send(d.stay.realm(), user, .VerifyEmail { link }, antigen.letter.wishes_of(d, p.tab))
+    let told = antigen.duty.happening(p, "SEND_VERIFY_EMAIL")
+    told.detail("email", address)
+    if reason.is_empty() {
+        p.events.push(told)
+        return page(address)
+    }
+    told.detail("reason", reason)
+    told.error = "email_send_failed"
+    p.events.push(told)
+    .Ask { screen: antigen.screen.failure(500, "emailSendErrorMessage") }
+}
+
+// A new address.
+
+priv fn form(mut p: antigen.passage.Passage, typed: Vec<(str, str)>) -> antigen.screen.Kind needs { sql.Db } fails { sql.Error, aorta.Fault } {
+    let user = antigen.duty.user_of(mut p)?
+    .NewAddress { rows: antigen.sheet.rows(p.profile, antigen.duty.request_of(p, .UpdateEmail)?, .Some(user), typed) }
+}
+
+/// The address that waits for its confirmation.
+priv fn pending(user: plasma.User) -> Option<str> {
+    let all = phenotype.profile.values_of(user, phenotype.EMAIL_PENDING)
+    if all.is_empty() { .None } else { .Some(all[0].clone()) }
+}
+
+fn begin_new(d: antigen.desk.Desk, mut p: antigen.passage.Passage) -> antigen.duty.Verdict needs { antigen.duty.Tools } fails { sql.Error, clot.Error, aorta.Fault } {
+    let user = antigen.duty.user_of(mut p)?
+    let own = form(mut p, [])?
+    let may_change = if own is .NewAddress { rows } { rows.any({ row => row.name == phenotype.EMAIL && !row.is_read_only }) } else { false }
+    if !may_change {
+        marrow.user.remove_required_action(p.rules.realm_id, user.id ?? "", "UPDATE_EMAIL")?
+        p.forget_user()
+        return .Ignore
+    }
+    // The form with the profile had a new address.
+    if p.new_address.take() is .Some(address) { return confirm(d, mut p, user, address, false)? }
+    if pending(user) is .Some(address) {
+        let screen = antigen.screen.page(form(mut p, [(phenotype.EMAIL.clone(), address.clone())])?)
+        screen.notice = .Some("emailVerificationPending")
+        screen.notice_words = [.Text { text: address }]
+        return .Ask { screen }
+    }
+    .Ask { screen: antigen.screen.page(own).because("updateEmailMessage") }
+}
+
+fn send_new(d: antigen.desk.Desk, mut p: antigen.passage.Passage) -> antigen.duty.Verdict needs { antigen.duty.Tools } fails { sql.Error, clot.Error, aorta.Fault } {
+    if p.ways.action("UPDATE_EMAIL").is_none() { return .Needless }
+    let user = antigen.duty.user_of(mut p)?
+    let address = p.request.field(phenotype.EMAIL) ?? ""
+    let given = phenotype.profile.Given.new()
+    given.put(phenotype.USERNAME, [user.username.clone() ?? ""])
+    given.put(phenotype.EMAIL, [address.clone()])
+    let _ = phenotype.person.review(p.profile, antigen.duty.request_of(p, .UpdateEmail)?, .Some(user), given) catch {
+        phenotype.Refused.Invalid { violations } => return wrong(mut p, .Invalid { violations })?,
+        phenotype.Refused.Duplicate => return wrong(mut p, .Duplicate)?,
+        phenotype.Refused.Unstorable { is_new } => return wrong(mut p, .Unstorable { is_new })?,
+        phenotype.Refused.Damaged { .. } => fail aorta.Fault.internal(),
+        _ => ?
+    }
+    let is_same = user.email == .Some(address.clone()) && (user.email_verified ?? false)
+    if antigen.duty.profile.confirms_email(p) && !plasma.java.is_blank(address) && !is_same { return confirm(d, mut p, user, address, antigen.duty.logs_out(p))? }
+    p.event.type = "UPDATE_EMAIL"
+    let changes = change(d, p, address, .None, antigen.duty.logs_out(p), (antigen.duty.BY_ACTION, "UPDATE_EMAIL")) catch {
+        phenotype.Refused.Invalid { violations } => return wrong(mut p, .Invalid { violations })?,
+        phenotype.Refused.Duplicate => return wrong(mut p, .Duplicate)?,
+        phenotype.Refused.Unstorable { is_new } => return wrong(mut p, .Unstorable { is_new })?,
+        phenotype.Refused.Damaged { .. } => fail aorta.Fault.internal(),
+        _ => ?
+    }
+    for (name, value) in changes { p.event.detail(name, value) }
+    p.forget_user()
+    .Done
+}
+
+priv fn wrong(mut p: antigen.passage.Passage, refused: phenotype.Refused) -> antigen.duty.Verdict needs { sql.Db } fails { sql.Error, aorta.Fault } {
+    .Ask { screen: antigen.screen.page(form(mut p, p.request.form)?).with_faults(antigen.sheet.refusal(refused)?) }
+}
+
+/// Gives the user another address, and returns the details of the event. `old` is set when a link has shown that
+/// the address is theirs. Then it must still be the one that waits, and the one before must be `old`. That uses
+/// up the link.
+fn change(d: antigen.desk.Desk, p: antigen.passage.Passage, address: str, old: Option<str>, logs_out: bool, reason: (str, str)) -> Vec<(str, str)>
+    needs { sql.Db, hilum.Trail, std.Log } fails { sql.Error, aorta.Fault, phenotype.Refused }
+{
+    let request = antigen.duty.request_of(p, .UpdateEmail)?
+    d.stay.transact({ mut diary =>
+        let changes = provide { sql.InTx(diary.tx()) } {
+            let user = antigen.duty.claim(p)?
+            if old is .Some(before) { if (user.email ?? "") != before || pending(user) != .Some(address.clone()) { fail stale() } }
+            let edit = phenotype.person.Edit.of_form([(phenotype.EMAIL.clone(), address.clone())])
+            if old.is_some() { edit.email_verified = .Some(true) }
+            let made = phenotype.person.event_details(phenotype.person.update(p.profile, request, user.id ?? "", edit)?.changes)
+            made
+        }
+        if logs_out { provide { sql.InTx(diary.tx()) } { antigen.duty.log_out_others(mut diary, d, p, reason)? } }
+        let own = antigen.duty.happening(p, "UPDATE_EMAIL")
+        for (name, value) in changes { own.detail(name, value) }
+        antigen.desk.write(mut diary, d.stay, own)
+        changes
+    })?
+}
+
+/// The address of the user has changed since the link was made.
+fn stale() -> aorta.Fault { aorta.Fault { status: 400, error: STALE, description: .Some("staleEmailVerificationLink") } }
+
+const STALE: str = "invalid_email"
+
+/// Sends a link to the new address. The old one counts until somebody opens the link.
+priv fn confirm(d: antigen.desk.Desk, mut p: antigen.passage.Passage, user: plasma.User, address: str, logs_out: bool) -> antigen.duty.Verdict needs { antigen.duty.Tools } fails { sql.Error, clot.Error, aorta.Fault } {
+    let left = wait_for(p, "UPDATE_EMAIL", "update-email")?
+    if left > 0 {
+        let typed: Vec<(str, str)> = if pending(user) is .Some(own) { [(phenotype.EMAIL.clone(), own.clone())] } else { [] }
+        return too_soon(form(mut p, typed)?, left)
+    }
+    let seconds = antigen.link.seconds_for_user(p.realm, antigen.link.UPDATE)
+    let own = antigen.link.Link {
+        kind: antigen.link.UPDATE.clone(), user_id: user.id.clone() ?? "", expires_at: p.now / 1_000 + seconds, client_id: p.client.client_id.clone(), old_email: user.email.clone(),
+        new_email: .Some(address.clone()), logs_out, redirect_uri: p.tab.state.redirect_uri.clone(),
+    }
+    let link = d.link_in(p, own, seconds)?
+    let reason = antigen.letter.send(d.stay.realm(), user, .ConfirmNewEmail { link, new_email: address.clone() }, antigen.letter.wishes_of(d, p.tab))
+    p.event.type = "SEND_VERIFY_EMAIL"
+    p.event.detail("email", address)
+    if !reason.is_empty() {
+        p.report("email_send_failed")
+        stop_cooling(p.rules.realm_id, "update-email-cooldown-${user.id ?? ""}")?
+        return .Ask { screen: antigen.screen.failure(500, "emailSendErrorMessage") }
+    }
+    p.events.push(p.event.clone())
+    remember(p, address)?
+    p.forget_user()
+    .Ask { screen: antigen.screen.page(.Message { heading: .Some("emailUpdateConfirmationSentTitle"), key: "emailUpdateConfirmationSent", words: [.Text { text: address.clone() }] }) }
+}
+
+/// Remembers which address waits.
+priv fn remember(p: antigen.passage.Passage, address: str) needs { sql.Db } fails { sql.Error, aorta.Fault } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            let user = antigen.duty.claim(p)?
+            let attributes = user.attributes.clone() ?? std.BTreeMap.new()
+            attributes.insert(phenotype.EMAIL_PENDING.clone(), [address.clone()])
+            marrow.user.update(p.rules.realm_id, user.id ?? "", plasma.User { attributes: .Some(attributes) })?
+            marrow.user.remove_required_action(p.rules.realm_id, user.id ?? "", "VERIFY_EMAIL")?
+        }
+    })?
+}

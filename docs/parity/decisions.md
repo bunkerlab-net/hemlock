@@ -41,7 +41,7 @@ The customer's answers to [conflicts.md](conflicts.md), given on 2026-12-24.
 
 ## Logging in
 
-The tests take 13 recorded walks through a login of Keycloak 26.8.4 and compare every answer, cookie, page and event. `packages/heart/src/walk_tests.blood` lists where Hemlock differs on purpose. These differences are visible to users, clients or administrators:
+The tests take 25 recorded walks through a login of Keycloak 26.8.4, with its required actions, mails and registration, and compare every answer, cookie, page and event. `packages/heart/src/walk_tests.blood` lists where Hemlock differs on purpose. These differences are visible to users, clients or administrators:
 
 | What | Hemlock |
 |---|---|
@@ -57,6 +57,14 @@ The tests take 13 recorded walks through a login of Keycloak 26.8.4 and compare 
 | Too long parameters | `state`, `login_hint`, `kc_idp_hint`, `kc_action`, `display` and `ui_locales` are ignored, as in Keycloak. A request in which another one is too long is refused. |
 | `form_post` | A page in our own look with a button. The form has the attribute `data-relay`, and the script file sends such a form at once. |
 | A required action that has no page yet | The login stops and the page names the action. |
+| A forgotten password | The request stores the typed name and answers, with the same work for every name. A background task finds out who has the name, sends the mail and writes the events, about a second later. While the mail server is away, it tries again for about five minutes. |
+| The link for a new password | Also ends when the user gets another password in the meantime. In another browser, a link that takes away all one-time code devices first shows a page with a button. |
+| The link for a new email address | In a browser where the user is not logged in, it first shows a page with a button, because mail programs open links by themselves. |
+| A link that works once | Is used up by the first change that it allows, such as a new password or a new device, so opening it alone does not spoil it. After that, only the browser that made the change can go on with the rest. A form that comes when the link has ended changes nothing. |
+| A profile form that is refused | Changes nothing, not even what the user has to do next. |
+| The key of a new one-time code device | Comes from the login. A form with another key counts as a wrong code. |
+| Deleting the own account | Also ends the cookies of the login at once. |
+| reCAPTCHA | If Google does not answer, nobody can register. |
 
 ## Admin API
 

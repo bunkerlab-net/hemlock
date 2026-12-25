@@ -17,7 +17,14 @@ with the rules of a realm about them, and the flows in which a browser logs some
 | `library` | Flows, rules and gates of each realm, kept while the version of the realm is current |
 | `desk`, `desk_page` | Runs the engine for a request, stores the login, and draws the screen with `skin` |
 | `direct` | The same for a program that sends a name and a password, without cookies and pages |
-| `counter` | The endpoints below `/realms/{realm}/login-actions` |
+| `counter`, `counter_*` | The endpoints below `/realms/{realm}/login-actions` |
+| `duty`, `duty_*` | [Required actions](#required-actions) |
+| `desk_duty`, `desk_task` | Runs an action for a request, and draws its page |
+| `desk_reset`, `step_reset` | A forgotten password |
+| `desk_register`, `step_register`, `captcha` | Registration |
+| `sheet` | The fields of a user profile on a page |
+| `link`, `counter_link` | [Links in mails](#links-in-mails) |
+| `letter`, `courier`, `order` | [Mails](#mails) |
 
 The endpoint of a protocol begins a login like this. `vein.doorstep` is the example:
 
@@ -34,10 +41,8 @@ What the next units add, and where:
 
 | Unit | Place |
 | --- | --- |
-| Pages of required actions | An arm in `Desk.show_duty`, and an endpoint next to `counter.consent`. `duty.next` says which one is due, and `kc_action` is in the notes of the client |
-| Registration, password reset | A flow and a route in `counter`. `verify` checks the address for them |
-| Security keys, passkeys, Kerberos | A `Kind` in `step.blood`, its verdict, and a screen |
-| Organizations | The step `organization` lets everybody pass until then |
+| Security keys, passkeys, Kerberos | A `Kind` in `step.blood`, its verdict, and a screen. Registering a key is a [required action](#required-actions) |
+| Organizations | The step `organization` lets everybody pass until then. An invitation is one more kind of link, and `counter.register` gets it in `token` |
 | Identity providers | The screen `Broker` sends the browser to `/realms/{realm}/broker/{alias}/login` |
 | Another protocol | A layer for `antigen.Protocol` |
 
@@ -48,6 +53,77 @@ Rules for steps:
 - **A change with an event waits in `deeds`**, such as a lock or a login that has to end. `Desk.run` stores both in one transaction.
 - **Unknown names take the work of known ones**, down to the number of queries. `cost_tests.blood` in `heart` compares them.
 - **Every change of a login in progress is stored once**, at the end of the request.
+
+## Required actions
+
+`duty.next` says which action comes next: what the user has, what the realm asks for, and last what the client wants with
+`kc_action`. To add one:
+
+1. Give it a `Kind` in `duty.blood`, with Keycloak's id in `Kind.of`, and say in `Kind.may_be_wanted` whether a client can ask for it.
+2. Write a file `duty_name.blood` with a function that shows it and one that takes its form. `duty_code.blood` is an example.
+   Each answers with a `Verdict`: done, a page, or that the user does not want to.
+3. Add its page to `screen.blood` and draw it in `desk_task.blood`.
+
+Rules for actions:
+
+- **Call `duty.claim` first in the transaction of a change.** It locks the user, uses up the link that began the login,
+  and fails if the link or the login has ended. `duty.hold` does the same and leaves the link: use it for a change that
+  can happen twice without harm.
+- **Write the events in the same transaction**, with `duty.happening` and `desk.write`.
+- **Take secrets from the login**, never from the form.
+- **After `logout-sessions`** call `duty.log_out_others`.
+
+An administrator who turns off the feature `recovery-codes` or `update-email` takes the action and the step away: see
+`library.blood`.
+
+## Links in mails
+
+A link is a token that the realm signs: for one purpose, one user and one address, until a time, and often for one login. Its names
+are those of Keycloak's action tokens.
+
+- **In the browser that asked**, the link goes on with that login. In another one it begins a login that ends without a
+  session, so nobody is logged in by a link.
+- **Where somebody else is logged in**, it does nothing.
+- **It works once.** The first change that it allows uses it up, in the same transaction (`duty.claim`). Until then it
+  can be opened again, because the first one may have been a program. After that it belongs to that login: other
+  browsers hear that it has ended, and the same one goes on where it was. To confirm the address of the user alone
+  does not use it up.
+- **It ends** when the user is disabled or has another address, and one for a new password also when the user has another
+  password. That also holds for a form that is open already.
+- **A program that looks at links** changes nothing. In a browser without a part in the login, a link that would change
+  something shows a page with a button first.
+
+## Mails
+
+| Mail | When it goes out |
+| --- | --- |
+| For an address (`duty_email.blood`) | In the request, outside of a transaction. If that fails, the page says so |
+| For a forgotten password | Later. The request stores what somebody typed, and does the same for every name |
+| Of the event listener `email` | Later. The mail is stored in the transaction of the event |
+| For an administrator (`order.blood`) | In the request, with Keycloak's status and text if it fails |
+
+`courier.deliver` sends one mail that waits, and `heart` calls it in the background. A row in the database never holds a
+link. If the mail server is away or busy, the mail waits, at first two seconds and in the end two minutes, eight tries in all.
+When the server may have taken a mail, it is not sent again. Only if a replica dies between the two, another one sends it once
+more. After eight tries a mail is gone, whatever went wrong. The realm with the fewest mails on their way comes first, so one
+with thousands of them does not hold up the others.
+
+The admin API sends mails like this:
+
+```blood
+antigen.order.send_actions(stay, user, ["UPDATE_PASSWORD"], antigen.order.Order { client_id, redirect_uri, lifespan })?
+antigen.order.send_verification(stay, user, antigen.order.Order {})?
+```
+
+Both check what the caller sent, and fail with an `aorta.Fault` whose `error` is Keycloak's message.
+
+## Registration
+
+The step `registration-page-form` shows one page, and its flow has the parts: the user, the password, the terms and a captcha.
+Google is asked before anything is stored, and without an answer nobody gets through. The user and the event are stored in one
+transaction (`guard.Deed.Register`), so of two people who want one name, one gets it and the other one sees the form again.
+A form without the part that makes the user lets nobody in, and the page says so.
+`prompt=create` begins here too.
 
 ## Use
 
@@ -229,7 +305,7 @@ A password of any length is hashed. Limit the size of requests, or use the rule 
 | File | Contents |
 | --- | --- |
 | `antigen.blood` | The rules of a realm, and why something is refused |
-| `pathway.blood` to `counter.blood` | [Logging in](#logging-in) |
+| `pathway.blood` to `counter_*.blood`, `duty_*.blood`, `desk_*.blood` | [Logging in](#logging-in) |
 | `hemostat.blood` | How many hashes run at once, and who is next |
 | `policy.blood` | The password policy as text and as rules |
 | `password.blood` | Checking and changing passwords |
@@ -261,6 +337,7 @@ A password of any length is hashed. Limit the size of requests, or use the rule 
 - **Attestations and algorithms** have the differences that [`epitope`](../epitope/README.md#differences-from-keycloak)
   lists.
 - **Many logins at once** get `Busy` when too many wait already.
+- **Actions, links and registration** have the differences that [decisions.md](../../docs/parity/decisions.md#logging-in) lists.
 - **Patterns** have the limits of [`phenotype.pattern`](../phenotype/README.md#differences-from-keycloak).
 
 ## Tests

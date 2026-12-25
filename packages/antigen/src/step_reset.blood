@@ -1,0 +1,117 @@
+/// The steps for somebody who has forgotten their password.
+///
+/// The browser gets the same answer after the same work whether anybody has the name or not. So these steps
+/// only write down what somebody typed, and `antigen.courier` finds out what it is worth.
+namespace antigen.step.reset
+
+/// The note that says that a link in a mail began this login. Nothing else sets it, and the link is for the
+/// user of the login.
+const BY_LINK: str = "ACTION_TOKEN_USER"
+
+priv const NAME: str = "username"
+
+priv fn ask() -> antigen.screen.Screen { antigen.screen.page(.Forgotten { username: "" }) }
+
+/// `reset-credentials-choose-user`: whose password it is.
+fn choose(mut p: antigen.passage.Passage) -> antigen.step.Verdict fails { antigen.passage.Stop } {
+    if p.note(BY_LINK).is_some() { return antigen.step.done() }
+    let known = p.known.clone()
+    if known is .Some(own) {
+        p.set_user(own.user)?
+        p.set_note(antigen.passage.ATTEMPTED_USERNAME, own.user.username.clone() ?? "")
+        p.sought = own.user.id.clone()
+        return antigen.step.done()
+    }
+    .Ask { screen: ask() }
+}
+
+fn send_name(mut p: antigen.passage.Passage) -> antigen.step.Verdict needs { sql.Db } fails { sql.Error } {
+    let name = plasma.java.trim(p.request.field(NAME) ?? "").to_owned()
+    if name.is_empty() {
+        p.report("username_missing")
+        return .Ask { screen: ask().with_fault(NAME, "missingUsernameMessage") }
+    }
+    if plasma.java.length(name) > antigen.passage.MAX_USERNAME {
+        p.report("user_not_found")
+        return .Ask { screen: ask().with_fault(NAME, "invalidUserMessage") }
+    }
+    // Whatever somebody proved before belongs to somebody else now.
+    if p.tab.state.authenticated_user_id.is_some() {
+        let ends_here = p.note(antigen.desk.ENDS_HERE)
+        p.reset()
+        if ends_here is .Some(own) { p.set_note(antigen.desk.ENDS_HERE, own) }
+    }
+    p.set_note(antigen.passage.ATTEMPTED_USERNAME, name)
+    p.sought = .Some("")
+    if antigen.passage.lookup(p.realm, name)? is .One(user) {
+        p.sought = user.id.clone()
+        if (user.enabled ?? false) && user.service_account_client_id.is_none() {
+            p.tab.state.authenticated_user_id = user.id.clone()
+            // Nobody asks the database for them again, which would take longer than for a name without a user.
+            p.person = .Some(user)
+            p.held = .None
+        }
+    }
+    antigen.step.done()
+}
+
+/// `reset-credential-email`: a mail with a link.
+fn mail(mut p: antigen.passage.Passage, step: antigen.pathway.Step) -> antigen.step.Verdict needs { sql.Db, std.sys.Random } fails { sql.Error, clot.Error } {
+    if p.note(BY_LINK).is_some() {
+        if must_log_in(mut p, step)? { p.set_note(antigen.desk.ENDS_HERE, "true") }
+        return antigen.step.done()
+    }
+    // Somebody loads the page again. The name is still there, and the same work finds out who has it.
+    if p.sought.is_none() { p.sought = .Some(if antigen.passage.lookup(p.realm, p.note(antigen.passage.ATTEMPTED_USERNAME) ?? "")? is .One(user) { user.id.clone() ?? "" } else { "" }) }
+    antigen.courier.ask_for_reset(p, step)?
+    // Nobody has proved anything yet, so nothing in this login may tell whether the name exists.
+    p.tab.state.authenticated_user_id = .None
+    p.forget_user()
+    .Ask { screen: antigen.screen.page(.MailSent) }
+}
+
+/// Whether the user has to log in with the new password. Those from another directory do, unless the setting
+/// says something else.
+priv fn must_log_in(mut p: antigen.passage.Passage, step: antigen.pathway.Step) -> bool needs { sql.Db } fails { sql.Error } {
+    match p.ways.setting(step, "force-login") ?? "only-federated" {
+        "true" => true,
+        "false" => false,
+        _ => if p.user()? is .Some(own) { !(own.federation_link ?? "").is_empty() } else { false },
+    }
+}
+
+/// `reset-password`: the user has to choose a new one.
+fn password(mut p: antigen.passage.Passage, step: antigen.pathway.Step) -> antigen.step.Verdict needs { sql.Db } fails { sql.Error } {
+    if step.is_required() || (step.is_conditional() && p.has_credential(antigen.PASSWORD)?) { p.require(antigen.UPDATE_PASSWORD) }
+    .Done { credential: antigen.PASSWORD.clone() }
+}
+
+fn drops_all(ways: antigen.pathway.Pathways, step: antigen.pathway.Step) -> bool { ways.setting(step, "action_on_otp_reset_flag") == .Some("Remove all") }
+
+/// `reset-otp`: the user has to connect a new device. The setting says which of the old ones go.
+fn code(mut p: antigen.passage.Passage, step: antigen.pathway.Step) -> antigen.step.Verdict needs { sql.Db } fails { sql.Error } {
+    if drops_all(p.ways, step) {
+        let all = [own.id.clone() ?? "" for own in p.credentials()? if antigen.is_type(own, antigen.OTP)]
+        if !all.is_empty() { p.deeds.push(.Drop { credentials: all }) }
+    } else if p.ways.setting(step, "action_on_otp_reset_flag") == .Some("Remove one") {
+        if device_page(mut p)? is .Some(screen) { return .Ask { screen: screen.clone() } }
+    }
+    p.require("CONFIGURE_TOTP")
+    antigen.step.done()
+}
+
+priv fn device_page(mut p: antigen.passage.Passage) -> Option<antigen.screen.Screen> needs { sql.Db } fails { sql.Error } {
+    let devices = [antigen.otp.Choice { id: own.id.clone() ?? "", label: own.user_label.clone() } for own in p.credentials()? if antigen.is_type(own, antigen.OTP)]
+    if devices.is_empty() { return .None }
+    let first = devices[0].id.clone()
+    .Some(antigen.screen.page(.ReplaceDevice { devices, selected: first }))
+}
+
+fn send_code(mut p: antigen.passage.Passage) -> antigen.step.Verdict needs { sql.Db } fails { sql.Error } {
+    let id = p.request.field("selectedCredentialId") ?? ""
+    let is_device = p.credentials()?.any({ own => own.id == .Some(id.clone()) && antigen.is_type(own, antigen.OTP) })
+    if !is_device { if device_page(mut p)? is .Some(screen) { return .Ask { screen: screen.with_fault("", "error-reset-otp-missing-id") } } }
+    if is_device { p.deeds.push(.Drop { credentials: [id] }) }
+    p.require("CONFIGURE_TOTP")
+    antigen.step.done()
+}

@@ -43,7 +43,7 @@ for later, as in Keycloak. The caller decides what the failure means for the per
 - **The test route** (HTTP-RLM-23 and 24): read the body with `posted_settings`, check `manage-realm`, call
   `try_settings`, and answer 204, or `mishap.status` with `mishap.message` as `errorMessage`.
 
-A test uses `Syringe.Tray(tray)`, which keeps the mails in a list.
+A test uses `Syringe.Tray(tray)`, which keeps the mails in a list, or `Syringe.Off`, which sends nothing. There is no layer by default.
 
 ## When a mail server is slow
 
@@ -112,4 +112,4 @@ To allow fewer servers, use a network policy.
 ## Tests
 
 `blood test packages/syringe` uses a scripted server that refuses, stalls and cheats. `scripts/test-syringe.sh` sends to
-Mailpit in a container, and reads the mails back.
+Mailpit in a container, and reads the mails back. It also takes a login through its mails and opens their links.

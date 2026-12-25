@@ -12,17 +12,17 @@ Everything Keycloak shows to people. Templates are FreeMarker files in `themes/s
 | PAGE-LOGIN-04 | `login-password.ftl` | Password only | `themes/src/main/resources/theme/base/login/login-password.ftl` | default | skin | done |
 | PAGE-LOGIN-05 | `login-otp.ftl` | OTP code with a choice of devices | `themes/src/main/resources/theme/base/login/login-otp.ftl` | default | skin | done |
 | PAGE-LOGIN-06 | `login-recovery-authn-code-input.ftl` | One recovery code | `themes/src/main/resources/theme/base/login/login-recovery-authn-code-input.ftl` | default | skin | done |
-| PAGE-LOGIN-07 | `login-recovery-authn-code-config.ftl` | New recovery codes, with print and download | `themes/src/main/resources/theme/base/login/login-recovery-authn-code-config.ftl` | default | skin | missing |
-| PAGE-LOGIN-08 | `login-config-totp.ftl` | QR code and secret for a new OTP device | `themes/src/main/resources/theme/base/login/login-config-totp.ftl` | default | skin | missing |
-| PAGE-LOGIN-09 | `login-reset-password.ftl` | Ask for the user name to reset the password | `themes/src/main/resources/theme/base/login/login-reset-password.ftl` | default | skin | missing |
-| PAGE-LOGIN-10 | `login-reset-otp.ftl` | Choose the OTP device to replace | `themes/src/main/resources/theme/base/login/login-reset-otp.ftl` | default | skin | missing |
-| PAGE-LOGIN-11 | `login-update-password.ftl` | New password, with "sign out from other devices" | `themes/src/main/resources/theme/base/login/login-update-password.ftl` | default | skin | missing |
-| PAGE-LOGIN-12 | `login-update-profile.ftl` | Profile form of the required action | `themes/src/main/resources/theme/base/login/login-update-profile.ftl` | default | skin | missing |
+| PAGE-LOGIN-07 | `login-recovery-authn-code-config.ftl` | New recovery codes, with print and download | `themes/src/main/resources/theme/base/login/login-recovery-authn-code-config.ftl` | default | skin | done |
+| PAGE-LOGIN-08 | `login-config-totp.ftl` | QR code and secret for a new OTP device | `themes/src/main/resources/theme/base/login/login-config-totp.ftl` | default | skin | done |
+| PAGE-LOGIN-09 | `login-reset-password.ftl` | Ask for the user name to reset the password | `themes/src/main/resources/theme/base/login/login-reset-password.ftl` | default | skin | done |
+| PAGE-LOGIN-10 | `login-reset-otp.ftl` | Choose the OTP device to replace | `themes/src/main/resources/theme/base/login/login-reset-otp.ftl` | default | skin | done |
+| PAGE-LOGIN-11 | `login-update-password.ftl` | New password, with "sign out from other devices" | `themes/src/main/resources/theme/base/login/login-update-password.ftl` | default | skin | done |
+| PAGE-LOGIN-12 | `login-update-profile.ftl` | Profile form of the required action | `themes/src/main/resources/theme/base/login/login-update-profile.ftl` | default | skin | done |
 | PAGE-LOGIN-13 | `idp-review-user-profile.ftl` | Profile form at the first broker login | `themes/src/main/resources/theme/base/login/idp-review-user-profile.ftl` | default | skin | missing |
-| PAGE-LOGIN-14 | `update-email.ftl` | New email address | `themes/src/main/resources/theme/base/login/update-email.ftl` | default | skin | missing |
-| PAGE-LOGIN-15 | `register.ftl` | Registration form | `themes/src/main/resources/theme/base/login/register.ftl` | default | skin | missing |
-| PAGE-LOGIN-16 | `terms.ftl` | Terms and conditions | `themes/src/main/resources/theme/base/login/terms.ftl` | default | skin | missing |
-| PAGE-LOGIN-17 | `login-verify-email.ftl` | Email was sent, with a link to send again | `themes/src/main/resources/theme/base/login/login-verify-email.ftl` | default | skin | missing |
+| PAGE-LOGIN-14 | `update-email.ftl` | New email address | `themes/src/main/resources/theme/base/login/update-email.ftl` | default | skin | done |
+| PAGE-LOGIN-15 | `register.ftl` | Registration form | `themes/src/main/resources/theme/base/login/register.ftl` | default | skin | done |
+| PAGE-LOGIN-16 | `terms.ftl` | Terms and conditions | `themes/src/main/resources/theme/base/login/terms.ftl` | default | skin | done |
+| PAGE-LOGIN-17 | `login-verify-email.ftl` | Email was sent, with a link to send again | `themes/src/main/resources/theme/base/login/login-verify-email.ftl` | default | skin | done |
 | PAGE-LOGIN-18 | `login-idp-link-confirm.ftl` | Account exists: review the profile or link | `themes/src/main/resources/theme/base/login/login-idp-link-confirm.ftl` | default | skin | missing |
 | PAGE-LOGIN-19 | `login-idp-link-confirm-override.ftl` | Replace the existing link | `themes/src/main/resources/theme/base/login/login-idp-link-confirm-override.ftl` | default | skin | missing |
 | PAGE-LOGIN-20 | `login-idp-link-email.ftl` | Email for the link was sent | `themes/src/main/resources/theme/base/login/login-idp-link-email.ftl` | default | skin | missing |
@@ -38,8 +38,8 @@ Everything Keycloak shows to people. Templates are FreeMarker files in `themes/s
 | PAGE-LOGIN-30 | `webauthn-error.ftl` | Security key failed | `themes/src/main/resources/theme/base/login/webauthn-error.ftl` | default | skin | missing |
 | PAGE-LOGIN-31 | `passkeys.ftl` | Shared part: passkey script for other pages | `themes/src/main/resources/theme/base/login/passkeys.ftl` | default | skin | missing |
 | PAGE-LOGIN-32 | `login-passkeys-conditional-authenticate.ftl` | Passkey login with autofill | `themes/src/main/resources/theme/base/login/login-passkeys-conditional-authenticate.ftl` | default | skin | missing |
-| PAGE-LOGIN-33 | `delete-credential.ftl` | Confirm that a credential is deleted | `themes/src/main/resources/theme/base/login/delete-credential.ftl` | default | skin | missing |
-| PAGE-LOGIN-34 | `delete-account-confirm.ftl` | Confirm that the account is deleted | `themes/src/main/resources/theme/base/login/delete-account-confirm.ftl` | default | skin | missing |
+| PAGE-LOGIN-33 | `delete-credential.ftl` | Confirm that a credential is deleted | `themes/src/main/resources/theme/base/login/delete-credential.ftl` | default | skin | done |
+| PAGE-LOGIN-34 | `delete-account-confirm.ftl` | Confirm that the account is deleted | `themes/src/main/resources/theme/base/login/delete-account-confirm.ftl` | default | skin | done |
 | PAGE-LOGIN-35 | `logout-confirm.ftl` | Confirm logout | `themes/src/main/resources/theme/base/login/logout-confirm.ftl` | default | skin | done |
 | PAGE-LOGIN-36 | `frontchannel-logout.ftl` | Loads the logout URL of each client in an iframe | `themes/src/main/resources/theme/base/login/frontchannel-logout.ftl` | default | skin | done |
 | PAGE-LOGIN-37 | `info.ftl` | Message with a link to continue | `themes/src/main/resources/theme/base/login/info.ftl` | default | skin | done |
@@ -55,10 +55,10 @@ Everything Keycloak shows to people. Templates are FreeMarker files in `themes/s
 | PAGE-LOGIN-47 | `divider.ftl` | Shared part: divider | `themes/src/main/resources/theme/keycloak.v2/login/divider.ftl` | default | skin | missing |
 | PAGE-LOGIN-48 | `field.ftl` | Shared part: input fields | `themes/src/main/resources/theme/keycloak.v2/login/field.ftl` | default | skin | missing |
 | PAGE-LOGIN-49 | `social-providers.ftl` | Shared part: identity provider list | `themes/src/main/resources/theme/keycloak.v2/login/social-providers.ftl` | default | skin | missing |
-| PAGE-LOGIN-50 | `password-commons.ftl` | Shared part: "sign out from other devices" | `themes/src/main/resources/theme/base/login/password-commons.ftl` | default | skin | missing |
+| PAGE-LOGIN-50 | `password-commons.ftl` | Shared part: "sign out from other devices" | `themes/src/main/resources/theme/base/login/password-commons.ftl` | default | skin | done |
 | PAGE-LOGIN-51 | `password-validation.ftl` | Shared part: live check of the password policy | `themes/src/main/resources/theme/keycloak.v2/login/password-validation.ftl` | default | skin | missing |
-| PAGE-LOGIN-52 | `register-commons.ftl` | Shared part: accept terms | `themes/src/main/resources/theme/base/login/register-commons.ftl` | default | skin | missing |
-| PAGE-LOGIN-53 | `user-profile-commons.ftl` | Shared part: attribute fields with input annotations | `themes/src/main/resources/theme/base/login/user-profile-commons.ftl` | default | skin | missing |
+| PAGE-LOGIN-52 | `register-commons.ftl` | Shared part: accept terms | `themes/src/main/resources/theme/base/login/register-commons.ftl` | default | skin | done |
+| PAGE-LOGIN-53 | `user-profile-commons.ftl` | Shared part: attribute fields with input annotations | `themes/src/main/resources/theme/base/login/user-profile-commons.ftl` | default | skin | done |
 
 ## Other pages
 

@@ -1,0 +1,185 @@
+/// Sends the mails that no request waits for: those for a forgotten password, and those about events.
+///
+/// A mail for a forgotten password begins as a name that somebody typed. The request stores it, whoever it is,
+/// and answers. Everything that depends on who has the name happens here, so no answer takes longer for a user
+/// who exists. What waits holds no link.
+namespace antigen.courier
+
+/// What the courier may use.
+pub bundle Tools = { sql.Db, hilum.Memory, hilum.Trail, syringe.Syringe, spleen.Vault, std.Log, std.sys.Clock, std.sys.Random }
+
+/// How long one replica has a mail to itself, and how long the mail server may take.
+priv const HOLD_MS: i64 = 60_000
+priv const LIMIT_MS: u64 = 15_000
+/// How long a mail waits after each try that did not work, in milliseconds. A mail server that starts again has
+/// about five minutes for it.
+priv const PAUSES: [i64; 7] = [2_000, 5_000, 15_000, 30_000, 60_000, 90_000, 120_000]
+priv const MAX_TRIES: i64 = 8
+
+/// How many seconds somebody waits before the next mail, if the step does not say.
+priv const COOLDOWN: i64 = 30
+
+/// Somebody asked for a new password.
+@derive(std.Json)
+priv struct ResetErrand {
+    kind: str = "reset",
+    /// The name of the realm, and its address in the request.
+    realm: str,
+    issuer: str,
+    /// What they typed, and who has that name, or nobody.
+    username: str,
+    user_id: str,
+    client_id: str,
+    /// The login that the link goes on with.
+    login: str,
+    /// The step that sends the mail, and what the client asked for. The link has both in its address.
+    step: str,
+    client_data: str,
+    cooldown: i64,
+    /// What the request says about the language.
+    picked: Option<str>,
+    wished: Option<str>,
+    cookie: Option<str>,
+    accepted: Option<str>,
+    address: str,
+    /// What the audit trail knows about the login.
+    facts: Vec<Fact>,
+}
+
+@derive(std.Json)
+priv struct Fact { name: str, value: str }
+
+/// Which mail it is.
+@derive(std.Json)
+priv struct Label { kind: str = "", realm: str = "" }
+
+/// Stores that somebody wants a new password. It does the same for every name.
+fn ask_for_reset(p: antigen.passage.Passage, step: antigen.pathway.Step) needs { sql.Db, std.sys.Random } fails { sql.Error, clot.Error } {
+    let seconds = antigen.level.number(p.ways.setting(step, "emailResendCooldownSeconds")) ?? COOLDOWN
+    let facts: Vec<Fact> = []
+    p.event.details.for_each { name, value => if name != "username" { facts.push(Fact { name: name.clone(), value: value.clone() }) } }
+    let own = ResetErrand {
+        realm: p.realm.realm.clone() ?? "", issuer: p.issuer.clone(), username: p.note(antigen.passage.ATTEMPTED_USERNAME) ?? "", user_id: p.sought.clone() ?? "",
+        client_id: p.client.client_id.clone() ?? "", login: antigen.link.address_of(p.tab), step: step.id.clone(), client_data: antigen.identity.ClientData.of(p.tab.state).encode(),
+        cooldown: if seconds < 0 { COOLDOWN } else { seconds }, picked: p.wishes.picked.clone(), wished: p.wishes.client.clone(), cookie: p.wishes.cookie.clone(),
+        accepted: p.wishes.accept_language.clone(), address: p.request.address.clone(), facts,
+    }
+    marrow.mailbox.put(clot.random_uuid()?, p.rules.realm_id, std.json.encode(own), p.now)?
+}
+
+/// What came of a mail.
+priv enum Outcome { Over, Later }
+
+/// Sends the mail that has waited longest. Returns whether there was one. A mail stays, and somebody takes it
+/// again, if the database fails or this process ends.
+pub fn deliver() -> bool needs { Tools } fails { sql.Error } {
+    let .Some(own) = marrow.mailbox.take(HOLD_MS)? else { return false }
+    let label: Label = std.json.decode<Label>(own.errand) catch { _ => Label {} }
+    // Whoever had it before never came to the end, again and again.
+    if own.tries > MAX_TRIES {
+        std.Log.error("gave up on a mail, because its work could not be finished", [.Str("hemlock.realm", label.realm)])
+        marrow.mailbox.remove(own.id)?
+        return true
+    }
+    let done = hilum.in_realm(label.realm, { estate => try carry(estate, label.kind, own) })?
+    let outcome = match done {
+        .Some(result) => result?,
+        .None => Outcome.Over,
+    }
+    if outcome is .Later && own.tries < MAX_TRIES {
+        marrow.mailbox.put_back(own.id, PAUSES[(own.tries - 1).to_u64()])?
+        return true
+    }
+    if outcome is .Later { std.Log.error("a mail was not sent, because the mail server did not take it in time", [.Str("hemlock.realm", label.realm)]) }
+    marrow.mailbox.remove(own.id)?
+    true
+}
+
+priv fn carry(estate: hilum.Estate, kind: str, own: marrow.mailbox.Waiting) -> Outcome needs { Tools } fails { sql.Error } {
+    // Another realm can have the name by now.
+    if estate.id != own.realm_id { return .Over }
+    match kind {
+        "reset" => {
+            let errand: ResetErrand = std.json.decode<ResetErrand>(own.errand) catch { _ => return .Over }
+            send_reset(estate, errand, own.tries)?
+        }
+        "event" => {
+            let errand: hilum.EventErrand = std.json.decode<hilum.EventErrand>(own.errand) catch { _ => return .Over }
+            send_event(estate, errand)?
+        }
+        _ => .Over,
+    }
+}
+
+priv fn tell(estate: hilum.Estate, own: ResetErrand, type: plasma.EventType, facts: Vec<(str, str)>, error: str) needs { Tools } fails { sql.Error } {
+    let report = estate.event(type, own.address)
+    if !own.client_id.is_empty() { report.client(own.client_id) }
+    if !own.user_id.is_empty() { report.user(own.user_id) }
+    for fact in own.facts { report.detail(fact.name, fact.value) }
+    report.detail("username", own.username)
+    for (name, value) in facts { report.detail(name, value) }
+    if antigen.link.parts_of(own.login) is .Some((root, tab)) { report.tab(root, tab) }
+    estate.record(report, if error.is_empty() { .None } else { .Some(error.clone()) })?
+}
+
+priv fn send_reset(estate: hilum.Estate, own: ResetErrand, tries: i64) -> Outcome needs { Tools } fails { sql.Error } {
+    let found: Option<plasma.User> = if own.user_id.is_empty() { .None } else { marrow.user.find(estate.id, own.user_id)? }
+    let .Some(user) = found else { tell(estate, own, .ResetPassword, [], "user_not_found")?; return .Over }
+    if !(user.enabled ?? false) { tell(estate, own, .ResetPassword, [], "user_disabled")?; return .Over }
+    let address = user.email.clone() ?? ""
+    if plasma.java.is_blank(address) { tell(estate, own, .ResetPassword, [], "invalid_email")?; return .Over }
+    // A mail that had to wait has started its time already.
+    if tries <= 1 && antigen.duty.email.cool_down(estate.id, "reset-credential-email-cooldown-known-${own.user_id}", own.cooldown)? > 0 {
+        tell(estate, own, .SendResetPassword, [], "slow_down")?
+        return .Over
+    }
+    let now = stem.key.wall_ms()
+    let seconds = antigen.link.seconds_for_user(estate.realm, antigen.link.RESET)
+    let link = antigen.link.Link {
+        kind: antigen.link.RESET.clone(), user_id: own.user_id.clone(), expires_at: now / 1_000 + seconds, client_id: .Some(own.client_id.clone()), login: .Some(own.login.clone()),
+        email: .Some(address.clone()),
+    }
+    let .Some(sealed) = seal(estate, link, own.issuer, now)? else { return .Later }
+    let wishes = skin.TongueWishes { picked: own.picked.clone(), client: own.wished.clone(), cookie: own.cookie.clone(), accept_language: own.accepted.clone() }
+    let (_, tab) = antigen.link.parts_of(own.login) ?? ("", "")
+    let place: Vec<(str, str)> = [("execution", own.step.clone()), ("client_id", own.client_id.clone()), ("tab_id", tab), ("client_data", own.client_data.clone())]
+    let reason = match antigen.link.mail_link(antigen.link.address(own.issuer, sealed, place), seconds) {
+        .None => antigen.letter.NOT_TAKEN.clone(),
+        .Some(url) => match try syringe.send(estate.realm, user, .ResetPassword { link: url.clone() }, syringe.Occasion { wishes, limit_ms: LIMIT_MS }) {
+            .Ok(_) => "",
+            // A mail that the server may have taken is never sent again.
+            .Err(fault) => if fault.may_work_later() && !fault.is_unsure() && tries < MAX_TRIES { return .Later } else { antigen.letter.reason_of(fault) },
+        },
+    }
+    if reason.is_empty() { tell(estate, own, .SendResetPassword, [("email", address)], "")? } else { tell(estate, own, .SendResetPassword, [("reason", reason)], "email_send_failed")? }
+    .Over
+}
+
+/// Signs a link with the key of the realm, and makes the key if the realm has none. `.None` if that cannot be
+/// done now.
+fn seal(estate: hilum.Estate, link: antigen.link.Link, issuer: str, now: i64) -> Option<str> needs { sql.Db, hilum.Memory, std.Log, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let niche = hilum.Memory.niche()
+    defer niche.close()
+    let ring = niche.ring_for(estate.id, .Sig, antigen.identity.SIGNATURE) catch {
+        stem.Refused { message } => {
+            std.Log.error("could not make a key for the links in mails: $message", [.Str("hemlock.realm", estate.name)])
+            return .None
+        }
+        clot.Error.NoEntropy | clot.Error.BadKey { .. } | clot.Error.BadSignature | clot.Error.BadToken { .. } | clot.Error.Undecryptable | clot.Error.Unsupported { .. }
+            | clot.Error.BadCredential { .. } | clot.Error.Fault => return .None,
+        _ => ?
+    }
+    defer ring.release()
+    (try link.seal(ring, issuer, now)).ok()
+}
+
+priv fn send_event(estate: hilum.Estate, own: hilum.EventErrand) -> Outcome needs { Tools } fails { sql.Error } {
+    let .Some((type, _)) = plasma.EventType.from_wire(own.type) else { return .Over }
+    let .Some(mail) = syringe.event_mail(type, own.failed, std.time.Timestamp { ns: own.at * 1_000_000 }, own.address, own.credential) else { return .Over }
+    let .Some(user) = marrow.user.find(estate.id, own.user_id)? else { return .Over }
+    if plasma.java.is_blank(user.email ?? "") || !(user.email_verified ?? false) { return .Over }
+    match try syringe.send(estate.realm, user, mail, syringe.Occasion {}) {
+        .Err(fault) if fault.may_work_later() && !fault.is_unsure() => .Later,
+        _ => .Over,
+    }
+}

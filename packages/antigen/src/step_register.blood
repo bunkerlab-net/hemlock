@@ -1,0 +1,185 @@
+/// `registration-page-form`: somebody creates an account.
+///
+/// The step has a flow of its own, whose steps are no pages. Each adds something to the form, and checks it
+/// when it comes back. The user is stored together with the event: see `antigen.guard.Deed`.
+namespace antigen.step.register
+
+priv const CREATION: str = "registration-user-creation"
+priv const PASSWORD: str = "registration-password-action"
+priv const TERMS: str = "registration-terms-and-conditions"
+
+/// Whether this server has this part of the form.
+fn has_part(id: str) -> bool { id == CREATION || id == PASSWORD || id == TERMS || antigen.captcha.is_part(id) }
+
+/// Whether this part makes the user. A form without it makes nobody.
+fn makes_user(id: str) -> bool { id == CREATION }
+
+/// Fields that belong to the form, and are no data of the user.
+priv const OWN_FIELDS: [str; 4] = ["password", "password-confirm", "termsAccepted", "g-recaptcha-response"]
+
+/// The part of the form with this id, if it is on.
+priv fn part(p: antigen.passage.Passage, step: antigen.pathway.Step, id: str) -> Option<antigen.pathway.Step> {
+    for own in p.ways.steps_of(step.form) { if own.authenticator == id && !own.is_disabled() { return .Some(own.clone()) } }
+    .None
+}
+
+/// Whether the user chooses a password here. If the realm wants to see first whose address it is, they do that
+/// later.
+priv fn asks_for_password(p: antigen.passage.Passage, step: antigen.pathway.Step) -> bool {
+    let .Some(own) = part(p, step, PASSWORD) else { return false }
+    if p.ways.setting(own, "always_set_password_on_register_form") == .Some("true") { return true }
+    let is_default = p.ways.actions.any({ action => action.alias == .Some(antigen.VERIFY_EMAIL.clone()) && action.default_action })
+    !(p.realm.verify_email ?? false) && !is_default
+}
+
+fn typed(p: antigen.passage.Passage) -> Vec<(str, str)> { [pair.clone() for pair in p.request.form if !OWN_FIELDS.any({ name => name == pair.0 })] }
+
+/// The name in the profile that the login begins with.
+priv fn name_field(p: antigen.passage.Passage) -> str { if p.realm.registration_email_as_username ?? false { phenotype.EMAIL.clone() } else { phenotype.USERNAME.clone() } }
+
+/// The page, with what somebody typed before.
+fn page(p: antigen.passage.Passage, step: antigen.pathway.Step, fields: Vec<(str, str)>, faults: Vec<antigen.screen.Fault>) -> antigen.screen.Screen needs { sql.Db } fails { sql.Error } {
+    let (captcha, problem) = antigen.captcha.offer(p, p.ways.steps_of(step.form))
+    let form = antigen.sheet.Signup {
+        rows: antigen.sheet.rows(p.profile, antigen.duty.request_of(p, .Registration)?, .None, fields), has_password: asks_for_password(p, step), asks_for_terms: part(p, step, TERMS).is_some(), captcha,
+    }
+    let all = faults.clone()
+    if !problem.is_empty() { all.push(antigen.screen.Fault { key: problem }) }
+    antigen.screen.page(.Registration { form }).with_faults(all)
+}
+
+/// Nobody can become somebody else in the middle of a login.
+priv fn check_nobody(mut p: antigen.passage.Passage) needs { sql.Db } fails { sql.Error, antigen.passage.Stop } {
+    if p.user()? is .Some(own) {
+        p.event.detail("existing_user", own.username ?? "")
+        fail antigen.passage.stop(.SomebodyElse)
+    }
+}
+
+fn open(mut p: antigen.passage.Passage, step: antigen.pathway.Step) -> antigen.step.Verdict needs { sql.Db } fails { sql.Error, antigen.passage.Stop } {
+    check_nobody(mut p)?
+    let fields: Vec<(str, str)> = if p.wish("login_hint") is .Some(hint) { [(name_field(p), hint)] } else { [] }
+    .Ask { screen: page(p, step, fields, [])? }
+}
+
+fn send(mut p: antigen.passage.Passage, step: antigen.pathway.Step) -> antigen.step.Verdict
+    needs { sql.Db, antigen.Hemostat, std.sys.Random } fails { sql.Error, clot.Error, antigen.Busy, antigen.passage.Stop }
+{
+    check_nobody(mut p)?
+    let fields = typed(p)
+    let edit = phenotype.person.Edit.of_form(fields)
+    tell(mut p, edit)
+    let request = antigen.duty.request_of(p, .Registration)?
+    let review = refusal_of(p, request, edit)?
+    if review is .Some(.Damaged { .. }) { fail antigen.passage.broken("the user profile cannot be read") }
+    let faults: Vec<antigen.screen.Fault> = if review is .Some(refused) { faults_of(refused) } else { [] }
+    let error = if review is .Some(refused) { error_of(refused) } else { "invalid_registration" }
+    let secret: Option<str> = .None
+    if asks_for_password(p, step) {
+        match check_password(p, edit)? {
+            .Ok(own) => { secret = .Some(own) }
+            .Err(wrong) => { for own in wrong { faults.push(own.clone()) } }
+        }
+    }
+    if part(p, step, TERMS).is_some() && !p.request.has("termsAccepted") { faults.push(antigen.screen.Fault { field: .Some("termsAccepted"), key: "termsAcceptanceRequired" }) }
+    // Whoever may be a program hears nothing else.
+    if antigen.captcha.is_wanted(p.ways.steps_of(step.form)) && !p.is_human { faults = [antigen.screen.Fault { key: "recaptchaFailed" }] }
+    if !faults.is_empty() {
+        p.report(error)
+        return .Ask { screen: page(p, step, fields, first_of_each(faults))? }
+    }
+    let password: Option<plasma.Credential> = if secret is .Some(own) {
+        .Some(antigen.password.prepare(p.rules, person_of(p, edit), [], own, p.now) catch {
+            antigen.Refused.Policy { .. } | antigen.Refused.ListMissing { .. } | antigen.Refused.LabelTaken | antigen.Refused.LabelMissing | antigen.Refused.CodeMissing
+                | antigen.Refused.CodeWrong | antigen.Refused.Unusable { .. } => fail antigen.passage.broken("the password policy cannot be used"),
+            _ => ?
+        })
+    } else { .None }
+    let id = clot.random_uuid()?
+    let sets_later = password.is_none() && part(p, step, PASSWORD).is_some()
+    edit.enabled = .Some(true)
+    p.deeds.push(.Register { id: id.clone(), edit, password, sets_later, accepts_terms: p.request.field("termsAccepted") == .Some("on") })
+    p.tab.state.authenticated_user_id = .Some(id)
+    p.set_note(antigen.duty.email.IS_NEW, "true")
+    antigen.step.done()
+}
+
+/// Says in the event who it is.
+priv fn tell(mut p: antigen.passage.Passage, edit: phenotype.person.Edit) {
+    p.event.detail("register_method", "form")
+    for (field, detail) in [(phenotype.EMAIL, "email"), (name_field(p), "username"), ("firstName", "first_name"), ("lastName", "last_name")] { p.event.detail(detail, first(edit, field)) }
+}
+
+priv fn first(edit: phenotype.person.Edit, name: str) -> str { let own = edit.given.get(name); if own.len > 0 { own[0].clone() } else { "" } }
+
+/// Who the password is for.
+priv fn person_of(p: antigen.passage.Passage, edit: phenotype.person.Edit) -> antigen.password.Person {
+    let (name, address) = (first(edit, name_field(p)), first(edit, phenotype.EMAIL))
+    antigen.password.Person { username: if name.is_empty() { .None } else { .Some(name) }, email: if address.is_empty() { .None } else { .Some(address) } }
+}
+
+/// What `phenotype` has against the user, if anything.
+priv fn refusal_of(p: antigen.passage.Passage, request: phenotype.Request, edit: phenotype.person.Edit) -> Option<phenotype.Refused> needs { sql.Db } fails { sql.Error } {
+    let _ = phenotype.person.review(p.profile, request, .None, edit.given) catch {
+        phenotype.Refused.Invalid { violations } => return .Some(.Invalid { violations }),
+        phenotype.Refused.Duplicate => return .Some(.Duplicate),
+        phenotype.Refused.Unstorable { is_new } => return .Some(.Unstorable { is_new }),
+        phenotype.Refused.Damaged { message } => return .Some(.Damaged { message }),
+        _ => ?
+    }
+    .None
+}
+
+fn faults_of(refused: phenotype.Refused) -> Vec<antigen.screen.Fault> { antigen.sheet.refusal(refused) ?? [] }
+
+/// The name of the error in the event.
+fn error_of(refused: phenotype.Refused) -> str {
+    match refused {
+        .Duplicate => "username_in_use",
+        .Invalid { violations } => if violations.any({ own => own.message == "emailExistsMessage" }) { "email_in_use" } else if violations.any({ own => own.message == "usernameExistsMessage" }) { "username_in_use" }
+            else { "invalid_registration" },
+        _ => "invalid_registration",
+    }
+}
+
+/// The password that somebody chose, or what is wrong with it.
+priv fn check_password(p: antigen.passage.Passage, edit: phenotype.person.Edit) -> Result<str, Vec<antigen.screen.Fault>> needs { sql.Db, antigen.Hemostat } fails { sql.Error, antigen.Busy, antigen.passage.Stop } {
+    let own = p.request.field("password") ?? ""
+    if plasma.java.is_blank(own) { return .Err([antigen.screen.Fault { field: .Some("password"), key: "missingPasswordMessage" }]) }
+    let out: Vec<antigen.screen.Fault> = []
+    if p.request.field("password-confirm") != .Some(own.clone()) { out.push(antigen.screen.Fault { field: .Some("password-confirm"), key: "invalidPasswordConfirmMessage" }) }
+    antigen.password.check_policy(p.rules, person_of(p, edit), own) catch {
+        antigen.Refused.Policy { violation } => out.push(antigen.screen.Fault { field: .Some("password"), key: violation.key, words: violation.words }),
+        antigen.Refused.ListMissing { name } => fail antigen.passage.broken("the password policy needs the list $name"),
+        antigen.Refused.LabelTaken | antigen.Refused.LabelMissing | antigen.Refused.CodeMissing | antigen.Refused.CodeWrong | antigen.Refused.Unusable { .. } => fail antigen.passage.broken("the password policy cannot be used"),
+        _ => ?
+    }
+    if out.is_empty() { .Ok(own) } else { .Err(out) }
+}
+
+/// Each field says only the first thing that is wrong with it.
+fn first_of_each(faults: Vec<antigen.screen.Fault>) -> Vec<antigen.screen.Fault> {
+    let out: Vec<antigen.screen.Fault> = []
+    for own in faults { if !out.any({ other => other.field == own.field }) { out.push(own.clone()) } }
+    out
+}
+
+/// Stores the user, in the transaction of the caller, and returns the event.
+fn store(p: antigen.passage.Passage, id: str, edit: phenotype.person.Edit, password: Option<plasma.Credential>, sets_later: bool, accepts_terms: bool) -> antigen.passage.Happening
+    needs { sql.Db, std.sys.Random } fails { sql.Error, clot.Error, phenotype.Refused }
+{
+    let realm_id = p.rules.realm_id
+    let made = phenotype.person.create(p.profile, antigen.duty.request_of(p, .Registration)?, id, edit, p.now)?.user
+    if accepts_terms && p.ways.action(antigen.TERMS).is_some() {
+        let attributes = made.attributes.clone() ?? std.BTreeMap.new()
+        attributes.insert(antigen.duty.account.TERMS.clone(), ["${p.now / 1_000}"])
+        marrow.user.update(realm_id, id, plasma.User { attributes: .Some(attributes) })?
+        marrow.user.remove_required_action(realm_id, id, antigen.TERMS)?
+    }
+    if password is .Some(own) { marrow.credential.create(realm_id, id, antigen.new_id()?, own, p.now)? }
+    if sets_later { marrow.user.add_required_action(realm_id, id, antigen.UPDATE_PASSWORD)? }
+    let event = p.event.clone()
+    event.type = "REGISTER"
+    event.user_id = id.clone()
+    event
+}

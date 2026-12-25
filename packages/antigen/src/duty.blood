@@ -1,28 +1,183 @@
-/// Required actions: what a user has to do before a login ends. This decides which one comes next. The
-/// pages of the actions belong to the unit that draws them, and until then nobody gets past one.
+/// Required actions: what a user has to do before a login ends, or what a client asks the user to do with
+/// `kc_action`. This decides which one comes next. `antigen.desk` shows its page and takes its form.
+///
+/// To add an action, add its [[Kind]] here, with its Keycloak id, and write what it does.
 namespace antigen.duty
 
-priv const VERIFY_PROFILE: str = "VERIFY_PROFILE"
+/// What an action may use.
+pub bundle Tools = {
+    sql.Db, hilum.Trail, antigen.Hemostat, antigen.Protocol, syringe.Syringe, spleen.Vault, cannula.Cannula, std.Log, std.sys.Clock, std.sys.Random
+}
+
+@derive(Copy, Eq, Show)
+pub enum Kind { NewPassword, Profile, CheckProfile, ConfirmEmail, NewEmail, Terms, NewDevice, NewCodes, DropCredential, DropAccount, Language }
+
+/// The action with this provider id, or `.None` if this server does not have it.
+pub fn Kind.of(id: str) -> Option<Kind> {
+    .Some(match id {
+        "UPDATE_PASSWORD" => .NewPassword,
+        "UPDATE_PROFILE" => .Profile,
+        "VERIFY_PROFILE" => .CheckProfile,
+        "VERIFY_EMAIL" => .ConfirmEmail,
+        "UPDATE_EMAIL" => .NewEmail,
+        "TERMS_AND_CONDITIONS" => .Terms,
+        "CONFIGURE_TOTP" => .NewDevice,
+        "CONFIGURE_RECOVERY_AUTHN_CODES" => .NewCodes,
+        "delete_credential" => .DropCredential,
+        "delete_account" => .DropAccount,
+        "update_user_locale" => .Language,
+        _ => return .None,
+    })
+}
+
+/// Whether a client can ask for it.
+fn Kind.may_be_wanted(k: Kind) -> bool { !(k is .CheckProfile | .Terms | .Language) }
+
+/// The kind of credential that it makes, or that it deletes.
+fn Kind.credential(k: Kind, mut p: antigen.passage.Passage) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    match k {
+        .NewDevice => .Some(antigen.OTP.clone()),
+        .NewCodes => .Some(antigen.RECOVERY_CODES.clone()),
+        .DropCredential => {
+            let id = p.wish(PARAMETER) ?? ""
+            for own in p.credentials()? { if own.id == .Some(id.clone()) { return own.type.clone() } }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+/// What came of an action.
+pub enum Verdict {
+    /// The user has done it. What it changed is stored already, with its events.
+    Done,
+    /// The user sees this page.
+    Ask { screen: antigen.screen.Screen },
+    /// It is done already, so there was nothing to change.
+    Needless,
+    /// It cannot be done now. The login goes on, and the action stays with the user.
+    Ignore,
+    /// The user does not want to, so the login ends. The client hears `key`.
+    Refuse { key: str },
+    /// The login is over, and is no longer stored. This is its last page.
+    Over { screen: antigen.screen.Screen },
+    /// The login begins again.
+    Restart,
+}
+
+fn ask(kind: antigen.screen.Kind) -> Verdict { .Ask { screen: antigen.screen.page(kind) } }
+
+/// Shows an action, or does it if it needs no page.
+fn begin(kind: Kind, d: antigen.desk.Desk, mut p: antigen.passage.Passage) -> Verdict needs { Tools } fails { sql.Error, clot.Error, antigen.Busy, aorta.Fault } {
+    match kind {
+        .NewPassword => .Ask { screen: antigen.duty.password.page(mut p)? },
+        .Profile => .Ask { screen: antigen.duty.profile.page(mut p, [])? },
+        .CheckProfile => antigen.duty.profile.check(mut p)?,
+        .ConfirmEmail => antigen.duty.email.begin(d, mut p)?,
+        .NewEmail => antigen.duty.email.begin_new(d, mut p)?,
+        .Terms => ask(.Terms),
+        .NewDevice => .Ask { screen: antigen.duty.code.device_page(mut p)? },
+        .NewCodes => .Ask { screen: antigen.duty.code.codes_page(mut p)? },
+        .DropCredential => antigen.duty.account.show_credential(mut p)?,
+        .DropAccount => antigen.duty.account.show(mut p)?,
+        .Language => .Ignore,
+    }
+}
+
+/// Reads the form of an action.
+fn act(kind: Kind, d: antigen.desk.Desk, mut p: antigen.passage.Passage) -> Verdict needs { Tools } fails { sql.Error, clot.Error, antigen.Busy, aorta.Fault } {
+    match kind {
+        .NewPassword => antigen.duty.password.send(d, mut p)?,
+        .Profile | .CheckProfile => antigen.duty.profile.send(d, mut p)?,
+        .ConfirmEmail => antigen.duty.email.send_again(d, mut p)?,
+        .NewEmail => antigen.duty.email.send_new(d, mut p)?,
+        .Terms => antigen.duty.account.send_terms(d, mut p)?,
+        .NewDevice => antigen.duty.code.send_device(d, mut p)?,
+        .NewCodes => antigen.duty.code.send_codes(d, mut p)?,
+        .DropCredential => antigen.duty.account.drop_credential(d, mut p)?,
+        .DropAccount => antigen.duty.account.drop(d, mut p)?,
+        .Language => .Needless,
+    }
+}
+
+// What the client asks for with `kc_action`. The names of the notes are Keycloak's.
+
+pub const WANTED: str = "kc_action"
+/// What stood behind the colon.
+pub const PARAMETER: str = "kc_action_parameter"
+/// `success`, `cancelled` or `error`. The client hears it.
+pub const STATUS: str = "kc_action_status"
+priv const RUNNING: str = "kc_action_executing"
+/// The user has the action anyway, and cannot leave it.
+priv const ENFORCED: str = "kc_action_enforced"
+
+/// Says how the action ended that the client asked for. Another action changes nothing.
+fn close(mut p: antigen.passage.Passage, alias: str, status: str) {
+    if p.wish(WANTED) != .Some(alias.clone()) { return }
+    let notes = std.mem.take(mut p.tab.state.client_notes)
+    let _ = notes.remove(WANTED)
+    let _ = notes.remove(RUNNING)
+    notes.insert(STATUS.clone(), status.clone())
+    p.tab.state.client_notes = move notes
+}
+
+fn is_enforced(p: antigen.passage.Passage) -> bool { antigen.pathway.is_true(p.wish(ENFORCED)) }
+
+/// Whether the user can leave this action.
+fn can_cancel(p: antigen.passage.Passage, alias: str) -> bool { p.wish(RUNNING) == .Some(alias.clone()) && !is_enforced(p) }
+
+/// How old a login may be when a client asks for an action, in seconds.
+priv const MAX_AGE: i64 = 300
+
+/// Whether the user has to log in again before the action that the client asks for.
+fn wants_proof(realm: plasma.Realm, rules: antigen.Rules, ways: antigen.pathway.Pathways, tab: plasma.AuthenticationSession, session: plasma.UserSession, now: i64) -> bool {
+    let .Some(alias) = tab.state.client_notes.get_cloned(WANTED) else { return false }
+    let .Some(kind) = Kind.of(alias) else { return false }
+    let max: i64 = match kind {
+        .DropAccount => 0,
+        .NewPassword => if rules.passwords.max_auth_age() is .Some(seconds) { seconds.to_i64() } else { age_in(ways, alias) },
+        _ => age_in(ways, alias),
+    }
+    (antigen.level.number(session.notes.get_cloned("AUTH_TIME")) ?? 0) + max < now / 1_000
+}
+
+priv fn age_in(ways: antigen.pathway.Pathways, alias: str) -> i64 {
+    let own = antigen.level.number(ways.action_setting(alias, "max_auth_age")) ?? MAX_AGE
+    if own < 0 { MAX_AGE } else { own }
+}
+
+// Which action comes next.
 
 /// Finds new reasons for an action (`evaluateRequiredActionTriggers`).
 priv fn gather(mut p: antigen.passage.Passage, user: plasma.User) needs { sql.Db } fails { sql.Error } {
-    if p.has_flag(antigen.passage.PASSWORD_VALIDATED) && antigen.password.is_expired(p.rules, user.id ?? "", p.now)? { p.assign(antigen.UPDATE_PASSWORD)? }
-    if (p.realm.verify_email ?? false) && !(user.email_verified ?? false) && !(user.email ?? "").is_empty() && !(user.required_actions ?? []).contains("UPDATE_EMAIL") {
-        p.assign("VERIFY_EMAIL")?
+    if p.has_flag(antigen.passage.PASSWORD_VALIDATED) && antigen.password.is_expired(p.rules, user.id ?? "", p.now)? { p.assign("UPDATE_PASSWORD")? }
+    let own = user.required_actions ?? []
+    if p.ways.action("UPDATE_EMAIL").is_some() {
+        if !phenotype.profile.values_of(user, phenotype.EMAIL_PENDING).is_empty() { p.assign("UPDATE_EMAIL")? }
+        else if own.contains("UPDATE_EMAIL") && own.contains("VERIFY_EMAIL") {
+            marrow.user.remove_required_action(p.rules.realm_id, user.id ?? "", "VERIFY_EMAIL")?
+            p.forget_user()
+        }
     }
-    if p.ways.action(VERIFY_PROFILE).is_none() { return }
+    let is_waiting = if p.user()? is .Some(fresh) { (fresh.required_actions ?? []).contains("UPDATE_EMAIL") } else { false }
+    if (p.realm.verify_email ?? false) && !(user.email_verified ?? false) && !plasma.java.is_blank(user.email ?? "") && !is_waiting { p.assign("VERIFY_EMAIL")? }
+    if p.ways.action("VERIFY_PROFILE").is_none() { return }
     // The profile can fit for one client and not for another, so only this login remembers it.
-    p.tab.state.required_actions.retain(|own: str| -> bool { own != VERIFY_PROFILE })
-    if !fits_profile(p, user)? { p.require(VERIFY_PROFILE) }
+    p.tab.state.required_actions.retain(|name: str| -> bool { name != "VERIFY_PROFILE" })
+    if !fits_profile(p, user)? { p.require("VERIFY_PROFILE") }
 }
 
 priv fn fits_profile(p: antigen.passage.Passage, user: plasma.User) -> bool needs { sql.Db } fails { sql.Error } {
-    let request = phenotype.Request { context: .UpdateProfile, scopes: if asks_scopes(p.profile) { scopes_of(p)? } else { [] }, in_login: true }
-    let is_wrong = phenotype.person.needs_correction(p.profile, request, user) catch {
+    let is_wrong = phenotype.person.needs_correction(p.profile, request_of(p, .UpdateProfile)?, user) catch {
         phenotype.Refused.Invalid { .. } | phenotype.Refused.Duplicate | phenotype.Refused.Unstorable { .. } | phenotype.Refused.Damaged { .. } => true,
         _ => ?
     }
     !is_wrong
+}
+
+/// How `phenotype` hears that a user edits their data in the middle of this login.
+fn request_of(p: antigen.passage.Passage, context: phenotype.Context) -> phenotype.Request needs { sql.Db } fails { sql.Error } {
+    phenotype.Request { context, scopes: if asks_scopes(p.profile) { scopes_of(p)? } else { [] }, in_login: true }
 }
 
 /// Whether an attribute depends on what the client asked for.
@@ -42,15 +197,159 @@ priv fn scopes_of(p: antigen.passage.Passage) -> Vec<str> needs { sql.Db } fails
 }
 
 /// The alias of the action that comes next, or `.None` if the user has nothing to do. An action that the
-/// realm has switched off does not count.
-pub fn next(mut p: antigen.passage.Passage) -> Option<str> needs { sql.Db } fails { sql.Error } {
+/// realm has switched off does not count, and neither do those in `skipped`. What the client asks for comes
+/// last, unless the user has it anyway.
+pub fn next(mut p: antigen.passage.Passage, skipped: Vec<str>) -> Option<str> needs { sql.Db } fails { sql.Error } {
     let .Some(user) = p.user()? else { return .None }
     gather(mut p, user)?
     let known = p.user()?
     let own: Vec<str> = if known is .Some(fresh) { fresh.required_actions.clone() ?? [] } else { [] }
+    let first: Option<str> = .None
+    let wanted = p.wish(WANTED)
+    let is_enforced = false
     for action in p.ways.actions {
         let alias = action.alias.clone() ?? ""
-        if action.enabled && (own.contains(alias) || p.tab.state.required_actions.contains(alias)) { return .Some(alias) }
+        if !action.enabled || skipped.contains(alias) || !(own.contains(alias) || p.tab.state.required_actions.contains(alias)) { continue }
+        if first.is_none() { first = .Some(alias.clone()) }
+        if wanted == .Some(alias) { is_enforced = true }
     }
-    .None
+    let .Some(alias) = wanted else { return first }
+    if is_enforced { p.tab.state.client_notes.insert(ENFORCED.clone(), "true") }
+    if p.ways.action(alias).is_none() {
+        close(mut p, alias, "error")
+        return first
+    }
+    if first.is_some() || skipped.contains(alias) { first } else { .Some(alias) }
 }
+
+/// Whether the client asks for this action and the user would not have it otherwise. Then it begins, or the
+/// client hears that it cannot.
+fn open(mut p: antigen.passage.Passage, alias: str, kind: Kind) -> bool {
+    if p.wish(WANTED) != .Some(alias.clone()) { return true }
+    if !kind.may_be_wanted() {
+        let goes_on = is_enforced(p)
+        close(mut p, alias, "error")
+        return goes_on
+    }
+    p.tab.state.client_notes.insert(RUNNING.clone(), alias.clone())
+    true
+}
+
+// What actions share.
+
+/// The user of the login, who exists.
+fn user_of(mut p: antigen.passage.Passage) -> plasma.User needs { sql.Db } fails { sql.Error, aorta.Fault } {
+    let found = p.user()?
+    if found is .Some(own) { own.clone() } else { fail aorta.Fault.internal() }
+}
+
+/// What has just happened, with everything that is known about it.
+fn happening(p: antigen.passage.Passage, type: str) -> antigen.passage.Happening {
+    let own = p.event.clone()
+    own.type = type.clone()
+    own.error = ""
+    own
+}
+
+/// Reports a failure under two names. Keycloak has a new and an old event for the same thing.
+fn report_both(mut p: antigen.passage.Passage, old: str, error: str) {
+    p.report(error)
+    let type = p.event.type.clone()
+    p.event.type = old.clone()
+    p.report(error)
+    p.event.type = type
+}
+
+/// Locks the user of the login for a change, in the transaction of the caller. Every change that an action
+/// makes calls this first. If a link began the login, this uses it up, and from then on the link belongs to this
+/// login. It fails if the link or the login has ended in the meantime.
+fn claim(p: antigen.passage.Passage) -> plasma.User needs { sql.Db } fails { sql.Error, aorta.Fault } {
+    let (user, is_free) = look(p)?
+    if is_free {
+        let notes = std.BTreeMap.new<str, str>()
+        notes.insert(HOLDER.clone(), antigen.link.address_of(p.tab))
+        // Longer than the link lives, so that the login finds it again for whatever else it has to do.
+        let until = std.num.max(antigen.link.until_of(p.now / 1_000).saturating_add(HELD_MS), antigen.link.until_of(ends_of(p)))
+        if !marrow.once.put(p.rules.realm_id, plasma.SingleUseObject { key: p.note(LINK) ?? "", notes, expires_at: until })? { fail spent() }
+    }
+    user
+}
+
+/// The same for something that can happen twice without harm, such as to confirm an address. The link stays as
+/// it is, so whoever only opened it can still go on somewhere else.
+fn hold(p: antigen.passage.Passage) -> plasma.User needs { sql.Db } fails { sql.Error, aorta.Fault } {
+    let (user, _) = look(p)?
+    user
+}
+
+/// The locked user, and whether the login began with a link that nobody has used up yet.
+priv fn look(p: antigen.passage.Passage) -> (plasma.User, bool) needs { sql.Db } fails { sql.Error, aorta.Fault } {
+    let realm_id = p.rules.realm_id
+    let .Some(user) = marrow.user.lock(realm_id, p.tab.state.authenticated_user_id ?? "")? else { fail aorta.Fault.internal() }
+    // Somebody may have ended all logins of the user while this one waited.
+    if p.tab.version >= 0 && !marrow.login.is_open(realm_id, p.tab.root_id, p.now)? { fail spent() }
+    let .Some(key) = p.note(LINK) else { return (user, false) }
+    if marrow.once.peek(realm_id, key)? is .Some(used) {
+        if holder_of(used) != antigen.link.address_of(p.tab) { fail spent() }
+        return (user, false)
+    }
+    if ends_of(p) <= p.now / 1_000 || !(user.enabled ?? false) { fail spent() }
+    if p.note(LINK_ADDRESS) is .Some(address) { if user.email != .Some(address) { fail spent() } }
+    if p.note(LINK_MADE) is .Some(made_at) { if has_newer_password(realm_id, user.id ?? "", made_at.parse_i64() ?? 0)? { fail spent() } }
+    (user, true)
+}
+
+/// Whether the user has got a password after `since`, in seconds. Then nobody needs an older link for a new one.
+fn has_newer_password(realm_id: str, user_id: str, since: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    marrow.credential.list(realm_id, user_id, antigen.PASSWORD)?.any({ own => (own.created_date ?? 0) / 1_000 > since })
+}
+
+/// The note with the key of the link that began this login, if the link works once.
+const LINK: str = "INVALIDATE_ACTION_TOKEN"
+/// Notes with what the link depends on: its end in seconds, the address of the user, and for a new password when
+/// the link was made.
+const LINK_ENDS: str = "action_token_ends"
+const LINK_ADDRESS: str = "action_token_address"
+const LINK_MADE: str = "action_token_made"
+
+priv fn ends_of(p: antigen.passage.Passage) -> i64 { (p.note(LINK_ENDS) ?? "").parse_i64() ?? 0 }
+
+/// What is remembered with a used link: the login that has it, as [[antigen.link.address_of]] says.
+priv const HOLDER: str = "login"
+/// How long such a login may take for everything else that the link asks for.
+priv const HELD_MS: i64 = 86_400_000
+
+fn holder_of(used: plasma.SingleUseObject) -> str { used.notes.get_cloned(HOLDER) ?? "" }
+
+/// The link of this login has ended, or another browser has it.
+fn spent() -> aorta.Fault { aorta.Fault { status: 400, error: SPENT, description: .Some("expiredActionMessage") } }
+
+const SPENT: str = "expired_code"
+
+/// Uses up the link that began this login, if nothing has done so yet, in the transaction that ends the login.
+fn use_up(p: antigen.passage.Passage) needs { sql.Db } fails { sql.Error, aorta.Fault } { if p.note(LINK).is_some() { let _ = claim(p)? } }
+
+/// Whether the user ticked the box that logs them out everywhere else.
+fn logs_out(p: antigen.passage.Passage) -> bool { p.request.field("logout-sessions") == .Some("on") }
+
+/// Ends every other login of the user, also those in progress. `reason` is what the events say about it.
+fn log_out_others(mut diary: hilum.Diary, d: antigen.desk.Desk, p: antigen.passage.Passage, reason: (str, str)) needs { sql.Db, hilum.Trail } fails { sql.Error } {
+    let realm_id = p.rules.realm_id
+    let user_id = p.tab.state.authenticated_user_id.clone() ?? ""
+    let kept = if p.known is .Some(own) && own.session.user_id == user_id { own.session.id.clone() } else { "" }
+    // First those in progress. This waits for one that is just ending, and then its session is there too.
+    let _ = marrow.login.delete_of_user(realm_id, user_id, p.tab.root_id)?
+    let life = marrow.session.Lifetimes { limits: p.realm.session_limits(), now: p.now }
+    for is_offline in [false, true] {
+        for session in marrow.session.of_user(realm_id, user_id, is_offline, life)? {
+            if session.id == kept || !marrow.session.delete(realm_id, session.id, is_offline)? { continue }
+            let own = happening(p, "LOGOUT")
+            own.session = .Some(session.clone())
+            own.detail(reason.0, reason.1)
+            antigen.desk.write(mut diary, d.stay, own)
+        }
+    }
+}
+
+const BY_ACTION: str = "logout_triggered_by_required_action"
+const BY_LINK: str = "logout_triggered_by_action_token"

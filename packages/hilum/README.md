@@ -115,4 +115,6 @@ Inside a transaction, `stay.record` and `stay.record_error` always fail: use the
   `RemoveCredential`. Record both.
 - `stay.admin_event` starts an admin event. `representation` takes the secrets out of what it gets. A new type needs an
   `impl plasma.Redact`.
+- A realm with the listener `email` tells the user about a failed login or a changed credential. The mail is stored with the event, and `antigen.courier` sends it.
+- Work without a request takes its realm from `hilum.in_realm(name, { estate => .. })`, and records with `estate.event` and `estate.record`.
 - The event of a deleted realm belongs to the realm of the administrator, so record it with the stay of that realm.

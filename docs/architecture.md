@@ -73,6 +73,8 @@ Each route describes itself in its `operation` field: an id, a tag, a summary, t
 3. The page posts its form to `login-actions/authenticate`, `antigen.counter`. The address holds a code that works once. Whoever stores the login first has the form, whichever replica it is, and a second copy of it goes to the current step.
 4. Required actions and consent come next. Then one transaction ends the login in progress, makes the user session, puts the client into it, stores the code for the client and writes the events.
 
+Mails that no request may wait for are rows in the table `waiting_mail`: those for a forgotten password, and those of the event listener `email`. Two background tasks in each replica send them (`heart/src/dispatch.blood`, `antigen.courier`). A replica that stops loses none, because another one takes the row a minute later.
+
 `antigen` does not know the protocol of the client. It asks the service `antigen.Protocol`, which `vein.Reception` answers for OpenID Connect. A second protocol gets a layer that asks the right one by `tab.state.protocol`.
 
 A browser finds its login by a signed cookie, and its session by a signed token in another one. Both name rows in the database, so any replica can answer the next request. A user session never has the id of the login that led to it.

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Sends mails to a real server, Mailpit, and reads them back: in clear text, with STARTTLS and with TLS,
-# each with a login. Needs Docker and OpenSSL.
+# each with a login. The mails around a login are among them, and their links are opened. Needs Docker and OpenSSL.
 #
 # MAILPIT_CONTAINER names a sleeping container of Mailpit to use, as CI does. Without it, the script
 # starts one and removes it again. Arguments go to `blood test`.
@@ -31,7 +31,7 @@ if [ -z "$container" ]; then
     # The container's own time limit removes it if this script is killed.
     own="$(docker run --detach --rm --init --memory 256m --no-healthcheck --entrypoint sleep \
         --publish 127.0.0.1::1025 --publish 127.0.0.1::1465 --publish 127.0.0.1::8025 --publish 127.0.0.1::8465 \
-        docker.io/axllent/mailpit:v1.35.1 600)"
+        docker.io/axllent/mailpit:v1.35.1 900)"
     container="$own"
 fi
 docker cp --quiet "$work/server.cert" "$container:/server.cert"
@@ -66,4 +66,4 @@ export HEMLOCK_TEST_SMTP_PORT HEMLOCK_TEST_SMTPS_PORT HEMLOCK_TEST_SMTP_INBOX HE
 echo "Testing on Mailpit, ports $HEMLOCK_TEST_SMTP_PORT and $HEMLOCK_TEST_SMTPS_PORT"
 
 # The scripted servers of the other tests run with `blood test`.
-timeout 300 blood test packages/syringe -k Mailpit "$@"
+timeout 600 blood test packages/syringe packages/heart -k Mailpit "$@"

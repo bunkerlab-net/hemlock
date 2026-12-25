@@ -208,7 +208,7 @@ Version 2 is on per realm with `adminPermissionsEnabled`. It uses the internal c
 | ADM-EVT-07 | Admin resource types | 40 values of `ResourceType` | `server-spi-private/src/main/java/org/keycloak/events/admin/ResourceType.java` | default | plasma | done |
 | ADM-EVT-08 | Event store | Tables with search and expiry | `model/jpa/src/main/java/org/keycloak/events/jpa/JpaEventStoreProviderFactory.java` | default | marrow | done |
 | ADM-EVT-09 | Listener `jboss-logging` | Writes events to the log | `services/src/main/java/org/keycloak/events/log/JBossLoggingEventListenerProviderFactory.java` | default | pulse | done |
-| ADM-EVT-10 | Listener `email` | Mails the user after a failed login or a credential change | `services/src/main/java/org/keycloak/events/email/EmailEventListenerProviderFactory.java` | default | skin | missing |
+| ADM-EVT-10 | Listener `email` | Mails the user after a failed login or a credential change | `services/src/main/java/org/keycloak/events/email/EmailEventListenerProviderFactory.java` | default | skin | done |
 | ADM-EVT-11 | Listener `micrometer-user-event-metrics` | Counts events, `keycloak_user_events_total` | `quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/services/metrics/events/MicrometerUserEventMetricsEventListenerProviderFactory.java` | default | pulse | done |
 | ADM-EVT-12 | Listener `workflow-event-listener` | Starts workflows; always on | `services/src/main/java/org/keycloak/models/workflow/WorkflowsEventListenerFactory.java` | default | plasma | missing |
 | ADM-EVT-13 | Listener `ssf-events` | Sends security events | `ssf/transmitter/src/main/java/org/keycloak/ssf/transmitter/event/SsfTransmitterEventListenerFactory.java` | experimental | capillary | missing |

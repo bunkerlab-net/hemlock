@@ -25,18 +25,28 @@ wanted=" $* "
 mkdir -p "$out"
 
 cleanup() {
-    docker rm --force --volumes "$name" > /dev/null 2>&1 || true
+    docker rm --force --volumes "$name" "$name-mail" > /dev/null 2>&1 || true
     rm -r "${work:?}"
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 
+# The mail server runs beside Keycloak in one container. Its image only gives the binary.
+docker create --name "$name-mail" "docker.io/axllent/mailpit:v1.35.1@sha256:1f1a10999bb1ff72519f4d2693b1e08d878dd90f3beeb6abb5ecf1889f960721" > /dev/null
+docker cp --quiet "$name-mail:/mailpit" "$work/mailpit"
+docker rm "$name-mail" > /dev/null
+
 # The container's own time limit removes it if this script is killed.
-docker run --detach --rm --name "$name" --memory 1g --publish 127.0.0.1::8080 \
-    --env KC_BOOTSTRAP_ADMIN_USERNAME=gardener --env KC_BOOTSTRAP_ADMIN_PASSWORD=gardener \
-    --entrypoint timeout "$image" 1500 /opt/keycloak/bin/kc.sh start --db=dev-file --http-enabled=true --hostname-strict=false > /dev/null
+docker create --rm --name "$name" --memory 1200m --publish 127.0.0.1::8080 --publish 127.0.0.1::8025 \
+    --env KC_BOOTSTRAP_ADMIN_USERNAME=gardener --env KC_BOOTSTRAP_ADMIN_PASSWORD=gardener --env MP_MAX_MESSAGES=50 \
+    --entrypoint timeout "$image" 1800 bash -c '/opt/mailpit --smtp 127.0.0.1:1025 --listen 0.0.0.0:8025 --smtp-disable-rdns > /dev/null 2>&1 &
+        exec /opt/keycloak/bin/kc.sh start --db=dev-file --http-enabled=true --hostname-strict=false' > /dev/null
+docker cp --quiet "$work/mailpit" "$name:/opt/mailpit"
+docker start "$name" > /dev/null
 port=$(docker port "$name" 8080)
 port=${port##*:}
+inbox=$(docker port "$name" 8025)
+inbox=http://127.0.0.1:${inbox##*:}/api/v1
 browse() { curl --silent --show-error --globoff --connect-to "::127.0.0.1:$port" "$@"; }
 tries=0
 until browse --fail --max-time 2 --output /dev/null "$host/realms/master" 2> /dev/null; do
@@ -85,19 +95,22 @@ def parts: . as $own
 def settings: (.steps[] | (select(.config) | .config | {alias, config: (del(.alias) | map_values(tostring))}), (select(.steps) | settings));
 '
 
-# begin WALK REALM. The realm has the fields of Keycloak, and `flows` in the short form.
+# begin WALK REALM. The realm has the fields of Keycloak, `flows` in the short form, `actions` with changes to
+# the required actions by alias, and `profile` with the document of the user profile.
 begin() {
     walk=$1
     case $wanted in "  " | *" $walk "*) ;; *) return 1 ;; esac
     realm=$walk
     settings=$(jq '{enabled: true, sslRequired: "none", eventsEnabled: true, eventsListeners: [], accessTokenLifespan: 300} + .' <<< "$2")
     : > "$work/steps"
-    rm -f "$work"/jar-* "$work"/tab-*
+    rm -f "$work"/jar-* "$work"/tab-* "$work"/letter-*
     jq "$flows_of"' $usual[0] as $usual
-        | . as $own | ($own.flows // []) as $flows | del(.flows)
-        | . + {realm: $realm, requiredActions: $usual.requiredActions,
+        | . as $own | ($own.flows // []) as $flows | ($own.actions // {}) as $actions | del(.flows, .actions, .profile)
+        | . + {realm: $realm, requiredActions: [$usual.requiredActions[] | . + ($actions[.alias] // {})],
                authenticationFlows: ($usual.authenticationFlows + [$flows[] | .top = true | parts]),
                authenticatorConfig: ($usual.authenticatorConfig + [$flows[] | settings])}
+        | if $own.profile then .components = {"org.keycloak.userprofile.UserProfileProvider": [
+            {providerId: "declarative-user-profile", config: {"kc.user.profile.config": [$own.profile | tojson]}}]} else . end
         | .clients |= [.[]? | del(.flow)]' \
         --arg realm "$realm" --slurpfile usual <(printf '%s' "$usual") <<< "$settings" > "$work/realm.json"
     admin POST "" "$(< "$work/realm.json")"
@@ -111,14 +124,13 @@ begin() {
             "$(jq --argjson flows "$flows" --arg flow "$(jq --raw-output .flow <<< "$client")" '.[0] + {authenticationFlowBindingOverrides: {browser: ($flows[] | select(.alias == $flow) | .id)}}' <<< "$answer")"
     done < <(jq --compact-output '.clients[]? | select(.flow)' <<< "$settings")
     : > "$work/names"
-    admin GET "/$realm/users?max=100"
-    jq --raw-output '.[] | "s/\(.id)/id-\(.username | gsub("[^a-z0-9]"; "-"))/g"' <<< "$answer" >> "$work/names"
+    learn_names
     local alias
     while read -r alias; do
         admin GET "/$realm/authentication/flows/$(jq --null-input --raw-output --arg alias "$alias" '$alias | @uri')/executions"
         jq --raw-output '.[] | select(.providerId) | "s/\(.id)/\(.providerId)/g"' <<< "$answer" >> "$work/names"
         cp "$work/admin" "$work/flow-$alias"
-    done < <(jq --raw-output '"browser", (.flows[]?.alias)' <<< "$settings")
+    done < <(jq --raw-output '"browser", "reset credentials", "registration", (.flows[]?.alias)' <<< "$settings")
     admin GET "/$realm/users?max=100"
     local id
     for id in $(jq --raw-output '.[].id' <<< "$answer"); do
@@ -136,16 +148,27 @@ finish() {
     echo "$walk: $(wc -l < "$work/steps") steps"
 }
 
+# Adds the ids of all users to the names. A registration makes new ones.
+learn_names() {
+    admin GET "/$realm/users?max=100"
+    jq --raw-output '.[] | "s/\(.id)/id-\(.username | gsub("[^a-z0-9]"; "-"))/g"' <<< "$answer" >> "$work/names"
+}
+
 # ---------------------------------------------------------------- what came back
 
 read_page='
 def entities: gsub("&lt;"; "<") | gsub("&gt;"; ">") | gsub("&quot;"; "\"") | gsub("&#39;"; "\u0027") | gsub("&nbsp;"; " ") | gsub("&amp;"; "&");
 def attribute($name): ([scan("[ \"]" + $name + "=\"([^\"]*)\"")] | .[0][0]? | select(. != null) | entities) // null;
 def plain: gsub("<[^>]*>"; "") | entities | gsub("\\s+"; " ") | gsub("^ | $"; "");
-def hidden: ["session_code", "tab_id", "code", "session_state", "id_token", "access_token", "auth_session_id", "response", "kc_state_checker"];
+def hidden: ["session_code", "tab_id", "code", "session_state", "id_token", "access_token", "auth_session_id", "response", "kc_state_checker",
+    "totpSecret", "generatedRecoveryAuthnCodes", "generatedAt"];
 def client_data: try (gsub("-"; "+") | gsub("_"; "/") | @base64d | fromjson | tojson) catch "?";
+# What a link in a mail is signed for. The time is in minutes. Keycloak writes the first login twice.
+def claims: try (split(".")[1] | gsub("-"; "+") | gsub("_"; "/") | @base64d | fromjson
+    | . + {life: ((.exp - .iat + 30) / 60 | floor)} | del(.exp, .iat, .jti, .nonce, .compoundOriginalAuthenticationSessionId) | if .asid then .asid = "*" else . end | if .oasid then .oasid = "*" else . end
+    | to_entries | sort_by(.key) | from_entries | tojson) catch "?";
 def pairs: [split("&")[] | select(. != "") | . as $pair | (index("=") // length) as $at | [($pair[:$at] | gsub("\\+"; " ") | @urid), ($pair[$at + 1:] // "" | gsub("\\+"; " ") | @urid)]
-    | .[0] as $name | if (hidden | index($name)) then [$name, "*"] elif $name == "client_data" then [$name, (.[1] | client_data)] else . end];
+    | .[0] as $name | if (hidden | index($name)) then [$name, "*"] elif $name == "client_data" then [$name, (.[1] | client_data)] elif $name == "key" then [$name, (.[1] | claims)] else . end];
 def address: . as $all | (index("#") // length) as $hash | .[:$hash] as $start | ($start | index("?") // length) as $ask
     | {to: ($start[:$ask] | ltrimstr("http://localhost:8080"))}
       + (if $ask < ($start | length) then {query: ($start[$ask + 1:] | pairs)} else {} end)
@@ -160,6 +183,12 @@ def page: gsub("\\s+"; " ") | (index("<body") // 0) as $body | .[$body:] as $all
     fields: [$all | scan("<input[^>]*>") | select(attribute("name")) | attribute("name") as $name | attribute("value") as $value | (attribute("type") // "text") as $type
         | {name: $name, type: $type} + (if $type == "checkbox" then {checked: test("checked")} elif $type == "radio" then {value: $value, checked: test("checked")}
             elif (hidden | index($name)) then {value: "*"} else {value: ($value // "")} end)],
+    # Fields that are no inputs, and what they are called.
+    areas: [$all | scan("<(textarea|select)([^>]*)>(.*?)</(textarea|select)>") | {tag: .[0], name: (.[1] | attribute("name")), value: (if .[0] == "textarea" then (.[2] | entities)
+        else ([.[2] | scan("<option([^>]*)>") | .[0] | select(test("selected")) | attribute("value")] | join(",")) end)}],
+    disabled: [$all | scan("<(input|textarea|select)([^>]*)>") | .[1] | select(test(" disabled")) | attribute("name") | select(.)],
+    labels: [$all | scan("<label([^>]*)>(.*?)</label>") | (.[0] | attribute("for")) as $for | select($for) | "\($for): \(.[1] | plain)"],
+    buttons: [$all | scan("<(button|input)([^>]*)>") | .[1] | select(test("type=\"submit\"")) | "\(attribute("id") // "") \(attribute("name") // "") \(attribute("value") // "")"],
     choices: [$all | scan("<button[^>]*name=\"authenticationExecution\"[^>]*>") | attribute("value")],
     links: [$all | scan("<a [^>]*>") | attribute("href") | select(. and (startswith("javascript") | not)) | address]
 } | with_entries(select(.value != null and .value != [] and .value != ""));
@@ -180,6 +209,7 @@ note() {
     admin GET "/$realm/events?max=100"
     local events=$answer
     admin DELETE "/$realm/events"
+    [[ $events != *REGISTER* ]] || learn_names
     jq --null-input --compact-output "$read_page"'
         {do: $do, tab: $tab} + (if $with == [] then {} else {with: $with} end) + {
             status: $status,
@@ -190,7 +220,7 @@ note() {
             page: (if ($body | contains("<html")) then ($body | page) else null end),
             body: (if ($body | contains("<html")) or $body == "" then null else $body end),
             events: ($events | map({type, error, client: .clientId, user: .userId, session: (if .sessionId then "*" else null end),
-                details: (.details // {} | with_entries(if .key == "code_id" then .value = "*" else . end))} | with_entries(select(.value != null and .value != {}))) | sort_by(.type, .error))
+                details: (.details // {} | with_entries(if .key == "code_id" or .key == "token_id" then .value = "*" else . end))} | with_entries(select(.value != null and .value != {}))) | sort_by(.type, .error))
         } | with_entries(select(.value != null and .value != "" and .value != []))' \
         --arg do "$1" --arg tab "$2" --argjson with "$3" --argjson status "$status" --arg location "$location" \
         --rawfile head "$work/head" --rawfile body "$work/body" --argjson events "$events" | sed --file "$work/names" >> "$work/steps"
@@ -214,7 +244,7 @@ fetch() {
     browse --cookie "$work/jar-${tab:0:1}" --cookie-jar "$work/jar-${tab:0:1}" --header 'Accept: text/html' --header 'Accept-Language: en' \
         --dump-header "$work/head" --output "$work/body" "$@"
     # What the tab shows now, unless one can only go back from there.
-    if grep -q '<form\|id="loginRestartLink"' "$work/body"; then
+    if grep -q '<form\|id="loginRestartLink"\|login-actions/\(action-token\|required-action\)' "$work/body"; then
         [ ! -e "$work/tab-$tab" ] || cp "$work/tab-$tab" "$work/tab-$tab-before"
         cp "$work/body" "$work/tab-$tab"
     fi
@@ -226,16 +256,21 @@ action_of() { (tr '\n' ' ' < "$1" | grep -o "<form ${2:+[^>]*id=\"$2\"}[^>]*>" |
 
 pairs() { local pair; for pair in "$@"; do jq --null-input --compact-output --arg pair "$pair" '$pair | index("=") as $at | [.[:$at], .[$at + 1:]]'; done | jq --slurp --compact-output .; }
 
-# code COUNTER. The one-time code of every device in these walks, by RFC 4226.
+# code COUNTER [SECRET]. The one-time code of every device in these walks, or of a new one, by RFC 4226.
 code() {
-    local mac at
+    local mac at secret
+    secret=$(printf '%s' "${2:-12345678901234567890}" | od -An -tx1 | tr -d ' \n')
     # The format is the counter as eight bytes, such as \x00\x01.
-    mac=$(printf %b "$(printf '%016x' "$1" | sed 's/../\\x&/g')" | openssl dgst -sha1 -mac HMAC -macopt hexkey:3132333435363738393031323334353637383930 | sed 's/.*= //')
+    mac=$(printf %b "$(printf '%016x' "$1" | sed 's/../\\x&/g')" | openssl dgst -sha1 -mac HMAC -macopt "hexkey:$secret" | sed 's/.*= //')
     at=$((16#${mac: -1} * 2))
     printf '%06d' "$(((16#${mac:at:8} & 0x7fffffff) % 1000000))"
 }
 
-# Fills `fields` with curl arguments. `@code` is a one-time code, and `@credential-1` the second credential.
+# field_of TAB NAME. The value of a hidden field of the page.
+field_of() { { tr '\n' ' ' < "$work/tab-$1" | grep -o "<input[^>]*name=\"$2\"[^>]*>" || true; } | sed -n '1s/.*value="\([^"]*\)".*/\1/p' | sed -e 's/&amp;/\&/g'; }
+
+# Fills `fields` with curl arguments. `@code` is a one-time code, `@own` that of the device which the page of `tab`
+# sets up, `@=name` the hidden field with this name, and `@credential-1` the second credential.
 fields_of() {
     local pair value
     fields=()
@@ -243,7 +278,9 @@ fields_of() {
         value=${pair#*=}
         case $value in
             @code*) while [ "$((30 - $(date +%s) % 30))" -lt 8 ]; do sleep 1; done; value=$(code $(($(date +%s) / 30 + ${value#@code}))) ;;
-            @*) value=$(sed -n "s/^s.\(.*\).${value#@}.g\$/\1/p" "$work/names" | sed -n 1p) ;;
+            @own) while [ "$((30 - $(date +%s) % 30))" -lt 8 ]; do sleep 1; done; value=$(code $(($(date +%s) / 30)) "$(field_of "$tab" totpSecret)") ;;
+            @=*) value=$(field_of "$tab" "${value#@=}") ;;
+            *@credential-*) value=${value%%@*}$(sed -n "s/^s.\(.*\).${value#*@}.g\$/\1/p" "$work/names" | sed -n 1p) ;;
         esac
         fields+=(--data-urlencode "${pair%%=*}=$value")
     done
@@ -275,9 +312,31 @@ pick() { local id; id=$(sed -n "s/^s.\(.*\).$2.g\$/\1/p" "$work/names" | while r
 # follow TAB             Goes where the last answer pointed.
 follow() { fetch "$1" "$(< "$work/tab-$1-next")"; note follow "$1" '[]'; }
 # reload TAB             Loads the page again, which Keycloak's pages do without the code of the form.
-reload() { fetch "$1" "$(action_of "$work/tab-$1" | sed -e 's/session_code=[^&]*&//')"; note reload "$1" '[]'; }
+reload() { local own; own=$(action_of "$work/tab-$1"); [ -n "$own" ] || own=$(first_link "$1" session_code)
+    fetch "$1" "$(printf '%s\n' "$own" | sed -e 's/session_code=[^&]*&//')"; note reload "$1" '[]'; }
 # link TAB ID            Follows a link of the page, or presses a button that is one.
 link() { fetch "$1" "$(tr '\n' ' ' < "$work/tab-$1" | grep -oE "<(a|button) [^>]*id=\"$2\"[^>]*>" | sed -E -e "s/.*(href=\"|location.href=')//" -e "s/[\"'].*//" -e 's/&amp;/\&/g')"; note link "$1" "$(pairs "id=$2")"; }
+# tap TAB PART           Follows the first link of the page whose address has this part.
+tap() { fetch "$1" "$(first_link "$1" "$2")"; note tap "$1" "$(pairs "part=$2")"; }
+first_link() { tr '\n' ' ' < "$work/tab-$1" | { grep -oE 'href="[^"]*"' || true; } | sed -e 's/^href="//' -e 's/"$//' -e 's/&amp;/\&/g' | { grep -F "$2" || true; } | sed -n 1p; }
+# letter NAME            Reads the newest mail, keeps its link under this name, and empties the inbox.
+letter() {
+    local id link
+    sleep 0.3
+    id=$(curl --silent --fail "$inbox/messages?limit=1" | jq --raw-output '.messages[0].ID // ""')
+    : > "$work/letter-$1"
+    if [ -z "$id" ]; then did --arg name "$1" '{do: "letter", name: $name}'; return; fi
+    curl --silent --fail "$inbox/message/$id" > "$work/letter"
+    curl --silent --fail --request DELETE "$inbox/messages" > /dev/null
+    link=$(jq --raw-output .Text "$work/letter" | tr '\r\n' '  ' | { grep -oE 'https?://localhost:8080/realms/[^ >]*' || true; } | sed -n 1p)
+    printf '%s' "$link" > "$work/letter-$1"
+    jq --compact-output "$read_page"'{do: "letter", name: $name, to: [.To[].Address], subject: .Subject, link: (if $link == "" then null else ($link | address) end)}' \
+        --arg name "$1" --arg link "$link" "$work/letter" | sed --file "$work/names" >> "$work/steps"
+}
+# open TAB NAME          Opens the link of a mail.
+open() { fetch "$1" "$(< "$work/letter-$2")"; note open "$1" "$(pairs "letter=$2")"; }
+# glance TAB NAME        Looks at the link without opening it, as some mail programs do.
+glance() { fetch "$1" "$(< "$work/letter-$2")" --head; : > "$work/body"; note glance "$1" "$(pairs "letter=$2")"; }
 # get TAB PATH NAME=VALUE... Opens an address of the realm. `@` stands for the value in the last form.
 get() {
     local tab=$1 path=$2 pair value query=()
@@ -289,6 +348,18 @@ get() {
     done
     fetch "$tab" "$host/realms/$realm/$path?$(IFS='&'; echo "${query[*]}")"
     note get "$tab" "$(pairs "path=$path" "$@")"
+}
+# order USER PATH QUERY BODY. An administrator has a mail with a link sent.
+order() {
+    admin GET "/$realm/users?exact=true&username=$1"
+    local status id
+    id=$(jq --raw-output '.[0].id' <<< "$answer")
+    admin DELETE "/$realm/events"
+    printf '%s' "$4" > "$work/request.json"
+    status=$(browse --request PUT "$host/admin/realms/$realm/users/$id/$2?$3" --output "$work/admin" --write-out '%{http_code}' \
+        --header "Authorization: Bearer $token" --header "Content-Type: application/json" ${4:+--data-binary "@$work/request.json"})
+    did --arg user "$1" --arg path "$2" --arg query "$3" --arg actions "$4" --argjson status "$status" --arg said "$(jq --raw-output '.errorMessage // ""' "$work/admin" 2> /dev/null)" \
+        '{do: "order", user: $user, path: $path, query: $query, actions: $actions, status: $status, said: $said}'
 }
 
 did() { jq --null-input --compact-output "$@" >> "$work/steps"; }
@@ -302,6 +373,7 @@ change() {
         realm) admin PUT "/$realm" "$3" ;;
         user) admin GET "/$realm/users?exact=true&username=$2"; admin PUT "/$realm/users/$(jq --raw-output '.[0].id' <<< "$answer")" "$(jq --argjson set "$3" '.[0] + $set' <<< "$answer")" ;;
         client) admin GET "/$realm/clients?clientId=$2"; admin PUT "/$realm/clients/$(jq --raw-output '.[0].id' <<< "$answer")" "$(jq --argjson set "$3" '.[0] + $set' <<< "$answer")" ;;
+        action) admin GET "/$realm/authentication/required-actions/$2"; admin PUT "/$realm/authentication/required-actions/$2" "$(jq --argjson set "$3" '. + $set' <<< "$answer")" ;;
     esac
     admin DELETE "/$realm/events"
     did --arg kind "$1" --arg name "$2" --argjson set "$3" '{do: "change", kind: $kind, name: $name, set: $set}'
@@ -311,6 +383,7 @@ state() {
     admin GET "/$realm/users?exact=true&username=$1"
     local id sessions
     id=$(jq --raw-output '.[0].id' <<< "$answer")
+    if [ "$id" = null ]; then did --arg name "$1" '{do: "state", name: $name}'; return; fi
     local user=$answer
     admin GET "/$realm/users/$id/sessions"
     sessions=$answer
@@ -320,6 +393,21 @@ state() {
         sessions: ($sessions | map({username, rememberMe, clients: (.clients | [.[]] | sort)}) | sort_by(.clients)),
         failures: $lock.numFailures, lockouts: $lock.numTemporaryLockouts, secondary: $lock.numSecondaryAuthFailures, locked: $lock.disabled}
         | with_entries(select(.value != null and .value != []))'
+}
+# look NAME. What is stored about a user.
+look() {
+    admin GET "/$realm/users?exact=true&username=$1"
+    local user id=
+    user=$(jq '.[0]' <<< "$answer")
+    answer='[]'
+    if [ "$user" != null ]; then
+        id=$(jq --raw-output .id <<< "$user")
+        admin GET "/$realm/users/$id/credentials"
+    fi
+    did --arg name "$1" --argjson user "$user" --argjson credentials "$answer" '{do: "look", name: $name, user: (if $user then
+        ($user | {username, email, emailVerified, firstName, lastName, enabled, attributes, requiredActions}
+            | if .attributes.terms_and_conditions then .attributes.terms_and_conditions = ["*"] else . end | with_entries(select(.value != null))) else null end),
+        credentials: [$credentials[] | "\(.type) \(.userLabel // "")"]}'
 }
 
 # ---------------------------------------------------------------- the walks
@@ -828,3 +916,6 @@ if begin consent "$(realm_of "[$app,{\"clientId\":\"ask\",\"name\":\"The shop\",
     follow b2
     finish
 fi
+
+# shellcheck disable=SC1091 # It is checked as a file of its own.
+. scripts/walks-rites.sh
