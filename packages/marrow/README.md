@@ -33,7 +33,7 @@ database:
 sql.tx_write(|mut tx: sql.Tx| -> () {
     provide { sql.InTx(tx.id()) } {
         marrow.user.create(realm_id, id, user, now)?
-        marrow.event.record_admin(realm_id, event_id, event)?
+        marrow.user.add_role(realm_id, id, role_id)?
     }
 })?
 ```
@@ -46,7 +46,13 @@ sql.tx_write(|mut tx: sql.Tx| -> () {
 - Cache configuration together with `marrow.realm.version`, and load it again when the version differs.
   Read the version before the configuration. The other way round, a change in between would leave the
   old configuration under the new version for good.
+- `realm.mark` turns a realm's name into its id and version, which is all that a request needs for a
+  realm that is in memory. `hilum` does this for every endpoint.
 - Changes to users, sessions and events do not raise the version. Do not cache those.
+- `event.record_all` belongs in the transaction of the change that the events are about. Use the `transact`
+  of [`hilum`](../hilum/README.md#events), which does that.
+- `is_in_transaction` tells whether the caller runs inside `sql.InTx`. What a transaction reads may be
+  rolled back, so never cache it.
 - Never read a value and then write a decision that depends on it, unless a lock or a condition
   protects it. The tools for that are:
 

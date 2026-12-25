@@ -50,7 +50,7 @@ Every field of `RealmRepresentation` is in one of these rows. The same JSON is t
 | ADM-MODEL-09 | Group | Tree with attributes, roles, description; path lookup with escaped slashes | `core/src/main/java/org/keycloak/representations/idm/GroupRepresentation.java` | default | plasma | missing |
 | ADM-MODEL-10 | Role | Realm and client roles, composites, attributes | `core/src/main/java/org/keycloak/representations/idm/RoleRepresentation.java` | default | plasma | missing |
 | ADM-MODEL-11 | Consent | Granted client scopes for each user and client | `core/src/main/java/org/keycloak/representations/idm/UserConsentRepresentation.java` | default | marrow | done |
-| ADM-MODEL-12 | Localization | Text changes for each realm, theme type and locale | `services/src/main/java/org/keycloak/services/resources/admin/RealmLocalizationResource.java` | default | skin | missing |
+| ADM-MODEL-12 | Localization | Text changes for each realm, theme type and locale | `services/src/main/java/org/keycloak/services/resources/admin/RealmLocalizationResource.java` | default | skin | done |
 | ADM-MODEL-13 | Impersonation | Start a session as another user; notes `IMPERSONATOR_ID` and `IMPERSONATOR_USERNAME` | `services/src/main/java/org/keycloak/services/resources/admin/UserResource.java` | default | serum | missing |
 
 ## User profile validators
@@ -199,17 +199,17 @@ Version 2 is on per realm with `adminPermissionsEnabled`. It uses the internal c
 
 | ID | Feature | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
-| ADM-EVT-01 | User event types | 131 values of `EventType`; most names also have an `_ERROR` form | `server-spi-private/src/main/java/org/keycloak/events/EventType.java` | default | plasma | missing |
-| ADM-EVT-02 | Not saved by default | `REFRESH_TOKEN`, `INTROSPECT_TOKEN`, `USER_INFO_REQUEST`, `CLIENT_INFO`, `PUSHED_AUTHORIZATION_REQUEST` and others with `saveByDefault` false | `server-spi-private/src/main/java/org/keycloak/events/EventType.java` | default | plasma | missing |
-| ADM-EVT-03 | Deprecated types | `UPDATE_PASSWORD`, `UPDATE_TOTP`, `REMOVE_TOTP` are sent next to `UPDATE_CREDENTIAL` and `REMOVE_CREDENTIAL`; `VALIDATE_ACCESS_TOKEN` | `server-spi-private/src/main/java/org/keycloak/events/EventType.java` | deprecated | plasma | missing |
-| ADM-EVT-04 | Error values | 88 strings in `error` | `server-spi-private/src/main/java/org/keycloak/events/Errors.java` | default | plasma | missing |
-| ADM-EVT-05 | Detail keys | 92 keys in `details` | `server-spi-private/src/main/java/org/keycloak/events/Details.java` | default | plasma | missing |
-| ADM-EVT-06 | Admin events | Operation `CREATE`, `UPDATE`, `DELETE`, `ACTION`; resource type and path; optional body without secrets | `services/src/main/java/org/keycloak/services/resources/admin/AdminEventBuilder.java` | default | plasma | missing |
-| ADM-EVT-07 | Admin resource types | 40 values of `ResourceType` | `server-spi-private/src/main/java/org/keycloak/events/admin/ResourceType.java` | default | plasma | missing |
-| ADM-EVT-08 | Event store | Tables with search and expiry | `model/jpa/src/main/java/org/keycloak/events/jpa/JpaEventStoreProviderFactory.java` | default | marrow | missing |
-| ADM-EVT-09 | Listener `jboss-logging` | Writes events to the log | `services/src/main/java/org/keycloak/events/log/JBossLoggingEventListenerProviderFactory.java` | default | pulse | missing |
+| ADM-EVT-01 | User event types | 132 values of `EventType`: 66 names, each also with an `_ERROR` form | `server-spi-private/src/main/java/org/keycloak/events/EventType.java` | default | plasma | done |
+| ADM-EVT-02 | Not saved by default | `REFRESH_TOKEN`, `INTROSPECT_TOKEN`, `USER_INFO_REQUEST`, `CLIENT_INFO`, `PUSHED_AUTHORIZATION_REQUEST` and others with `saveByDefault` false | `server-spi-private/src/main/java/org/keycloak/events/EventType.java` | default | plasma | done |
+| ADM-EVT-03 | Deprecated types | `UPDATE_PASSWORD`, `UPDATE_TOTP`, `REMOVE_TOTP` are sent next to `UPDATE_CREDENTIAL` and `REMOVE_CREDENTIAL`; `VALIDATE_ACCESS_TOKEN` | `server-spi-private/src/main/java/org/keycloak/events/EventType.java` | deprecated | plasma | done |
+| ADM-EVT-04 | Error values | 91 strings in `error` | `server-spi-private/src/main/java/org/keycloak/events/Errors.java` | default | plasma | done |
+| ADM-EVT-05 | Detail keys | 103 names for keys and values in `details` | `server-spi-private/src/main/java/org/keycloak/events/Details.java` | default | plasma | done |
+| ADM-EVT-06 | Admin events | Operation `CREATE`, `UPDATE`, `DELETE`, `ACTION`; resource type and path; optional body without secrets | `services/src/main/java/org/keycloak/services/resources/admin/AdminEventBuilder.java` | default | plasma | done |
+| ADM-EVT-07 | Admin resource types | 40 values of `ResourceType` | `server-spi-private/src/main/java/org/keycloak/events/admin/ResourceType.java` | default | plasma | done |
+| ADM-EVT-08 | Event store | Tables with search and expiry | `model/jpa/src/main/java/org/keycloak/events/jpa/JpaEventStoreProviderFactory.java` | default | marrow | done |
+| ADM-EVT-09 | Listener `jboss-logging` | Writes events to the log | `services/src/main/java/org/keycloak/events/log/JBossLoggingEventListenerProviderFactory.java` | default | pulse | done |
 | ADM-EVT-10 | Listener `email` | Mails the user after a failed login or a credential change | `services/src/main/java/org/keycloak/events/email/EmailEventListenerProviderFactory.java` | default | skin | missing |
-| ADM-EVT-11 | Listener `micrometer-user-event-metrics` | Counts events, `keycloak_user_events_total` | `quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/services/metrics/events/MicrometerUserEventMetricsEventListenerProviderFactory.java` | default | pulse | missing |
+| ADM-EVT-11 | Listener `micrometer-user-event-metrics` | Counts events, `keycloak_user_events_total` | `quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/services/metrics/events/MicrometerUserEventMetricsEventListenerProviderFactory.java` | default | pulse | done |
 | ADM-EVT-12 | Listener `workflow-event-listener` | Starts workflows; always on | `services/src/main/java/org/keycloak/models/workflow/WorkflowsEventListenerFactory.java` | default | plasma | missing |
 | ADM-EVT-13 | Listener `ssf-events` | Sends security events | `ssf/transmitter/src/main/java/org/keycloak/ssf/transmitter/event/SsfTransmitterEventListenerFactory.java` | experimental | capillary | missing |
 

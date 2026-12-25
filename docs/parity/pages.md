@@ -6,7 +6,7 @@ Everything Keycloak shows to people. Templates are FreeMarker files in `themes/s
 
 | ID | Template | Shows | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
-| PAGE-LOGIN-01 | `template.ftl` | Page frame: logo, realm name, language menu, messages, "try another way" | `themes/src/main/resources/theme/base/login/template.ftl` | default | skin | missing |
+| PAGE-LOGIN-01 | `template.ftl` | Page frame: logo, realm name, language menu, messages, "try another way" | `themes/src/main/resources/theme/base/login/template.ftl` | default | skin | done |
 | PAGE-LOGIN-02 | `login.ftl` | User name and password, "remember me", identity providers | `themes/src/main/resources/theme/base/login/login.ftl` | default | skin | missing |
 | PAGE-LOGIN-03 | `login-username.ftl` | User name only | `themes/src/main/resources/theme/base/login/login-username.ftl` | default | skin | missing |
 | PAGE-LOGIN-04 | `login-password.ftl` | Password only | `themes/src/main/resources/theme/base/login/login-password.ftl` | default | skin | missing |
@@ -42,10 +42,10 @@ Everything Keycloak shows to people. Templates are FreeMarker files in `themes/s
 | PAGE-LOGIN-34 | `delete-account-confirm.ftl` | Confirm that the account is deleted | `themes/src/main/resources/theme/base/login/delete-account-confirm.ftl` | default | skin | missing |
 | PAGE-LOGIN-35 | `logout-confirm.ftl` | Confirm logout | `themes/src/main/resources/theme/base/login/logout-confirm.ftl` | default | skin | missing |
 | PAGE-LOGIN-36 | `frontchannel-logout.ftl` | Loads the logout URL of each client in an iframe | `themes/src/main/resources/theme/base/login/frontchannel-logout.ftl` | default | skin | missing |
-| PAGE-LOGIN-37 | `info.ftl` | Message with a link to continue | `themes/src/main/resources/theme/base/login/info.ftl` | default | skin | missing |
-| PAGE-LOGIN-38 | `error.ftl` | Error with a link to the application | `themes/src/main/resources/theme/base/login/error.ftl` | default | skin | missing |
-| PAGE-LOGIN-39 | `code.ftl` | Shows the code for `urn:ietf:wg:oauth:2.0:oob` | `themes/src/main/resources/theme/base/login/code.ftl` | default | skin | missing |
-| PAGE-LOGIN-40 | `cli_splash.ftl` | Text page for command-line logins | `themes/src/main/resources/theme/base/login/cli_splash.ftl` | default | skin | missing |
+| PAGE-LOGIN-37 | `info.ftl` | Message with a link to continue | `themes/src/main/resources/theme/base/login/info.ftl` | default | skin | done |
+| PAGE-LOGIN-38 | `error.ftl` | Error with a link to the application | `themes/src/main/resources/theme/base/login/error.ftl` | default | skin | done |
+| PAGE-LOGIN-39 | `code.ftl` | Shows the code for `urn:ietf:wg:oauth:2.0:oob` | `themes/src/main/resources/theme/base/login/code.ftl` | default | skin | done |
+| PAGE-LOGIN-40 | `cli_splash.ftl` | Text page for command-line logins | `themes/src/main/resources/theme/base/login/cli_splash.ftl` | default | skin | done |
 | PAGE-LOGIN-41 | `saml-post-form.ftl` | Form that posts a SAML message | `themes/src/main/resources/theme/base/login/saml-post-form.ftl` | default | skin | missing |
 | PAGE-LOGIN-42 | `login-oid4vp.ftl` | QR code or link to a wallet | `themes/src/main/resources/theme/keycloak.v2/login/login-oid4vp.ftl` | experimental | skin | missing |
 | PAGE-LOGIN-43 | `oid4vc-credential-offer.ftl` | QR code or link with a credential offer | `themes/src/main/resources/theme/keycloak.v2/login/oid4vc-credential-offer.ftl` | preview | skin | missing |
@@ -121,13 +121,13 @@ Each has an HTML and a text form and a subject message.
 
 | ID | Feature | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
-| PAGE-THEME-01 | Theme types | `login`, `account`, `admin`, `email`, `welcome`, `common` | `server-spi/src/main/java/org/keycloak/theme/Theme.java` | default | skin | missing |
-| PAGE-THEME-02 | Theme inheritance | `theme.properties` with `parent`, `import`, `styles`, `scripts`, `locales`, `darkMode` | `services/src/main/java/org/keycloak/theme/DefaultThemeManager.java` | default | skin | missing |
-| PAGE-THEME-03 | Custom themes | A folder or a JAR with FreeMarker templates | `services/src/main/java/org/keycloak/theme/FolderThemeProvider.java` | default | skin | missing |
-| PAGE-THEME-04 | Resource paths | `/resources/{version}/{theme type}/{theme}/{path}`, with gzip and long cache | `services/src/main/java/org/keycloak/services/resources/ThemeResource.java` | default | skin | missing |
-| PAGE-THEME-05 | Messages | English: 526 login, 73 email, 386 account and 123 admin keys in `base` | `themes/src/main/resources/theme/base/login/messages/messages_en.properties` | default | skin | missing |
-| PAGE-THEME-06 | Translations | 41 locales, from the community files | `themes/src/main/resources-community/theme/base/login/messages/messages_de.properties` | default | skin | missing |
-| PAGE-THEME-07 | Text direction | Right-to-left languages | `services/src/main/java/org/keycloak/theme/beans/LocaleBean.java` | default | skin | missing |
+| PAGE-THEME-01 | Theme types | `login`, `account`, `admin`, `email`, `welcome`, `common` | `server-spi/src/main/java/org/keycloak/theme/Theme.java` | default | skin | done |
+| PAGE-THEME-02 | Theme inheritance | `theme.properties` with `parent`, `import`, `styles`, `scripts`, `locales`, `darkMode`. There is one theme, see CONF-10 in [decisions.md](decisions.md) | `services/src/main/java/org/keycloak/theme/DefaultThemeManager.java` | default | skin | n/a |
+| PAGE-THEME-03 | Custom themes | A folder or a JAR with FreeMarker templates. There is one theme, see CONF-10 in [decisions.md](decisions.md) | `services/src/main/java/org/keycloak/theme/FolderThemeProvider.java` | default | skin | n/a |
+| PAGE-THEME-04 | Resource paths | `/resources/{version}/{theme type}/{theme}/{path}`, with gzip and long cache | `services/src/main/java/org/keycloak/services/resources/ThemeResource.java` | default | skin | done |
+| PAGE-THEME-05 | Messages | English: 526 login, 73 email, 386 account and 123 admin keys in `base` | `themes/src/main/resources/theme/base/login/messages/messages_en.properties` | default | skin | done |
+| PAGE-THEME-06 | Translations | 41 locales, from the community files | `themes/src/main/resources-community/theme/base/login/messages/messages_de.properties` | default | skin | done |
+| PAGE-THEME-07 | Text direction | Right-to-left languages | `services/src/main/java/org/keycloak/theme/beans/LocaleBean.java` | default | skin | done |
 | PAGE-THEME-08 | Welcome theme | Chosen by configuration, not by realm | `services/src/main/java/org/keycloak/services/resources/WelcomeResource.java` | default | skin | missing |
 
 ## Account console

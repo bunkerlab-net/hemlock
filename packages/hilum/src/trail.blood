@@ -1,0 +1,323 @@
+/// The audit trail: what users, clients and administrators did.
+///
+/// An event that a realm keeps is in the database before the answer goes out, as in Keycloak. The events about
+/// a change are in the same transaction as the change. The log and the metrics hear of an event after it is
+/// stored. `diary.blood` has the calls.
+namespace hilum
+
+/// The logger that Keycloak uses for events.
+priv const LOGGER: str = "org.keycloak.events"
+/// The listener that writes to it. A realm names its listeners.
+priv const LOG_LISTENER: str = "jboss-logging"
+
+/// The settings `spi-events-listener--jboss-logging--*`.
+@derive(Copy, Eq, Show)
+pub struct LogStyle {
+    pub success: std.log.Level = .Debug,
+    pub failure: std.log.Level = .Warn,
+    /// Puts each event on one line, and makes quotes in values harmless.
+    pub sanitize: bool = true,
+    pub quote: Option<u8> = .Some('"'),
+    /// Whether to log what an administrator sent.
+    pub representation: bool = false,
+}
+
+/// A user event while a request gathers what it knows. It counts once a `record` or a `record_error` of
+/// [[Diary]] or [[Stay]] gets it.
+pub struct Report {
+    pub type: plasma.EventType,
+    priv event: plasma.Event,
+    /// The authentication session and its tab. They are only logged.
+    priv tab: Option<(str, str)> = .None,
+}
+
+/// A new event, with the address of the client.
+pub fn Stay.event(s: Stay, type: plasma.EventType) -> Report {
+    Report { type, event: plasma.Event { realm_id: .Some(s.estate.id.clone()), ip_address: .Some(s.visit.caller.address.clone()) } }
+}
+
+/// The public `clientId`, also of a client that does not exist.
+pub fn Report.client(mut r: Report, client_id: str) { r.event.client_id = .Some(client_id.clone()) }
+
+pub fn Report.user(mut r: Report, user_id: str) { r.event.user_id = .Some(user_id.clone()) }
+
+/// The user session, and who acts in it if an administrator does so in place of the user.
+pub fn Report.session(mut r: Report, session: plasma.UserSession) {
+    r.event.session_id = .Some(session.id.clone())
+    if session.notes.get_cloned("IMPERSONATOR_ID") is .Some(id) && !id.trim().is_empty() {
+        r.detail(plasma.detail.IMPERSONATOR_ID, id)
+        r.detail(plasma.detail.IMPERSONATOR, session.notes.get_cloned("IMPERSONATOR_USERNAME") ?? "")
+    }
+}
+
+pub fn Report.tab(mut r: Report, root_id: str, tab_id: str) { r.tab = .Some((root_id.clone(), tab_id.clone())) }
+
+/// Adds a fact. An empty one is left out. Never pass a password, a token, a code or a client secret.
+pub fn Report.detail(mut r: Report, key: str, value: str) { add_detail(mut r.event.details, key, value) }
+
+/// Adds a fact with several values.
+pub fn Report.details(mut r: Report, key: str, values: Vec<str>) { r.detail(key, std.text.join(values, "::")) }
+
+pub fn Report.without(mut r: Report, key: str) {
+    let .Some(all) = r.event.details.take() else { return }
+    let _ = all.remove(key)
+    r.event.details = .Some(move all)
+}
+
+priv fn add_detail(mut details: Option<std.BTreeMap<str, Option<str>>>, key: str, value: str) {
+    if value.is_empty() { return }
+    let all = details.take() ?? std.BTreeMap.new()
+    all.insert(key.clone(), .Some(value.clone()))
+    details = .Some(move all)
+}
+
+/// Who makes an admin request. The ids are internal ids.
+@derive(Eq, Show)
+pub struct Administrator {
+    pub realm_id: str,
+    pub realm_name: str,
+    pub client_id: str,
+    pub user_id: str,
+}
+
+/// An admin event while a request gathers what it knows. It counts once [[Diary.record_admin]] gets it.
+pub struct AdminReport {
+    priv event: plasma.AdminEvent,
+    priv realm_name: str,
+}
+
+pub fn Stay.admin_event(s: Stay, operation: plasma.OperationType, resource: plasma.AdminResource, who: Administrator) -> AdminReport {
+    AdminReport {
+        event: plasma.AdminEvent {
+            realm_id: .Some(s.estate.id.clone()),
+            auth_details: .Some(plasma.AuthDetails {
+                realm_id: .Some(who.realm_id.clone()), client_id: .Some(who.client_id.clone()), user_id: .Some(who.user_id.clone()),
+                ip_address: .Some(s.visit.caller.address.clone()),
+            }),
+            operation_type: .Some(operation.name()),
+            resource_type: .Some(resource.name()),
+        },
+        realm_name: who.realm_name.clone(),
+    }
+}
+
+/// The path below the realm, such as `users` and an id.
+pub fn AdminReport.path(mut r: AdminReport, parts: Vec<str>) { r.event.resource_path = .Some(std.text.join(parts, "/")) }
+
+pub fn AdminReport.detail(mut r: AdminReport, key: str, value: str) { if !value.trim().is_empty() { add_detail(mut r.event.details, key, value) } }
+
+/// What the administrator sent. Its secrets are taken out here.
+pub fn AdminReport.representation<T: plasma.Redact + plasma.Transfuse>(mut r: AdminReport, move sent: T) {
+    plasma.Redact.redact<T>(mut sent)
+    r.event.representation = .Some(plasma.encode(sent))
+}
+
+/// An event that is ready for the database, the log and the metrics.
+pub struct Entry {
+    priv level: std.log.Level,
+    /// Empty if the log does not want it.
+    priv line: str,
+    /// Whether the realm keeps it.
+    priv is_kept: bool,
+    priv event: Happening,
+}
+
+priv enum Happening {
+    User { event: plasma.Event, beat: pulse.EventBeat },
+    Admin { event: plasma.AdminEvent },
+}
+
+fn Entry.is_error(e: Entry) -> bool { e.event is .User { event, .. } && event.error.is_some() }
+
+/// Whether the event tells about a change in the database. An `ACTION`, such as sending an email, may make none.
+fn Entry.is_change(e: Entry) -> bool { e.event is .Admin { event } && event.operation_type != .Some(plasma.OperationType.Action.name()) }
+
+/// The type of the event, for the log.
+fn Entry.name(e: Entry) -> str {
+    match e.event {
+        .User { event, .. } => event.type.clone() ?? "",
+        .Admin { event } => "${event.operation_type ?? ""} ${event.resource_type ?? ""}",
+    }
+}
+
+/// The realm and the alias of the identity provider in a failure.
+fn Entry.doubtful_provider(e: Entry) -> Option<(str, str)> {
+    if e.event is .User { event, beat } && event.error.is_some() && !beat.provider.is_empty() { .Some((event.realm_id.clone() ?? "", beat.provider.clone())) } else { .None }
+}
+
+/// Turns reports into entries, and tells the log and the metrics. Make one for the whole process.
+pub shareable service Trail {
+    /// The event as of now.
+    fn write(estate: Estate, report: Report, error: Option<str>) -> Entry
+    fn write_admin(estate: Estate, report: AdminReport) -> Entry
+    /// Logs and counts an event. Call it once the event is stored, and no transaction can take it back.
+    fn tell(entry: Entry, is_provider_known: bool)
+    /// Whether the metric has a label for the identity provider.
+    fn counts_providers() -> bool
+    /// Counts events that the database did not take.
+    fn missed(count: u64)
+}
+
+/// PostgreSQL cannot store the character 0.
+priv fn storable(text: str) -> str { if text.contains("\0") { text.replace("\0", "\u{fffd}") } else { text.clone() } }
+
+priv fn clean(mut text: Option<str>) { if text is .Some(own) && own.contains("\0") { text = .Some(storable(own)) } }
+
+priv fn clean_details(mut details: Option<std.BTreeMap<str, Option<str>>>) {
+    let .Some(all) = details else { return }
+    let out = std.BTreeMap.new<str, Option<str>>()
+    for key in all.keys_cloned() { out.insert(storable(key), .Some(storable((all.get_cloned(key) ?? .None) ?? ""))) }
+    details = .Some(move out)
+}
+
+/// Appends a value as Keycloak writes it. A value that is not there is `null`.
+priv fn push_value(mut out: str, value: Option<str>, style: LogStyle) {
+    if style.quote is .Some(quote) { out.push_scalar(quote.to_u32()) }
+    let text = value ?? "null"
+    out.push(if style.sanitize { sanitized(text, style.quote) } else { text })
+    if style.quote is .Some(quote) { out.push_scalar(quote.to_u32()) }
+}
+
+/// Keeps the text on one line, and marks quotes in it (`StringUtil.sanitizeSpacesAndQuotes`).
+priv fn sanitized(text: str, quote: Option<u8>) -> str {
+    let out = std.text.with_capacity(text.len())
+    for c in text.chars() {
+        let is_break = (c != ' ' && std.text.is_whitespace(c)) || c == '\u{a0}'
+        if is_break { out.push(" "); continue }
+        if quote is .Some(q) && (c == q.to_u32() || c == '\\') { out.push("\\") }
+        out.push_scalar(c)
+    }
+    out
+}
+
+priv fn push_field(mut line: str, name: str, value: Option<str>, style: LogStyle) {
+    if !line.is_empty() { line.push(", ") }
+    line.push(sanitized(name, .None))
+    line.push("=")
+    push_value(mut line, value, style)
+}
+
+priv fn push_details(mut line: str, details: Option<std.BTreeMap<str, Option<str>>>, style: LogStyle) {
+    let .Some(all) = details else { return }
+    for key in all.keys_cloned() { push_field(mut line, key, all.get_cloned(key) ?? .None, style) }
+}
+
+/// The log line of a user event, with Keycloak's fields in Keycloak's order.
+priv fn log_line(event: plasma.Event, realm_name: str, tab: Option<(str, str)>, style: LogStyle) -> str {
+    let line = ""
+    push_field(mut line, "type", event.type, style)
+    push_field(mut line, "realmId", event.realm_id, style)
+    push_field(mut line, "realmName", .Some(realm_name.clone()), style)
+    push_field(mut line, "clientId", event.client_id, style)
+    push_field(mut line, "userId", event.user_id, style)
+    if event.session_id.is_some() { push_field(mut line, "sessionId", event.session_id, style) }
+    push_field(mut line, "ipAddress", event.ip_address, style)
+    if event.error.is_some() { push_field(mut line, "error", event.error, style) }
+    push_details(mut line, event.details, style)
+    if tab is .Some(own) {
+        push_field(mut line, "authSessionParentId", .Some(own.0.clone()), style)
+        push_field(mut line, "authSessionTabId", .Some(own.1.clone()), style)
+    }
+    line
+}
+
+/// The log line of an admin event. Its realm is the one of the administrator, as in Keycloak.
+priv fn admin_log_line(event: plasma.AdminEvent, realm_name: str, shows_representation: bool, style: LogStyle) -> str {
+    let who = event.auth_details.clone() ?? plasma.AuthDetails {}
+    let line = ""
+    push_field(mut line, "operationType", event.operation_type, style)
+    push_field(mut line, "realmId", who.realm_id, style)
+    push_field(mut line, "realmName", .Some(realm_name.clone()), style)
+    push_field(mut line, "clientId", who.client_id, style)
+    push_field(mut line, "userId", who.user_id, style)
+    push_field(mut line, "ipAddress", who.ip_address, style)
+    push_field(mut line, "resourceType", event.resource_type, style)
+    push_field(mut line, "resourcePath", event.resource_path, style)
+    if event.error.is_some() { push_field(mut line, "error", event.error, style) }
+    push_details(mut line, event.details, style)
+    if shows_representation && event.representation.is_some() { push_field(mut line, "representation", event.representation, style) }
+    line
+}
+
+priv fn is_logged(realm: plasma.Realm) -> bool {
+    match realm.events_listeners { .Some(names) => names.any({ name => name == LOG_LISTENER }), .None => false }
+}
+
+/// Whether the realm keeps this event.
+priv fn is_kept(realm: plasma.Realm, type: plasma.EventType, failed: bool) -> bool {
+    if !(realm.events_enabled ?? false) { return false }
+    match realm.enabled_event_types {
+        .Some(names) if !names.is_empty() => names.contains(type.wire(failed)),
+        _ => type.is_saved_by_default(failed),
+    }
+}
+
+priv fn beat_of(event: plasma.Event, type: plasma.EventType, realm_name: str) -> pulse.EventBeat {
+    let error = event.error.clone() ?? ""
+    let provider = if event.details is .Some(all) { (all.get_cloned(plasma.detail.IDENTITY_PROVIDER) ?? .None) ?? "" } else { "" }
+    // Anybody can make up client ids, and each one that the metric sees takes memory.
+    let client_id = if error == plasma.error.CLIENT_NOT_FOUND { "unknown" } else { event.client_id.clone() ?? "" }
+    pulse.EventBeat { event: std.text.ascii_lower_str(type.name()), error, realm: realm_name.clone(), client_id, provider }
+}
+
+priv fn wall_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+/// An id that nobody else has. The database refuses an event without one.
+priv fn event_id() -> Option<str> needs { std.sys.Random } { (try plasma.new_id()).ok() }
+
+pub layer Trail.Live(style: LogStyle, meter: pulse.EventMeter): Trail needs { std.Log, pulse.Vitals, std.sys.Clock, std.sys.Random } {
+    fn write(estate: Estate, report: Report, error: Option<str>) -> Entry {
+        let failed = error.is_some()
+        let event = report.event.clone()
+        event.type = .Some(report.type.wire(failed))
+        event.error = error.clone()
+        event.time = wall_ms()
+        event.id = event_id()
+        let level = if failed { style.failure } else { style.success }
+        let line = if is_logged(estate.realm) && std.Log.enabled(level, LOGGER) { log_line(event, estate.name, report.tab, style) } else { "" }
+        let beat = beat_of(event, report.type, estate.name)
+        clean(mut event.client_id)
+        clean(mut event.user_id)
+        clean(mut event.session_id)
+        clean(mut event.error)
+        clean_details(mut event.details)
+        Entry { level, line, is_kept: is_kept(estate.realm, report.type, failed), event: .User { event, beat } }
+    }
+
+    fn write_admin(estate: Estate, report: AdminReport) -> Entry {
+        let event = report.event.clone()
+        event.time = wall_ms()
+        event.id = event_id()
+        let level = if event.error.is_some() { style.failure } else { style.success }
+        let has_details = estate.realm.admin_events_details_enabled ?? false
+        let line = if is_logged(estate.realm) && std.Log.enabled(level, LOGGER) { admin_log_line(event, report.realm_name, has_details && style.representation, style) } else { "" }
+        if !has_details { event.representation = .None }
+        clean(mut event.resource_path)
+        clean(mut event.representation)
+        clean_details(mut event.details)
+        Entry { level, line, is_kept: estate.realm.admin_events_enabled ?? false, event: .Admin { event } }
+    }
+
+    fn tell(entry: Entry, is_provider_known: bool) {
+        if !entry.line.is_empty() { std.Log.log(entry.level, LOGGER, entry.line) }
+        if entry.event is .User { beat, .. } { pulse.Vitals.event_happened(if is_provider_known { beat.clone() } else { pulse.EventBeat { provider: "", ..beat.clone() } }) }
+    }
+
+    fn counts_providers() -> bool { meter.enabled && meter.by_provider }
+
+    fn missed(count: u64) { pulse.Vitals.events_lost(count) }
+}
+
+/// Writes the events that their realms keep to the database, in one round trip.
+fn store(entries: Vec<Entry>) needs { sql.Db } fails { sql.Error } {
+    let events: Vec<plasma.Event> = []
+    let admin_events: Vec<plasma.AdminEvent> = []
+    for entry in entries {
+        if !entry.is_kept { continue }
+        match entry.event {
+            .User { event, .. } => events.push(event.clone()),
+            .Admin { event } => admin_events.push(event.clone()),
+        }
+    }
+    marrow.event.record_all(events, admin_events)?
+}

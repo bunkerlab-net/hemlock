@@ -68,6 +68,8 @@ expect() {
   [[ $code == "$2" ]]
 }
 expect robots.txt 200
+expect realms/master 200
+expect realms/nobody 404
 for path in health health/started health/ready health/live metrics; do expect "$path" 404; done
 
 k wait --for=condition=Ready pod/outsider --timeout=120s
@@ -99,7 +101,7 @@ under_load() {
   local name=$1 seconds=$2 report draining code
   shift 2
   k run "$name" --restart=Never --image=localhost/treadmill:e2e --image-pull-policy=Never -- \
-    --host "$gateway" --port 80 --path /robots.txt --clients 32 --seconds "$seconds"
+    --host "$gateway" --port 80 --path /realms/master --clients 32 --seconds "$seconds"
   k wait --for=condition=Ready "pod/$name" --timeout=30s
   # Let all connections warm up before disrupting the deployment.
   sleep 2
@@ -157,7 +159,7 @@ docker exec "$node" ctr -n k8s.io tasks resume "$container"
 ready
 [[ $(identity) == "$before" ]]
 database_up 1
-expect robots.txt 200
+expect realms/master 200
 echo 'PostgreSQL resumed: 3 ready, no restarts'
 
 docker exec "$node" crictl stop "$container"
@@ -168,7 +170,7 @@ sleep 16
 ready
 [[ $(identity) == "$before" ]]
 database_up 1
-expect robots.txt 200
+expect realms/master 200
 echo 'PostgreSQL restarted: 3 ready, no Hemlock restarts'
 
 # A change to the gateway must not reclaim the HPA's scale field, even transiently.

@@ -296,8 +296,9 @@ priv fn check_sweep() needs { sql.Db } fails { sql.Error, marrow.lease.Lost } {
     marrow.login.create(tab("open", "t", 0), now + 60_000)?
     let acquired = marrow.lease.acquire("sweep", "a", 60_000)?
     let .Some(lease) = acquired else { fail sql.Error.NotFound }
-    assert marrow.sweep.run(lease, 60_000, now, 10)? == 101
-    assert marrow.sweep.run(lease, 60_000, now, 10)? == 0
+    assert marrow.sweep.run(lease, 60_000, now, 10, { => false })? == 0
+    assert marrow.sweep.run(lease, 60_000, now, 10, { => true })? == 101
+    assert marrow.sweep.run(lease, 60_000, now, 10, { => true })? == 0
     assert session_ids(marrow.session.of_user("r1", "ann", false, marrow.session.Lifetimes { limits: limits(), now })?) == "live"
     assert marrow.session.find("r1", "offline", true, at(now))?.is_some() && marrow.once.consume("r1", "live")?.is_some()
     assert marrow.event.search("r1", marrow.event.Filter {}, Page.all())?.len() == 1 && marrow.event.search("r2", marrow.event.Filter {}, Page.all())?.len() == 1
@@ -306,15 +307,41 @@ priv fn check_sweep() needs { sql.Db } fails { sql.Error, marrow.lease.Lost } {
     // Without the lease nothing is removed.
     marrow.once.put("r1", plasma.SingleUseObject { key: "late", expires_at: now })?
     marrow.lease.release(lease)?
-    let went = try { marrow.sweep.run(lease, 60_000, now, 10)? } catch { marrow.lease.Lost {} => -1, _ => ? }
+    let went = try { marrow.sweep.run(lease, 60_000, now, 10, { => true })? } catch { marrow.lease.Lost {} => -1, _ => ? }
     assert went == -1
     assert sql"SELECT count(*) FROM single_use_object".scalar<i64>()? == 1
     // A replica whose clock is ahead does not remove what is still valid.
     marrow.once.put("r1", plasma.SingleUseObject { key: "token-id", expires_at: now + 60_000 })?
     let again = marrow.lease.acquire("sweep", "a", 60_000)?
     let .Some(hasty) = again else { fail sql.Error.NotFound }
-    let _ = marrow.sweep.run(hasty, 60_000, now + 3_600_000, 10)?
+    let _ = marrow.sweep.run(hasty, 60_000, now + 3_600_000, 10, { => true })?
     assert marrow.once.peek("r1", "token-id")?.is_some() && marrow.once.peek("r1", "late")?.is_none()
+}
+
+priv fn check_batches() needs { sql.Db } fails { sql.Error } {
+    let _ = migrate()?
+    for realm in ["r1", "r2"] { seed_realm(realm)? }
+    let login = plasma.Event { id: .Some("1"), realm_id: .Some("r1"), time: 1, type: .Some("LOGIN") }
+    let change = plasma.AdminEvent { id: .Some("1"), realm_id: .Some("r1"), time: 1, operation_type: .Some("CREATE") }
+    marrow.event.record_all([login.clone(), plasma.Event { id: .Some("2"), realm_id: .Some("r2"), ..login.clone() }], [change])?
+    assert event_ids(marrow.event.Filter {}, Page.all())? == "1" && admin_ids(marrow.event.AdminFilter {})? == "1"
+    assert marrow.event.search("r2", marrow.event.Filter {}, Page.all())?.len() == 1
+    // One event of a realm that is gone, and nothing is stored.
+    let lost = plasma.Event { id: .Some("4"), realm_id: .Some("gone"), ..login.clone() }
+    assert (try marrow.event.record_all([plasma.Event { id: .Some("3"), ..login.clone() }, lost], [])).is_err()
+    assert event_ids(marrow.event.Filter {}, Page.all())? == "1"
+    marrow.event.record_all([], [])?
+}
+
+test "a batch of events is stored whole or not at all" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(migrations())?, trusted: true) } { check_batches()? }
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { check_batches()? }
+        }
+    }
 }
 
 test "the sweep removes what expired and nothing else" {
@@ -339,6 +366,9 @@ priv fn check_events() needs { sql.Db } fails { sql.Error } {
     assert event_ids(marrow.event.Filter { from: .Some(200), to: .Some(200) }, Page.all())? == "2" && event_ids(marrow.event.Filter { ip_address: .Some("%") }, Page.all())? == ""
     let first = marrow.event.search("r1", marrow.event.Filter { types: ["LOGIN"] }, Page.all())?
     assert plasma.encode(first[0]) == r#"{"id":"1","time":100,"type":"LOGIN","realmId":"r1","clientId":"shop","userId":"ann","sessionId":"s","ipAddress":"::1","details":{"username":"ann"}}"#
+    // Without details there is no such field, as in Keycloak.
+    let bare = marrow.event.search("r1", marrow.event.Filter { types: ["LOGOUT"] }, Page.all())?
+    assert plasma.encode(bare[0]) == r#"{"id":"3","time":300,"type":"LOGOUT","realmId":"r1","userId":"ann"}"#
 
     marrow.event.record_admin("r1", "1", from_json<plasma.AdminEvent>(r#"{"time":100,"authDetails":{"realmId":"m","userId":"root"},"operationType":"CREATE","resourceType":"USER","resourcePath":"users/1_a","representation":"{}"}"#)?)?
     marrow.event.record_admin("r1", "2", from_json<plasma.AdminEvent>(r#"{"time":200,"operationType":"DELETE","resourceType":"USER","resourcePath":"users/1xa/role-mappings"}"#)?)?
@@ -347,6 +377,8 @@ priv fn check_events() needs { sql.Db } fails { sql.Error } {
         assert admin_ids(marrow.event.AdminFilter { resource_path: .Some(pair.0.clone()) })? == pair.1
     }
     assert admin_ids(marrow.event.AdminFilter { operations: ["CREATE"], resource_types: ["USER"], auth_user_id: .Some("root") })? == "1"
+    let deleted = marrow.event.search_admin("r1", marrow.event.AdminFilter { resource_types: ["CLIENT"] }, Page.all())?
+    assert plasma.encode(deleted[0]) == r#"{"id":"3","time":300,"realmId":"r1","authDetails":{},"operationType":"DELETE","resourceType":"CLIENT","resourcePath":"clients/[a]?\\b"}"#
     marrow.event.clear("r2")?
     marrow.event.clear_admin("r1")?
     assert event_ids(marrow.event.Filter {}, Page.all())? == "3,2,1" && admin_ids(marrow.event.AdminFilter {})? == ""

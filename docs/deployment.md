@@ -37,7 +37,7 @@ docker run --rm -it -p 8080:8080 -v hemlock:/home/hemlock \
   ghcr.io/bunkerlab-net/hemlock:latest
 ```
 
-The server runs as the user `hemlock`, number 65532, and never as root. `/home/hemlock` is its home and working directory. Everything else in the image belongs to root, so a file directly in `/` can't be created. `sqlite:hemlock.sqlite` is relative to the working directory, and `sqlite:/home/hemlock/hemlock.sqlite` and `sqlite:///home/hemlock/hemlock.sqlite` are absolute.
+The server runs as the user `hemlock`, number 65532, and never as root. `/home/hemlock` is its home and working directory. Everything else in the image belongs to root, so a file directly in `/` can't be created. `sqlite:hemlock.sqlite` is relative to the working directory, and `sqlite:/home/hemlock/hemlock.sqlite` and `sqlite:///home/hemlock/hemlock.sqlite` are absolute. Stop the server before you replace the file, because it stays open.
 
 ## Install the chart
 
@@ -67,6 +67,17 @@ Each replica brings the database schema up to date when it starts. One replica d
 
 See the [chart parameters](../deploy/helm/hemlock/README.md).
 
+## Create the first administrator
+
+The first replica that starts on an empty database creates the realm `master`. Set these variables before that start, or nobody can log in:
+
+| Variable | Default | Creates |
+|---|---|---|
+| `HEMLOCK_BOOTSTRAP_ADMIN_USERNAME` and `HEMLOCK_BOOTSTRAP_ADMIN_PASSWORD` | `temp-admin`, and no password | A user with all rights |
+| `HEMLOCK_BOOTSTRAP_ADMIN_CLIENT_ID` and `HEMLOCK_BOOTSTRAP_ADMIN_CLIENT_SECRET` | `temp-admin`, and no secret | A client with all rights, for scripts |
+
+In the cluster, put them in a Secret and set `extraEnvVarsSecret` to its name. Hemlock ignores them on every later start, so remove the Secret after the first one. Both accounts are temporary: replace them with accounts of your own.
+
 ## Change the settings
 
 Hemlock reads its settings from environment variables. `hemlock start --help` lists them all with their defaults. Most have the name of the Keycloak option: `--http-port` becomes `HEMLOCK_HTTP_PORT`. The [parity list](parity/configuration.md) shows every Keycloak option and its replacement.
@@ -75,6 +86,7 @@ Hemlock reads its settings from environment variables. `hemlock start --help` li
 - `HEMLOCK_HOSTNAME` is required, because links and the `iss` claim of tokens contain it. For tests, set `HEMLOCK_HOSTNAME_STRICT=false` instead, and Hemlock uses the host name of the request.
 - `HEMLOCK_FEATURES` and `HEMLOCK_FEATURES_DISABLED` take the feature names of Keycloak. `HEMLOCK_FEATURE_<NAME>` takes `enabled`, `disabled` or a version. The [feature list](parity/features.md) shows what works. Hemlock doesn't start if you turn on a feature that it doesn't have yet.
 - With `HEMLOCK_HTTP_ACCESS_LOG_ENABLED=true`, Hemlock logs each public request. The log never contains query strings, cookies, credentials or bodies.
+- `HEMLOCK_HOSTNAME_DEBUG=true` adds the page `/realms/<realm>/hostname-debug`, which shows how Hemlock sees its URLs. It shows request headers and settings to everyone, so turn it off again.
 
 In the cluster, put such variables in a ConfigMap and set `extraEnvVarsCM` to its name.
 
@@ -97,6 +109,14 @@ This port refuses requests with more than 8 KiB or 32 lines of headers, which so
 Discover pods using `prometheus.io/*` annotations, or set `metrics.serviceMonitor.enabled=true` with Prometheus Operator. Use the `prometheus` service account in `monitoring` and label the scraper pod `app.kubernetes.io/name: prometheus`. To change the identity, set `metrics.namespace` and `metrics.serviceAccount`.
 
 Follow [Istio's STRICT mTLS scrape configuration](https://istio.io/v1.32/docs/ops/integrations/prometheus/#tls-settings). Scrape each pod IP directly over HTTPS on port 9000 at `/metrics` with Istio-issued client certificates. The `scrape` pod in `deploy/kind/probes.yaml` shows the certificate mounts. Metrics merging is off to prevent a second, plaintext scrape endpoint. Istio rewrites kubelet probes locally and stops its native sidecar after Hemlock exits.
+
+### Count logins and other events
+
+Set `HEMLOCK_EVENT_METRICS_USER_ENABLED=true` to count user events in `keycloak_user_events_total`, as Keycloak does. `HEMLOCK_EVENT_METRICS_USER_TAGS` takes the labels `realm`, `idp` and `clientId`, and `HEMLOCK_EVENT_METRICS_USER_EVENTS` limits the events, for example `login,logout`. Each value of a label is a series of its own, so add `clientId` only if you have few clients.
+
+Alert on `hemlock_events_lost_total`. It counts events that the database did not take. Their requests failed, and the log names the events.
+
+Failed events are in the log as warnings, from the logger `org.keycloak.events` and with the text of Keycloak. Set `HEMLOCK_SPI_EVENTS_LISTENER__JBOSS_LOGGING__SUCCESS_LEVEL=info` to log the others too.
 
 ## Run without a container
 

@@ -1,0 +1,82 @@
+/// The audit trail in the server: its settings, and the task that removes old rows.
+namespace heart
+
+/// How often expired rows are removed (`scheduled-interval` of Keycloak).
+priv const SWEEP_INTERVAL_NS: u64 = 900_000_000_000
+priv const SWEEP_JOB: str = "sweep"
+priv const SWEEP_LEASE_MS: i64 = 60_000
+priv const SWEEP_BATCH: i64 = 1_000
+
+priv fn read_meter(genotype: aorta.Genotype) -> pulse.EventMeter needs { std.sys.Env } fails { Arrest } {
+    let (tags, events) = (list("HEMLOCK_EVENT_METRICS_USER_TAGS"), list("HEMLOCK_EVENT_METRICS_USER_EVENTS"))
+    if !flag("HEMLOCK_EVENT_METRICS_USER_ENABLED", false)? {
+        if !tags.is_empty() || !events.is_empty() {
+            fail Arrest { message: "the HEMLOCK_EVENT_METRICS_USER_* settings have no effect without HEMLOCK_EVENT_METRICS_USER_ENABLED=true" }
+        }
+        return pulse.EventMeter {}
+    }
+    if !genotype.on.contains(.UserEventMetrics) { fail Arrest { message: "HEMLOCK_EVENT_METRICS_USER_ENABLED needs the feature user-event-metrics" } }
+    for tag in tags {
+        if tag != "realm" && tag != "idp" && tag != "clientId" { fail Arrest { message: "HEMLOCK_EVENT_METRICS_USER_TAGS takes realm, idp and clientId, not $tag" } }
+    }
+    for event in events {
+        let known = plasma.EVENT_TYPES.any({ type => type != plasma.EventType.ValidateAccessToken && std.text.ascii_lower_str(type.name()) == event })
+        if !known { fail Arrest { message: "HEMLOCK_EVENT_METRICS_USER_EVENTS takes event names such as login and refresh_token, not $event" } }
+    }
+    pulse.EventMeter {
+        enabled: true, by_realm: tags.is_empty() || tags.contains("realm"), by_provider: tags.contains("idp"), by_client: tags.contains("clientId"), events,
+    }
+}
+
+priv fn listener_level(name: str, fallback: std.log.Level) -> std.log.Level needs { std.sys.Env } fails { Arrest } {
+    match std.text.ascii_lower_str(text(name) ?? return fallback) {
+        "trace" => .Trace,
+        "debug" => .Debug,
+        "info" => .Info,
+        "warn" => .Warn,
+        "error" | "fatal" => .Error,
+        _ => fail Arrest { message: "$name must be trace, debug, info, warn, error or fatal" },
+    }
+}
+
+priv const LOGGING: str = "HEMLOCK_SPI_EVENTS_LISTENER__JBOSS_LOGGING__"
+
+priv fn read_log_style() -> hilum.LogStyle needs { std.sys.Env } fails { Arrest } {
+    let quotes = text("${LOGGING}QUOTES") ?? "\""
+    if quotes != "none" && (quotes.len() != 1 || quotes.byte(0) <= ' ' || quotes.byte(0) > '~') { fail Arrest { message: "${LOGGING}QUOTES must be one character or none" } }
+    hilum.LogStyle {
+        success: listener_level("${LOGGING}SUCCESS_LEVEL", .Debug)?,
+        failure: listener_level("${LOGGING}ERROR_LEVEL", .Warn)?,
+        sanitize: flag("${LOGGING}SANITIZE", true)?,
+        quote: if quotes == "none" { .None } else { .Some(quotes.byte(0)) },
+        representation: flag("${LOGGING}INCLUDE_REPRESENTATION", false)?,
+    }
+}
+
+/// Removes expired rows regularly until `halt`. All replicas try, and one at a time does it.
+priv fn sweep_regularly(replica: str, halt: Halt) needs { DatabaseProbe, std.Log } {
+    while !halt.requested.load(.Acquire) {
+        let _ = halt.changed.wait_timeout(SWEEP_INTERVAL_NS)
+        if halt.requested.load(.Acquire) { return }
+        try {
+            let removed = DatabaseProbe.sweep(replica, halt)?
+            if removed > 0 { std.Log.info("removed expired rows", [.Uint("hemlock.rows", removed)]) }
+        } catch { problem => {
+            let reason = "$problem"
+            std.Log.warn("could not remove expired rows, trying again later", [.Str("error.type", reason)])
+        } }
+    }
+}
+
+/// Removes expired rows once, unless another replica is at it. Returns how many.
+priv fn sweep_once(replica: str, halt: Halt) -> u64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let .Some(lease) = marrow.lease.acquire(SWEEP_JOB, replica, SWEEP_LEASE_MS)? else { return 0 }
+    let now = stem.key.wall_ms()
+    let removed = try { marrow.sweep.run(lease, SWEEP_LEASE_MS, now, SWEEP_BATCH, { => !halt.requested.load(.Acquire) })? } catch {
+        // Another replica took over, because this one was too slow.
+        marrow.lease.Lost {} => return 0,
+        problem => fail problem,
+    }
+    marrow.lease.release(lease)?
+    removed.to_u64()
+}

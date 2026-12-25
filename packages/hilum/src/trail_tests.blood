@@ -1,0 +1,94 @@
+namespace hilum
+
+priv const STYLE: LogStyle = LogStyle {}
+
+/// Keeps every log line, with its level.
+priv layer Ink(lines: std.sync.Shared<std.sync.Mutex<Vec<str>>>, min: std.log.Level): std.Log {
+    fn enabled(level: std.log.Level, _target: str) -> bool { level >= min }
+    fn emit(level: std.log.Level, target: str, _ctx: Option<std.log.SpanContext>, msg: str, _fields: [std.log.Field]) {
+        std.sync.Shared.with_mutex(lines, { mut all => all.push("${level.as_str()} $target $msg") })
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = std.log.SpanOpen.into_parts(move open) }
+}
+
+/// A meter that has all labels.
+priv const METER: pulse.EventMeter = pulse.EventMeter { enabled: true, by_provider: true, by_client: true }
+
+priv fn log(estate: Estate, report: Report, error: Option<str>) needs { Trail } { Trail.tell(Trail.write(estate, report, error), true) }
+priv fn log_admin(estate: Estate, report: AdminReport) needs { Trail } { Trail.tell(Trail.write_admin(estate, report), true) }
+
+priv fn estate(json: str) -> Estate fails { plasma.Rejected } {
+    let realm = realm_from(json)?
+    Estate { id: "r1", version: 1, name: realm.realm.clone() ?? "", realm, shield: aorta.Shield {}, stylesheet: "" }
+}
+
+priv fn login(client: str) -> Report {
+    let report = Report { type: .Login, event: plasma.Event { realm_id: .Some("r1"), ip_address: .Some("::1") } }
+    report.client(client)
+    report
+}
+
+test "events are logged with Keycloak's fields and levels" {
+    let lines: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    defer std.sync.Shared.release_mutex(move lines)
+    provide { std.sys.Host } {
+        provide { Ink(lines, .Debug), pulse.Vitals.Live([], pulse.EventMeter {}), Trail.Live(STYLE, pulse.EventMeter {}) } {
+            let own = estate(r#"{"realm":"master","eventsListeners":["jboss-logging"],"adminEventsDetailsEnabled":true}"#)?
+            let report = login("admin-cli")
+            report.detail(plasma.detail.AUTH_METHOD, "open\"id\\\nconnect\u{a0}x")
+            report.detail(plasma.detail.USERNAME, "")
+            report.details("scopes", ["a", "b"])
+            log(own, report, .Some("user_not_found"))
+            report.user("ann")
+            report.session(plasma.UserSession { id: "s1", realm_id: "r1", user_id: "ann", state: .LoggedIn, started_at: 0, last_seen_at: 0 })
+            report.without(plasma.detail.AUTH_METHOD)
+            report.tab("root", "tab")
+            log(own, report, .None)
+            let change = AdminReport { event: plasma.AdminEvent { auth_details: .Some(plasma.AuthDetails { realm_id: .Some("m1") }), operation_type: .Some("CREATE"), resource_type: .Some("REALM") }, realm_name: "master" }
+            change.path(["off"])
+            change.representation(plasma.Client { client_id: .Some("app"), secret: .Some("hunter2") })
+            log_admin(own, change)
+            // A realm without the listener logs nothing.
+            log(estate(r#"{"realm":"quiet","eventsListeners":["email"]}"#)?, report, .None)
+        }
+        provide { Ink(lines, .Info), pulse.Vitals.Live([], pulse.EventMeter {}), Trail.Live(LogStyle { success: .Info, quote: .None, sanitize: false, representation: true }, pulse.EventMeter {}) } {
+            let own = estate(r#"{"realm":"master","eventsListeners":["jboss-logging"],"adminEventsDetailsEnabled":true}"#)?
+            let change = AdminReport { event: plasma.AdminEvent { operation_type: .Some("UPDATE"), resource_type: .Some("CLIENT") }, realm_name: "master" }
+            change.representation(plasma.Client { client_id: .Some("app"), secret: .Some("hunter2") })
+            log_admin(own, change)
+        }
+    }
+    let all = std.sync.Shared.with_mutex(lines, { mut all => all.clone() })
+    let want = [
+        "WARN org.keycloak.events type=\"LOGIN_ERROR\", realmId=\"r1\", realmName=\"master\", clientId=\"admin-cli\", userId=\"null\", ipAddress=\"::1\", error=\"user_not_found\", auth_method=\"open\\\"id\\\\ connect x\", scopes=\"a::b\"",
+        "DEBUG org.keycloak.events type=\"LOGIN\", realmId=\"r1\", realmName=\"master\", clientId=\"admin-cli\", userId=\"ann\", sessionId=\"s1\", ipAddress=\"::1\", scopes=\"a::b\", authSessionParentId=\"root\", authSessionTabId=\"tab\"",
+        "DEBUG org.keycloak.events operationType=\"CREATE\", realmId=\"m1\", realmName=\"master\", clientId=\"null\", userId=\"null\", ipAddress=\"null\", resourceType=\"REALM\", resourcePath=\"off\"",
+        "INFO org.keycloak.events operationType=UPDATE, realmId=null, realmName=master, clientId=null, userId=null, ipAddress=null, resourceType=CLIENT, resourcePath=null, representation={\"clientId\":\"app\",\"secret\":\"**********\"}",
+    ]
+    assert all.len() == want.len()
+    for i in 0..want.len() { std.r#test.assert_eq("line $i", std.text.ascii_lower_str(all[i]), std.text.ascii_lower_str(want[i])) }
+}
+
+/// The types that a realm keeps, of a login, a failed login, a refresh and its failure.
+priv fn kept_of(json: str) -> str fails { plasma.Rejected } {
+    let realm = realm_from(json)?
+    let out: Vec<str> = []
+    for (type, failed) in [(plasma.EventType.Login, false), (plasma.EventType.Login, true), (plasma.EventType.RefreshToken, false), (plasma.EventType.RefreshToken, true)] {
+        if is_kept(realm, type, failed) { out.push(type.wire(failed)) }
+    }
+    std.text.join(out, ",")
+}
+
+test "a realm keeps the events that its settings ask for" {
+    assert kept_of(r#"{"enabledEventTypes":["LOGIN"]}"#)? == ""
+    assert kept_of(r#"{"eventsEnabled":true}"#)? == "LOGIN,LOGIN_ERROR"
+    assert kept_of(r#"{"eventsEnabled":true,"enabledEventTypes":[]}"#)? == "LOGIN,LOGIN_ERROR"
+    assert kept_of(r#"{"eventsEnabled":true,"enabledEventTypes":["REFRESH_TOKEN_ERROR","LOGIN"]}"#)? == "LOGIN,REFRESH_TOKEN_ERROR"
+}
+
+test "a made-up client is not a label of its own" {
+    let report = login("made-up")
+    report.event.error = .Some(plasma.error.CLIENT_NOT_FOUND)
+    assert beat_of(report.event, .Login, "one").client_id == "unknown"
+}

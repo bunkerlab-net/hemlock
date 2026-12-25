@@ -17,6 +17,8 @@ blood build hemlock.main --release -o target/hemlock
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -days 1 -subj /CN=localhost \
     -addext subjectAltName=DNS:localhost -addext basicConstraints=critical,CA:FALSE -keyout "$work/private" -out "$work/public" 2>/dev/null
 
+# The server refuses settings that it does not know, and these are for the tests.
+unset HEMLOCK_KEYCLOAK_SRC HEMLOCK_TEST_PG_URL
 # Port 0 asks the system for a free port, and the log names it.
 export HEMLOCK_DB_URL="sqlite:$work/test.db" HEMLOCK_HOSTNAME=https://localhost HEMLOCK_HTTP_ENABLED=false
 export HEMLOCK_HTTPS_PORT=0 HEMLOCK_HTTP_MANAGEMENT_PORT=0 HEMLOCK_SHUTDOWN_DELAY_MS=0

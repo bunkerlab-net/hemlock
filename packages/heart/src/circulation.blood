@@ -10,30 +10,48 @@ priv const SHUTDOWN_SLACK_MS: u64 = 15_000
 priv const EXIT_SHUTDOWN_OVERRUN: u8 = 70
 
 /// Tells the background tasks to stop.
-priv struct Halt {
-    requested: std.sync.Atomic<bool>,
-    changed: std.sync.WaitFlag,
+pub struct Halt {
+    priv requested: std.sync.Atomic<bool>,
+    priv changed: std.sync.WaitFlag,
 }
 
-priv fn Halt.new() -> Halt { Halt { requested: std.sync.Atomic.new(false), changed: std.sync.WaitFlag.new() } }
-priv fn Halt.close(move h: Halt) {
+fn Halt.new() -> Halt { Halt { requested: std.sync.Atomic.new(false), changed: std.sync.WaitFlag.new() } }
+fn Halt.close(move h: Halt) {
     let Halt { requested: _, changed } = move h
     std.sync.WaitFlag.close(move changed)
 }
-priv fn Halt.request(h: Halt) {
+fn Halt.request(h: Halt) {
     h.requested.store(true, .Release)
     h.changed.notify_all()
 }
 
-/// Applies the migrations, and tries again for as long as the database is away. Returns why that can
-/// never work, or `""`.
-priv fn prepare_database(halt: Halt) -> str needs { DatabaseProbe, pulse.Vitals, std.Log } {
+priv fn tell_unfounded(reason: str) -> bool needs { std.Log } {
+    std.Log.warn("could not make the master realm, trying again", [.Str("error.type", reason)])
+    false
+}
+
+/// Makes the master realm if it is missing. Returns false if that failed.
+priv fn found_realm(founding: Founding) -> bool needs { DatabaseProbe, std.Log } {
+    try {
+        announce_founding(founding.bootstrap, DatabaseProbe.found(founding)?)
+        true
+    } catch {
+        clot.Error.NoEntropy => tell_unfounded("the system has no random numbers")
+        clot.Error.BadKey { .. } | clot.Error.BadSignature | clot.Error.BadToken { .. } | clot.Error.Undecryptable | clot.Error.Unsupported { .. }
+            | clot.Error.BadCredential { .. } | clot.Error.Fault => tell_unfounded("the keys could not be made")
+        problem => tell_unfounded("$problem")
+    }
+}
+
+/// Applies the migrations and makes the master realm, and tries again for as long as the database is away.
+/// Returns why that can never work, or `""`.
+priv fn prepare_database(halt: Halt, founding: Founding) -> str needs { DatabaseProbe, pulse.Vitals, std.Log } {
     let last = ""
     while !halt.requested.load(.Acquire) {
         try {
             let applied = DatabaseProbe.migrate()?
             if applied > 0 { std.Log.info("migrated the database", [.Uint("hemlock.migrations", applied)]) }
-            return ""
+            if found_realm(founding) { return "" }
         } catch {
             sql.Error.MigrationMismatch { version } => return "the database has another migration $version than this version of Hemlock"
             sql.Error.Usage => return "the database lacks a migration that is older than its newest one"
@@ -52,8 +70,8 @@ priv fn prepare_database(halt: Halt) -> str needs { DatabaseProbe, pulse.Vitals,
 /// Prepares the database and then checks it until `halt`. The replica counts as started only after
 /// the first check, so it gets no traffic before its tables exist. Returns why the server must stop,
 /// or `""`, and requests `doomed` in the first case.
-priv fn watch_database(halt: Halt, doomed: Halt) -> str needs { DatabaseProbe, pulse.Vitals, std.Log } {
-    let fault = prepare_database(halt)
+priv fn watch_database(halt: Halt, doomed: Halt, founding: Founding) -> str needs { DatabaseProbe, pulse.Vitals, std.Log } {
+    let fault = prepare_database(halt, founding)
     if !fault.is_empty() {
         doomed.request()
         return fault
@@ -192,6 +210,7 @@ priv fn guard_shutdown(stopped: Halt, limit_ms: u64) needs { std.sys.Clock, std.
 /// What the server serves, beside its listeners.
 pub struct Plan {
     pub site: aorta.Site,
+    pub founding: Founding,
     pub taps: Vec<Tap>,
     pub access_log: Option<Journal>,
     pub proxy_protocol: bool,
@@ -237,8 +256,8 @@ priv fn serve_public(gate: Option<Listener>, pool: http.WorkerPool, plan: Plan) 
 /// Serves on bound listeners, then shuts down in the order `docs/architecture.md` describes.
 priv fn circulate_on(gates: Gates, plan: Plan)
     needs {
-        http.SseHub, Chamber, DatabaseProbe, StopRequest, pulse.Vitals, std.Log, std.tasks.Tasks, std.os.Libc, std.sys.Net,
-        std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process,
+        http.SseHub, Chamber, DatabaseProbe, StopRequest, pulse.Vitals, std.Log, std.tasks.Tasks, std.os.Libc,
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process,
     }
     fails { http.WorkerLimitExceeded, Arrest }
 {
@@ -257,7 +276,8 @@ priv fn circulate_on(gates: Gates, plan: Plan)
         let managing = fork {
             provide { ManagementValves(plan.management_root, plan.management_routes, plan.leaflet), http.WorkerLane.None } { gates.management.run() }
         }
-        let watching = fork { watch_database(halt, doomed) }
+        let watching = fork { watch_database(halt, doomed, plan.founding) }
+        let sweeping = fork { sweep_regularly(plan.replica, halt) }
         let plain = fork { serve_public(gates.plain, plain_pool, plan) }
         let sealed = fork { serve_public(gates.sealed, sealed_pool, plan) }
         std.Log.info("hemlock is serving", [
@@ -276,6 +296,7 @@ priv fn circulate_on(gates: Gates, plan: Plan)
         let plain_fault = plain.join_ok()
         let sealed_fault = sealed.join_ok()
         halt.request()
+        sweeping.join_ok()
         let database_fault = watching.join_ok()
         gates.management.handle.shutdown()
         let management_fault = managing.join_ok()
@@ -287,10 +308,20 @@ priv fn circulate_on(gates: Gates, plan: Plan)
     for fault in faults { if !fault.is_empty() { fail Arrest { message: fault.clone() } } }
 }
 
+/// How many requests one public listener handles at once. Without a number, Blood runs 4 workers, or fewer on a small host.
+priv fn workers_of(setting: u64) -> u64 { if setting == 0 { 4 } else { setting } }
+
+/// Each SQLite connection takes a thread, and one writes at a time, so more would not help.
+priv const MAX_CONNECTIONS: u64 = 16
+
+/// SQLite connections for every worker, the check of the database and the sweep.
+priv fn connections_of(config: Config) -> u64 {
+    let listeners: u64 = if config.http_port.is_some() && config.https.is_some() { 2 } else { 1 }
+    std.num.min(workers_of(config.workers) * listeners + 2, MAX_CONNECTIONS)
+}
+
 priv fn open_workers(plan: Plan) -> http.WorkerPool needs { std.tasks.Tasks } fails { http.WorkerLimitExceeded } {
-    // Without a number, Blood runs 4 workers, or fewer on a small host.
-    let running = if plan.workers == 0 { 4 } else { plan.workers }
-    let offload = http.OffloadOptions { max_in_flight: running + plan.max_queued, retry_after_secs: .Some(1) }
+    let offload = http.OffloadOptions { max_in_flight: workers_of(plan.workers) + plan.max_queued, retry_after_secs: .Some(1) }
     http.WorkerPool.new(http.WorkerConfig { offload, workers: plan.workers })?
 }
 
@@ -313,18 +344,19 @@ priv fn open_certificate(https: Https) -> tls.TlsServer needs { std.sys.Fs } fai
 /// Binds all ports and serves until a stop is requested.
 pub fn circulate(config: Config)
     needs {
-        http.SseHub, Chamber, DatabaseProbe, StopRequest, pulse.Vitals, std.Log, std.tasks.Tasks, std.os.Libc, std.sys.Fs, std.sys.Net,
-        std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process,
+        http.SseHub, Chamber, DatabaseProbe, StopRequest, pulse.Vitals, std.Log, std.tasks.Tasks, std.os.Libc, std.sys.Fs,
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process,
     }
     fails { http.WorkerLimitExceeded, Arrest }
 {
     let gates = open_gates(config)?
     defer Gates.close(move gates)
-    let taps = open_taps(config.genotype)
+    let taps = open_taps(config.genotype, config.hostname_debug)
     let management_routes = management_routes(config.health_enabled, config.openapi_enabled)
     let leaflet = if config.openapi_enabled { Leaflet.new() } else { Leaflet { yaml: "", json: "" } }
     circulate_on(gates, Plan {
         site: config.site.clone(),
+        founding: config.founding.clone(),
         taps,
         access_log: config.access_log.clone(),
         proxy_protocol: config.proxy_protocol,
@@ -355,9 +387,16 @@ priv fn bind_https(config: Config, https: Https) -> Listener needs { std.sys.Fs,
     listener.with_certificate(move certificate)
 }
 
-/// The routes whose feature is on.
-priv fn open_taps(genotype: aorta.Genotype) -> Vec<Tap> {
-    [tap.clone() for tap in taps() if tap.route.gene is .None || (tap.route.gene is .Some(gene) && genotype.on.contains(gene))]
+/// The routes whose feature or setting is on, and those that catch wrong addresses in a realm.
+priv fn open_taps(genotype: aorta.Genotype, hostname_debug: bool) -> Vec<Tap> {
+    let out: Vec<Tap> = []
+    for tap in taps() {
+        let is_on = if tap.vessel == DEBUG { hostname_debug } else if tap.route.gene is .Some(gene) { genotype.on.contains(gene) } else { true }
+        if is_on { out.push(tap.clone()) }
+    }
+    let known = [tap.route.clone() for tap in out]
+    connect(mut out, STRAY, stray_routes(known))
+    out
 }
 
 /// Tells the request ids of this process from those of others.

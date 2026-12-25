@@ -1,6 +1,18 @@
 # vein
 
-OpenID Connect and OAuth 2.0: which claims a user has for a client, the tokens that carry them, and the checks when a token comes back. It knows no HTTP, draws no pages and logs nobody in. A caller does that and hands over what it knows.
+OpenID Connect and OAuth 2.0: which claims a user has for a client, the tokens that carry them, and the checks when a token comes back. This part knows no HTTP, draws no pages and logs nobody in. A caller does that and hands over what it knows. The endpoints are in namespaces of their own.
+
+## Endpoints
+
+`vein.realm` answers what needs no login:
+
+| Endpoint | Answer |
+|---|---|
+| `GET /realms/{realm}` | Name, RS256 key and addresses, for old clients |
+| `GET /realms/{realm}/clients/{client_id}/redirect` | Sends a browser to the address of a client |
+| `GET /realms/{realm}/protocol/openid-connect/certs` | The public keys, as a JSON Web Key Set |
+
+Each needs one database query for a realm in memory, and the redirect one more for the client. Start a new endpoint with [`hilum`](../hilum/README.md), and get the `Address` from `vein.realm.address_of(stay)`.
 
 ## What a caller does
 

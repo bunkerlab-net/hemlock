@@ -1,0 +1,143 @@
+namespace vein.realm
+
+fn body_of(shown: str) -> str { shown[(shown.find("\n\n") ?? 0) + 2..].clone() }
+
+/// The answer of this package to a request. A failure is JSON.
+fn got(method: str, target: str, headers: str) -> str
+    needs { sql.Db, hilum.Memory, std.Log, std.sys.Clock, std.sys.Random }
+    fails { http.Rejected, aorta.Fault }
+{
+    let path = target.split("?")[0].split("/")
+    for route in routes() {
+        let parts = route.pattern.split("/")
+        if route.method.name() != method || parts.len() != path.len() { continue }
+        let is_other = false
+        for i in 0..parts.len() { if !parts[i].starts_with("{") && parts[i] != path[i] { is_other = true } }
+        if is_other { continue }
+        let site = vial.site()
+        let request = vial.request(method, route.pattern, target, headers, "")?
+        return vial.shown(answer(vial.visit(site, request, route.id)?) catch { fault => aorta.Reply.of_fault(fault) })
+    }
+    "no route"
+}
+
+priv const KEY_PROVIDER: str = "org.keycloak.keys.KeyProvider"
+
+priv fn add_key(realm: str, id: str, provider: str, status: str) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, stem.Refused, clot.Error } {
+    let config = std.BTreeMap.new<str, Vec<str>>()
+    config.insert(status.clone(), ["false"])
+    stem.key.create(realm, id, plasma.Component { name: .Some(id.clone()), provider_id: .Some(provider.clone()), provider_type: .Some(KEY_PROVIDER.clone()), config: .Some(move config) })?
+}
+
+priv fn realm_from(json: str) -> plasma.Realm fails { plasma.Rejected } { plasma.decode<plasma.Realm>(json)? }
+
+/// The `kid` of every key in a key set, sorted.
+priv fn kids(shown: str) -> str fails { clot.Error } {
+    let names = [key.kid.clone() ?? "" for key in clot.jwks_from_json(body_of(shown))?]
+    names.sort()
+    std.text.join(names, ",")
+}
+
+priv fn check_keys() needs { sql.Db, std.Log, std.sys.Clock, std.sys.Random }
+    fails { sql.Error, stem.Refused, clot.Error, plasma.Rejected, http.Rejected, aorta.Fault }
+{
+    let _ = marrow.migrate()?
+    marrow.realm.create("r1", realm_from(r#"{"realm":"one","enabled":false}"#)?)?
+    add_key("r1", "signs", "ecdsa-generated", "none")?
+    add_key("r1", "passive", "eddsa-generated", "active")?
+    add_key("r1", "off", "ecdsa-generated", "enabled")?
+    add_key("r1", "shared", "hmac-generated", "none")?
+    // Two replicas.
+    provide { hilum.Memory.Live } {
+        let first = got("GET", "/realms/one/protocol/openid-connect/certs", "")?
+        assert first.starts_with("200\nContent-Type: application/json\n") && first.contains("Cache-Control: no-cache\n")
+        // The passive key still checks tokens. The one that is off and the shared secret stay here.
+        assert clot.jwks_from_json(body_of(first))?.len() == 2 && !first.contains("\"k\"") && !first.contains("\"d\"")
+        provide { sql.QueryBudget(1) } { assert got("GET", "/realms/one/protocol/openid-connect/certs", "")? == first }
+        provide { hilum.Memory.Live } {
+            assert kids(got("GET", "/realms/one/protocol/openid-connect/certs", "")?)? == kids(first)?
+            add_key("r1", "next", "mldsa-generated", "none")?
+        }
+        let second = got("GET", "/realms/one/protocol/openid-connect/certs", "")?
+        assert clot.jwks_from_json(body_of(second))?.len() == 3 && second.contains("\"kty\":\"AKP\"") && second.contains("\"pub\"")
+    }
+}
+
+test "the public keys of a realm, and those that another replica adds" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } { check_keys()? }
+        if vein.postgres_url() is .Some(url) {
+            let pool = vein.postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { check_keys()? }
+        }
+    }
+}
+
+// Recorded from Keycloak 26.8.4.
+test "keys answer other sites and strict clients as Keycloak does" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true), hilum.Memory.Live } {
+            marrow.realm.create("r1", realm_from(r#"{"realm":"tls","sslRequired":"all"}"#)?)?
+            marrow.realm.create("r2", realm_from(r#"{"realm":"one"}"#)?)?
+            let strict = got("GET", "/realms/one/protocol/openid-connect/certs", "Accept: application/jwk-set+json\nOrigin: https://a.example")?
+            assert strict.contains("Content-Type: application/jwk-set+json\n") && strict.contains("Access-Control-Allow-Origin: https://a.example\n") && !strict.contains("Expose")
+            // A browser gets JSON too.
+            let refused = got("GET", "/realms/tls/protocol/openid-connect/certs", "Accept: text/html\nOrigin: https://a.example")?
+            assert refused.starts_with("403\nContent-Type: application/json\n") && refused.contains("Access-Control-Expose-Headers: Access-Control-Allow-Methods\n")
+            let preflight = got("OPTIONS", "/realms/tls/protocol/openid-connect/certs", "Origin: https://a.example")?
+            assert preflight.starts_with("200") && preflight.contains("Access-Control-Allow-Methods: GET\n") && preflight.contains("DPoP, Content-Type, Authorization\n")
+            assert got("OPTIONS", "/realms/one", "Origin: https://a.example")?.contains("Access-Control-Allow-Methods: GET, HEAD, OPTIONS\n")
+            for path in ["/realms/none", "/realms/none/protocol/openid-connect/certs"] {
+                for method in ["GET", "OPTIONS"] { assert body_of(got(method, path, "")?) == r#"{"error":"Realm does not exist"}"# }
+            }
+        }
+    }
+}
+
+/// Finds the primes of an RSA key at once, as in `stem`.
+priv layer SteadyPrimes: std.sys.Random needs { std.sys.Random } {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } { if n == 48 { std.rand.stream_bytes(49, n) } else { std.sys.Random.bytes(n)? } }
+}
+
+test "a realm tells its name and addresses, and makes the key that old clients want" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { SteadyPrimes, sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true), hilum.Memory.Live } {
+            marrow.realm.create("r1", realm_from(r#"{"realm":"one","notBefore":7,"attributes":{"frontendUrl":"https://sso.example/kc"}}"#)?)?
+            let first = got("GET", "/realms/one", "Accept: text/html, */*;q=0.1")?
+            assert first.starts_with("200\nContent-Type: application/json;charset=UTF-8\n") && first.contains("{\"realm\":\"one\",\"public_key\":\"MII")
+            assert first.ends_with(r#"","token-service":"https://sso.example/kc/realms/one/protocol/openid-connect","account-service":"https://sso.example/kc/realms/one/account","tokens-not-before":7}"#)
+            assert body_of(got("GET", "/realms/one", "")?) == body_of(first)
+            assert got("GET", "/realms/one", "Accept: text/html")?.starts_with("406")
+        }
+    }
+}
+
+// Each address, and where Keycloak 26.8.4 sends a browser.
+test "a browser is sent to the client's own address" {
+    let cases = [
+        (r#""rootUrl":"https://app.example","baseUrl":"/home""#, "303 https://app.example/home"),
+        (r#""rootUrl":"https://app.example","baseUrl":"https://other.example/x y""#, "303 https://other.example/x%20y"),
+        (r#""baseUrl":"/home""#, "303 http://localhost:8080/home"),
+        (r#""rootUrl":"","baseUrl":"/home""#, "303 http://localhost:8080/home"),
+        (r#""rootUrl":"https://app.example""#, "303 https://app.example"),
+        (r#""rootUrl":"https://app.example","baseUrl":"""#, "303 https://app.example"),
+        (r#""rootUrl":"${authBaseUrl}","baseUrl":"/a?b=c""#, "303 http://localhost:8080/a?b=c"),
+        (r#""rootUrl":"${authAdminUrl}","baseUrl":"/a""#, "303 http://localhost:8080/a"),
+        (r#""rootUrl":"${authBaseUrl}""#, "500 "),
+        (r#""enabled":false,"baseUrl":"home""#, "303 http://localhost:8080/home"),
+        (r#""name":"No address""#, "204 "),
+    ]
+    provide { std.sys.Host, std.Log.Null } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true), hilum.Memory.Live } {
+            marrow.realm.create("r1", realm_from(r#"{"realm":"one"}"#)?)?
+            for i in 0..cases.len() {
+                marrow.client.create("r1", "c$i", plasma.decode<plasma.Client>("{\"clientId\":\"app/$i\",${cases[i].0}}")?)?
+                let shown = got("GET", "/realms/one/clients/app%2F$i/redirect", "")?
+                let location = [line[10..].clone() for line in shown.lines() if line.starts_with("Location: ")]
+                std.r#test.assert_eq(cases[i].0, "${shown[..3]} ${location.get_cloned(0) ?? ""}", cases[i].1)
+            }
+            assert got("GET", "/realms/one/clients/none/redirect", "")?.starts_with("204")
+        }
+    }
+}

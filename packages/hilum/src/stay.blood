@@ -1,0 +1,131 @@
+namespace hilum
+
+/// One request in one realm.
+pub struct Stay {
+    pub visit: view aorta.Visit,
+    pub estate: view Estate,
+}
+
+/// Turns a failure of the database into an answer, and logs it. The client learns only whether trying
+/// again can help, or that something with this name is there already (`EntityManagerProxy.convert`).
+pub fn trouble(visit: aorta.Visit, problem: sql.Error) -> aorta.Fault needs { std.Log } {
+    if problem is .UniqueViolation | .ForeignKeyViolation | .Constraint { return aorta.Fault.conflict("Duplicate resource error") }
+    let reason = "$problem"
+    std.Log.error("a request failed in the database", [.Str("error.type", reason), .Str("http.request.id", visit.request_id)])
+    match problem {
+        .Connection { .. } | .Busy | .Timeout => aorta.Fault.of_status(503),
+        _ => aorta.Fault.internal(),
+    }
+}
+
+/// Runs `body` in the realm that the first parameter of the path names, and answers its failure as
+/// [[explain]] does, with the headers of the realm. Fails like Keycloak if there is no such realm. An endpoint is a function on its own: `hilum.within(visit) { stay => try answer(stay) }`.
+///
+/// A disabled realm is no failure here: see [[Stay.is_enabled]].
+pub fn within(visit: aorta.Visit, body: |Stay| -> Result<aorta.Reply, aorta.Fault> from { body }) -> aorta.Reply
+    needs { sql.Db, Memory, std.Log }
+    fails { aorta.Fault }
+{
+    within_named(visit, visit.param(0) ?? "", body)?
+}
+
+/// [[within]] for an endpoint that takes the realm from somewhere else.
+pub fn within_named(visit: aorta.Visit, name: str, body: |Stay| -> Result<aorta.Reply, aorta.Fault> from { body }) -> aorta.Reply
+    needs { sql.Db, Memory, std.Log }
+    fails { aorta.Fault }
+{
+    let found = estate_of(name) catch { problem => fail trouble(visit, problem) }
+    let .Some(estate) = move found else { fail aorta.Fault { status: 404, error: "Realm does not exist" } }
+    defer std.sync.Shared.release(move estate)
+    std.sync.Shared.with(estate, { own =>
+        let stay = Stay { visit, estate: own }
+        match body(stay) { .Ok(reply) => move reply, .Err(fault) => stay.explained(fault) }
+    })
+}
+
+pub fn Stay.realm(s: Stay) -> view plasma.Realm from { s } { s.estate.realm }
+
+/// A realm attribute. An empty one counts as absent, as in most places of Keycloak.
+pub fn Stay.attribute(s: Stay, name: str) -> Option<str> { attribute_of(s.estate.realm, name) }
+
+fn attribute_of(realm: plasma.Realm, name: str) -> Option<str> {
+    let .Some(all) = realm.attributes else { return .None }
+    let text = (all.get_cloned(name) ?? .None) ?? ""
+    if text.is_empty() { .None } else { .Some(text) }
+}
+
+/// The base URL for browsers. The issuer and all links in pages start with it.
+pub fn Stay.frontend(s: Stay) -> aorta.BaseUrl { s.visit.frontend(s.attribute("frontendUrl")) }
+
+/// The base URL for calls from applications.
+pub fn Stay.backchannel(s: Stay) -> aorta.BaseUrl { s.visit.backchannel(s.attribute("frontendUrl")) }
+
+/// The base URL of the admin console and admin API.
+pub fn Stay.administration(s: Stay) -> aorta.BaseUrl { s.visit.administration(s.attribute("frontendUrl")) }
+
+/// The URL of this realm below `base`, without a closing slash.
+pub fn Stay.home(s: Stay, base: aorta.BaseUrl) -> str {
+    let segment = ""
+    std.url.encode_component(mut segment, s.estate.name)
+    base.join("realms/$segment")
+}
+
+/// The `iss` of tokens.
+pub fn Stay.issuer(s: Stay) -> str { s.home(s.frontend()) }
+
+/// The cookies of this realm.
+pub fn Stay.crumbs(s: Stay) -> aorta.Crumbs { s.visit.crumbs(s.estate.name, s.attribute("frontendUrl")) }
+
+/// The keys of this realm, without a query if they are in memory. They are for checking and for
+/// publishing. To sign, use the `ring_for` of [[Memory.niche]], which makes a missing key.
+pub fn Stay.ring(s: Stay) -> stem.key.Ring needs { sql.Db, Memory, std.Log } fails { aorta.Fault } {
+    let niche = Memory.niche()
+    defer niche.close()
+    niche.ring_at(s.estate.id, s.estate.version) catch { problem => fail trouble(s.visit, problem) }
+}
+
+pub fn Stay.is_enabled(s: Stay) -> bool { s.estate.realm.enabled ?? false }
+
+/// Whether `text` is an address of a private network (`SslRequired.isLocal`).
+pub fn is_local_address(text: str) -> bool {
+    if (try std.sys.Ipv4Addr.parse(text)) is .Ok(ip) { return is_local_v4(ip.bits()) }
+    let .Ok(ip) = try std.sys.Ipv6Addr.parse(text) else { return false }
+    let b = ip.octets()
+    let is_mapped = b[10] == 0xff && b[11] == 0xff && b[..10].all({ x => x == 0 })
+    if is_mapped { return is_local_v4((b[12].to_u32() << 24) | (b[13].to_u32() << 16) | (b[14].to_u32() << 8) | b[15].to_u32()) }
+    let is_loopback = b[15] == 1 && b[..15].all({ x => x == 0 })
+    // Link-local fe80::/10, the old site-local fec0::/10, and unique local fc00::/7.
+    is_loopback || (b[0] == 0xfe && b[1] >= 0x80) || b[0] & 0xfe == 0xfc
+}
+
+priv fn is_local_v4(ip: u32) -> bool { ip >> 24 == 127 || ip >> 24 == 10 || ip >> 20 == 0xac1 || ip >> 16 == 0xc0a8 || ip >> 16 == 0xa9fe }
+
+/// Whether this request must come over HTTPS and does not (`sslRequired`).
+pub fn Stay.lacks_https(s: Stay) -> bool {
+    if s.frontend().scheme == .Https { return false }
+    match std.text.ascii_lower_str(s.estate.realm.ssl_required ?? "external") {
+        "none" => false,
+        "external" => !is_local_address(s.visit.caller.address),
+        _ => true,
+    }
+}
+
+/// The answer to an application that must use HTTPS. Call it first in every endpoint that Keycloak
+/// protects with `checkSsl`. The answer is always JSON, for browsers too.
+pub fn Stay.refuse_http(s: Stay, cors: aorta.Cors) -> Option<aorta.Reply> {
+    if !s.lacks_https() { return .None }
+    .Some(s.refusal(aorta.Fault { status: 403, error: "invalid_request", description: .Some("HTTPS required") }, cors))
+}
+
+/// The answer to an application when the realm is off.
+pub fn Stay.refuse_disabled(s: Stay, cors: aorta.Cors) -> Option<aorta.Reply> {
+    if s.is_enabled() { return .None }
+    .Some(s.refusal(aorta.Fault { status: 403, error: "access_denied", description: .Some("Realm not enabled") }, cors))
+}
+
+/// A failure as JSON with the CORS headers (`CorsErrorResponseException`). A failure that an endpoint
+/// raises instead becomes a page for a browser.
+pub fn Stay.refusal(s: Stay, fault: aorta.Fault, cors: aorta.Cors) -> aorta.Reply { s.guarded(s.visit.with_cors(aorta.Reply.of_fault(fault), cors)) }
+
+/// Puts the security headers of the realm on a reply.
+pub fn Stay.guarded(s: Stay, move reply: aorta.Reply) -> aorta.Reply { reply.with_shield(s.estate.shield.clone(), .None) }

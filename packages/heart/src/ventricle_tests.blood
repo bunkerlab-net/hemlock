@@ -1,0 +1,104 @@
+namespace heart
+
+/// A file with the table `beats`, which holds one row.
+priv fn beat_file(name: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { sql.Error, Arrest } {
+    let path = fresh_path(name)
+    let _ = open_or_create(path)?
+    provide { sql.sqlite.Open(path, trusted: true) } { sql.exec_script("CREATE TABLE beats (id INTEGER PRIMARY KEY, n INTEGER NOT NULL); INSERT INTO beats VALUES (1, 0)")? }
+    path
+}
+
+priv fn count_of() -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT n FROM beats".scalar<i64>()? }
+
+/// Adds one in the way that loses numbers if two transactions overlap.
+priv fn beat_once() needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            assert marrow.is_in_transaction()
+            let n = count_of()? + 1
+            let _ = sql"UPDATE beats SET n = $n".exec()?
+        }
+    })?
+}
+
+/// Adds `times`, and returns how often that failed.
+priv fn beat_often(v: Ventricle, times: u64) -> u64 needs { std.sys.Clock } {
+    let failed: u64 = 0
+    for _ in 0..times {
+        provide { Ventricle.Db(v) } { if (try beat_once()).is_err() { failed += 1 } }
+    }
+    failed
+}
+
+/// Changes the row, and leaves the transaction open.
+priv fn leave_open() needs { sql.Db } fails { sql.Error } {
+    let id = sql.Db.begin(.Immediate)?
+    provide { sql.InTx(id) } { let _ = sql"UPDATE beats SET n = 1000".exec()? }
+    assert (try sql.Db.begin(.Immediate)) == .Err(sql.Error.Busy)
+}
+
+test "more tasks than connections share a SQLite file, one after the other" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let path = beat_file("beats")?
+        let v = Ventricle.new(3)
+        defer v.release()
+        scope {
+            let running = fork { v.run(path) }
+            defer { v.close(); running.join_ok() }
+            let failed = scope {
+                let a = fork { beat_often(v, 25) }
+                let b = fork { beat_often(v, 25) }
+                let c = fork { beat_often(v, 25) }
+                let d = fork { beat_often(v, 25) }
+                let e = fork { beat_often(v, 25) }
+                [a.join_ok(), b.join_ok(), c.join_ok(), d.join_ok(), e.join_ok()]
+            }
+            assert failed == [0, 0, 0, 0, 0]
+            // The files next to the database hold rows too.
+            for ending in ["", "-wal", "-shm"] { assert (std.sys.Fs.stat("$path$ending")?.mode & 0o077) == 0 }
+            // Every connection sees the last number, whichever wrote it.
+            for _ in 0..6u64 { provide { Ventricle.Db(v) } { assert count_of()? == 125 && !marrow.is_in_transaction() } }
+        }
+    }
+}
+
+test "a request that leaves its transaction open changes nothing, and gives the connection back" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let path = beat_file("open")?
+        let v = Ventricle.new(1)
+        defer v.release()
+        scope {
+            let running = fork { v.run(path) }
+            defer { v.close(); running.join_ok() }
+            for _ in 0..3u64 { provide { Ventricle.Db(v) } { leave_open()? } }
+            assert beat_often(v, 1) == 0
+            provide { Ventricle.Db(v) } {
+                assert count_of()? == 1
+                // The transaction of another request is not ours.
+                provide { sql.InTx(77) } { assert (try count_of()) == .Err(sql.Error.Transaction) }
+                // A statement that fails takes nothing from the next one.
+                assert (try sql"SELECT nothing FROM beats".scalar<i64>()).is_err()
+                assert count_of()? == 1
+            }
+        }
+    }
+}
+
+test "a connection that could not open tries again for the next request" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let path = vial.sqlite(marrow.migrations())?
+        let good = std.sys.Fs.read(path)?
+        std.sys.Fs.write(path, std.bytes.of_str("These are notes, and not a database."))?
+        let v = Ventricle.new(1)
+        defer v.release()
+        scope {
+            let running = fork { v.run(path) }
+            defer { v.close(); running.join_ok() }
+            provide { Ventricle.Db(v) } {
+                assert !answers()
+                std.sys.Fs.write(path, good)?
+                assert answers()
+            }
+        }
+    }
+}

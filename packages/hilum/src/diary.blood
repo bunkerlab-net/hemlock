@@ -1,0 +1,135 @@
+namespace hilum
+
+/// What one transaction of a request records. [[Stay.transact]] opens and closes it.
+pub struct Diary {
+    priv tx_id: u64,
+    /// Whether anybody asked for the transaction. Without that, nothing can have changed in it.
+    priv is_joined: bool = false,
+    priv is_committed: bool = false,
+    priv entries: Vec<Entry> = [],
+}
+
+/// The transaction, for `provide { sql.InTx(diary.tx()) }`.
+pub fn Diary.tx(mut d: Diary) -> u64 {
+    d.is_joined = true
+    d.tx_id
+}
+
+/// Records that it went well, in the realm of `stay`. The event counts only if the transaction commits. The
+/// report can be used again.
+pub fn Diary.record(mut d: Diary, stay: Stay, report: Report) needs { Trail } { d.entries.push(Trail.write(stay.estate, report, .None)) }
+
+/// Records that it failed. The event stays if the transaction fails. `error` is one of the texts in `plasma.error`.
+pub fn Diary.record_error(mut d: Diary, stay: Stay, report: Report, error: str) needs { Trail } {
+    d.entries.push(Trail.write(stay.estate, report, .Some(error.clone())))
+}
+
+/// Records what an administrator did in this transaction. Call it also when the realm does not keep admin
+/// events, for the log. The event of a realm that was deleted belongs to the realm of the administrator.
+pub fn Diary.record_admin(mut d: Diary, stay: Stay, report: AdminReport) needs { Trail } { d.entries.push(Trail.write_admin(stay.estate, report)) }
+
+/// Runs `body` in one transaction, and stores the events that it records there together with its changes.
+/// If `body` fails, only the recorded errors stay. A failure to store an event fails the request, as in
+/// Keycloak.
+///
+/// Every change must be made inside `provide { sql.InTx(diary.tx()) }`. Without it, the change would have a
+/// transaction of its own:
+///
+///     stay.transact { mut diary =>
+///         provide { sql.InTx(diary.tx()) } { marrow.user.create(realm_id, id, user, now)? }
+///         diary.record_admin(stay, report)
+///     }?
+///
+/// Do nothing in `body` that waits for something else than the database. It holds locks and a connection.
+///
+/// Blood wants the call in a function of its own, outside of any other block, and that function cannot call
+/// itself.
+@inline
+pub fn Stay.transact<T>(s: Stay, body: |mut Diary| -> T from { body } fails E) -> T
+    needs { sql.Db, Trail, std.Log }
+    fails { aorta.Fault, E }
+{
+    let diary = s.open_diary()?
+    defer { s.settle(mut diary) }
+    let out = body(mut diary)?
+    s.commit(mut diary)?
+    out
+}
+
+priv fn Stay.open_diary(s: Stay) -> Diary needs { sql.Db, std.Log } fails { aorta.Fault } {
+    // The end of an inner transaction decides nothing, so its events could tell what never happened.
+    if marrow.is_in_transaction() { fail s.misuse("a transaction with events cannot be inside another one") }
+    let tx_id = sql.Db.begin(.Immediate) catch { problem => fail trouble(s.visit, problem) }
+    Diary { tx_id }
+}
+
+priv fn Stay.commit(s: Stay, mut d: Diary) needs { sql.Db, Trail, std.Log } fails { aorta.Fault } {
+    if !d.is_joined && d.entries.any({ entry => entry.is_change() }) { fail s.misuse("a change is outside the transaction of its event") }
+    try {
+        provide { sql.InTx(d.tx_id) } { store(d.entries)? }
+        sql.Db.commit(d.tx_id)?
+    } catch { problem => fail s.unstored(d.entries, problem) }
+    d.is_committed = true
+    for entry in d.entries { tell(entry) }
+}
+
+/// Ends a transaction that failed, and stores its errors on their own.
+priv fn Stay.settle(s: Stay, mut d: Diary) needs { sql.Db, Trail, std.Log } {
+    if d.is_committed { return }
+    let _ = (try sql.Db.rollback(d.tx_id)).ok()
+    d.entries.retain { entry => entry.is_error() }
+    // The request has failed already, and the log and a metric tell about this second failure.
+    let _ = (try s.keep(d.entries)).ok()
+}
+
+/// Records that it went well, in a request that changed nothing. The report can be used again. A change and
+/// its event belong together: see [[Stay.transact]].
+pub fn Stay.record(s: Stay, report: Report) needs { sql.Db, Trail, std.Log } fails { aorta.Fault } { s.keep_alone(Trail.write(s.estate, report, .None))? }
+
+/// Records that it failed, outside of any transaction. `error` is one of the texts in `plasma.error`.
+pub fn Stay.record_error(s: Stay, report: Report, error: str) needs { sql.Db, Trail, std.Log } fails { aorta.Fault } {
+    s.keep_alone(Trail.write(s.estate, report, .Some(error.clone())))?
+}
+
+priv fn Stay.keep_alone(s: Stay, move entry: Entry) needs { sql.Db, Trail, std.Log } fails { aorta.Fault } {
+    if marrow.is_in_transaction() { fail s.misuse("an event inside a transaction belongs in its diary") }
+    s.keep([move entry])?
+}
+
+/// Stores events outside of a transaction, and tells them.
+priv fn Stay.keep(s: Stay, entries: Vec<Entry>) needs { sql.Db, Trail, std.Log } fails { aorta.Fault } {
+    store(entries) catch {
+        // The connection broke after the transaction had stored them.
+        sql.Error.UniqueViolation => (),
+        problem => fail s.unstored(entries, problem),
+    }
+    for entry in entries { tell(entry) }
+}
+
+/// Logs and counts events that the database did not take.
+priv fn Stay.unstored(s: Stay, entries: Vec<Entry>, problem: sql.Error) -> aorta.Fault needs { Trail, std.Log } {
+    let missing = [entry.name() for entry in entries if entry.is_kept]
+    let reason = "$problem"
+    if !missing.is_empty() {
+        Trail.missed(missing.len())
+        std.Log.error("could not store events: ${std.text.join(missing, ", ")}", [.Str("error.type", reason), .Str("hemlock.realm", s.estate.name), .Str("http.request.id", s.visit.request_id)])
+    }
+    let fault = trouble(s.visit, problem)
+    // The client did nothing wrong when an event breaks a rule of the database.
+    if fault.status == 409 { aorta.Fault.internal() } else { fault }
+}
+
+/// A mistake in our own code. It fails every time, so that a test finds it.
+priv fn Stay.misuse(s: Stay, what: str) -> aorta.Fault needs { std.Log } {
+    std.Log.error(what, [.Str("http.request.id", s.visit.request_id)])
+    aorta.Fault.internal()
+}
+
+/// Logs and counts an event. The alias of an identity provider in a failure may be made up, so the metric gets
+/// it only if there is such a provider.
+priv fn tell(entry: Entry) needs { sql.Db, Trail } {
+    let is_known = if Trail.counts_providers() && entry.doubtful_provider() is .Some((realm_id, alias)) {
+        ((try marrow.broker.find_by_alias(realm_id, alias)).ok() ?? .None).is_some()
+    } else { true }
+    Trail.tell(entry, is_known)
+}

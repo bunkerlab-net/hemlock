@@ -17,7 +17,7 @@ This page describes the target design. It does not report what works today.
 
 ## Databases and availability
 
-PostgreSQL 19 is the production database, and high availability requires it. SQLite is one local file, so it supports exactly one replica and is for development and single-node use.
+PostgreSQL 19 is the production database, and high availability requires it. SQLite is one local file, so it supports exactly one replica and is for development and single-node use. The server keeps its connections to the file open, one for each worker and at most 16, and opens them when a request first needs the database.
 
 Replicas may start, stop and fail in any order:
 
@@ -43,19 +43,20 @@ A package declares its endpoints as a table and answers them with one function. 
 
 ```blood
 pub const REALM: u32 = 1
-pub const ROUTES: [aorta.Route; 1] = [
-    aorta.Route { id: REALM, method: .Get, pattern: "/realms/{realm}" },
-]
 
-pub fn answer(visit: aorta.Visit) -> aorta.Reply needs { sql.Db } fails { aorta.Fault } {
+pub fn routes() -> Vec<aorta.Route> { [aorta.Route { id: REALM, method: .Get, pattern: "/realms/{realm}", operation: .Some(..) }] }
+
+pub fn answer(visit: aorta.Visit) -> aorta.Reply needs { sql.Db, hilum.Memory, std.Log } fails { aorta.Fault } {
     match visit.route {
-        REALM => show(visit)?,
+        REALM => hilum.within(visit, { stay => try show(stay) })?,
         _ => fail aorta.Fault.not_found(),
     }
 }
 ```
 
-`packages/heart/src/vessels.blood` lists each package once. `heart` then does the rest: it checks the path, limits the body, runs `answer` on a worker with a database, counts the request under its pattern, turns a `Fault` into Keycloak's error JSON, and adds the browser headers. A `Visit` has the path and query parameters, the JSON or form body, the client address, the base URLs, the cookies and a request id that is unique across replicas.
+`packages/heart/src/vessels.blood` lists each package once. `heart` then does the rest: it checks the path, limits the body, runs `answer` on a worker with a database, counts the request under its pattern, turns a `Fault` into Keycloak's error JSON or, for a browser, into a page, and adds the browser headers. A `Visit` has the path and query parameters, the JSON or form body, the client address, the base URLs, the cookies and a request id that is unique across replicas.
+
+An endpoint in a realm starts with `hilum.within`. It finds the realm with one short query, takes its settings and keys from memory if their version is still current, and offers URLs, cookies, pages and events. [Its page](../packages/hilum/README.md) has the calls.
 
 Anyone can send `X-Forwarded-*` headers, so only `aorta.Caller` may read them. Use `visit.caller.address` for the client and `visit.frontend(...)` for URLs.
 
@@ -92,6 +93,14 @@ No wait on a database socket lasts longer than `HEMLOCK_DB_READ_TIMEOUT_MS`, 10 
 Logs go to stderr. `HEMLOCK_LOG_FORMAT` chooses the format: `ecs` writes one Elastic Common Schema JSON object per line and is the default, and `pretty` writes plain text for people.
 
 Metrics use the Prometheus text format. Route labels are route patterns, never raw paths, so callers cannot create new series.
+
+## Audit trail
+
+An event that a realm keeps is stored before the answer goes out. A change and the events about it share one transaction, so neither exists without the other, whenever a replica dies. The event of a failure stays when the transaction of the request is rolled back. If an event cannot be stored, the request fails, as in Keycloak, and the metric `hemlock_events_lost_total` counts it. [The page of `hilum`](../packages/hilum/README.md#events) has the calls.
+
+Log lines and metrics follow after the event is stored, and a replica that dies at that moment loses them.
+
+Once every 15 minutes, one replica removes expired sessions, codes and events under a lease.
 
 ## Command line
 
@@ -149,7 +158,8 @@ Each package is laid out like a Rust crate: `packages/<name>/package.blood`, `sr
 | `plasma` | Realm, client, user, role, group and session types | It carries everything else |
 | `stem` | What a new realm contains, realm keys, the first start | Every other cell grows from stem cells |
 | `phenotype` | User profile, validators, creating, changing and finding users | It is what a person shows |
-| `vein` | OpenID Connect and OAuth 2.0 | It carries tokens back |
+| `hilum` | Where a request enters a realm: realms in memory, URLs, pages and their files, the audit trail | Where vessels enter an organ |
+| `vein` | OpenID Connect and OAuth 2.0, and what a realm publishes | It carries tokens back |
 | `artery` | SAML 2.0 | It carries assertions out |
 | `capillary` | Docker registry, SCIM, OID4VC and other small protocols | The finest vessels |
 | `antigen` | Passwords, one-time codes and recovery codes with their policies, authentication flows, authenticators, required actions | It proves self from other |
@@ -163,7 +173,7 @@ Each package is laid out like a Rust crate: `packages/<name>/package.blood`, `sr
 | `treadmill` | HTTP load tester behind `scripts/bench.sh` | It puts the heart under stress |
 | `assay` | Comparison with a real Keycloak, behind `scripts/conformance.sh` | It tests a sample against a known one |
 | `mirror` | Developer tools for `skin`: a preview of every page, and the generator of the message tables | It shows the skin |
-| `vial` | Prepared databases for tests, used in `test_deps` only | It holds a sample ready to use |
+| `vial` | Prepared databases and requests for tests, used in `test_deps` only | It holds a sample ready to use |
 
 ## Cryptography
 

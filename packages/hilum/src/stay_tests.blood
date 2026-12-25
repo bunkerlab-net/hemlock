@@ -1,0 +1,158 @@
+namespace hilum
+
+/// The PostgreSQL server to test on, when the environment names one.
+fn postgres_url() -> Option<str> needs { std.sys.Env } { std.sys.Env.var("HEMLOCK_TEST_PG_URL") }
+
+/// An empty schema of its own for one test, as in `marrow`.
+fn postgres_specimen(url: str) -> sql.pg.Pool
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { sql.Error, pg.Error, std.os.Errno }
+{
+    let schema = "t_${plasma.new_id()?.replace("-", "")}"
+    let maker = sql.pg.Pool.open_url(url)?
+    defer maker.close()
+    provide { sql.pg.Pooled(maker) } { sql.exec_script("CREATE SCHEMA $schema")? }
+    let config = pg.Config.from_url(url)?
+    config.options = "-c search_path=$schema"
+    sql.pg.Pool.open(sql.pg.PoolConfig { pg: config, max_size: 24 })?
+}
+
+fn realm_from(json: str) -> plasma.Realm fails { plasma.Rejected } { plasma.decode<plasma.Realm>(json)? }
+
+/// What `answer` replies in the realm of the path `/realms/{realm}`. A failure becomes JSON.
+fn asked(path: str, headers: str, answer: |Stay| -> Result<aorta.Reply, aorta.Fault> from { answer }) -> str
+    needs { sql.Db, Memory, std.Log }
+    fails { http.Rejected, aorta.Fault }
+{
+    let site = vial.site()
+    let request = vial.request("GET", "/realms/{realm}", path, headers, "")?
+    let visit = vial.visit(site, request, 1)?
+    let reply = within(visit, answer) catch { fault => aorta.Reply.of_fault(fault) }
+    vial.shown(move reply)
+}
+
+fn body_of(shown: str) -> str { shown[(shown.find("\n\n") ?? 0) + 2..].clone() }
+
+priv fn title(stay: Stay) -> aorta.Reply { aorta.Reply.text(200, stay.realm().display_name.clone() ?? "none") }
+
+/// Names the realm `name` and gives it a key, looks at both, and takes all of it back. Returns the key ids it saw.
+priv fn try_out(name: str, key_id: str) -> str
+    needs { sql.Db, Memory, std.Log, std.sys.Clock, std.sys.Random }
+    fails { sql.Error, plasma.Rejected, http.Rejected, aorta.Fault, stem.Refused, clot.Error }
+{
+    let id = sql.Db.begin(.Immediate)?
+    defer sql.Db.rollback(id) ?? ()
+    provide { sql.InTx(id) } {
+        marrow.realm.update("r1", plasma.Realm { display_name: .Some(name.clone()) })?
+        stem.key.create("r1", key_id, plasma.Component { name: .Some("ec"), provider_id: .Some("ecdsa-generated"), provider_type: .Some("org.keycloak.keys.KeyProvider") })?
+        assert body_of(asked("/realms/one", "", { s => .Ok(title(s)) })?) == name
+        body_of(asked("/realms/one", "", { s => try { kids(s)? } })?)
+    }
+}
+
+priv fn check_entry()
+    needs { sql.Db, std.Log, std.sys.Clock, std.sys.Random }
+    fails { sql.Error, plasma.Rejected, http.Rejected, aorta.Fault, stem.Refused, clot.Error }
+{
+    let _ = marrow.migrate()?
+    marrow.realm.create("r1", realm_from(r#"{"realm":"one","enabled":true,"displayName":"First"}"#)?)?
+    marrow.realm.create("r2", realm_from(r#"{"realm":"two","enabled":false}"#)?)?
+    // Two replicas, each with a memory of its own.
+    provide { Memory.Live } {
+        assert body_of(asked("/realms/one", "", { s => .Ok(title(s)) })?) == "First"
+        // In memory, a request takes one query.
+        provide { sql.QueryBudget(1) } { assert body_of(asked("/realms/one", "", { s => .Ok(title(s)) })?) == "First" }
+        provide { Memory.Live } {
+            assert body_of(asked("/realms/one", "", { s => .Ok(title(s)) })?) == "First"
+            marrow.realm.update("r1", realm_from(r#"{"displayName":"Second"}"#)?)?
+            assert body_of(asked("/realms/one", "", { s => .Ok(title(s)) })?) == "Second"
+        }
+        assert body_of(asked("/realms/one", "", { s => .Ok(title(s)) })?) == "Second"
+        // What a transaction changes and takes back was never there.
+        let first = try_out("Never", "k1")?
+        let second = try_out("Never again", "k2")?
+        assert first.len() > 20 && second.len() > 20 && first != second
+        assert body_of(asked("/realms/one", "", { s => .Ok(title(s)) })?) == "Second"
+        marrow.realm.update("r1", realm_from(r#"{"displayName":"Third"}"#)?)?
+        assert body_of(asked("/realms/one", "", { s => .Ok(title(s)) })?) == "Third"
+        assert body_of(asked("/realms/one", "", { s => try { kids(s)? } })?) == ""
+        assert asked("/realms/none", "", { s => .Ok(title(s)) })?.starts_with("404") && body_of(asked("/realms/One", "", { s => .Ok(title(s)) })?) == r#"{"error":"Realm does not exist"}"#
+        assert body_of(asked("/realms/two", "", { s => .Ok(aorta.Reply.text(200, "${s.is_enabled()} ${s.estate.id}")) })?) == "false r2"
+        // A name can move to another realm.
+        let _ = marrow.realm.delete("r1")?
+        marrow.realm.create("r3", realm_from(r#"{"realm":"one","enabled":true,"displayName":"Third"}"#)?)?
+        assert body_of(asked("/realms/one", "", { s => .Ok(title(s)) })?) == "Third"
+    }
+}
+
+test "a request finds its realm, and follows what another replica changes" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } { check_entry()? }
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { check_entry()? }
+        }
+    }
+}
+
+priv fn kids(stay: Stay) -> aorta.Reply needs { sql.Db, Memory, std.Log } fails { aorta.Fault } {
+    let ring = stay.ring()?
+    defer ring.release()
+    aorta.Reply.text(200, ring.with { keys => std.text.join([key.kid.clone() for key in keys.keys()], ",") })
+}
+
+test "the keys of a realm in memory take no query of their own" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true), Memory.Live } {
+            marrow.realm.create("r1", realm_from(r#"{"realm":"one"}"#)?)?
+            stem.key.create("r1", "k1", plasma.Component { name: .Some("ec"), provider_id: .Some("ecdsa-generated"), provider_type: .Some("org.keycloak.keys.KeyProvider") })?
+            let first = body_of(asked("/realms/one", "", { s => try { kids(s)? } })?)
+            assert first.len() > 20
+            provide { sql.QueryBudget(1) } { assert body_of(asked("/realms/one", "", { s => try { kids(s)? } })?) == first }
+        }
+    }
+}
+
+priv fn urls(stay: Stay) -> aorta.Reply { aorta.Reply.text(200, "${stay.issuer()} ${stay.administration().text()}") }
+
+test "the realm's own URL, headers and rule for HTTPS apply" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true), Memory.Live } {
+            marrow.realm.create("r1", realm_from(r#"{"realm":"a b","sslRequired":"all","enabled":false,"attributes":{"frontendUrl":"http://sso.example/x"},"browserSecurityHeaders":{"xFrameOptions":"DENY"}}"#)?)?
+            marrow.realm.create("r2", realm_from(r#"{"realm":"far","sslRequired":"all","attributes":{"frontendUrl":"https://sso.example"}}"#)?)?
+            assert body_of(asked("/realms/a%20b", "", { s => .Ok(urls(s)) })?) == "http://sso.example/x/realms/a%20b http://sso.example/x/"
+            let open = aorta.Cors { origins: ["*"] }
+            let refused = asked("/realms/a%20b", "Origin: https://app.example", { s => .Ok(s.refuse_http(open) ?? aorta.Reply.empty(200)) })?
+            assert refused.starts_with("403") && refused.contains("Access-Control-Allow-Origin: https://app.example") && refused.contains("X-Frame-Options: DENY")
+            assert body_of(refused) == r#"{"error":"invalid_request","error_description":"HTTPS required"}"#
+            // Browsers reach this realm over HTTPS, whatever the last hop uses.
+            assert asked("/realms/far", "", { s => .Ok(s.refuse_http(open) ?? aorta.Reply.empty(200)) })?.starts_with("200")
+            assert body_of(asked("/realms/far", "", { s => .Ok(s.refuse_disabled(open) ?? aorta.Reply.empty(200)) })?) == r#"{"error":"access_denied","error_description":"Realm not enabled"}"#
+            // A failure keeps the headers of the realm, as JSON and as a page.
+            let failed = asked("/realms/a%20b", "", { _s => .Err(aorta.Fault.of_status(409)) })?
+            assert failed.starts_with("409\nContent-Type: application/json") && failed.contains("X-Frame-Options: DENY")
+            let page = asked("/realms/a%20b", "Accept: text/html", { _s => .Err(aorta.Fault.of_status(409)) })?
+            assert page.starts_with("409\nContent-Type: text/html") && page.contains("X-Frame-Options: DENY")
+        }
+    }
+}
+
+test "a failure of the database gets the status of Keycloak" {
+    let site = vial.site()
+    let visit = vial.visit(site, vial.request("GET", "/realms/{realm}", "/realms/one", "", "")?, 1)?
+    provide { std.Log.Null } {
+        let duplicate = trouble(visit, sql.Error.UniqueViolation)
+        assert duplicate.status == 409 && duplicate.error == "conflict" && duplicate.description == .Some("Duplicate resource error")
+        assert trouble(visit, sql.Error.ForeignKeyViolation).status == 409 && trouble(visit, sql.Error.Busy).status == 503 && trouble(visit, sql.Error.Decode).status == 500
+    }
+}
+
+test "addresses of private networks may use plain HTTP" {
+    for address in ["127.0.0.1", "10.1.2.3", "172.16.0.1", "172.31.255.255", "192.168.4.5", "169.254.1.1", "::1", "fe80::1", "fec0::1", "fd00::1", "fc12::1", "::ffff:10.0.0.1"] {
+        std.r#test.assert_eq(address, is_local_address(address), true)
+    }
+    for address in ["8.8.8.8", "172.32.0.1", "172.15.0.1", "192.169.0.1", "11.0.0.1", "2001:db8::1", "::", "::2", "fe00::1", "::ffff:8.8.8.8", "", "localhost"] {
+        std.r#test.assert_eq(address, is_local_address(address), false)
+    }
+}

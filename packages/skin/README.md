@@ -6,14 +6,11 @@ and it needs no capabilities.
 ## How to use it
 
 ```blood
-// Once for each realm and language. `tongue` and `sheet` can be kept, and both are safe to lose.
 let tag = skin.choose_tongue(realm_languages, realm_default, skin.TongueWishes { cookie, accept_language })
-let tongue = skin.Tongue.new(tag, realm_default, move realm_texts)
-let sheet = skin.Asset.stylesheet(skin.Look { accent: skin.parse_colour("#1460aa") })
-
-// For each request.
+let tongue = skin.Tongue.new(tag, realm_default, realm.localization_texts)
+let sheet = skin.Asset.stylesheet(skin.Look { accent: skin.parse_colour("#1460aa") })   // can be kept
 let frame = skin.Frame {
-    tongue,              // borrowed, so one `Tongue` serves many requests
+    tongue,
     brand: skin.Brand { name: "St. Alban Hospital" },
     stylesheet,          // a `Url` that ends in `sheet.name`
     icon,                // a `Url` that ends in `skin.Asset.icon().name`
@@ -25,7 +22,7 @@ let body = skin.login_page(frame, skin.LoginView { username: "ada", error: tongu
 
 - Send `CONTENT_SECURITY_POLICY` with the page. The pages need no more than it allows. A realm can set a policy of its own,
   and then that one counts. Do not add `form-action`: Chromium applies it to the redirect that ends a login.
-- Serve the assets with `Asset.by_name(name)`. The name holds the colour and a hash of the content, so any replica can
+- Serve the assets with `Asset.for_name(name)`. The name holds the colour and a hash of the content, so any replica can
   answer for a page that another one drew.
 - Make a `Url` with `Url.web`, or with `Url.app` for a link back to an application, which may have its own scheme. Both
   refuse scripts. A view takes `Option<Url>` where a link can be missing.
@@ -98,6 +95,9 @@ blood run mirror.transcribe.main -- .tmp/ref/keycloak packages/skin/src
 
 A message that a language lacks comes from its parent language, then from the realm's default language, then from English.
 So does a message whose pattern Java's `MessageFormat` would refuse. The Georgian `error-invalid-multivalued-size` is one.
+
+`Tongue.phrases(volume)` lists all messages of a theme type, also those for email, the account console and the admin
+console.
 
 ## Look at the pages
 

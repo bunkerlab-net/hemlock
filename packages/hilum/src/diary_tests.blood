@@ -1,0 +1,136 @@
+namespace hilum
+
+/// The user events of the realm, such as `LOGIN/shop`.
+priv fn stored() -> str needs { sql.Db } fails { sql.Error } {
+    let names = ["${event.type ?? ""}/${event.client_id ?? ""}" for event in marrow.event.search("r1", marrow.event.Filter {}, marrow.Page.all())?]
+    names.sort()
+    std.text.join(names, ",")
+}
+
+/// The admin events of the realm, such as `CREATE CLIENT clients/a`.
+priv fn stored_changes() -> str needs { sql.Db } fails { sql.Error } {
+    let names = ["${event.operation_type ?? ""} ${event.resource_type ?? ""} ${event.resource_path ?? ""}" for event in marrow.event.search_admin("r1", marrow.event.AdminFilter {}, marrow.Page.all())?]
+    names.sort()
+    std.text.join(names, ",")
+}
+
+priv fn login_of(stay: Stay, client: str) -> Report {
+    let report = stay.event(.Login)
+    report.client(client)
+    report
+}
+
+priv fn change_of(stay: Stay, operation: plasma.OperationType, path: str) -> AdminReport {
+    let report = stay.admin_event(operation, .Client, Administrator { realm_id: "m1", realm_name: "master", client_id: "c", user_id: "u" })
+    report.path(["clients", path.clone()])
+    report
+}
+
+/// How a request that adds a client can go.
+@derive(Copy, Eq)
+priv enum Course { Well, Fails, Unstorable, Outside, Nested, Alone }
+
+/// Records that an administrator did something, and changes nothing.
+priv fn act(stay: Stay, operation: plasma.OperationType, id: str) needs { sql.Db, Trail, std.Log } fails { aorta.Fault } {
+    stay.transact({ mut diary => diary.record_admin(stay, change_of(stay, operation, id)) })?
+}
+
+/// Adds the client `id`, with a login, a failed login and an admin event.
+priv fn add_client(stay: Stay, id: str, course: Course) needs { sql.Db, Trail, std.Log } fails { aorta.Fault, sql.Error, marrow.client.Unsupported } {
+    if course == .Outside { return act(stay, .Create, id)? }
+    stay.transact({ mut diary =>
+        diary.record(stay, login_of(stay, id))
+        provide { sql.InTx(diary.tx()) } {
+            marrow.client.create("r1", id, plasma.Client { client_id: .Some(id.clone()) })?
+            if course == .Nested { act(stay, .Action, "$id-inner")? }
+            if course == .Alone { stay.record(login_of(stay, "$id-alone"))? }
+        }
+        diary.record_error(stay, login_of(stay, "$id-error"), plasma.error.USER_NOT_FOUND)
+        let report = change_of(stay, .Create, id)
+        if course == .Unstorable { report.event.realm_id = .Some("gone") }
+        diary.record_admin(stay, report)
+        if course == .Fails { fail aorta.Fault.of_status(409) }
+    })?
+}
+
+/// The status of a request, and whether the client is there now.
+priv fn outcome(stay: Stay, id: str, course: Course) -> (u16, bool) needs { sql.Db, Trail, std.Log } fails { sql.Error } {
+    let status: u16 = try { add_client(stay, id, course)?; 200 } catch { aorta.Fault { status, .. } => status, _ => 1 }
+    (status, marrow.client.find("r1", id)?.is_some())
+}
+
+priv fn check_diary(lines: std.sync.Shared<std.sync.Mutex<Vec<str>>>) needs { sql.Db, std.sys.Clock, std.sys.Random }
+    fails { sql.Error, plasma.Rejected, metrics.Error, http.Rejected, aorta.Fault }
+{
+    let _ = marrow.migrate()?
+    let realm = realm_from(r#"{"realm":"one","eventsEnabled":true,"adminEventsEnabled":true,"eventsListeners":["jboss-logging"]}"#)?
+    marrow.realm.create("r1", realm.clone())?
+    marrow.broker.create("r1", "p1", plasma.IdentityProvider { alias: .Some("corp"), provider_id: .Some("oidc") })?
+    let own = Estate { id: "r1", version: 1, name: "one", realm, shield: aorta.Shield {}, stylesheet: "" }
+    let site = vial.site()
+    let request = vial.request("GET", "/realms/{realm}", "/realms/one", "", "")?
+    let visit = vial.visit(site, request, 1)?
+    let stay = Stay { visit, estate: own }
+    provide { Ink(lines, .Debug), pulse.Vitals.Live([], METER), Trail.Live(STYLE, METER) } {
+        // Without a transaction, the event is there when the call returns. PostgreSQL cannot store the character 0.
+        stay.record(login_of(stay, "a\0b"))?
+        stay.record_error(login_of(stay, "shop"), plasma.error.USER_NOT_FOUND)?
+        assert stored()? == "LOGIN/a\u{fffd}b,LOGIN_ERROR/shop"
+        marrow.event.clear("r1")?
+
+        // A change and its events are stored together.
+        assert outcome(stay, "a", .Well)? == (200, true)
+        assert stored()? == "LOGIN/a,LOGIN_ERROR/a-error" && stored_changes()? == "CREATE CLIENT clients/a"
+        // The realm does not keep what administrators send.
+        assert marrow.event.search_admin("r1", marrow.event.AdminFilter {}, marrow.Page.all())?[0].representation.is_none()
+        // If the change fails, nobody hears that it went well. The failure stays.
+        assert outcome(stay, "b", .Fails)? == (409, false)
+        assert stored()? == "LOGIN/a,LOGIN_ERROR/a-error,LOGIN_ERROR/b-error" && stored_changes()? == "CREATE CLIENT clients/a"
+        assert !pulse.Vitals.scrape().contains("client_id=\"b\"")
+        // If an event cannot be stored, the change does not happen, and the failure shows.
+        assert outcome(stay, "c", .Unstorable)? == (500, false)
+        assert stored()? == "LOGIN/a,LOGIN_ERROR/a-error,LOGIN_ERROR/b-error,LOGIN_ERROR/c-error" && stored_changes()? == "CREATE CLIENT clients/a"
+        assert pulse.Vitals.scrape().contains("hemlock_events_lost_total 3\n")
+        // Wrong uses of a diary are refused every time.
+        for (id, course) in [("d", Course.Outside), ("e", .Nested), ("f", .Alone)] { assert outcome(stay, id, course)? == (500, false) }
+        assert stored_changes()? == "CREATE CLIENT clients/a" && !stored()?.contains("LOGIN/f-alone")
+
+        // An administrator can act without a change.
+        act(stay, .Action, "a")?
+        assert stored_changes()? == "ACTION CLIENT clients/a,CREATE CLIENT clients/a"
+
+        // The metric names only a provider that exists.
+        for alias in ["corp", "made-up"] {
+            let report = login_of(stay, "shop")
+            report.detail(plasma.detail.IDENTITY_PROVIDER, alias)
+            stay.record_error(report, plasma.error.IDENTITY_PROVIDER_ERROR)?
+        }
+        let metrics = pulse.Vitals.scrape()
+        for idp in ["corp", ""] { assert metrics.contains("{event=\"login\",error=\"identity_provider_error\",realm=\"one\",idp=\"$idp\",client_id=\"shop\"} 1\n") }
+        assert !metrics.contains("made-up")
+    }
+}
+
+/// What the log said about events, and forgets it.
+priv fn heard(lines: std.sync.Shared<std.sync.Mutex<Vec<str>>>) -> str { std.text.join(std.sync.Shared.with_mutex(lines, { mut all => std.mem.take(mut all) }), "\n") }
+
+priv fn check_log(log: str) {
+    assert log.contains("type=\"LOGIN\", realmId=\"r1\", realmName=\"one\", clientId=\"a\"") && log.contains("resourcePath=\"clients/a\"")
+    assert log.contains("clientId=\"b-error\"") && !log.contains("clientId=\"b\"") && !log.contains("clients/b")
+    assert log.contains("could not store events: LOGIN, LOGIN_ERROR, CREATE CLIENT")
+}
+
+test "events are stored with the change that they are about" {
+    let lines: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    defer std.sync.Shared.release_mutex(move lines)
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } { check_diary(lines)? }
+        check_log(heard(lines))
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { check_diary(lines)? }
+            check_log(heard(lines))
+        }
+    }
+}

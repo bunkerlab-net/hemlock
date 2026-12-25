@@ -36,9 +36,9 @@ trap cleanup EXIT
 trap 'exit 130' INT TERM
 
 start_keycloak() {
-    containers+=("$(docker run -d --memory 1g -p 127.0.0.1::8080 \
+    containers+=("$(docker run -d --rm --memory 1g -p 127.0.0.1::8080 \
         -e KC_BOOTSTRAP_ADMIN_USERNAME="$ASSAY_ADMIN_USER" -e KC_BOOTSTRAP_ADMIN_PASSWORD="$ASSAY_ADMIN_PASSWORD" \
-        "$image" start --db=dev-file --http-enabled=true --hostname-strict=false)")
+        "$image" start --db=dev-file --http-enabled=true --hostname-strict=false --hostname-debug=true)")
 }
 
 # Prints the base URL of a container once Keycloak answers in it.
@@ -58,13 +58,16 @@ await_keycloak() {
 }
 
 start_hemlock() {
+    # Hemlock has no admin API yet that could make the realms for the endpoints without a login.
+    target/assay-seed "$work/hemlock.db"
     # The port is not known yet, so the server takes its URL from the request, as Keycloak does here.
-    HEMLOCK_DB_URL="sqlite:$work/hemlock.db" HEMLOCK_HOSTNAME_STRICT=false HEMLOCK_HTTP_PORT=0 HEMLOCK_HTTP_MANAGEMENT_PORT=0 \
-        target/hemlock start 2>"$work/hemlock.log" &
+    HEMLOCK_DB_URL="sqlite:$work/hemlock.db" HEMLOCK_HOSTNAME_STRICT=false HEMLOCK_HTTP_PORT=0 HEMLOCK_HTTP_MANAGEMENT_PORT=0 HEMLOCK_HOSTNAME_DEBUG=true \
+        env -u HEMLOCK_KEYCLOAK_SRC -u HEMLOCK_TEST_PG_URL target/hemlock start 2>"$work/hemlock.log" &
     server=$!
     for _ in $(seq 100); do
         port=$(sed -n 's/.*"server.port":\([0-9]*\).*/\1/p' "$work/hemlock.log")
-        if [ -n "$port" ]; then
+        # It answers 503 until its database is ready.
+        if [ -n "$port" ] && curl -fs -m 2 -o /dev/null "http://127.0.0.1:$port/realms/master"; then
             candidate=http://127.0.0.1:$port
             return
         fi
@@ -77,7 +80,10 @@ start_hemlock() {
 
 mkdir -p target
 blood build assay.main -o target/assay >&2
-if [ "$candidate" = hemlock ]; then blood build hemlock.main -o target/hemlock >&2; fi
+if [ "$candidate" = hemlock ]; then
+    blood build hemlock.main -o target/hemlock >&2
+    blood build assay.seed.main -o target/assay-seed >&2
+fi
 
 start_keycloak
 if [ "$candidate" = keycloak ]; then start_keycloak; fi

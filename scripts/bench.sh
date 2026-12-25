@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # Measures the release server with treadmill on SQLite, and on PostgreSQL 19 when Docker is available.
 #
-# Usage: scripts/bench.sh [path] [seconds]
+# Usage: scripts/bench.sh [paths] [seconds]
+#
+# Several paths are one argument, with spaces between them.
 set -euo pipefail
 
-path=${1:-/robots.txt}
+paths=${1:-/robots.txt}
 seconds=${2:-10}
 cd "$(dirname "$0")/.."
 root=$PWD
@@ -23,11 +25,12 @@ mkdir -p target
 blood build hemlock.main --release -o target/hemlock
 blood build treadmill.main --release -o target/treadmill
 
+# The server refuses settings that it does not know, and these are for the tests.
+unset HEMLOCK_KEYCLOAK_SRC HEMLOCK_TEST_PG_URL
 # Port 0 asks the system for a free port, and the log names it. A fixed port could belong to another server.
 export HEMLOCK_HOSTNAME=http://127.0.0.1 HEMLOCK_HTTP_PORT=0 HEMLOCK_HTTP_MANAGEMENT_PORT=0 HEMLOCK_SHUTDOWN_DELAY_MS=0
 
 measure() {
-    echo "$1, GET $path, $seconds s per run"
     "$root/target/hemlock" start 2>"$work/server.log" &
     server=$!
     ports=
@@ -36,9 +39,12 @@ measure() {
         if [ -n "$ports" ] && curl -fs -m 1 -o /dev/null "http://127.0.0.1:${ports#* }/health/ready"; then break; fi
         sleep 0.1
     done
-    for clients in 1 32 128; do
-        printf '  %3d clients: ' "$clients"
-        "$root/target/treadmill" --port "${ports% *}" --path "$path" --clients "$clients" --seconds "$seconds"
+    for path in $paths; do
+        echo "$1, GET $path, $seconds s per run"
+        for clients in 1 32 128; do
+            printf '  %3d clients: ' "$clients"
+            "$root/target/treadmill" --port "${ports% *}" --path "$path" --clients "$clients" --seconds "$seconds"
+        done
     done
     kill -TERM "$server"
     wait "$server"

@@ -1,0 +1,232 @@
+/// What a realm tells everybody: its name and keys, and where its clients are.
+namespace vein.realm
+
+pub const REALM: u32 = 1
+pub const REALM_PREFLIGHT: u32 = 2
+pub const CLIENT_REDIRECT: u32 = 3
+pub const CERTS: u32 = 4
+pub const CERTS_PREFLIGHT: u32 = 5
+
+/// Keycloak's `PublishedRealmRepresentation`.
+@derive(std.Json, aorta.Described)
+pub struct PublishedRealm {
+    pub realm: str,
+    /// The active RS256 key in base64, without the lines of PEM.
+    pub public_key: str,
+    @std.Json(rename: "token-service")
+    pub token_service: str,
+    @std.Json(rename: "account-service")
+    pub account_service: str,
+    /// Seconds since 1970. Tokens from before are refused.
+    @std.Json(rename: "tokens-not-before")
+    pub tokens_not_before: i32,
+}
+
+/// The public keys of a realm (RFC 7517).
+@derive(std.Json, aorta.Described)
+pub struct JsonWebKeySet { pub keys: Vec<JsonWebKey> }
+
+/// A public key. Which members it has depends on `kty`.
+@derive(std.Json, aorta.Described)
+pub struct JsonWebKey {
+    /// `RSA`, `EC`, `OKP` or `AKP`.
+    pub kty: str,
+    pub kid: str,
+    pub alg: str,
+    /// `sig` or `enc`.
+    @std.Json(rename: "use")
+    pub usage: str,
+    /// The certificate of the key in base64.
+    pub x5c: Option<Vec<str>>,
+    pub x5t: Option<str>,
+    @std.Json(rename: "x5t#S256")
+    pub x5t_s256: Option<str>,
+    pub n: Option<str>,
+    pub e: Option<str>,
+    pub crv: Option<str>,
+    pub x: Option<str>,
+    pub y: Option<str>,
+    /// The key of ML-DSA (RFC 9964).
+    @std.Json(rename: "pub")
+    pub raw: Option<str>,
+}
+
+pub fn describe(mut atlas: aorta.Atlas) {
+    let _ = PublishedRealm.describe(mut atlas)
+    let _ = JsonWebKeySet.describe(mut atlas)
+}
+
+priv fn realm_slot() -> aorta.Parameter { aorta.Parameter { name: "realm", place: .Path, description: "The name of the realm", required: true } }
+
+priv fn no_realm() -> aorta.Response { aorta.Response { status: 404, description: "There is no such realm", content: [aorta.Content { schema: .Named("Fault") }] } }
+
+priv fn preflight_route(id: u32, pattern: str, name: str) -> aorta.Route {
+    aorta.Route {
+        id, method: .Options, pattern: pattern.clone(),
+        operation: .Some(aorta.Operation {
+            id: name.clone(), tag: "Realms", summary: "CORS preflight", access: .Open, parameters: [realm_slot()],
+            responses: [aorta.Response { description: "What another site may send" }, no_realm()],
+        }),
+    }
+}
+
+pub fn routes() -> Vec<aorta.Route> {
+    [
+        aorta.Route {
+            id: REALM, method: .Get, pattern: "/realms/{realm}",
+            operation: .Some(aorta.Operation {
+                id: "getPublishedRealm", tag: "Realms", summary: "What a realm tells everybody", access: .Open, parameters: [realm_slot()],
+                responses: [aorta.Response { description: "The realm", content: [aorta.Content { schema: .Named("PublishedRealm") }] }, no_realm()],
+            }),
+        },
+        preflight_route(REALM_PREFLIGHT, "/realms/{realm}", "preflightPublishedRealm"),
+        aorta.Route {
+            id: CLIENT_REDIRECT, method: .Get, pattern: "/realms/{realm}/clients/{client_id}/redirect",
+            operation: .Some(aorta.Operation {
+                id: "redirectToClient", tag: "Realms", summary: "Sends a browser to the base URL of a client", access: .Open,
+                parameters: [realm_slot(), aorta.Parameter { name: "client_id", place: .Path, description: "The `clientId` of the client", required: true }],
+                responses: [
+                    aorta.Response { status: 303, description: "The address of the client is in `Location`" },
+                    aorta.Response { status: 204, description: "There is no such client, or it has no address" }, no_realm(),
+                ],
+            }),
+        },
+        aorta.Route {
+            id: CERTS, method: .Get, pattern: "/realms/{realm}/protocol/openid-connect/certs",
+            operation: .Some(aorta.Operation {
+                id: "getRealmKeys", tag: "OpenID Connect", summary: "The public keys that check tokens of the realm, or encrypt for it", access: .Open, parameters: [realm_slot()],
+                responses: [
+                    aorta.Response {
+                        description: "The keys",
+                        content: [aorta.Content { schema: .Named("JsonWebKeySet") }, aorta.Content { media: JWKS, schema: .Named("JsonWebKeySet") }],
+                    },
+                    aorta.Response { status: 403, description: "The realm wants HTTPS", content: [aorta.Content { schema: .Named("Fault") }] }, no_realm(),
+                ],
+            }),
+        },
+        preflight_route(CERTS_PREFLIGHT, "/realms/{realm}/protocol/openid-connect/certs", "preflightRealmKeys"),
+    ]
+}
+
+pub fn answer(visit: aorta.Visit) -> aorta.Reply needs { sql.Db, hilum.Memory, std.Log, std.sys.Clock, std.sys.Random } fails { aorta.Fault } {
+    match visit.route {
+        REALM => hilum.within(visit, { stay => try published(stay) })?,
+        REALM_PREFLIGHT => hilum.within(visit, { stay => .Ok(stay.guarded(visit.preflight(aorta.Cors { credentials: true }))) })?,
+        CLIENT_REDIRECT => hilum.within(visit, { stay => try client_redirect(stay) })?,
+        CERTS => hilum.within(visit, { stay => try certs(stay) })?,
+        CERTS_PREFLIGHT => hilum.within(visit, { stay => .Ok(stay.guarded(visit.preflight(aorta.Cors { credentials: true, methods: ["GET"] }))) })?,
+        _ => fail aorta.Fault.not_found(),
+    }
+}
+
+/// The active key for RS256 in base64, or `""` if there is none.
+priv fn rs256_key(ring: stem.key.Ring) -> str needs { std.sys.Clock } {
+    let now = stem.key.wall_ms()
+    ring.with { keys =>
+        let .Some(key) = keys.active(.Sig, "RS256", now) else { return "" }
+        let .Some(public) = key.public() else { return "" }
+        std.enc.base64_str(public.to_spki(), .Standard)
+    }
+}
+
+/// [[rs256_key]] of the realm. Keycloak makes a key here if there is none, and so does this.
+priv fn legacy_key(stay: hilum.Stay) -> str needs { sql.Db, hilum.Memory, std.Log, std.sys.Clock, std.sys.Random } fails { aorta.Fault } {
+    let ring = stay.ring()?
+    let found = rs256_key(ring)
+    ring.release()
+    if !found.is_empty() { return found }
+    let niche = hilum.Memory.niche()
+    defer niche.close()
+    let made = niche.ring_for(stay.estate.id, .Sig, "RS256") catch {
+        _ => {
+            std.Log.error("could not make a key for RS256", [.Str("hemlock.realm", stay.estate.name), .Str("http.request.id", stay.visit.request_id)])
+            fail aorta.Fault.internal()
+        }
+    }
+    defer made.release()
+    rs256_key(made)
+}
+
+priv fn published(stay: hilum.Stay) -> aorta.Reply needs { sql.Db, hilum.Memory, std.Log, std.sys.Clock, std.sys.Random } fails { aorta.Fault } {
+    if !aorta.accepts(stay.visit.header("Accept") ?? "", "application/json") { fail aorta.Fault.of_status(406) }
+    let home = stay.issuer()
+    let reply = aorta.Reply.json(200, PublishedRealm {
+        realm: stay.estate.name.clone(),
+        public_key: legacy_key(stay)?,
+        token_service: "$home/protocol/openid-connect",
+        account_service: "$home/account",
+        tokens_not_before: stay.realm().not_before ?? 0,
+    })
+    reply.media = "application/json;charset=UTF-8"
+    let open = stay.visit.with_cors(stay.guarded(move reply), hilum.everybody())
+    open.with_header("Cache-Control", "no-cache")
+}
+
+priv fn use_of(use: plasma.KeyUse) -> str {
+    match use { .Sig => "sig", .Enc => "enc", .JwtSvid => "jwt-svid" }
+}
+
+/// The media type of a key set. A client must ask for exactly this one.
+priv const JWKS: str = "application/jwk-set+json"
+
+priv fn certs(stay: hilum.Stay) -> aorta.Reply needs { sql.Db, hilum.Memory, std.Log, std.sys.Clock } fails { aorta.Fault } {
+    let cors = aorta.Cors { exposed: ["Access-Control-Allow-Methods"], ..hilum.everybody() }
+    if move stay.refuse_http(cors) is .Some(refusal) { return move refusal }
+    let ring = stay.ring()?
+    defer ring.release()
+    let now = stem.key.wall_ms()
+    let list: Vec<clot.Jwk> = ring.with { keys =>
+        let out: Vec<clot.Jwk> = []
+        for key in keys.keys() {
+            if key.status(now) == .Disabled { continue }
+            let .Some(public) = key.public() else { continue }
+            out.push(clot.Jwk.new(public.to_owned(), .Some(key.kid.clone()), key.algorithm, use_of(key.use), if key.certificate is .Some(own) { [own.clone()] } else { [] }))
+        }
+        out
+    }
+    let reply = aorta.Reply.empty(200)
+    reply.media = if (stay.visit.header("Accept") ?? "") == JWKS { JWKS.clone() } else { "application/json" }
+    reply.body = .Text(clot.jwks_to_json(list))
+    let open = stay.visit.with_cors(stay.guarded(move reply), hilum.everybody())
+    open.with_header("Cache-Control", "no-cache")
+}
+
+/// `text` as a URL that a header can hold. `.None` if it has a placeholder that nobody filled in, on which
+/// Keycloak fails too.
+priv fn as_location(text: str) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let bytes: [u8] = text
+    for b in bytes {
+        if b == '{' || b == '}' { return .None }
+        let is_plain = b > ' ' && b < 127 && b != '"' && b != '<' && b != '>' && b != '\\' && b != '^' && b != '`' && b != '|'
+        if is_plain { out.push_byte(b) } else { out.push_byte('%'); out.push_hex(b.to_u64(), 2, .Upper) }
+    }
+    .Some(out.into_str_lossy())
+}
+
+priv fn without_slash(base: aorta.BaseUrl) -> str {
+    let text = base.text()
+    text[..text.len() - 1].clone()
+}
+
+/// The addresses of the realm in this request, as the tokens and redirects of `vein` want them.
+pub fn address_of(stay: hilum.Stay) -> vein.Address {
+    vein.Address { issuer: stay.issuer(), base: without_slash(stay.frontend()), admin: without_slash(stay.administration()) }
+}
+
+priv fn client_redirect(stay: hilum.Stay) -> aorta.Reply needs { sql.Db, std.Log } fails { aorta.Fault } {
+    let id = stay.visit.param(1) ?? ""
+    let found = marrow.client.glance(stay.estate.id, id) catch { problem => fail hilum.trouble(stay.visit, problem) }
+    let .Some(client) = found else { return stay.guarded(aorta.Reply.empty(204)) }
+    if client.root_url.is_none() && client.base_url.is_none() { return stay.guarded(aorta.Reply.empty(204)) }
+    let base = client.base_url.clone() ?? ""
+    let target = if base.is_empty() { client.root_url.clone() ?? "" }
+        else if base.starts_with("/") { "${vein.redirect.root(address_of(stay), client)}$base" }
+        else { base }
+    let .Some(location) = as_location(target) else {
+        std.Log.error("the address of a client has a placeholder that Hemlock does not know", [.Str("hemlock.client", id), .Str("http.request.id", stay.visit.request_id)])
+        fail aorta.Fault.internal()
+    }
+    let is_absolute = (location.find(":") ?? location.len()) < (location.find("/") ?? location.len())
+    stay.guarded(aorta.Reply.redirect(303, if is_absolute { location } else { stay.frontend().join(location) }))
+}

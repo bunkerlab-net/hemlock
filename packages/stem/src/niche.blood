@@ -8,10 +8,20 @@
 /// committed, so whoever checks it reads a version that has the key.
 namespace stem.key
 
-/// How many realms stay in memory. Beyond that, the one that was loaded first goes.
-priv const MAX_RINGS: u64 = 1_000
+/// The memory of realms has this many parts. Each has a lock of its own and holds few realms, so that the
+/// workers rarely wait for each other and find a realm fast.
+pub const BAYS: u64 = 64
+/// How many realms stay in one part. Beyond that, the one that nobody used for the longest time goes.
+pub const BAY_SIZE: u64 = 64
 
-priv struct Entry {
+/// The part of the memory where a realm is.
+pub fn bay_of(realm_id: str) -> u64 {
+    let sum: u64 = 0
+    for b in std.bytes.of_str(realm_id) { sum = (sum * 31 + b.to_u64()) % 1_000_003 }
+    sum % BAYS
+}
+
+struct Entry {
     realm_id: str,
     version: i64,
     /// Tells whether a new version of the realm has other keys. Most changes to a realm do not touch
@@ -22,21 +32,27 @@ priv struct Entry {
 
 /// Where stem cells live. Make one for each process, share it between tasks, and end it with
 /// [[Niche.close]]. It is linear through its field. Marked as linear, tasks could not share it.
-pub struct Niche { priv entries: std.sync.Shared<std.sync.Mutex<Vec<Entry>>> }
+pub struct Niche { priv bays: std.sync.Shared<Vec<std.sync.Mutex<Vec<Entry>>>> }
 
 /// The keys of one realm, on loan. They do not change while someone holds them. End it with
 /// [[Ring.release]].
 pub struct Ring { priv keys: std.sync.Shared<Keyring> }
 
-pub fn Niche.new() -> Niche { Niche { entries: std.sync.Shared.new_mutex(Vec.new_linear<Entry>()) } }
+pub fn Niche.new() -> Niche {
+    let bays = Vec.new_linear<std.sync.Mutex<Vec<Entry>>>()
+    for _ in 0..BAYS { bays.push_linear(std.sync.Mutex.new(Vec.new_linear<Entry>())) }
+    Niche { bays: std.sync.Shared.new(move bays) }
+}
 
 /// Another handle on the same keys, for another worker. Each handle needs its own `close`.
-pub fn Niche.share(n: Niche) -> Niche { Niche { entries: std.sync.Shared.share(n.entries) } }
+pub fn Niche.share(n: Niche) -> Niche { Niche { bays: std.sync.Shared.share(n.bays) } }
 
 /// Wipes the keys, once nobody holds them any more.
 pub fn Niche.close(move n: Niche) {
-    let Niche { entries } = move n
-    std.sync.Shared.release_mutex_with(move entries) { move all => Vec.drain_with(move all) { move entry => drop_entry(move entry) } }
+    let Niche { bays } = move n
+    std.sync.Shared.release_with(move bays) { move all =>
+        Vec.drain_with(move all) { move bay => Vec.drain_with(std.sync.Mutex.into_inner(move bay)) { move entry => drop_entry(move entry) } }
+    }
 }
 
 priv fn drop_entry(move entry: Entry) {
@@ -80,6 +96,8 @@ pub fn Niche.ring_at(n: Niche, realm_id: str, version: i64) -> Ring needs { sql.
     }
     if move n.lookup(realm_id, wanted) is .Some(ring) { return move ring }
     let stored = marrow.component.realm_keys(realm_id)?
+    // The version and keys of a transaction that is rolled back come again with other keys.
+    if marrow.is_in_transaction() { return Ring { keys: std.sync.Shared.new(Keyring.load(stored)) } }
     let digest = digest_of(stored)
     if move n.confirm(realm_id, wanted, digest) is .Some(ring) { return move ring }
     let keys = std.sync.Shared.new(Keyring.load(stored))
@@ -94,21 +112,30 @@ priv fn place(all: Vec<Entry>, realm_id: str) -> Option<u64> {
     .None
 }
 
-/// The version of the keys in memory.
-priv fn Niche.known(n: Niche, realm_id: str) -> Option<i64> {
-    std.sync.Shared.with_mutex(n.entries) { mut all => if place(all, realm_id) is .Some(i) { .Some(all[i].version) } else { .None } }
+/// The entries in the part of the memory where the realm is.
+priv fn Niche.bay<R: ?Discard>(n: Niche, realm_id: str, f: |mut Vec<Entry>| -> R from { f }) -> R {
+    std.sync.Shared.with(n.bays) { bays => bays[bay_of(realm_id)].with(f) }
 }
 
-priv fn Niche.lookup(n: Niche, realm_id: str, version: i64) -> Option<Ring> {
-    std.sync.Shared.with_mutex(n.entries) { mut all =>
+/// The version of the keys in memory.
+priv fn Niche.known(n: Niche, realm_id: str) -> Option<i64> {
+    n.bay(realm_id) { mut all => if place(all, realm_id) is .Some(i) { .Some(all[i].version) } else { .None } }
+}
+
+fn Niche.lookup(n: Niche, realm_id: str, version: i64) -> Option<Ring> {
+    n.bay(realm_id) { mut all =>
         let .Some(i) = place(all, realm_id) else { return .None }
-        if all[i].version >= version { .Some(Ring { keys: std.sync.Shared.share(all[i].ring) }) } else { .None }
+        if all[i].version < version { return .None }
+        let ring = Ring { keys: std.sync.Shared.share(all[i].ring) }
+        // The first one in the list goes first.
+        if i + 1 < all.len() && move (try all.remove(i)) is .Ok(entry) { all.push_linear(move entry) }
+        .Some(move ring)
     }
 }
 
 /// Moves the entry to a newer version if its keys are still the same.
 priv fn Niche.confirm(n: Niche, realm_id: str, version: i64, digest: [u8; 32]) -> Option<Ring> {
-    std.sync.Shared.with_mutex(n.entries) { mut all =>
+    n.bay(realm_id) { mut all =>
         let .Some(i) = place(all, realm_id) else { return .None }
         if all[i].digest != digest { return .None }
         all[i].version = std.num.max(all[i].version, version)
@@ -116,21 +143,28 @@ priv fn Niche.confirm(n: Niche, realm_id: str, version: i64, digest: [u8; 32]) -
     }
 }
 
+/// Returns the entry that has to go.
+priv fn put_entry(mut all: Vec<Entry>, move waiting: Option<Entry>) -> Option<Entry> {
+    let .Some(fresh) = move waiting else { return .None }
+    let old = place(all, fresh.realm_id)
+    if old is .Some(i) && all[i].version > fresh.version { return .Some(move fresh) }
+    all.push_linear(move fresh)
+    if old is .Some(i) { (try all.remove(i)).ok() } else if all.len() > BAY_SIZE { (try all.remove(0)).ok() } else { .None }
+}
+
 /// Puts an entry in place of the realm's old one, unless another worker already has a newer one.
-priv fn Niche.keep(n: Niche, move fresh: Entry) {
-    let extra: Option<Entry> = std.sync.Shared.with_mutex(n.entries) { mut all =>
-        let old = place(all, fresh.realm_id)
-        if old is .Some(i) && all[i].version > fresh.version { return .Some(move fresh) }
-        all.push_linear(move fresh)
-        if old is .Some(i) { (try all.remove(i)).ok() } else if all.len() > MAX_RINGS { (try all.remove(0)).ok() } else { .None }
-    }
+fn Niche.keep(n: Niche, move fresh: Entry) {
+    let realm_id = fresh.realm_id.clone()
+    let waiting: Option<Entry> = .Some(move fresh)
+    let extra: Option<Entry> = n.bay(realm_id) { mut all => put_entry(mut all, waiting.take()) }
     // Outside the lock, because it wipes the keys.
     if move extra is .Some(entry) { drop_entry(move entry) }
+    if move waiting is .Some(entry) { drop_entry(move entry) }
 }
 
 /// Drops the keys of a realm that was deleted.
 pub fn Niche.forget(n: Niche, realm_id: str) {
-    let gone: Option<Entry> = std.sync.Shared.with_mutex(n.entries) { mut all => if place(all, realm_id) is .Some(i) { (try all.remove(i)).ok() } else { .None } }
+    let gone: Option<Entry> = n.bay(realm_id) { mut all => if place(all, realm_id) is .Some(i) { (try all.remove(i)).ok() } else { .None } }
     if move gone is .Some(entry) { drop_entry(move entry) }
 }
 
