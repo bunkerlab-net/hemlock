@@ -24,7 +24,13 @@ KUBECONFIG="$PWD/.tmp/kind-hemlock.yaml" kubectl --context kind-hemlock \
 
 Tilt also starts [Mailpit](https://mailpit.axllent.org), a mail server that keeps every mail and delivers none. Read the mails at `http://localhost:8025`. In a realm's email settings, use the host `mailpit-smtp` and port `25`, without encryption or login. Mailpit is for local development and isn't part of the Hemlock chart. In production, use your own mail server or a service such as Amazon SES.
 
-Open `http://hemlock.localhost:8080/robots.txt`. Stop Tilt and the port forward, then run `scripts/cluster-down.sh`. To test rollouts and database failure instead, run `scripts/cluster-e2e.sh` with no existing `hemlock` cluster. It creates and removes its own cluster.
+To try the login, open the following address and sign in as `admin` with the password `admin`. This account exists only on the local cluster. Hemlock has no admin console yet, so a successful login ends at "Resource not found".
+
+```text
+http://hemlock.localhost:8080/realms/master/protocol/openid-connect/auth?client_id=security-admin-console&redirect_uri=http://hemlock.localhost:8080/admin/master/console/&response_type=code&scope=openid&code_challenge=_MCqxv6x_t74HKKKFMYYgDLWXLgQXrG12ugAr-WbWgU&code_challenge_method=S256
+```
+
+Stop Tilt and the port forward, then run `scripts/cluster-down.sh`. To test rollouts and database failure instead, run `scripts/cluster-e2e.sh` with no existing `hemlock` cluster. It creates and removes its own cluster.
 
 ## Run one container with SQLite
 
