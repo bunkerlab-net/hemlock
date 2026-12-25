@@ -1,0 +1,119 @@
+/// Security keys that a browser registered in Keycloak, and keys of Hemlock that Keycloak took.
+/// `scripts/record-passkey.sh` recorded them.
+namespace antigen
+
+/// The note that a page of ours with this challenge would have left.
+priv fn note_for(step: std.json.Value) -> str needs { sql.Db } fails { sql.Error } { "${text(step, "challenge")}.${marrow.database_time()? + 60_000}" }
+
+priv fn kind_in(step: std.json.Value) -> antigen.passkey.Kind { if text(step, "kind") == SECURITY_KEY { .SecondFactor } else { .Passwordless } }
+
+/// The user of a step in the export of Keycloak.
+priv fn exported_user(file: std.json.Value, name: str) -> std.json.Value fails { std.Malformed } {
+    for own in items(field(file, "users")) { if text(own, "username") == name { return own.clone() } }
+    fail std.Malformed { at: 0 }
+}
+
+/// What Keycloak stored for the kind of key in a step.
+priv fn stored_by_keycloak(file: std.json.Value, step: std.json.Value) -> plasma.Credential fails { std.Malformed, plasma.Rejected } {
+    let all: Vec<plasma.Credential> = plasma.decode(field(exported_user(file, text(step, "who"))?, "credentials").encode())?
+    for own in all { if is_type(own, text(step, "kind")) { return own.clone() } }
+    fail std.Malformed { at: 0 }
+}
+
+priv fn login_form(step: std.json.Value) -> antigen.passkey.LoginForm {
+    let form = field(step, "form")
+    antigen.passkey.LoginForm {
+        credential_id: text(form, "credentialId"), client_data_json: text(form, "clientDataJSON"), authenticator_data: text(form, "authenticatorData"),
+        signature: text(form, "signature"), user_handle: text(form, "userHandle"),
+    }
+}
+
+/// `credentialData` with another count.
+priv fn counted(data: str, sign_count: i64) -> str fails { std.NotFound } {
+    let start = data.find("\"counter\":")? + 10
+    let end = start + data[start..].find(",")?
+    "${data[..start]}$sign_count${data[end..]}"
+}
+
+test "a key registers here as it did in Keycloak, and what is stored is the same" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } {
+            plant()?
+            let file = recorded("passkeys")?
+            let rules = rules_for(realm_of(field(file, "settings"))?)?
+            assert rules.passkeys.is_offered
+            let site = antigen.passkey.Site.of_url(text(file, "url"))
+            let count: u64 = 0
+            for step in items(field(file, "steps")) {
+                assert field(step, "worked").as_bool() == .Some(true)
+                let theirs = stored_by_keycloak(file, step)?
+                let user_id = text(exported_user(file, text(step, "who"))?, "id")
+                if text(step, "do") == "register" {
+                    plant_user(user_id)?
+                    let form = field(step, "form")
+                    let made = antigen.passkey.register(rules, kind_in(step), site, [], user_id, note_for(step)?, antigen.passkey.RegisterForm {
+                        client_data_json: text(form, "clientDataJSON"), attestation_object: text(form, "attestationObject"), authenticator_label: text(form, "authenticatorLabel"),
+                        transports: text(form, "transports"), authenticator_attachment: text(form, "authenticatorAttachment"),
+                    })?
+                    assert made.key_id == text(form, "publicKeyCredentialId")
+                    let ours = antigen.credential.export(REALM, user_id)?[0]
+                    // Keycloak counted one login more.
+                    assert ours.credential_data == .Some(counted(theirs.credential_data ?? "", 1)?)
+                    assert ours.type == theirs.type && ours.user_label == theirs.user_label && ours.secret_data == theirs.secret_data
+                    count += 1
+                }
+            }
+            assert count == 2
+        }
+    }
+}
+
+test "a key of a Keycloak export logs in here, and its count goes on" {
+    provide { std.sys.Host, Hemostat.Live(roomy()) } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } {
+            plant()?
+            let file = recorded("passkeys")?
+            let rules = rules_for(realm_of(field(file, "settings"))?)?
+            let site = antigen.passkey.Site.of_url(text(file, "url"))
+            let count: u64 = 0
+            for own in items(field(file, "users")) { plant_user(text(own, "id"))? }
+            for step in items(field(file, "steps")) {
+                if text(step, "do") != "login" { continue }
+                let user_id = text(exported_user(file, text(step, "who"))?, "id")
+                let theirs = stored_by_keycloak(file, step)?
+                let after = theirs.credential_data ?? ""
+                let sign_count = field(std.json.Value.parse(after)?, "counter").as_i64() ?? 0
+                theirs.credential_data = .Some(counted(after, sign_count - 1)?)
+                let ready = antigen.credential.prepare(rules, antigen.password.Person {}, [], [theirs], .File, 0)?
+                assert ready.warnings.is_empty()
+                antigen.credential.store(rules, user_id, ready, 0)?
+                // A second factor belongs to somebody who is known already, and a passkey says whose it is.
+                let known_user: Option<str> = if kind_in(step) is .SecondFactor { .Some(user_id.clone()) } else { .None }
+                let entered = antigen.passkey.log_in(rules, kind_in(step), site, known_user, note_for(step)?, login_form(step))?
+                assert entered.user_id == user_id && entered.is_verification_checked == (kind_in(step) is .Passwordless)
+                // Now the export is the one that Keycloak wrote after the same login.
+                let ours = antigen.credential.export(REALM, user_id)?
+                assert ours[ours.len() - 1].credential_data == .Some(after)
+                count += 1
+            }
+            assert count == 4
+        }
+    }
+}
+
+test "Keycloak logged in with keys that were registered here" {
+    let file = provide { std.sys.Host } { recorded("passkeys")? }
+    let made = provide { std.sys.Host } { recorded("passkeys_made")? }
+    let ours: Vec<plasma.Credential> = plasma.decode(field(made, "credentials").encode())?
+    let count: u64 = 0
+    for step in items(field(file, "steps")) {
+        if text(step, "who") != "cid" { continue }
+        assert text(step, "do") == "login" && field(step, "worked").as_bool() == .Some(true)
+        for own in ours {
+            if !is_type(own, text(step, "kind")) { continue }
+            assert stored_by_keycloak(file, step)?.credential_data == .Some(counted(own.credential_data ?? "", 3)?)
+            count += 1
+        }
+    }
+    assert count == 2
+}

@@ -1,0 +1,190 @@
+/// Attestation: what an authenticator says about itself when it makes a credential (WebAuthn, sections 6.5
+/// and 8). This file has the parts that all formats share, and the short formats.
+namespace epitope
+
+/// Who vouches for an authenticator.
+@derive(Copy, Eq, Show)
+pub enum Voucher {
+    /// Nobody was asked, or nobody answered.
+    Nobody,
+    /// The new credential itself.
+    Itself,
+    /// A certificate, which [[register]] has followed to a trusted one.
+    Certificate,
+}
+
+/// An attestation statement with everything that it is about.
+struct Statement {
+    format: str,
+    /// The values of `attStmt` by name, as far as any format has them.
+    algorithm: Option<i64>,
+    signature: Vec<u8>,
+    /// The certificates in DER, that of the authenticator first. `.None` if there is no `x5c`.
+    chain: Option<Vec<Vec<u8>>>,
+    version: str,
+    response: Vec<u8>,
+    cert_info: Vec<u8>,
+    public_area: Vec<u8>,
+    is_empty: bool,
+    /// What most formats sign: the authenticator data, and the hash of the client data.
+    signed: Vec<u8>,
+    client_hash: [u8; 32],
+}
+
+/// The attestation object: the format of the statement, and the authenticator data as it was signed.
+struct AttestationObject { doc: cbor.Doc, format: str, authenticator_data: Vec<u8> }
+
+priv fn bytes_of(doc: cbor.Doc, data: [u8], map: cbor.NodeId, name: str) -> Vec<u8> fails { Rejected } {
+    let .Some(id) = doc.get_text(map, data, name) else { return [] }
+    let .Some(own) = doc.as_bytes(id, data) else { fail bad_statement("$name has the wrong type") }
+    std.slice.to_vec(own)
+}
+
+priv fn chain_of(doc: cbor.Doc, data: [u8], map: cbor.NodeId) -> Option<Vec<Vec<u8>>> fails { Rejected } {
+    let .Some(id) = doc.get_text(map, data, "x5c") else { return .None }
+    if doc.kind(id) != .Array { fail bad_statement("x5c has the wrong type") }
+    let out: Vec<Vec<u8>> = []
+    let all = doc.array_iter(id)
+    while all.next(doc) is .Some(one) {
+        let .Some(own) = doc.as_bytes(one, data) else { fail bad_statement("x5c has the wrong type") }
+        out.push(std.slice.to_vec(own))
+    }
+    .Some(move out)
+}
+
+fn AttestationObject.read(data: [u8]) -> AttestationObject fails { Rejected } {
+    let what = "attestation object"
+    let doc = cbor.Doc.parse_with(data, limits(false)) catch { _ => fail malformed(what) }
+    let root = doc.root()
+    let .Some(format_id) = doc.get_text(root, data, "fmt") else { fail malformed(what) }
+    let .Some(format) = doc.as_str(format_id, data) else { fail malformed(what) }
+    let .Some(data_id) = doc.get_text(root, data, "authData") else { fail malformed(what) }
+    let .Some(own) = doc.as_bytes(data_id, data) else { fail malformed(what) }
+    let authenticator_data = std.slice.to_vec(own)
+    AttestationObject { doc: move doc, format, authenticator_data }
+}
+
+/// The statement in the object. `data` is what [[AttestationObject.read]] took.
+fn AttestationObject.statement(o: AttestationObject, data: [u8], client_hash: [u8; 32]) -> Statement fails { Rejected } {
+    let doc = o.doc
+    let .Some(map) = doc.get_text(doc.root(), data, "attStmt") else { fail bad_statement("it is not there") }
+    if doc.kind(map) != .Map { fail bad_statement("it has the wrong type") }
+    let algorithm: Option<i64> = .None
+    if doc.get_text(map, data, "alg") is .Some(id) {
+        algorithm = doc.as_i64(id)
+        if algorithm.is_none() { fail bad_statement("alg has the wrong type") }
+    }
+    let version = ""
+    if doc.get_text(map, data, "ver") is .Some(id) { version = doc.as_str(id, data) ?? fail bad_statement("ver has the wrong type") }
+    Statement {
+        format: o.format.clone(), algorithm, version,
+        signature: bytes_of(doc, data, map, "sig")?, chain: chain_of(doc, data, map)?, response: bytes_of(doc, data, map, "response")?,
+        cert_info: bytes_of(doc, data, map, "certInfo")?, public_area: bytes_of(doc, data, map, "pubArea")?,
+        is_empty: doc.len(map) == 0, signed: joined(o.authenticator_data, client_hash), client_hash,
+    }
+}
+
+fn Statement.algorithm_or_fail(s: Statement) -> Algorithm fails { Rejected } {
+    let .Some(id) = s.algorithm else { fail bad_statement("it has no alg") }
+    Algorithm.from_id(id) ?? fail bad_statement("its algorithm is not supported")
+}
+
+/// The certificates of `x5c`, of which there has to be one at least.
+fn Statement.certificates(s: Statement) -> Vec<clot.Certificate> fails { Rejected } {
+    let .Some(chain) = s.chain else { fail bad_statement("it has no certificate") }
+    if chain.is_empty() || chain.len() > 8 { fail bad_statement("it has no certificate, or too many") }
+    let out: Vec<clot.Certificate> = []
+    for der in chain { out.push(clot.Certificate.from_der(der) catch { _ => fail bad_statement("a certificate cannot be read") }) }
+    out
+}
+
+fn pedigree(c: clot.Certificate) -> clot.Pedigree fails { Rejected } {
+    c.pedigree() catch { _ => fail bad_statement("a certificate cannot be read") }
+}
+
+/// `id-fido-gen-ce-aaguid`, 1.3.6.1.4.1.45724.1.1.4: the model that a certificate is for.
+priv const OID_AAGUID: [u8; 11] = [0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0xe5, 0x1c, 0x01, 0x01, 0x04]
+/// 1.2.840.113635.100.8.2, where Apple has the hash of what it vouches for.
+priv const OID_APPLE_NONCE: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x63, 0x64, 0x08, 0x02]
+
+/// Fails if the certificate is for another model than the authenticator says.
+fn check_model(own: clot.Pedigree, aaguid: [u8; 16]) fails { Rejected } {
+    let .Some(extension) = own.extension(OID_AAGUID) else { return }
+    let .Some(model) = octets(extension.value) else { fail bad_statement("the AAGUID of its certificate cannot be read") }
+    if !std.bytes.eq(model, aaguid) { fail bad_statement("its certificate is for another AAGUID") }
+}
+
+/// Fails unless the statement is right. Returns who vouches, and the certificates to follow.
+fn Statement.check(s: Statement, own: Attested, rp_id_hash: [u8; 32], now_ms: i64) -> (Voucher, Vec<clot.Certificate>) fails { Rejected } {
+    match s.format {
+        "none" => {
+            if !s.is_empty { fail bad_statement("the format none has no statement") }
+            (.Nobody, [])
+        }
+        "packed" => s.check_packed(own)?,
+        "fido-u2f" => (.Certificate, s.check_u2f(own, rp_id_hash)?),
+        "apple" => (.Certificate, s.check_apple(own)?),
+        "tpm" => (.Certificate, s.check_tpm(own)?),
+        "android-key" => (.Certificate, s.check_android_key(own)?),
+        "android-safetynet" => (.Certificate, s.check_safetynet(now_ms)?),
+        _ => fail Rejected.FormatNotAccepted { format: s.format.clone() },
+    }
+}
+
+/// Section 8.2.
+priv fn Statement.check_packed(s: Statement, own: Attested) -> (Voucher, Vec<clot.Certificate>) fails { Rejected } {
+    let algorithm = s.algorithm_or_fail()?
+    if s.chain.is_none() {
+        if algorithm != own.key.algorithm { fail bad_statement("its algorithm is not that of the credential") }
+        if !algorithm.is_signed(own.key.key, s.signed, s.signature) { fail Rejected.BadSignature }
+        return (.Itself, [])
+    }
+    let chain = s.certificates()?
+    let first = chain[0]
+    if !algorithm.is_signed(first.key, s.signed, s.signature) { fail Rejected.BadSignature }
+    // Section 8.2.1.
+    let about = pedigree(first)?
+    if about.version != 3 { fail bad_statement("its certificate is not of version 3") }
+    let subject = first.subject_der()
+    for (oid, what) in [(clot.OID_COUNTRY, "country"), (clot.OID_ORGANIZATION, "organization"), (clot.OID_NAME, "name")] {
+        let texts = clot.name_texts(subject, oid)
+        if texts.is_empty() || texts[0].is_empty() { fail bad_statement("its certificate names no $what") }
+    }
+    if clot.name_texts(subject, clot.OID_UNIT) != ["Authenticator Attestation"] { fail bad_statement("its certificate is not for authenticators") }
+    if about.is_authority { fail bad_statement("its certificate may sign others") }
+    check_model(about, own.aaguid)?
+    (.Certificate, move chain)
+}
+
+/// Section 8.6. The signature says nothing about the AAGUID, so [[register]] accepts only zeros there.
+priv fn Statement.check_u2f(s: Statement, own: Attested, rp_id_hash: [u8; 32]) -> Vec<clot.Certificate> fails { Rejected } {
+    let chain = s.certificates()?
+    if chain.len() != 1 { fail bad_statement("the format fido-u2f has exactly one certificate") }
+    if chain[0].key.kind() != (clot.KeyKind.Ec { curve: .P256 }) { fail bad_statement("the key of its certificate is not on the curve P-256") }
+    if own.key.algorithm != .ES256 { fail bad_statement("the format fido-u2f is only for ES256") }
+    let signed: Vec<u8> = [0]
+    signed.push_bytes(rp_id_hash)
+    signed.push_bytes(s.client_hash)
+    signed.push_bytes(own.id)
+    signed.push_bytes(own.key.key.point() ?? [])
+    if !Algorithm.ES256.is_signed(chain[0].key, signed, s.signature) { fail Rejected.BadSignature }
+    chain
+}
+
+/// Section 8.8.
+priv fn Statement.check_apple(s: Statement, own: Attested) -> Vec<clot.Certificate> fails { Rejected } {
+    let chain = s.certificates()?
+    let about = pedigree(chain[0])?
+    let .Some(extension) = about.extension(OID_APPLE_NONCE) else { fail bad_statement("its certificate has no nonce") }
+    let .Some(nonce) = apple_nonce(extension.value) else { fail bad_statement("the nonce of its certificate cannot be read") }
+    if !std.bytes.eq(nonce, std.crypto.sha256(s.signed)) { fail bad_statement("its certificate is for another answer") }
+    if !chain[0].key.equals(own.key.key) { fail bad_statement("its certificate is for another key") }
+    chain
+}
+
+/// `SEQUENCE { [1] EXPLICIT OCTET STRING }`.
+priv fn apple_nonce(value: [u8]) -> Option<Vec<u8>> {
+    let parts = whole_value(value, SEQUENCE)?.parts(value)?
+    if parts.len() != 1 || parts[0].number != 1 || parts[0].class != OWN_NESTED { return .None }
+    octets(parts[0].contents(value))
+}

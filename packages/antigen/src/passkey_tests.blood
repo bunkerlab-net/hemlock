@@ -1,0 +1,517 @@
+/// Registrations and logins of security keys with everything around the answer: the policy, the challenge, the
+/// user and the stored credential. `epitope` tests the answer itself.
+namespace antigen
+
+priv const SITE_URL: str = "https://login.example.org:8443/realms/garden/login"
+/// "ann" and "bob" in base64url.
+priv const HANDLE_OF_ANN: str = "YW5u"
+priv const HANDLE_OF_BOB: str = "Ym9i"
+
+/// A software authenticator that holds one key.
+priv struct Fob {
+    /// PKCS #8.
+    key: Vec<u8>,
+    id: Vec<u8>,
+    sign_count: u32 = 0,
+    /// Present and verified.
+    flags: u8 = 0x05,
+    origin: str = "https://login.example.org:8443",
+    rp_id: str = "login.example.org",
+    challenge: Option<str> = .None,
+}
+
+priv fn new_fob(id: Vec<u8>) -> Fob needs { std.sys.Random } fails { clot.Error } {
+    let made = clot.Thrombin.generate_ec(.P256)?
+    defer made.wipe()
+    let file = made.to_pkcs8()
+    defer std.crypto.Secret.wipe(move file)
+    Fob { key: std.slice.to_vec(file.expose_bytes()), id: id.clone() }
+}
+
+priv fn Fob.public_key(f: Fob) -> Vec<u8> fails { clot.Error } {
+    let key = clot.Thrombin.from_der(f.key)?
+    defer key.wipe()
+    epitope.CoseKey { algorithm: .ES256, key: key.public().to_owned() }.write()
+}
+
+priv fn Fob.client_data(f: Fob, type: str, page: str) -> str fails { std.Malformed, std.json.Bad } {
+    let challenge = f.challenge.clone() ?? text(std.json.Value.parse(page)?, "challenge")
+    "{\"type\":\"webauthn.$type\",\"challenge\":\"$challenge\",\"origin\":\"${f.origin}\",\"crossOrigin\":false}"
+}
+
+priv fn Fob.head(f: Fob, flags: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(std.crypto.sha256(f.rp_id))
+    out.push(flags)
+    out.push_u32_be(f.sign_count)
+    out
+}
+
+/// Fills in the form `register` from the settings of the page.
+priv fn Fob.enroll(f: Fob, page: str, label: str) -> antigen.passkey.RegisterForm fails { clot.Error, std.Malformed, std.json.Bad } {
+    let data = f.head(f.flags | 0x40)
+    data.push_bytes([0u8; 16])
+    data.push_u16_be(f.id.len().to_u16())
+    data.push_bytes(f.id)
+    data.push_bytes(f.public_key()?)
+    // {"fmt": "none", "attStmt": {}, "authData": data} in CBOR.
+    let object: Vec<u8> = [0xa3]
+    object.push_bytes("cfmtdnonegattStmt")
+    object.push(0xa0)
+    object.push_bytes("hauthData")
+    object.push(0x59)
+    object.push_u16_be(data.len().to_u16())
+    object.push_bytes(data)
+    antigen.passkey.RegisterForm {
+        client_data_json: std.enc.base64_str(f.client_data("create", page)?, .UrlNoPad), attestation_object: std.enc.base64_str(object, .UrlNoPad),
+        authenticator_label: label.clone(), transports: "usb,nfc", authenticator_attachment: "cross-platform",
+    }
+}
+
+/// Fills in the form `webauth` from the settings of the page.
+priv fn Fob.present(f: Fob, page: str, handle: str) -> antigen.passkey.LoginForm needs { std.sys.Random } fails { clot.Error, std.Malformed, std.json.Bad } {
+    let client = f.client_data("get", page)?
+    let data = f.head(f.flags)
+    let signed = data.clone()
+    signed.push_bytes(std.crypto.sha256(client))
+    let key = clot.Thrombin.from_der(f.key)?
+    defer key.wipe()
+    antigen.passkey.LoginForm {
+        credential_id: std.enc.base64_str(f.id, .UrlNoPad), client_data_json: std.enc.base64_str(client, .UrlNoPad), authenticator_data: std.enc.base64_str(data, .UrlNoPad),
+        signature: std.enc.base64_str(clot.signature_to_der(key.sign(.ES256, signed)?), .UrlNoPad), user_handle: handle.clone(),
+    }
+}
+
+/// A realm whose settings a test can change.
+priv fn garden() -> plasma.Realm { plasma.Realm { id: .Some(REALM) } }
+
+priv fn rules_for(realm: plasma.Realm) -> Rules fails { antigen.policy.Rejected } { Rules.of_realm(realm, cheap())? }
+
+priv fn site() -> antigen.passkey.Site { antigen.passkey.Site.of_url(SITE_URL) }
+
+/// The page for a registration of a user, whose id is the username.
+priv fn register_page(rules: Rules, kind: antigen.passkey.Kind, name: str) -> antigen.passkey.RegisterPage needs { sql.Db, std.sys.Random } fails { sql.Error, clot.Error } {
+    antigen.passkey.begin_registration(rules, kind, site(), name, name, antigen.passkey.Texts { label: "Key", label_prompt: "Name it" })?
+}
+
+/// Sends the form of a registration. The answer is empty, or says why it did not work.
+priv fn send_enrolment(rules: Rules, kind: antigen.passkey.Kind, name: str, note: str, form: antigen.passkey.RegisterForm) -> str
+    needs { sql.Db, std.sys.Random } fails { sql.Error, clot.Error }
+{
+    try { let _ = antigen.passkey.register(rules, kind, site(), [], name, note, form)?; "" } catch { antigen.passkey.Refusal { why } => why.text(), e => fail e }
+}
+
+priv fn enroll(rules: Rules, kind: antigen.passkey.Kind, name: str, fob: Fob, label: str) -> str
+    needs { sql.Db, std.sys.Random } fails { sql.Error, clot.Error, std.Malformed, std.json.Bad }
+{
+    let page = register_page(rules, kind, name)?
+    send_enrolment(rules, kind, name, page.note, fob.enroll(page.settings, label)?)?
+}
+
+/// Sends the form of a login. The answer is the user, or says why it did not work.
+priv fn send_login(rules: Rules, kind: antigen.passkey.Kind, user_id: Option<str>, note: str, form: antigen.passkey.LoginForm) -> str needs { sql.Db } fails { sql.Error } {
+    try { antigen.passkey.log_in(rules, kind, site(), user_id, note, form)?.user_id } catch { antigen.passkey.Refusal { why } => why.text(), e => fail e }
+}
+
+priv fn unlock(rules: Rules, kind: antigen.passkey.Kind, user_id: Option<str>, fob: Fob, handle: str) -> str
+    needs { sql.Db, std.sys.Random } fails { sql.Error, clot.Error, std.Malformed, std.json.Bad }
+{
+    let page = antigen.passkey.begin_login(rules, kind, site(), user_id)?
+    send_login(rules, kind, user_id, page.note, fob.present(page.settings, handle)?)?
+}
+
+/// `credentialData` as the database has it.
+priv fn data_of(name: str) -> std.json.Value needs { sql.Db } fails { sql.Error, std.Malformed, std.json.Bad } {
+    std.json.Value.parse(marrow.credential.list(REALM, name, "")?[0].credential_data ?? "")?
+}
+
+test "the settings of a page are those that Keycloak gives its scripts" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } {
+            plant()?
+            plant_user("ann")?
+            let page = register_page(rules_for(garden())?, .SecondFactor, "ann")?
+            let settings = std.json.Value.parse(page.settings)?
+            let challenge = text(settings, "challenge")
+            assert std.enc.base64_decode_vec(challenge, .UrlNoPad)?.len() == 32 && page.note.starts_with("$challenge.")
+            assert page.settings == "{\"challenge\":\"$challenge\",\"userid\":\"YW5u\",\"username\":\"ann\",\"signatureAlgorithms\":[-7,-257],\"rpEntityName\":\"keycloak\",\"rpId\":\"login.example.org\",\"attestationConveyancePreference\":\"not specified\",\"authenticatorAttachment\":\"not specified\",\"requireResidentKey\":\"not specified\",\"residentKey\":\"not specified\",\"userVerificationRequirement\":\"not specified\",\"createTimeout\":0,\"excludeCredentialIds\":\"\",\"initLabel\":\"Key\",\"initLabelPrompt\":\"Name it\"}"
+            let passkey = std.json.Value.parse(register_page(rules_for(garden())?, .Passwordless, "ann")?.settings)?
+            assert text(passkey, "residentKey") == "required" && text(passkey, "userVerificationRequirement") == "required" && text(passkey, "challenge") != challenge
+
+            let login = antigen.passkey.begin_login(rules_for(garden())?, .Passwordless, site(), .None)?
+            challenge = text(std.json.Value.parse(login.settings)?, "challenge")
+            assert login.settings == "{\"isUserIdentified\":false,\"challenge\":\"$challenge\",\"userVerification\":\"required\",\"rpId\":\"login.example.org\",\"createTimeout\":0,\"mediation\":\"conditional\",\"authenticatorAttachment\":\"not specified\"}"
+            assert login.keys.is_empty()
+
+            // Every setting of both policies arrives, and none in the other one.
+            let realm: plasma.Realm = plasma.decode(r#"{"id":"r1","webAuthnPolicyRpEntityName":"Garden","webAuthnPolicySignatureAlgorithms":["ML-DSA-65","Ed25519","nope","ES512"],
+                "webAuthnPolicyRpId":"example.org","webAuthnPolicyAttestationConveyancePreference":"direct","webAuthnPolicyAuthenticatorAttachment":"cross-platform",
+                "webAuthnPolicyRequireResidentKey":"No","webAuthnPolicyResidentKey":"discouraged","webAuthnPolicyUserVerificationRequirement":"preferred","webAuthnPolicyCreateTimeout":30,
+                "webAuthnPolicyPasswordlessRpEntityName":"Shed","webAuthnPolicyPasswordlessSignatureAlgorithms":["nope"],"webAuthnPolicyPasswordlessRpId":"example.com",
+                "webAuthnPolicyPasswordlessAuthenticatorAttachment":"platform","webAuthnPolicyPasswordlessMediation":"optional","webAuthnPolicyPasswordlessPasskeysEnabled":true,
+                "webAuthnPolicyPasswordlessCreateTimeout":7}"#)?
+            let rules = rules_for(realm)?
+            settings = std.json.Value.parse(register_page(rules, .SecondFactor, "ann")?.settings)?
+            assert text(settings, "rpEntityName") == "Garden" && text(settings, "rpId") == "example.org" && field(settings, "signatureAlgorithms").encode() == "[-49,-8,-36]"
+            assert text(settings, "attestationConveyancePreference") == "direct" && text(settings, "authenticatorAttachment") == "cross-platform"
+            assert text(settings, "requireResidentKey") == "No" && text(settings, "residentKey") == "discouraged" && text(settings, "userVerificationRequirement") == "preferred"
+            assert field(settings, "createTimeout").as_i64() == .Some(30)
+            settings = std.json.Value.parse(register_page(rules, .Passwordless, "ann")?.settings)?
+            assert text(settings, "rpEntityName") == "Shed" && field(settings, "signatureAlgorithms").encode() == "[-7,-257]" && field(settings, "createTimeout").as_i64() == .Some(7)
+            settings = std.json.Value.parse(antigen.passkey.begin_login(rules, .Passwordless, site(), .Some("ann"))?.settings)?
+            assert text(settings, "mediation") == "optional" && text(settings, "rpId") == "example.com" && text(settings, "authenticatorAttachment") == "platform"
+            assert field(settings, "isUserIdentified").as_bool() == .Some(true)
+            assert rules.passkeys.is_offered && !rules.security_keys.is_offered && !rules_for(garden())?.passkeys.is_offered
+        }
+    }
+}
+
+test "a registered key logs in, and is stored as Keycloak stores it" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } {
+            plant()?
+            plant_user("ann")?
+            let rules = rules_for(garden())?
+            for kind in [antigen.passkey.Kind.SecondFactor, antigen.passkey.Kind.Passwordless] {
+                let fob = Fob { sign_count: 3, ..new_fob([0xfb, 0xff, if kind is .SecondFactor { 1u8 } else { 2 }])? }
+                assert enroll(rules, kind, "ann", fob, "blue")? == ""
+                let own = marrow.credential.list(REALM, "ann", kind.type_name())?[0]
+                assert own.user_label == .Some("blue") && own.secret_data == .Some("{}")
+                let public_key = std.enc.base64_str(fob.public_key()?, .UrlNoPad)
+                assert own.credential_data == .Some("{\"aaguid\":\"00000000-0000-0000-0000-000000000000\",\"credentialId\":\"${std.enc.base64_str(fob.id, .Standard)}\",\"counter\":3,\"credentialPublicKey\":\"$public_key\",\"attestationStatementFormat\":\"none\",\"transports\":[\"usb\",\"nfc\"],\"backupEligible\":false,\"backupState\":false}")
+                let file = antigen.credential.export(REALM, "ann")?
+                assert file[file.len() - 1].credential_data == .Some((own.credential_data ?? "").replace(",\"backupEligible\":false,\"backupState\":false", ""))
+
+                let keys = antigen.passkey.keys(rules, kind, "ann")?
+                assert keys.len() == 1 && keys[0].key_id == std.enc.base64_str(fob.id, .UrlNoPad) && keys[0].label == .Some("blue") && keys[0].maker.is_none()
+                fob.sign_count = 4
+                // The key names the user, the page did, or both.
+                assert unlock(rules, kind, .None, fob, HANDLE_OF_ANN)? == "ann"
+                fob.sign_count = 9
+                assert unlock(rules, kind, .Some("ann"), fob, "")? == "ann"
+                assert unlock(rules, kind, .Some("ann"), fob, HANDLE_OF_ANN)? == "Malicious counter value is detected. Cloned authenticators exist in parallel."
+                fob.sign_count = 10
+                assert unlock(rules, kind, .Some("ann"), fob, HANDLE_OF_ANN)? == "ann"
+                assert (marrow.credential.list(REALM, "ann", kind.type_name())?[0].credential_data ?? "").contains("\"counter\":10,")
+            }
+        }
+    }
+}
+
+test "a registration with one wrong thing is refused" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } {
+            plant()?
+            for name in ["ann", "bob"] { plant_user(name)? }
+            let rules = rules_for(garden())?
+            let fob = new_fob([1])?
+            let page = register_page(rules, .SecondFactor, "ann")?
+            let form = fob.enroll(page.settings, "blue")?
+            // Each of these uses up a challenge or needs none, and stores nothing.
+            assert send_enrolment(rules, .SecondFactor, "ann", page.note, antigen.passkey.RegisterForm { error: "NotAllowedError: no", ..form.clone() })? == "NotAllowedError: no"
+            let spent = "The challenge has already been used, or has expired"
+            for note in ["", "x", "${text(std.json.Value.parse(page.settings)?, "challenge")}.", "${text(std.json.Value.parse(page.settings)?, "challenge")}.5"] {
+                assert send_enrolment(rules, .SecondFactor, "ann", note, form)? == spent
+            }
+            let other = register_page(rules, .SecondFactor, "ann")?
+            assert send_enrolment(rules, .SecondFactor, "ann", other.note, form)? == "The actual challenge does not match the expected challenge"
+            for bad in [
+                antigen.passkey.RegisterForm { client_data_json: "", ..form.clone() }, antigen.passkey.RegisterForm { attestation_object: "", ..form.clone() },
+            ] { assert send_enrolment(rules, .SecondFactor, "ann", register_page(rules, .SecondFactor, "ann")?.note, bad)? == "Missing compulsory webauthn parameters" }
+            assert marrow.credential.list(REALM, "ann", "")?.is_empty()
+
+            // The form works once.
+            assert send_enrolment(rules, .SecondFactor, "ann", page.note, form)? == ""
+            assert send_enrolment(rules, .SecondFactor, "ann", page.note, form)? == spent
+            // The id is taken, also for somebody else and as a passkey.
+            for (name, kind) in [("ann", antigen.passkey.Kind.SecondFactor), ("bob", .SecondFactor), ("bob", .Passwordless)] {
+                assert enroll(rules, kind, name, fob, "red")? == "The credential id is registered already"
+            }
+            assert enroll(rules, .SecondFactor, "ann", new_fob([2])?, "BLUE")? == LABEL_TAKEN
+            assert enroll(rules, .SecondFactor, "ann", new_fob([2])?, "x".repeat(256))? == "The label of the credential is too long, or has a character that cannot be stored"
+            assert enroll(rules, .Passwordless, "ann", new_fob([2])?, "blue")? == ""
+            assert marrow.credential.list(REALM, "ann", "")?.len() == 2 && marrow.credential.list(REALM, "bob", "")?.is_empty()
+            // Once it is deleted, the id is free again.
+            antigen.credential.remove(REALM, "ann", marrow.credential.list(REALM, "ann", SECURITY_KEY)?[0].id ?? "")?
+            assert enroll(rules, .SecondFactor, "bob", fob, "red")? == ""
+        }
+    }
+}
+
+test "the policy of the realm decides about a registration" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } {
+            plant()?
+            plant_user("ann")?
+            let fob = new_fob([1])?
+            let unverified = Fob { flags: 0x01, ..new_fob([2])? }
+            let elsewhere = Fob { origin: "https://shop.example.org", ..new_fob([3])? }
+            let parent = Fob { rp_id: "example.org", ..new_fob([4])? }
+            let cases: Vec<(plasma.Realm, Fob, str)> = [
+                (plasma.Realm { web_authn_policy_signature_algorithms: .Some(["RS256"]), ..garden() }, fob.clone(), "alg not listed"),
+                (plasma.Realm { web_authn_policy_attestation_conveyance_preference: .Some("direct"), ..garden() }, fob.clone(), "format 'none'"),
+                (plasma.Realm { web_authn_policy_authenticator_attachment: .Some("platform"), ..garden() }, fob.clone(), "Policy requires 'platform' authenticator attachment but got 'cross-platform'"),
+                (plasma.Realm { web_authn_policy_user_verification_requirement: .Some("required"), ..garden() }, unverified.clone(), "verified"),
+                (garden(), elsewhere.clone(), "origin"),
+                (garden(), parent.clone(), "rpIdHash"),
+                (plasma.Realm { web_authn_policy_acceptable_aaguids: .Some(["d8522d9f-575b-4866-88a9-ba99fa02f35b"]), ..garden() }, fob.clone(), "Acceptable AAGUIDs"),
+            ]
+            let wrong: Vec<str> = []
+            for (realm, own, why) in cases {
+                let said = enroll(rules_for(realm)?, .SecondFactor, "ann", own, "x")?
+                if said.is_empty() || !std.text.ascii_lower_str(said).contains(std.text.ascii_lower_str(why)) { wrong.push("$said for $why") }
+            }
+            expect_none(wrong)
+            // And what is refused above is fine where the realm allows it.
+            let open = plasma.Realm {
+                web_authn_policy_authenticator_attachment: .Some("cross-platform"), web_authn_policy_user_verification_requirement: .Some("preferred"),
+                web_authn_policy_attestation_conveyance_preference: .Some("none"), web_authn_policy_extra_origins: .Some(["https://shop.example.org"]), ..garden()
+            }
+            assert enroll(rules_for(open)?, .SecondFactor, "ann", unverified, "a")? == "" && enroll(rules_for(open)?, .SecondFactor, "ann", elsewhere, "b")? == ""
+            assert unlock(rules_for(open)?, .SecondFactor, .Some("ann"), elsewhere, "")? == "ann" && unlock(rules_for(garden())?, .SecondFactor, .Some("ann"), elsewhere, "")? != "ann"
+            assert enroll(rules_for(plasma.Realm { web_authn_policy_rp_id: .Some("example.org"), ..garden() })?, .SecondFactor, "ann", parent, "c")? == ""
+            // The admin pages send one empty text for a list that is empty, and Keycloak takes commas apart.
+            let hollow = plasma.Realm { web_authn_policy_acceptable_aaguids: .Some([""]), ..garden() }
+            assert enroll(rules_for(hollow)?, .SecondFactor, "ann", Fob { id: [5], ..fob.clone() }, "e")? == ""
+            let joined = plasma.Realm {
+                web_authn_policy_extra_origins: .Some(["", "https://a.example,https://shop.example.org"]), web_authn_policy_signature_algorithms: .Some(["RS256,ES256"]), ..garden()
+            }
+            assert enroll(rules_for(joined)?, .SecondFactor, "ann", Fob { id: [6], ..elsewhere.clone() }, "f")? == ""
+            // The browser did not say how the authenticator is attached.
+            let rules = rules_for(open)?
+            let page = register_page(rules, .SecondFactor, "ann")?
+            let form = fob.enroll(page.settings, "d")?
+            form.authenticator_attachment = " "
+            assert send_enrolment(rules, .SecondFactor, "ann", page.note, form)? == "Authenticator attachment is required by the policy but was not provided by the client."
+            page = register_page(rules, .SecondFactor, "ann")?
+            form = fob.enroll(page.settings, "d")?
+            form.authenticator_attachment = "plugged"
+            assert send_enrolment(rules, .SecondFactor, "ann", page.note, form)? == "Unexpected authenticator attachment value. Possible values are: platform, cross-platform"
+
+            // One key of a user on each authenticator, if the realm wants that.
+            assert text(std.json.Value.parse(register_page(rules, .SecondFactor, "ann")?.settings)?, "excludeCredentialIds") == ""
+            let strict = rules_for(plasma.Realm { web_authn_policy_avoid_same_authenticator_register: .Some(true), ..garden() })?
+            assert text(std.json.Value.parse(register_page(strict, .SecondFactor, "ann")?.settings)?, "excludeCredentialIds") == "Ag,Aw,BA,BQ,Bg"
+        }
+    }
+}
+
+test "a login with one wrong thing is refused" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } {
+            plant()?
+            for name in ["ann", "bob"] { plant_user(name)? }
+            let rules = rules_for(garden())?
+            let (fob, of_bob) = (new_fob([1])?, new_fob([2])?)
+            assert enroll(rules, .Passwordless, "ann", fob, "x")? == "" && enroll(rules, .Passwordless, "bob", of_bob, "x")? == ""
+
+            let nobody = "Nobody has this credential"
+            assert unlock(rules, .Passwordless, .None, fob, "")? == nobody
+            assert unlock(rules, .Passwordless, .None, fob, "Y2FybA")? == nobody
+            assert unlock(rules, .Passwordless, .None, fob, "_w")? == nobody
+            assert unlock(rules, .Passwordless, .None, fob, HANDLE_OF_BOB)? == nobody
+            assert unlock(rules, .Passwordless, .Some("bob"), fob, "")? == nobody
+            assert unlock(rules, .Passwordless, .Some("bob"), fob, HANDLE_OF_ANN)? == "The credential belongs to another user"
+            assert unlock(rules, .Passwordless, .None, new_fob([9])?, HANDLE_OF_ANN)? == nobody
+            // A passkey is no second factor.
+            assert unlock(rules, .SecondFactor, .Some("ann"), fob, HANDLE_OF_ANN)? == nobody
+            // The id is that of Ann, and the key is not.
+            assert unlock(rules, .Passwordless, .None, new_fob([1])?, HANDLE_OF_ANN)? == "The signature is not valid."
+            for own in [Fob { flags: 0x01, ..fob.clone() }, Fob { origin: "https://evil.example", ..fob.clone() }, Fob { rp_id: "example.org", ..fob.clone() }] {
+                assert unlock(rules, .Passwordless, .None, own, HANDLE_OF_ANN)? != "ann"
+            }
+
+            let page = antigen.passkey.begin_login(rules, .Passwordless, site(), .None)?
+            let form = fob.present(page.settings, HANDLE_OF_ANN)?
+            for bad in [
+                antigen.passkey.LoginForm { credential_id: "", ..form.clone() }, antigen.passkey.LoginForm { client_data_json: "", ..form.clone() },
+                antigen.passkey.LoginForm { authenticator_data: "", ..form.clone() }, antigen.passkey.LoginForm { signature: " ", ..form.clone() },
+            ] { assert send_login(rules, .Passwordless, .None, page.note, bad)? == "Missing compulsory webauthn parameters" }
+            assert send_login(rules, .Passwordless, .None, page.note, antigen.passkey.LoginForm { error: "AbortError", ..form.clone() })? == "AbortError"
+            let old = antigen.passkey.begin_login(rules, .Passwordless, site(), .None)?
+            assert send_login(rules, .Passwordless, .None, old.note, form)? == "The actual challenge does not match the expected challenge"
+            // The right form works once, and a refused one also uses the challenge up.
+            assert send_login(rules, .Passwordless, .None, page.note, form)? == "ann"
+            assert send_login(rules, .Passwordless, .None, page.note, form)? == "The challenge has already been used, or has expired"
+            assert send_login(rules, .Passwordless, .None, old.note, fob.present(old.settings, HANDLE_OF_ANN)?)? == "The challenge has already been used, or has expired"
+        }
+    }
+}
+
+test "an authenticator that says it may be backed up has to go on saying so" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } {
+            plant()?
+            plant_user("ann")?
+            let rules = rules_for(garden())?
+            let fob = Fob { flags: 0x0d, ..new_fob([1])? }
+            assert enroll(rules, .Passwordless, "ann", fob, "x")? == "" && field(data_of("ann")?, "backupEligible").as_bool() == .Some(true)
+            fob.flags = 0x1d
+            assert unlock(rules, .Passwordless, .None, fob, HANDLE_OF_ANN)? == "ann" && field(data_of("ann")?, "backupState").as_bool() == .Some(true)
+            fob.flags = 0x05
+            assert unlock(rules, .Passwordless, .None, fob, HANDLE_OF_ANN)? != "ann"
+            // A key from Keycloak does not say it, so the first login does.
+            let own = antigen.credential.export(REALM, "ann")?[0]
+            assert !(own.credential_data ?? "").contains("backup")
+            let _ = antigen.credential.remove(REALM, "ann", own.id ?? "")?
+            marrow.credential.create(REALM, "ann", "k", own, 0)?
+            assert unlock(rules, .Passwordless, .None, fob, HANDLE_OF_ANN)? == "ann" && field(data_of("ann")?, "backupEligible").as_bool() == .Some(false)
+            fob.flags = 0x0d
+            assert unlock(rules, .Passwordless, .None, fob, HANDLE_OF_ANN)? != "ann"
+        }
+    }
+}
+
+test "a key moves between servers in a realm file" {
+    provide { std.sys.Host, Hemostat.Live(roomy()) } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } {
+            plant()?
+            for name in ["ann", "bob"] { plant_user(name)? }
+            let rules = rules_for(garden())?
+            let fob = new_fob([1])?
+            assert enroll(rules, .Passwordless, "ann", fob, "x")? == ""
+            let file = antigen.credential.export(REALM, "ann")?
+            let _ = antigen.credential.remove(REALM, "ann", file[0].id ?? "")?
+            let ready = antigen.credential.prepare(rules, antigen.password.Person {}, [], file, .File, 0)?
+            assert ready.warnings.is_empty()
+            antigen.credential.store(rules, "ann", ready, 0)?
+            assert unlock(rules, .Passwordless, .None, fob, HANDLE_OF_ANN)? == "ann"
+            assert enroll(rules, .Passwordless, "bob", fob, "x")? == "The credential id is registered already"
+            // A key that nobody can read stays in the file, and a request with it is refused.
+            for data in ["{}", "{\"credentialId\":\"AQ==\",\"credentialPublicKey\":\"AA\"}", "{\"credentialId\":\"*\",\"credentialPublicKey\":\"${text(data_of("ann")?, "credentialPublicKey")}\"}"] {
+                let own = plasma.Credential { type: .Some("webauthn"), secret_data: .Some("{}"), credential_data: .Some(data.clone()) }
+                assert antigen.credential.prepare(rules, antigen.password.Person {}, [], [own.clone()], .File, 0)?.warnings.len() == 1
+                let is_refused = try { let _ = antigen.credential.prepare(rules, antigen.password.Person {}, [], [own], .Admin, 0)?; false } catch {
+                    antigen.credential.Unfit { .. } => true,
+                    e => fail e,
+                }
+                assert is_refused
+            }
+        }
+    }
+}
+
+test "the admin API says who made an authenticator" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } {
+            plant()?
+            plant_user("ann")?
+            let data = "{\"aaguid\":\"ea9b8d66-4d01-1d21-3ce4-b6b48cb575d4\",\"credentialId\":\"AQ==\",\"counter\":0,\"credentialPublicKey\":\"AA\",\"attestationStatementFormat\":\"none\",\"transports\":[\"internal\"]}"
+            marrow.credential.create(REALM, "ann", "k", plasma.Credential { type: .Some("webauthn"), secret_data: .Some("{}"), credential_data: .Some(data.clone()) }, 0)?
+            let shown = antigen.credential.list(REALM, "ann")?[0]
+            assert shown.secret_data.is_none()
+            assert shown.credential_data == .Some("${data[..data.len() - 1]},\"authenticatorProvider\":\"Google Password Manager\",\"iconLight\":\"google1-light.svg\",\"iconDark\":\"google1-light.svg\"}")
+            assert antigen.credential.export(REALM, "ann")?[0].credential_data == .Some(data)
+        }
+    }
+    for own in ["", "x", "|", "\n".repeat(36), "b5397666-4885-aa6b-cebf-e52262a439a", "|".repeat(36)] { assert antigen.makers.find(own).is_none() }
+    assert (antigen.makers.find("c611b55c-77b2-4527-8082-590e931b2f08").unwrap_or(antigen.makers.Maker { name: "" })).name == "GoTrust Idem Key "
+    assert antigen.makers.find("b5397666-4885-aa6b-cebf-e52262a439a2") == .Some(antigen.makers.Maker { name: "Chromium Browser" })
+}
+
+/// Every reason that this package or `epitope` gives.
+priv fn every_reason() -> Vec<antigen.passkey.Why> {
+    let out: Vec<antigen.passkey.Why> = [
+        .Browser { error: "WebAuthnUnsupportedBrowser" }, .Browser { error: "NotAllowedError: x" }, .Browser { error: "TimeoutError" }, .Browser { error: "InvalidStateError" },
+        .Browser { error: "SecurityError" }, .Browser { error: "?" }, .Incomplete, .ChallengeSpent, .AttachmentMissing, .AttachmentWrong { attachment: "platform", wanted: "cross-platform" },
+        .IdTaken, .LabelTaken, .LabelUnusable, .OtherUser { user_id: "ann" }, .Unknown,
+    ]
+    let answers: Vec<epitope.Rejected> = [
+        .UserAbsent, .UserUnverified, .WrongOrigin { origin: "x" }, .WrongRelyingParty, .WrongChallenge, .BadSignature, .ModelUnproven, .ModelNotAccepted { aaguid: "7" }, .CounterWentBack,
+        .Malformed { what: "x" },
+    ]
+    for why in answers { out.push(.Answer { why: why.clone() }) }
+    out
+}
+
+test "every refusal has a message of Keycloak, and an event" {
+    let shown: Vec<str> = []
+    for why in every_reason() {
+        for report in [why.of_registration(), why.of_login()] {
+            let said = described(report.message)
+            assert said != report.message.key && !said.contains("{0}") && !report.event.is_empty()
+            shown.push("${report.message.key} ${report.event}")
+        }
+    }
+    for own in [
+        "webauthn-unsupported-browser-text invalid_user_credentials", "webauthn-error-api-not-allowed not_allowed", "webauthn-error-api-invalid-state invalid_user_credentials",
+        "webauthn-error-api-security not_allowed", "webauthn-error-registration invalid_registration", "webauthn-error-api-get not_allowed", "webauthn-error-duplicated-device invalid_user_credentials",
+        "webauthn-error-registration-attachment-mismatch invalid_registration", "webauthn-error-registration-not-allowed-aaguid invalid_registration",
+        "webauthn-error-registration-aaguid-attestation-required invalid_registration", "webauthn-error-user-not-present invalid_registration", "webauthn-error-user-not-verified invalid_user_credentials",
+        "webauthn-error-bad-origin invalid_user_credentials", "webauthn-error-bad-rpid invalid_registration", "webauthn-error-bad-challenge invalid_user_credentials",
+        "webauthn-error-bad-signature invalid_user_credentials", "webauthn-error-auth-verification invalid_user_credentials", "webauthn-error-different-user different_user_authenticated",
+        "webauthn-error-user-not-found user_not_found",
+    ] { assert shown.contains(own) }
+}
+
+// ---------------------------------------------------------------- several requests at once
+
+priv const HANDS: u64 = 8
+
+/// What some requests at the same moment do with one key. Each has a page of its own.
+priv fn press(kind: str, worker: u64, fob: Fob, pages: Vec<(str, str)>) -> str needs { sql.Db, std.sys.Random } {
+    try {
+        let rules = rules_for(garden())?
+        let (note, settings) = pages[if kind == "replay" { 0 } else { worker }]
+        if kind == "enroll" { send_enrolment(rules, .Passwordless, "ann", note, fob.enroll(settings, "key$worker")?)? }
+        else { send_login(rules, .Passwordless, .None, note, fob.present(settings, HANDLE_OF_ANN)?)? }
+    } catch { _ => "failed" }
+}
+
+priv fn press_in_file(path: str, kind: str, worker: u64, fob: Fob, pages: Vec<(str, str)>) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let said: Option<str> = try { provide { sql.sqlite.Open(path, trusted: true) } { press(kind, worker, fob, pages) } }
+    said ?? "the file did not open"
+}
+
+priv fn press_as_replica(pool: sql.pg.Pool, kind: str, worker: u64, fob: Fob, pages: Vec<(str, str)>) -> str
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    provide { sql.pg.Pooled(pool) } { press(kind, worker, fob, pages) }
+}
+
+priv fn deal(kind: str) -> Vec<(str, str)> needs { sql.Db, std.sys.Random } fails { sql.Error, clot.Error, antigen.policy.Rejected } {
+    let rules = rules_for(garden())?
+    let out: Vec<(str, str)> = []
+    for _ in 0..HANDS {
+        if kind == "enroll" { let page = register_page(rules, .Passwordless, "ann")?; out.push((page.note.clone(), page.settings.clone())) }
+        else { let page = antigen.passkey.begin_login(rules, .Passwordless, site(), .None)?; out.push((page.note.clone(), page.settings.clone())) }
+    }
+    out
+}
+
+/// One request works, and each of the others says why it did not.
+priv fn judge_hands(kind: str, answers: Vec<str>) needs { std.test.Asserts } {
+    let (right, reason) = match kind {
+        "enroll" => ("", "The credential id is registered already"),
+        "count" => ("ann", "Malicious counter value is detected. Cloned authenticators exist in parallel."),
+        _ => ("ann", "The challenge has already been used, or has expired"),
+    }
+    let won: u64 = 0
+    let wrong: Vec<str> = []
+    for said in answers { if said == right { won += 1 } else if said != reason { wrong.push("$kind: $said") } }
+    expect_none(wrong)
+    assert won == 1
+}
+
+test "of several answers with one key id, one count or one challenge, one is taken" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let path = vial.sqlite(marrow.migrations())?
+        provide { sql.sqlite.Open(path, trusted: true) } { plant()?; plant_user("ann")? }
+        let fob = new_fob([1])?
+        for (kind, count) in [("enroll", 0u32), ("count", 1), ("replay", 2)] {
+            fob.sign_count = count
+            let pages = provide { sql.sqlite.Open(path, trusted: true) } { deal(kind)? }
+            judge_hands(kind, std.tasks.run_workers(HANDS, |i: u64| -> str { press_in_file(path, kind, i, fob, pages) }))
+        }
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { plant()?; plant_user("ann")? }
+            for (kind, count) in [("enroll", 0u32), ("count", 1), ("replay", 2)] {
+                fob.sign_count = count
+                let pages = provide { sql.pg.Pooled(pool) } { deal(kind)? }
+                judge_hands(kind, std.tasks.run_workers(HANDS, |i: u64| -> str { press_as_replica(pool, kind, i, fob, pages) }))
+            }
+        }
+    }
+}

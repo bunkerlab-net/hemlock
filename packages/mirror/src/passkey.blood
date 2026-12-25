@@ -1,0 +1,233 @@
+/// Small pages for trying security keys and passkeys in a browser, with the script of `skin` and the checks of
+/// `antigen`. A developer runs this alone: whoever can open the pages can register a key for anybody.
+///
+/// `blood run mirror.passkey.main -- 8091` listens on that port of `localhost`. Browsers allow keys there without
+/// TLS. The users are in memory and gone afterwards. `/register` and `/login` take these query parameters:
+///
+/// - `user`: the username. A login without it leaves that to the key.
+/// - `kind`: `webauthn` for a key after a password, or `webauthn-passwordless`, which is the default.
+/// - `realm`: settings of the realm in JSON, such as `{"webAuthnPolicyRpEntityName":"Garden"}`.
+/// - `offer`: the login page offers passkeys in its username field.
+namespace mirror.passkey
+
+priv const START: u32 = 1
+priv const REGISTER_PAGE: u32 = 2
+priv const REGISTER: u32 = 3
+priv const LOGIN_PAGE: u32 = 4
+priv const LOGIN: u32 = 5
+priv const FILE: u32 = 6
+
+priv const REALM_ID: str = "mirror"
+
+/// What the server remembers between a page and its form.
+priv struct Visit { note: str, user: str, kind: antigen.passkey.Kind, realm: str }
+
+priv fn kind_of(name: str) -> antigen.passkey.Kind { if name == "webauthn" { .SecondFactor } else { .Passwordless } }
+
+priv fn rules_of(realm: str) -> antigen.Rules fails { plasma.Rejected, antigen.policy.Rejected } {
+    let settings: plasma.Realm = plasma.decode(if realm.is_empty() { "{}" } else { realm })?
+    settings.id = .Some(REALM_ID)
+    antigen.Rules.of_realm(settings, antigen.policy.Hashing.default())?
+}
+
+/// The values of a query or a form.
+priv fn values_of(text: [u8]) -> std.BTreeMap<str, str> {
+    let out: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for (name, value) in http.parse_query_pairs(std.text.from_utf8_lossy(text)) ?? [] { out.insert(name.clone(), value.clone()) }
+    out
+}
+
+priv fn value(values: std.BTreeMap<str, str>, name: str) -> str { values.get_cloned(name) ?? "" }
+
+/// Keeps a visit and returns the id for its form.
+priv fn remember(visit: Visit) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, clot.Error } {
+    let id = clot.random_token(16)?
+    let notes: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for (name, own) in [("note", visit.note.clone()), ("user", visit.user.clone()), ("kind", visit.kind.type_name()), ("realm", visit.realm.clone())] { notes.insert(name.clone(), own.clone()) }
+    let _ = marrow.once.put(REALM_ID, plasma.SingleUseObject { key: "visit.$id", notes, expires_at: marrow.database_time()? + 600_000 })?
+    id
+}
+
+priv fn recall(id: str) -> Option<Visit> needs { sql.Db } fails { sql.Error } {
+    let .Some(found) = marrow.once.consume(REALM_ID, "visit.$id")? else { return .None }
+    .Some(Visit { note: value(found.notes, "note"), user: value(found.notes, "user"), kind: kind_of(value(found.notes, "kind")), realm: value(found.notes, "realm") })
+}
+
+/// The id of the user is the username, which is enough for a look.
+priv fn find_or_create(user: str) needs { sql.Db } fails { sql.Error } {
+    if marrow.user.find(REALM_ID, user)?.is_some() { return }
+    marrow.user.create(REALM_ID, user, plasma.User { username: .Some(user.clone()), enabled: .Some(true) }, marrow.database_time()?)?
+}
+
+priv fn answer(status: u16, title: str, fill: (mut http.HtmlBuf) -> ()) -> http.Response {
+    let b = http.HtmlBuf.new()
+    b.raw("<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\">")
+    b.elem("title", [], title)
+    b.elem("link", [("rel", "stylesheet"), ("href", "/assets/${skin.Asset.stylesheet(skin.Look {}).name}")], "")
+    // `HtmlBuf` writes no scripts, and this name is our own.
+    b.raw("<script src=\"/assets/${skin.Asset.script().name}\" defer></script>")
+    b.raw("</head><body><main>")
+    b.elem("h1", [], title)
+    fill(mut b)
+    b.raw("</main></body></html>")
+    http.Response.html(status, b.finish()).with_header("Content-Security-Policy", skin.SCRIPT_SECURITY_POLICY).with_header("Cache-Control", "no-store")
+}
+
+priv fn hidden_fields(mut b: http.HtmlBuf, names: [str]) { for name in names { b.void_elem("input", [("type", "hidden"), ("id", name.clone()), ("name", name.clone())]) } }
+
+priv fn start() -> http.Response needs { sql.Db } fails { sql.Error } {
+    let users: Vec<(str, str)> = []
+    for user in marrow.user.search(REALM_ID, marrow.user.Filter {}, true, marrow.Page {})? {
+        users.push((user.username.clone() ?? "", plasma.encode(antigen.credential.export(REALM_ID, user.id ?? "")?)))
+    }
+    answer(200, "Security keys", { mut b =>
+        b.raw("<ul>")
+        for (href, text) in [("/register?user=ann", "Register a passkey for ann"), ("/register?user=ann&kind=webauthn", "Register a security key for ann"),
+            ("/login?user=ann&kind=webauthn", "Log in as ann with a security key"), ("/login", "Log in with a passkey"), ("/login?offer=", "Log in with a passkey from the username field")]
+        {
+            b.raw("<li>")
+            b.elem("a", [("href", href.clone())], text)
+        }
+        b.raw("</ul>")
+        for (name, credentials) in users {
+            b.elem("p", [], name)
+            b.elem("pre", [], credentials)
+        }
+    })
+}
+
+priv fn register_page(values: std.BTreeMap<str, str>) -> http.Response
+    needs { sql.Db, std.sys.Random } fails { sql.Error, clot.Error, plasma.Rejected, antigen.policy.Rejected }
+{
+    let user = if value(values, "user").is_empty() { "ann" } else { value(values, "user") }
+    let kind = kind_of(value(values, "kind"))
+    find_or_create(user)?
+    let texts = antigen.passkey.Texts { label: "My key", label_prompt: "Name the key" }
+    let page = antigen.passkey.begin_registration(rules_of(value(values, "realm"))?, kind, site_of(value(values, "host")), user, user, texts)?
+    let id = remember(Visit { note: page.note.clone(), user: user.clone(), kind, realm: value(values, "realm") })?
+    answer(200, "Register a key for $user", { mut b =>
+        b.open("form", [("id", "register"), ("action", "/register?visit=$id"), ("method", "post"), ("data-webauthn", page.settings.clone())])
+        hidden_fields(mut b, ["clientDataJSON", "attestationObject", "publicKeyCredentialId", "authenticatorLabel", "transports", "authenticatorAttachment", "error"])
+        b.close("form")
+        b.elem("button", [("id", "registerWebAuthn"), ("type", "button")], "Register")
+    })
+}
+
+priv fn register(values: std.BTreeMap<str, str>, id: str, host: str) -> http.Response
+    needs { sql.Db, std.sys.Random } fails { sql.Error, clot.Error, plasma.Rejected, antigen.policy.Rejected }
+{
+    let .Some(visit) = recall(id)? else { return result(400, "This page was sent before") }
+    let form = antigen.passkey.RegisterForm {
+        client_data_json: value(values, "clientDataJSON"), attestation_object: value(values, "attestationObject"), authenticator_label: value(values, "authenticatorLabel"),
+        transports: value(values, "transports"), authenticator_attachment: value(values, "authenticatorAttachment"), error: value(values, "error"),
+    }
+    let made = antigen.passkey.register(rules_of(visit.realm)?, visit.kind, site_of(host), [], visit.user, visit.note, form) catch {
+        antigen.passkey.Refusal { why } => return result(400, "${why.of_registration().message.key}: ${why.text()}"),
+        e => fail e,
+    }
+    result(200, "${visit.user} registered ${made.label}")
+}
+
+priv fn login_page(values: std.BTreeMap<str, str>) -> http.Response
+    needs { sql.Db, std.sys.Random } fails { sql.Error, clot.Error, plasma.Rejected, antigen.policy.Rejected }
+{
+    let user = value(values, "user")
+    let kind = kind_of(value(values, "kind"))
+    let page = antigen.passkey.begin_login(rules_of(value(values, "realm"))?, kind, site_of(value(values, "host")), if user.is_empty() { .None } else { .Some(user.clone()) })?
+    let id = remember(Visit { note: page.note.clone(), user: user.clone(), kind, realm: value(values, "realm") })?
+    answer(200, "Log in", { mut b =>
+        // Keycloak's page for passkeys alone shows the field or the button.
+        let is_alone = values.contains("alone")
+        b.raw(if is_alone { "<form id=\"kc-form-login\" action=\"/\" method=\"get\" hidden>" } else { "<form id=\"kc-form-login\" action=\"/\" method=\"get\">" })
+        b.raw("<label>Username <input id=\"username\" name=\"username\" autocomplete=\"username webauthn\" autofocus></label>")
+        b.raw("<label><input id=\"rememberMe\" name=\"rememberMe\" type=\"checkbox\"> Remember me</label></form>")
+        b.raw("<form id=\"webauth\" method=\"post\"")
+        let _ = b.attr("action", "/login?visit=$id")
+        let _ = b.attr("data-webauthn", page.settings.clone())
+        if is_alone || values.contains("offer") { b.raw(" data-offer") }
+        b.raw(">")
+        hidden_fields(mut b, ["clientDataJSON", "authenticatorData", "signature", "credentialId", "userHandle", "error"])
+        b.close("form")
+        b.raw("<form id=\"authn_select\">")
+        for key in page.keys { b.void_elem("input", [("type", "hidden"), ("name", "authn_use_chk"), ("value", key.key_id.clone())]) }
+        b.close("form")
+        b.raw(if is_alone { "<div id=\"kc-form-passkey-button\" hidden>" } else { "<div>" })
+        b.elem("button", [("id", "authenticateWebAuthnButton"), ("type", "button")], "Log in with a key")
+        b.raw("</div>")
+    }).with_header("Set-Cookie", "KC_AUTH_SESSION_HASH=$id; Path=/")
+}
+
+priv fn login(values: std.BTreeMap<str, str>, id: str, host: str) -> http.Response needs { sql.Db } fails { sql.Error, plasma.Rejected, antigen.policy.Rejected } {
+    let .Some(visit) = recall(id)? else { return result(400, "This page was sent before") }
+    let form = antigen.passkey.LoginForm {
+        credential_id: value(values, "credentialId"), client_data_json: value(values, "clientDataJSON"), authenticator_data: value(values, "authenticatorData"),
+        signature: value(values, "signature"), user_handle: value(values, "userHandle"), error: value(values, "error"),
+    }
+    let user_id: Option<str> = if visit.user.is_empty() { .None } else { .Some(visit.user.clone()) }
+    let entered = antigen.passkey.log_in(rules_of(visit.realm)?, visit.kind, site_of(host), user_id, visit.note, form) catch {
+        antigen.passkey.Refusal { why } => return result(400, "${why.of_login().message.key}: ${why.text()}"),
+        e => fail e,
+    }
+    result(200, "${entered.user_id} is logged in, remember me is ${if value(values, "rememberMe") == "on" { "on" } else { "off" }}")
+}
+
+priv fn result(status: u16, text: str) -> http.Response { answer(status, "Result", { mut b => b.elem("p", [("id", "result")], text) }) }
+
+/// The `Host` header is fine here, because the server listens on this machine only.
+priv fn site_of(host: str) -> antigen.passkey.Site { antigen.passkey.Site.of_url("http://$host/") }
+
+layer Sanctum: http.App needs { sql.Db, std.sys.Random } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", START)?
+        b.add(.Get, "/register", REGISTER_PAGE)?
+        b.add(.Post, "/register", REGISTER)?
+        b.add(.Get, "/login", LOGIN_PAGE)?
+        b.add(.Post, "/login", LOGIN)?
+        b.add(.Get, "/assets/{name}", FILE)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(own) { return own }
+        let host = req.header("host") ?? "localhost"
+        let query = values_of(req.query())
+        query.insert("host", host.clone())
+        let form = values_of(req.body_bytes())
+        try {
+            match req.route_id {
+                START => start()?,
+                REGISTER_PAGE => register_page(query)?,
+                REGISTER => register(form, value(query, "visit"), host)?,
+                LOGIN_PAGE => login_page(query)?,
+                LOGIN => login(form, value(query, "visit"), host)?,
+                _ => match skin.Asset.for_name(req.param(0) ?? "") {
+                    .Some(found) => http.Response.text(200, found.body).with_content_type(found.content_type),
+                    .None => http.Response.status(404),
+                },
+            }
+        } catch {
+            plasma.Rejected { .. } => result(400, "The settings of the realm cannot be read"),
+            _ => result(500, "Something went wrong"),
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let port = std.text.parse_u64(std.sys.Env.arg(0) ?? "0") ?? 0
+        try {
+            provide { sql.sqlite.Memory } {
+                let _ = marrow.migrate()?
+                marrow.realm.create(REALM_ID, plasma.Realm { realm: .Some(REALM_ID), enabled: .Some(true) })?
+                provide { Sanctum } {
+                    let listener = http.listen(port.to_u16())?
+                    defer { std.sys.Net.close(move listener) ?? () }
+                    let signals = std.sys.Signals.open([.Int, .Term])?
+                    defer signals.close() ?? ()
+                    std.sys.Stdio.eprintln("mirror: http://localhost:${std.sys.Net.local_port(listener)?}/")
+                    http.serve_on_signals(listener, signals, http.ServeOptions {}, { _ => .Continue })?
+                }
+            }
+            0
+        } catch { _ => { std.sys.Stdio.eprintln("mirror: the server did not start"); 1 } }
+    }
+}

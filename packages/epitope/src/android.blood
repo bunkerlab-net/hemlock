@@ -1,0 +1,96 @@
+/// The two attestations of Android: the key store (WebAuthn, section 8.4), and SafetyNet (section 8.5), which
+/// Google has switched off since but which old recordings use.
+namespace epitope
+
+/// 1.3.6.1.4.1.11129.2.1.17, the `KeyDescription` of Android's key attestation.
+priv const OID_KEY_DESCRIPTION: [u8; 10] = [0x2b, 0x06, 0x01, 0x04, 0x01, 0xd6, 0x79, 0x02, 0x01, 0x11]
+
+// Places in a `KeyDescription`.
+priv const AT_CHALLENGE: u64 = 4
+priv const BY_SOFTWARE: u64 = 6
+priv const BY_HARDWARE: u64 = 7
+
+// Numbers in an `AuthorizationList`.
+priv const TAG_PURPOSE: u64 = 1
+priv const TAG_ALL_APPLICATIONS: u64 = 600
+priv const TAG_ORIGIN: u64 = 702
+
+/// The value with this number in an authorization list.
+priv fn entry(list: Vec<Tlv>, data: [u8], number: u64) -> Option<Tlv> {
+    for own in list {
+        if own.number != number || own.class != OWN_NESTED { continue }
+        let parts = own.parts(data)?
+        return if parts.len() == 1 { .Some(parts[0]) } else { .None }
+    }
+    .None
+}
+
+priv fn has_entry(list: Vec<Tlv>, number: u64) -> bool { list.find_index({ own => own.number == number }).is_some() }
+
+/// Whether the hardware itself says that it made the key, and that the key signs.
+priv fn is_from_hardware(list: Vec<Tlv>, data: [u8]) -> bool {
+    let .Some(origin) = entry(list, data, TAG_ORIGIN) else { return false }
+    // KM_ORIGIN_GENERATED is 0.
+    if !std.bytes.eq(origin.contents(data), [0]) { return false }
+    let .Some(purposes) = entry(list, data, TAG_PURPOSE) else { return false }
+    if purposes.number != SET { return false }
+    // KM_PURPOSE_SIGN is 2.
+    for own in purposes.parts(data) ?? [] { if std.bytes.eq(own.contents(data), [2]) { return true } }
+    false
+}
+
+fn Statement.check_android_key(s: Statement, own: Attested) -> Vec<clot.Certificate> fails { Rejected } {
+    let algorithm = s.algorithm_or_fail()?
+    let chain = s.certificates()?
+    let first = chain[0]
+    if !algorithm.is_signed(first.key, s.signed, s.signature) { fail Rejected.BadSignature }
+    if !first.key.equals(own.key.key) { fail bad_statement("its certificate is for another key") }
+    let about = pedigree(first)?
+    let .Some(extension) = about.extension(OID_KEY_DESCRIPTION) else { fail bad_statement("its certificate describes no key") }
+    let data: [u8] = extension.value
+    let broken = bad_statement("the description of the key cannot be read")
+    let .Some(all) = whole_value(data, SEQUENCE) else { fail broken }
+    let .Some(parts) = all.parts(data) else { fail broken }
+    if parts.len() <= BY_HARDWARE { fail broken }
+    let .Some(software) = parts[BY_SOFTWARE].parts(data) else { fail broken }
+    let .Some(hardware) = parts[BY_HARDWARE].parts(data) else { fail broken }
+    if !std.bytes.eq(parts[AT_CHALLENGE].contents(data), s.client_hash) { fail bad_statement("its certificate is for another answer") }
+    if has_entry(software, TAG_ALL_APPLICATIONS) || has_entry(hardware, TAG_ALL_APPLICATIONS) { fail bad_statement("the key is for all apps") }
+    if !is_from_hardware(hardware, data) { fail bad_statement("the key was not made by hardware for signing") }
+    chain
+}
+
+/// How old an answer of SafetyNet may be.
+priv const MAX_AGE_MS: i64 = 60_000
+
+fn Statement.check_safetynet(s: Statement, now_ms: i64) -> Vec<clot.Certificate> fails { Rejected } {
+    let broken = bad_statement("the answer of SafetyNet cannot be read")
+    let _ = std.num.parse_u64(s.version) catch { _ => fail bad_statement("ver is not a number") }
+    let token = std.bytes.to_str(s.response) catch { _ => fail broken }
+    let jws = clot.Jws.parse(token) catch { _ => fail broken }
+    let header = clot.strict_json(jws.header_json()) catch { _ => fail broken }
+    let chain: Vec<clot.Certificate> = []
+    if header.root().get("x5c") is .Some(list) {
+        let all = list.elems()
+        while all.next(list) is .Some(one) {
+            if chain.len() >= 8 { fail broken }
+            let der = std.enc.base64_decode_vec(one.as_str() ?? "", .Standard) catch { _ => fail broken }
+            chain.push(clot.Certificate.from_der(der) catch { _ => fail bad_statement("a certificate cannot be read") })
+        }
+    }
+    if chain.is_empty() { fail bad_statement("it has no certificate") }
+    let payload = jws.verify(chain[0].key, [.RS256, .ES256]) catch { _ => fail Rejected.BadSignature }
+    if clot.name_texts(chain[0].subject_der(), clot.OID_NAME) != ["attest.android.com"] { fail bad_statement("its certificate is not that of SafetyNet") }
+
+    let doc = clot.strict_json(payload) catch { _ => fail broken }
+    let answer = doc.root()
+    for name in ["nonce", "timestampMs", "apkPackageName", "apkDigestSha256", "apkCertificateDigestSha256", "ctsProfileMatch", "basicIntegrity"] {
+        if answer.get(name).is_none() { fail bad_statement("the answer of SafetyNet has no $name") }
+    }
+    let nonce = std.enc.base64_str(std.crypto.sha256(s.signed), .Standard)
+    if (answer.get("nonce") ?? answer).as_str() != .Some(nonce) { fail bad_statement("the answer of SafetyNet is for another nonce") }
+    if (answer.get("ctsProfileMatch") ?? answer).as_bool() != .Some(true) { fail bad_statement("the device is not one that Google has tested") }
+    let .Some(made_at) = (answer.get("timestampMs") ?? answer).as_i64() else { fail broken }
+    if made_at > now_ms || now_ms - std.num.max(made_at, 0) > MAX_AGE_MS { fail bad_statement("the answer of SafetyNet is too old, or from the future") }
+    chain
+}

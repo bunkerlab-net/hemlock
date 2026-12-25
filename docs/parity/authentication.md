@@ -160,8 +160,8 @@ Flow aliases and execution order are exact. Priority is in parentheses. Entries 
 |---|---|---|---|---|---|---|---|
 | AUTH-CRED-01 | `password` | One password for each user, with history | `keycloak-password` | `services/src/main/java/org/keycloak/credential/PasswordCredentialProviderFactory.java` | default | antigen | done |
 | AUTH-CRED-02 | `otp` | TOTP or HOTP secret with digits, period, algorithm and counter; several per user | `keycloak-otp` | `services/src/main/java/org/keycloak/credential/OTPCredentialProviderFactory.java` | default | antigen | done |
-| AUTH-CRED-03 | `webauthn` | Security key: AAGUID, credential id, public key, counter, transports | `keycloak-webauthn` | `services/src/main/java/org/keycloak/credential/WebAuthnCredentialProviderFactory.java` | default | antigen | missing |
-| AUTH-CRED-04 | `webauthn-passwordless` | Passkey, same data | `keycloak-webauthn-passwordless` | `services/src/main/java/org/keycloak/credential/WebAuthnPasswordlessCredentialProviderFactory.java` | default | antigen | missing |
+| AUTH-CRED-03 | `webauthn` | Security key: AAGUID, credential id, public key, counter, transports | `keycloak-webauthn` | `services/src/main/java/org/keycloak/credential/WebAuthnCredentialProviderFactory.java` | default | antigen | done |
+| AUTH-CRED-04 | `webauthn-passwordless` | Passkey, same data | `keycloak-webauthn-passwordless` | `services/src/main/java/org/keycloak/credential/WebAuthnPasswordlessCredentialProviderFactory.java` | default | antigen | done |
 | AUTH-CRED-05 | `recovery-authn-codes` | Hashed recovery codes and the next one to use | `keycloak-recovery-authn-codes` | `services/src/main/java/org/keycloak/credential/RecoveryAuthnCodesCredentialProviderFactory.java` | default | antigen | done |
 
 

@@ -1,0 +1,527 @@
+/// Security keys and passkeys: what the browser needs for one, the check of its answer, and the credentials.
+///
+/// `epitope` checks an answer. This file adds the challenge, which works once, and the user.
+namespace antigen.passkey
+
+/// Why a registration or a login did not work.
+@derive(Eq, Show)
+pub enum Why {
+    /// The browser or the user stopped it. `error` is what the browser said.
+    Browser { error: str },
+    /// Something is missing in the form.
+    Incomplete,
+    /// The challenge was used before, or its time is over.
+    ChallengeSpent,
+    Answer { why: epitope.Rejected },
+    /// The policy wants to know how the authenticator is attached, and the browser did not say it.
+    AttachmentMissing,
+    AttachmentWrong { attachment: str, wanted: str },
+    /// Somebody in the realm has a credential with this id.
+    IdTaken,
+    /// The user has another key of this kind with this label.
+    LabelTaken,
+    LabelUnusable,
+    /// The key belongs to somebody else than the person who began to log in.
+    OtherUser { user_id: str },
+    /// The key does not say whose it is, or nobody has it.
+    Unknown,
+}
+
+/// A registration or a login did not work, and nothing was stored.
+@derive(Eq, Show)
+pub struct Refusal { pub why: Why }
+
+/// What the event and the page say about a refusal.
+@derive(Eq, Show)
+pub struct Report {
+    /// The key of the message and its words, as `skin` takes them.
+    pub message: antigen.Violation,
+    /// The `error` of the event.
+    pub event: str,
+    /// `web_authn_registration_error_detail` or `web_authn_authentication_error_detail`, if there is one.
+    /// The detail without `_detail` in its name has the key of the message.
+    pub detail: Option<str>,
+}
+
+priv fn browser_key(error: str) -> Option<str> {
+    if error.contains("WebAuthnUnsupportedBrowser") { .Some("webauthn-unsupported-browser-text") }
+    else if error.contains("NotAllowedError") || error.contains("TimeoutError") { .Some("webauthn-error-api-not-allowed") }
+    else if error.contains("InvalidStateError") { .Some("webauthn-error-api-invalid-state") }
+    else if error.contains("SecurityError") { .Some("webauthn-error-api-security") }
+    else { .None }
+}
+
+/// The key for what `epitope` found, where Keycloak has one.
+priv fn answer_key(why: epitope.Rejected) -> Option<str> {
+    match why {
+        .UserAbsent => .Some("webauthn-error-user-not-present"),
+        .UserUnverified => .Some("webauthn-error-user-not-verified"),
+        .WrongOrigin { .. } => .Some("webauthn-error-bad-origin"),
+        .WrongRelyingParty => .Some("webauthn-error-bad-rpid"),
+        .WrongChallenge => .Some("webauthn-error-bad-challenge"),
+        .BadSignature => .Some("webauthn-error-bad-signature"),
+        _ => .None,
+    }
+}
+
+/// The reason in English, for the detail of an event and for logs. It has no secret.
+pub fn Why.text(r: Why) -> str {
+    match r {
+        .Browser { error } => error.clone(),
+        .Incomplete => "Missing compulsory webauthn parameters",
+        .ChallengeSpent => "The challenge has already been used, or has expired",
+        .Answer { why } => why.text(),
+        .AttachmentMissing => "Authenticator attachment is required by the policy but was not provided by the client.",
+        .AttachmentWrong { attachment, wanted } => if attachment == "platform" || attachment == "cross-platform" { "Policy requires '$wanted' authenticator attachment but got '$attachment'" }
+            else { "Unexpected authenticator attachment value. Possible values are: platform, cross-platform" },
+        .IdTaken => "The credential id is registered already",
+        .LabelTaken => antigen.LABEL_TAKEN.clone(),
+        .LabelUnusable => "The label of the credential is too long, or has a character that cannot be stored",
+        .OtherUser { .. } => "The credential belongs to another user",
+        .Unknown => "Nobody has this credential",
+    }
+}
+
+/// What to say after a registration that did not work.
+pub fn Why.of_registration(r: Why) -> Report {
+    let usual = "webauthn-error-registration"
+    let words: Vec<antigen.Word> = []
+    // These come from the browser, and Keycloak counts them as wrong credentials.
+    let is_browser = false
+    let key = match r {
+        .Browser { error } => if browser_key(error) is .Some(own) { is_browser = true; own } else { usual },
+        .Answer { why } => {
+            match why {
+                .ModelUnproven => "webauthn-error-registration-aaguid-attestation-required",
+                .ModelNotAccepted { aaguid } => { words.push(.Text { text: aaguid.clone() }); "webauthn-error-registration-not-allowed-aaguid" }
+                _ => answer_key(why) ?? usual,
+            }
+        }
+        .AttachmentWrong { attachment, .. } => { words.push(.Text { text: attachment.clone() }); "webauthn-error-registration-attachment-mismatch" }
+        .LabelTaken => { is_browser = true; "webauthn-error-duplicated-device" }
+        _ => usual,
+    }
+    Report { message: antigen.Violation { key, words }, event: if is_browser { "invalid_user_credentials" } else { "invalid_registration" }, detail: .Some(r.text()) }
+}
+
+/// What to say after a login that did not work.
+pub fn Why.of_login(r: Why) -> Report {
+    let (key, event, has_detail): (str, str, bool) = match r {
+        .Browser { error } => (browser_key(error) ?? "webauthn-error-api-get", "not_allowed", true),
+        .Incomplete => ("webauthn-error-api-get", "not_allowed", true),
+        .Answer { why } => (answer_key(why) ?? "webauthn-error-auth-verification", "invalid_user_credentials", true),
+        .OtherUser { .. } => ("webauthn-error-different-user", "different_user_authenticated", false),
+        .Unknown => ("webauthn-error-user-not-found", "user_not_found", false),
+        _ => ("webauthn-error-auth-verification", "invalid_user_credentials", true),
+    }
+    Report { message: antigen.Violation { key }, event, detail: if has_detail { .Some(r.text()) } else { .None } }
+}
+
+// ---------------------------------------------------------------- challenges
+
+/// Bytes in a challenge. WebAuthn wants 16 at least.
+priv const CHALLENGE: u64 = 32
+
+/// How much longer the database remembers a used challenge than it works, in milliseconds.
+priv const AFTERGLOW: i64 = 60_000
+
+/// A challenge in base64url, and when it ends.
+priv struct Challenge { text: str, ends_at: i64 }
+
+priv fn new_challenge(lifespan: i32) -> Challenge needs { sql.Db, std.sys.Random } fails { sql.Error, clot.Error } {
+    Challenge { text: clot.random_token(CHALLENGE)?, ends_at: marrow.database_time()? + std.num.max(lifespan, 1).to_i64() * 1_000 }
+}
+
+priv fn Challenge.note(c: Challenge) -> str { "${c.text}.${c.ends_at}" }
+
+/// Takes the challenge out of its note and uses it up. Of several answers to one challenge, on any replica,
+/// one gets it.
+priv fn spend(realm_id: str, note: str) -> str needs { sql.Db } fails { sql.Error, Refusal } {
+    let at = note.find(".") ?? fail Refusal { why: .ChallengeSpent }
+    let ends_at = std.num.parse_i64(note[at + 1..]) catch { _ => fail Refusal { why: .ChallengeSpent } }
+    let text = note[..at].clone()
+    if ends_at <= marrow.database_time()? { fail Refusal { why: .ChallengeSpent } }
+    let used = plasma.SingleUseObject { key: "webauthn.$text", notes: std.BTreeMap.new(), expires_at: ends_at + AFTERGLOW }
+    if !marrow.once.put(realm_id, used)? { fail Refusal { why: .ChallengeSpent } }
+    text
+}
+
+// ---------------------------------------------------------------- stored keys
+
+/// `credentialData` of Keycloak, with two values of our own at the end: WebAuthn wants to know them at each
+/// login, and Keycloak has no place for them. [[for_keycloak]] takes them out again.
+priv struct KeyData {
+    aaguid: Option<str>,
+    /// Standard base64.
+    key_id: str,
+    sign_count: i64,
+    statement: Option<str> = .None,
+    /// The key as COSE, in base64url.
+    public_key: str,
+    format: Option<str> = .None,
+    transports: Option<Vec<str>> = .None,
+    can_have_backup: Option<bool> = .None,
+    has_backup: Option<bool> = .None,
+}
+
+priv const CAN_HAVE_BACKUP: str = "backupEligible"
+priv const HAS_BACKUP: str = "backupState"
+
+priv fn word(data: std.json.Value, name: str) -> Option<str> { if data.get_view(name) is .Some(own) { own.as_str() } else { .None } }
+
+priv fn flag(data: std.json.Value, name: str) -> Option<bool> { if data.get_view(name) is .Some(own) { own.as_bool() } else { .None } }
+
+priv fn KeyData.read(text: str) -> Option<KeyData> {
+    let .Ok(data) = try std.json.Value.parse(text) else { return .None }
+    let sign_count: i64 = 0
+    if data.get_view("counter") is .Some(own) { sign_count = own.as_i64() ?? return .None }
+    let transports: Option<Vec<str>> = .None
+    if data.get_view("transports") is .Some(own) {
+        if own is .List { items } { transports = .Some([items.get(i).as_str() ?? "" for i in 0..items.len()]) }
+    }
+    .Some(KeyData {
+        aaguid: word(data, "aaguid"), key_id: word(data, "credentialId")?, sign_count: std.num.max(sign_count, 0), statement: word(data, "attestationStatement"),
+        public_key: word(data, "credentialPublicKey")?, format: word(data, "attestationStatementFormat"), transports,
+        can_have_backup: flag(data, CAN_HAVE_BACKUP), has_backup: flag(data, HAS_BACKUP),
+    })
+}
+
+/// In the order of Keycloak, which leaves out what is not there.
+priv fn KeyData.write(d: KeyData, maker: Option<antigen.makers.Maker>) -> str {
+    let out = std.json.Writer.new()
+    out.object { mut o =>
+        if d.aaguid is .Some(own) { o.field_str("aaguid", own) }
+        o.field_str("credentialId", d.key_id)
+        o.field_i64("counter", d.sign_count)
+        if d.statement is .Some(own) { o.field_str("attestationStatement", own) }
+        o.field_str("credentialPublicKey", d.public_key)
+        if d.format is .Some(own) { o.field_str("attestationStatementFormat", own) }
+        o.field_array("transports") { mut a => for own in d.transports ?? [] { a.str(own) } }
+        if maker is .Some(own) {
+            o.field_str("authenticatorProvider", own.name)
+            if own.icon_light is .Some(icon) { o.field_str("iconLight", icon) }
+            if own.icon_dark is .Some(icon) { o.field_str("iconDark", icon) }
+        }
+        if d.can_have_backup is .Some(own) { o.field_bool(CAN_HAVE_BACKUP, own) }
+        if d.has_backup is .Some(own) { o.field_bool(HAS_BACKUP, own) }
+    }
+    out.finish()
+}
+
+fn is_key(own: plasma.Credential) -> bool { antigen.is_type(own, antigen.SECURITY_KEY) || antigen.is_type(own, antigen.PASSKEY) }
+
+/// A credential as Keycloak has it. Other credentials stay as they are.
+fn for_keycloak(mut own: plasma.Credential) {
+    if !is_key(own) { return }
+    let .Some(data) = KeyData.read(own.credential_data ?? "") else { return }
+    if data.can_have_backup.is_none() && data.has_backup.is_none() { return }
+    own.credential_data = .Some(KeyData { can_have_backup: .None, has_backup: .None, ..data }.write(.None))
+}
+
+/// A credential as Keycloak's admin API shows it, with the name of who made the authenticator.
+fn for_people(mut own: plasma.Credential) {
+    for_keycloak(mut own)
+    if !is_key(own) { return }
+    let .Some(data) = KeyData.read(own.credential_data ?? "") else { return }
+    let maker = antigen.makers.find(data.aaguid ?? "")
+    if maker.is_some() { own.credential_data = .Some(data.write(maker)) }
+}
+
+/// Base64url with or without padding. Java reads both, and files that were written by hand have both.
+priv fn from_base64url(text: str) -> Option<Vec<u8>> {
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) == '=' { end -= 1 }
+    (try std.enc.base64_decode_vec(text[..end], .UrlNoPad)).ok()
+}
+
+priv fn KeyData.id(d: KeyData) -> Option<Vec<u8>> {
+    if d.key_id.contains("-") || d.key_id.contains("_") { return .None }
+    from_base64url(d.key_id.replace("+", "-").replace("/", "_"))
+}
+
+priv fn KeyData.key(d: KeyData) -> Option<epitope.CoseKey> {
+    let .Some(bytes) = from_base64url(d.public_key) else { return .None }
+    (try epitope.CoseKey.from_bytes(bytes)).ok()
+}
+
+/// Fails if nobody could ever log in with this credential.
+fn check_stored(own: plasma.Credential) fails { antigen.Refused } {
+    let is_usable = if KeyData.read(own.credential_data ?? "") is .Some(data) { data.id().is_some() && data.key().is_some() } else { false }
+    if !is_usable { fail antigen.Refused.Unusable { message: "The credential id or the public key of a security key cannot be read" } }
+}
+
+/// Notes the id of a stored key, so that nobody can register it again. An export can have one id twice, and
+/// then the first one counts.
+fn claim(realm_id: str, own: plasma.Credential) needs { sql.Db } fails { sql.Error } {
+    if !is_key(own) { return }
+    let .Some(data) = KeyData.read(own.credential_data ?? "") else { return }
+    if data.id() is .Some(id) { let _ = marrow.credential.claim_key(realm_id, own.id ?? "", id)? }
+}
+
+/// A key of a user, for the page that lists them.
+@derive(Eq, Show)
+pub struct Key {
+    /// The id that the authenticator chose, in base64url without padding. The page needs it.
+    pub key_id: str,
+    pub label: Option<str>,
+    pub created_at: i64,
+    /// `usb`, `nfc`, `ble`, `internal`, `hybrid` or `smart-card`.
+    pub transports: Vec<str>,
+    pub maker: Option<antigen.makers.Maker>,
+}
+
+/// The keys of a user in the order that the user prefers. Keys that cannot be read are left out.
+pub fn keys(rules: antigen.Rules, kind: Kind, user_id: str) -> Vec<Key> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<Key> = []
+    for own in marrow.credential.list(rules.realm_id, user_id, kind.type_name())? {
+        let .Some(data) = KeyData.read(own.credential_data ?? "") else { continue }
+        let .Some(id) = data.id() else { continue }
+        out.push(Key {
+            key_id: std.enc.base64_str(id, .UrlNoPad), label: own.user_label.clone(), created_at: own.created_date ?? 0, transports: data.transports.clone() ?? [],
+            maker: antigen.makers.find(data.aaguid ?? ""),
+        })
+    }
+    out
+}
+
+// ---------------------------------------------------------------- registration
+
+fn policy_of(rules: antigen.Rules, kind: Kind) -> view KeyPolicy from { rules } { match kind { .SecondFactor => rules.security_keys, .Passwordless => rules.passkeys } }
+
+/// Texts of the page in the language of the user.
+pub struct Texts {
+    /// `webauthn-registration-init-label`, the first idea for a label.
+    pub label: str,
+    /// `webauthn-registration-init-label-prompt`, the question for one.
+    pub label_prompt: str,
+}
+
+/// What a page needs for a registration.
+pub struct RegisterPage {
+    /// Keep it on the server until the form comes back, and give it to [[register]] then.
+    pub note: str,
+    /// The settings for the script of `skin`, for the attribute `data-webauthn` of the form.
+    pub settings: str,
+}
+
+/// The names in the settings are those of Keycloak's `registerByWebAuthn`.
+pub fn begin_registration(rules: antigen.Rules, kind: Kind, site: Site, user_id: str, username: str, texts: Texts) -> RegisterPage needs { sql.Db, std.sys.Random } fails { sql.Error, clot.Error } {
+    let policy = policy_of(rules, kind)
+    let challenge = new_challenge(policy.register_lifespan)?
+    let known: Vec<str> = if policy.is_once_each { [own.key_id.clone() for own in keys(rules, kind, user_id)?] } else { [] }
+    let out = std.json.Writer.new()
+    out.object { mut o =>
+        o.field_str("challenge", challenge.text)
+        o.field_str("userid", std.enc.base64_str(user_id, .UrlNoPad))
+        o.field_str("username", username)
+        o.field_array("signatureAlgorithms") { mut a => for own in policy.algorithms { a.i64(own.id()) } }
+        o.field_str("rpEntityName", policy.rp_name)
+        o.field_str("rpId", policy.relying_party(site))
+        o.field_str("attestationConveyancePreference", policy.attestation)
+        o.field_str("authenticatorAttachment", policy.attachment)
+        o.field_str("requireResidentKey", policy.requires_resident_key)
+        o.field_str("residentKey", policy.resident_key)
+        o.field_str("userVerificationRequirement", policy.user_verification)
+        o.field_i64("createTimeout", policy.timeout.to_i64())
+        o.field_str("excludeCredentialIds", std.text.join(known, ","))
+        o.field_str("initLabel", texts.label)
+        o.field_str("initLabelPrompt", texts.label_prompt)
+    }
+    RegisterPage { note: challenge.note(), settings: out.finish() }
+}
+
+/// The fields of the form `register`, as the browser sent them. A field that is not there is empty.
+pub struct RegisterForm {
+    pub client_data_json: str = "",
+    pub attestation_object: str = "",
+    pub authenticator_label: str = "",
+    pub transports: str = "",
+    pub authenticator_attachment: str = "",
+    pub error: str = "",
+}
+
+/// A key that was stored.
+@derive(Eq, Show)
+pub struct Enrolled {
+    /// The id of the credential.
+    pub id: str,
+    /// For the event: `public_key_credential_id`, `public_key_credential_label` and
+    /// `public_key_credential_aaguid`.
+    pub key_id: str,
+    pub label: str,
+    pub aaguid: str,
+}
+
+/// A field of a form.
+priv fn decoded(text: str) -> Vec<u8> fails { Refusal } { from_base64url(text) ?? fail Refusal { why: .Answer { why: .Malformed { what: "form" } } } }
+
+priv fn is_transport(text: str) -> bool {
+    let bytes: [u8] = text
+    for b in bytes { if !std.text.is_ascii_alpha(b) && !std.text.is_ascii_digit(b) && b != '-' { return false } }
+    bytes.len > 0 && bytes.len <= 32
+}
+
+/// The ways to reach an authenticator that the browser named. New ones can come, and nothing depends on them.
+priv fn transports_of(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for own in text.split(",") {
+        if is_transport(own) && out.len() < 16 { out.push(own.clone()) }
+    }
+    plasma.java.set_order(out)
+}
+
+priv fn KeyPolicy.check_attachment(p: KeyPolicy, attachment: str) fails { Refusal } {
+    if p.attachment == NOT_SPECIFIED { return }
+    if plasma.java.is_blank(attachment) { fail Refusal { why: .AttachmentMissing } }
+    if p.attachment != attachment { fail Refusal { why: .AttachmentWrong { attachment: attachment.clone(), wanted: p.attachment.clone() } } }
+}
+
+/// Checks the answer of the browser and stores the new key. `note` is that of the page, and `roots` are the
+/// certificates that the server trusts. A challenge that was looked at is used up, also if the answer was wrong,
+/// so the next attempt needs a new page.
+///
+/// Do not call this inside a transaction: if that failed later, the challenge would work once more.
+pub fn register(rules: antigen.Rules, kind: Kind, site: Site, roots: [clot.Certificate], user_id: str, note: str, form: RegisterForm) -> Enrolled
+    needs { sql.Db, std.sys.Random } fails { sql.Error, clot.Error, Refusal }
+{
+    if !form.error.is_empty() { fail Refusal { why: .Browser { error: form.error.clone() } } }
+    let policy = policy_of(rules, kind)
+    let challenge = spend(rules.realm_id, note)?
+    if form.client_data_json.is_empty() || form.attestation_object.is_empty() { fail Refusal { why: .Incomplete } }
+    let now = marrow.database_time()?
+    let (client_data, attestation) = (decoded(form.client_data_json)?, decoded(form.attestation_object)?)
+    let made = epitope.register(policy.expected(site, challenge), policy.acceptance(), roots, now, client_data, attestation) catch { why => fail Refusal { why: .Answer { why } } }
+    policy.check_attachment(form.authenticator_attachment)?
+
+    let data = KeyData {
+        aaguid: .Some(made.aaguid.clone()), key_id: std.enc.base64_str(made.id, .Standard), sign_count: made.sign_count.to_i64(),
+        public_key: std.enc.base64_str(made.key.write(), .UrlNoPad), format: .Some(made.format.clone()), transports: .Some(transports_of(form.transports)),
+        can_have_backup: .Some(made.flags.can_have_backup()), has_backup: .Some(made.flags.has_backup()),
+    }
+    let id = antigen.new_id()?
+    let label = form.authenticator_label.clone()
+    let own = plasma.Credential {
+        type: .Some(kind.type_name()), user_label: .Some(label.clone()), created_date: .Some(now), secret_data: .Some("{}"), credential_data: .Some(data.write(.None)),
+    }
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            let stored = antigen.lock(rules.realm_id, user_id)?
+            antigen.check_label(stored, kind.type_name(), id, own.user_label) catch {
+                antigen.Refused.LabelTaken => fail Refusal { why: .LabelTaken },
+                _ => fail Refusal { why: .LabelUnusable },
+            }
+            marrow.credential.create(rules.realm_id, user_id, id, own, now)?
+            if !marrow.credential.claim_key(rules.realm_id, id, made.id)? { fail Refusal { why: .IdTaken } }
+        }
+    })?
+    Enrolled { id, key_id: std.enc.base64_str(made.id, .UrlNoPad), label, aaguid: made.aaguid.clone() }
+}
+
+// ---------------------------------------------------------------- login
+
+/// What a page needs for a login with a key.
+pub struct LoginPage {
+    /// Keep it on the server until the form comes back, and give it to [[log_in]] then.
+    pub note: str,
+    /// The settings for the script of `skin`, for the attribute `data-webauthn` of the form.
+    pub settings: str,
+    /// The keys of the user, if the user is known. The form `authn_select` has the `key_id` of each. If there
+    /// are none, the user has to register one first.
+    pub keys: Vec<Key>,
+}
+
+/// The names in the settings are those of Keycloak's `authenticateByWebAuthn` and `initAuthenticate`.
+/// `user_id` is the person who began to log in, if that is known.
+pub fn begin_login(rules: antigen.Rules, kind: Kind, site: Site, user_id: Option<str>) -> LoginPage needs { sql.Db, std.sys.Random } fails { sql.Error, clot.Error } {
+    let policy = policy_of(rules, kind)
+    let challenge = new_challenge(policy.login_lifespan)?
+    let known: Vec<Key> = if user_id is .Some(id) { keys(rules, kind, id)? } else { [] }
+    let out = std.json.Writer.new()
+    out.object { mut o =>
+        o.field_bool("isUserIdentified", user_id.is_some())
+        o.field_str("challenge", challenge.text)
+        o.field_str("userVerification", policy.user_verification)
+        o.field_str("rpId", policy.relying_party(site))
+        o.field_i64("createTimeout", policy.timeout.to_i64())
+        o.field_str("mediation", policy.mediation)
+        o.field_str("authenticatorAttachment", policy.attachment)
+    }
+    LoginPage { note: challenge.note(), settings: out.finish(), keys: known }
+}
+
+/// The fields of the form `webauth`, as the browser sent them. A field that is not there is empty.
+pub struct LoginForm {
+    pub credential_id: str = "",
+    pub client_data_json: str = "",
+    pub authenticator_data: str = "",
+    pub signature: str = "",
+    pub user_handle: str = "",
+    pub error: str = "",
+}
+
+/// A login that worked.
+@derive(Eq, Show)
+pub struct Entered {
+    /// Who logged in. The key proves who it is, and says nothing about whether the account may be used.
+    pub user_id: str,
+    /// The id of the credential.
+    pub id: str,
+    /// For the event: `public_key_credential_id`.
+    pub key_id: str,
+    /// For the event: `web_authn_authenticator_user_verification_checked`.
+    pub is_verification_checked: bool,
+}
+
+/// Who the answer is about. A key that is stored on its authenticator names the user itself.
+priv fn find_user(user_id: Option<str>, handle: str) -> str fails { Refusal } {
+    if plasma.java.is_blank(handle) { return user_id.clone() ?? fail Refusal { why: .Unknown } }
+    let named = std.bytes.to_str(decoded(handle)?) catch { _ => fail Refusal { why: .Unknown } }
+    if user_id is .Some(own) { if own != named { fail Refusal { why: .OtherUser { user_id: named } } } }
+    named
+}
+
+/// How often to look again when another login changed the credential at the same moment.
+priv const ATTEMPTS: u64 = 4
+
+/// Checks the answer of the browser, and stores the new count of the key. `user_id` is the person who began
+/// to log in, if that is known, and `note` is that of the page. A challenge that was looked at is used up, also
+/// if the answer was wrong.
+///
+/// Do not call this inside a transaction: if that failed later, the challenge would work once more, and the
+/// count would go back.
+pub fn log_in(rules: antigen.Rules, kind: Kind, site: Site, user_id: Option<str>, note: str, form: LoginForm) -> Entered needs { sql.Db } fails { sql.Error, Refusal } {
+    if !plasma.java.is_blank(form.error) { fail Refusal { why: .Browser { error: form.error.clone() } } }
+    let is_whole = !plasma.java.is_blank(form.credential_id) && !plasma.java.is_blank(form.client_data_json)
+        && !plasma.java.is_blank(form.authenticator_data) && !plasma.java.is_blank(form.signature)
+    if !is_whole { fail Refusal { why: .Incomplete } }
+    let policy = policy_of(rules, kind)
+    let expected = policy.expected(site, spend(rules.realm_id, note)?)
+    let who = find_user(user_id, form.user_handle)?
+    let key_id = decoded(form.credential_id)?
+    let (client_data, authenticator_data, signature) = (decoded(form.client_data_json)?, decoded(form.authenticator_data)?, decoded(form.signature)?)
+
+    for _ in 0..ATTEMPTS {
+        let .Some((own, data)) = find_key(rules.realm_id, who, kind, key_id)? else { fail Refusal { why: .Unknown } }
+        let .Some(key) = data.key() else { fail Refusal { why: .Unknown } }
+        let known = epitope.Known { key, sign_count: data.sign_count.to_u64(), can_have_backup: data.can_have_backup }
+        let entered = epitope.log_in(expected, known, client_data, authenticator_data, signature) catch { why => fail Refusal { why: .Answer { why } } }
+        let next = KeyData {
+            sign_count: entered.sign_count.to_i64(), can_have_backup: .Some(entered.flags.can_have_backup()), has_backup: .Some(entered.flags.has_backup()), ..data.clone()
+        }
+        // The count goes up only from what was read here, so of two logins with one count, one fails.
+        let is_same = next.sign_count == data.sign_count && next.can_have_backup == data.can_have_backup && next.has_backup == data.has_backup
+        if is_same || marrow.credential.replace_data(rules.realm_id, who, own, own.secret_data ?? "", next.write(.None))? {
+            return Entered { user_id: who, id: own.id.clone() ?? "", key_id: std.enc.base64_str(key_id, .UrlNoPad), is_verification_checked: expected.needs_verification }
+        }
+    }
+    fail Refusal { why: .Answer { why: .CounterWentBack } }
+}
+
+/// The credential of a user with this id.
+priv fn find_key(realm_id: str, user_id: str, kind: Kind, key_id: [u8]) -> Option<(plasma.Credential, KeyData)> needs { sql.Db } fails { sql.Error } {
+    for own in move marrow.credential.list(realm_id, user_id, kind.type_name())? {
+        let .Some(data) = KeyData.read(own.credential_data ?? "") else { continue }
+        if data.id() is .Some(id) { if std.bytes.eq(id, key_id) { return .Some((move own, data)) } }
+    }
+    .None
+}

@@ -31,6 +31,40 @@ let body = skin.login_page(frame, skin.LoginView { username: "ada", error: tongu
 - A frame describes one request. Set `attempt`, `offers_other_methods` and `notice` only when Keycloak's
   `AuthenticationContextBean` and `FreeMarkerLoginFormsProvider` do.
 
+### Security keys and passkeys
+
+Browsers offer these to scripts only, so their pages load the one script of this package:
+
+```html
+<script src="/assets/reflex-….js" defer></script>
+```
+
+- `Asset.script()` has its name, and `Asset.for_name` serves it.
+- Send `SCRIPT_SECURITY_POLICY` with these pages. It adds `script-src 'self'`, and nothing else has to change.
+- Write the settings from `antigen.passkey` into the attribute `data-webauthn` of the form. `Attr.of` escapes them.
+
+The script finds the elements by the ids of Keycloak's templates, and the fields need these names too:
+
+| Element | What it has |
+| --- | --- |
+| `form#register` | `data-webauthn` with `RegisterPage.settings`, and the hidden fields `clientDataJSON`, `attestationObject`, `publicKeyCredentialId`, `authenticatorLabel`, `transports`, `authenticatorAttachment` and `error` |
+| `#registerWebAuthn` | The button that begins a registration |
+| `form#webauth` | `data-webauthn` with `LoginPage.settings`, and the hidden fields `clientDataJSON`, `authenticatorData`, `signature`, `credentialId`, `userHandle` and `error` |
+| `#authenticateWebAuthnButton` | The button or link that begins a login |
+| `form#authn_select` | A hidden field `authn_use_chk` with the `key_id` of each key, if the user is known |
+| `#rememberMe` | If the page has it, the form sends `rememberMe` with `on` or `off` |
+| `#kc-form-login`, `#kc-form-passkey-button` | Only on `login-passkeys-conditional-authenticate`: both are `hidden` at first, and the script shows one |
+
+To offer passkeys on the login page, add the attribute `data-offer` to `form#webauth`, and give the username field
+`autocomplete="username webauthn"`. The browser then lists passkeys in that field. Set the cookie `KC_AUTH_SESSION_HASH` as
+Keycloak does, without `HttpOnly`: the script opens a dialog by itself only once in each login session.
+
+If something goes wrong, the field `error` has what the browser said, and the form is sent all the same. One click is
+enough: further ones do nothing until the server answers. If somebody goes back to the page, the button works again, but the
+challenge was used, so the server has to answer with a new page.
+
+No page is drawn for this yet. `mirror.passkey` has small ones for trying the script.
+
 | Page | Keycloak template |
 | --- | --- |
 | `login_page`, `login_username_page`, `login_password_page` | `login`, `login-username`, `login-password` |
@@ -104,3 +138,20 @@ console.
 ```sh
 blood run mirror.main -- 8090
 ```
+
+To try the script for security keys, open the address that this prints. It keeps its users in memory:
+
+```sh
+blood run mirror.passkey.main -- 8091
+```
+
+Do this in Chromium after each change of the script, with a virtual authenticator from the tab WebAuthn of the developer
+tools (`ctap2`, `internal`, with resident keys and user verification):
+
+1. Register a passkey, and log in with the button, from the username field, and with a double click.
+2. Untick user verification and log in. The page shows `NotAllowedError`. Go back, tick it again and click: the server has to
+   answer that the page was sent before.
+3. Add `?realm={"webAuthnPolicyPasswordlessCreateTimeout":1}` to `/login`, untick the simulation of presence, and wait for the
+   timeout.
+4. Register with an authenticator of the kind `u2f` and `usb`, close the question for a label, and log in with it.
+5. The console shows no error and nothing about the Content-Security-Policy.

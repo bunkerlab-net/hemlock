@@ -1,0 +1,182 @@
+/// Algorithms and public keys as authenticators write them: COSE (RFC 9053), with RSA from RFC 8812, Ed448
+/// from RFC 9864 and ML-DSA from RFC 9964.
+namespace epitope
+
+/// How a credential signs. A realm offers some of these.
+@derive(Copy, Eq, Show)
+pub enum Algorithm {
+    ES256, ES384, ES512,
+    /// RSA with SHA-1, for old hardware. Keycloak offers it too.
+    RS1,
+    RS256, RS384, RS512, Ed25519, Ed448,
+    MlDsa(clot.MlDsa),
+}
+
+priv const ALGORITHMS: [Algorithm; 12] = [
+    .ES256, .ES384, .ES512, .RS1, .RS256, .RS384, .RS512, .Ed25519, .Ed448, .MlDsa(.Dsa44), .MlDsa(.Dsa65), .MlDsa(.Dsa87),
+]
+
+/// The name in the policy of a realm.
+pub fn Algorithm.name(a: Algorithm) -> str {
+    match a {
+        .ES256 => "ES256", .ES384 => "ES384", .ES512 => "ES512",
+        .RS1 => "RS1", .RS256 => "RS256", .RS384 => "RS384", .RS512 => "RS512",
+        .Ed25519 => "Ed25519", .Ed448 => "Ed448",
+        .MlDsa(set) => set.name(),
+    }
+}
+
+pub fn Algorithm.from_name(name: str) -> Option<Algorithm> {
+    for a in ALGORITHMS { if a.name() == name { return .Some(a) } }
+    .None
+}
+
+/// The number in COSE.
+pub fn Algorithm.id(a: Algorithm) -> i64 {
+    match a {
+        .ES256 => -7, .ES384 => -35, .ES512 => -36,
+        .RS1 => -65535, .RS256 => -257, .RS384 => -258, .RS512 => -259,
+        // WebAuthn uses the number of EdDSA for Ed25519 only.
+        .Ed25519 => -8, .Ed448 => -53,
+        .MlDsa(set) => match set { .Dsa44 => -48, .Dsa65 => -49, .Dsa87 => -50 },
+    }
+}
+
+pub fn Algorithm.from_id(id: i64) -> Option<Algorithm> {
+    for a in ALGORITHMS { if a.id() == id { return .Some(a) } }
+    .None
+}
+
+/// Whether `key` made the signature of `message`. ES signatures are in DER.
+fn Algorithm.is_signed(a: Algorithm, key: clot.Platelet, message: [u8], signature: [u8]) -> bool {
+    let seal: clot.Seal = match a {
+        .RS1 => return (try key.verify_rsa_sha1(message, signature)).is_ok(),
+        .Ed25519 => { if key.kind() != .Ed25519 { return false }; .EdDSA }
+        .Ed448 => { if key.kind() != .Ed448 { return false }; .EdDSA }
+        .ES256 => .ES256, .ES384 => .ES384, .ES512 => .ES512,
+        .RS256 => .RS256, .RS384 => .RS384, .RS512 => .RS512,
+        .MlDsa(set) => .MlDsa(set),
+    }
+    (try key.verify_der(seal, message, signature)).is_ok()
+}
+
+/// The hash inside the algorithm, which the TPM format also uses alone. EdDSA and ML-DSA have none.
+fn Algorithm.digest(a: Algorithm, data: [u8]) -> Option<Vec<u8>> {
+    match a {
+        .RS1 => .Some(std.slice.to_vec(std.crypto.sha1(data))),
+        .ES256 | .RS256 => .Some(std.slice.to_vec(std.crypto.sha256(data))),
+        .ES384 | .RS384 => .Some(std.slice.to_vec(std.crypto.sha384(data))),
+        .ES512 | .RS512 => .Some(std.slice.to_vec(std.crypto.sha512(data))),
+        .Ed25519 | .Ed448 | .MlDsa(_) => .None,
+    }
+}
+
+/// The public key of a credential, with the one algorithm that it signs with.
+pub struct CoseKey { pub algorithm: Algorithm, pub key: clot.Platelet }
+
+// Labels and values of COSE keys.
+priv const LABEL_TYPE: i64 = 1
+priv const LABEL_ALGORITHM: i64 = 3
+/// The curve, the modulus or an ML-DSA key.
+priv const LABEL_FIRST: i64 = -1
+/// `x`, or the exponent.
+priv const LABEL_SECOND: i64 = -2
+/// `y`.
+priv const LABEL_THIRD: i64 = -3
+priv const TYPE_OKP: i64 = 1
+priv const TYPE_EC: i64 = 2
+priv const TYPE_RSA: i64 = 3
+priv const TYPE_AKP: i64 = 7
+
+/// The type, the curve if there is one, and the bytes in a coordinate.
+priv fn Algorithm.form(a: Algorithm) -> (i64, Option<i64>, u64) {
+    match a {
+        .ES256 => (TYPE_EC, .Some(1), 32),
+        .ES384 => (TYPE_EC, .Some(2), 48),
+        .ES512 => (TYPE_EC, .Some(3), 66),
+        .Ed25519 => (TYPE_OKP, .Some(6), 32),
+        .Ed448 => (TYPE_OKP, .Some(7), 57),
+        .RS1 | .RS256 | .RS384 | .RS512 => (TYPE_RSA, .None, 0),
+        .MlDsa(set) => (TYPE_AKP, .None, set.public_len()),
+    }
+}
+
+/// The value with a whole number as its label.
+priv fn member(doc: cbor.Doc, label: i64) -> Option<cbor.NodeId> {
+    let all = doc.map_iter(doc.root())
+    while all.next(doc) is .Some(pair) { if doc.as_i64(pair.0) == .Some(label) { return .Some(pair.1) } }
+    .None
+}
+
+priv fn number(doc: cbor.Doc, label: i64) -> Option<i64> { if member(doc, label) is .Some(id) { doc.as_i64(id) } else { .None } }
+
+priv fn bytes_member(doc: cbor.Doc, data: [u8], label: i64) -> Vec<u8> {
+    let .Some(id) = member(doc, label) else { return [] }
+    if doc.as_bytes(id, data) is .Some(found) { std.slice.to_vec(found) } else { [] }
+}
+
+priv fn make_key(algorithm: Algorithm, first: [u8], second: [u8], third: [u8]) -> clot.Platelet fails { clot.Error } {
+    let curve: clot.Curve = match algorithm {
+        .RS1 | .RS256 | .RS384 | .RS512 => return clot.Platelet.rsa(first, second)?,
+        .MlDsa(set) => return clot.Platelet.ml_dsa(set, first)?,
+        .Ed25519 => return clot.Platelet.ed25519(second)?,
+        .Ed448 => return clot.Platelet.ed448(second)?,
+        .ES256 => .P256, .ES384 => .P384, .ES512 => .P521,
+    }
+    if second.len != curve.len() || third.len != curve.len() { fail clot.Error.BadKey { why: "a coordinate has the wrong length" } }
+    let point: Vec<u8> = [4]
+    point.push_bytes(second)
+    point.push_bytes(third)
+    clot.Platelet.ec(curve, point)?
+}
+
+/// Reads the key at the start of `data`, and returns how many bytes it takes. A key that does not fit its
+/// algorithm, is weak, or is no point on its curve is refused.
+fn CoseKey.read(data: [u8]) -> (CoseKey, u64) fails { Rejected } {
+    let what = "credential public key"
+    let doc = cbor.Doc.parse_with(data, limits(true)) catch { _ => fail malformed(what) }
+    if doc.kind(doc.root()) != .Map { fail malformed(what) }
+    let .Some(id) = number(doc, LABEL_ALGORITHM) else { fail malformed(what) }
+    let .Some(algorithm) = Algorithm.from_id(id) else { fail Rejected.AlgorithmNotOffered }
+    let (type, curve, _) = algorithm.form()
+    if number(doc, LABEL_TYPE) != .Some(type) { fail malformed(what) }
+    if curve.is_some() && number(doc, LABEL_FIRST) != curve { fail malformed(what) }
+    let first = bytes_member(doc, data, LABEL_FIRST)
+    let second = bytes_member(doc, data, LABEL_SECOND)
+    let key = make_key(algorithm, first, second, bytes_member(doc, data, LABEL_THIRD)) catch { _ => fail malformed(what) }
+    (CoseKey { algorithm, key }, doc.consumed_bytes())
+}
+
+/// Reads a key that Keycloak or [[CoseKey.write]] stored.
+pub fn CoseKey.from_bytes(data: [u8]) -> CoseKey fails { Rejected } {
+    let (key, len) = CoseKey.read(data)?
+    if len != data.len { fail malformed("credential public key") }
+    key
+}
+
+/// The key in the order of CTAP2, which is also what Keycloak stores.
+pub fn CoseKey.write(k: CoseKey) -> Vec<u8> {
+    let out = cbor.Encoder.new()
+    let (type, curve, len) = k.algorithm.form()
+    let count: u64 = if type == TYPE_AKP { 3 } else if type == TYPE_EC { 5 } else { 4 }
+    out.map(count)
+    out.i64(LABEL_TYPE)
+    out.i64(type)
+    out.i64(LABEL_ALGORITHM)
+    out.i64(k.algorithm.id())
+    out.i64(LABEL_FIRST)
+    if curve is .Some(own) { out.i64(own) }
+    if k.key.rsa_numbers() is .Some(numbers) {
+        out.bytes(numbers.0)
+        out.i64(LABEL_SECOND)
+        out.bytes(numbers.1)
+    } else if k.key.point() is .Some(point) {
+        out.i64(LABEL_SECOND)
+        if type == TYPE_EC {
+            out.bytes(point[1..1 + len])
+            out.i64(LABEL_THIRD)
+            out.bytes(point[1 + len..point.len()])
+        } else { out.bytes(point) }
+    } else if k.key.ml_dsa_bytes() is .Some(own) { out.bytes(own) }
+    cbor.Encoder.finish(move out)
+}

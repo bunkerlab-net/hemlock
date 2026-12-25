@@ -32,6 +32,7 @@ Nobody has audited this package. Do not protect anything real with it until an i
 - JWE in compact form: `dir`, `A128KW`, `A256KW`, `RSA-OAEP`, `RSA-OAEP-256` and the `ECDH-ES` family, with AES-GCM and AES-CBC-HMAC.
 - PKCS#8, PKCS#1, SEC1 and SubjectPublicKeyInfo, in DER and PEM, both ways. An ML-DSA key can be read as a seed, expanded or both, and is written as its seed. A file whose parts contradict each other is refused.
 - Self-signed version 3 certificates. The parser reads versions 1 and 3.
+- Certificate chains for the attestations of security keys, by the rules of RFC 5280 that Java follows. `verify_rsa_sha1` and `verify_der` are for them too.
 - Password hashes in Keycloak's `credentialData` and `secretData` JSON: `argon2` in versions 1.3 and 1.0, `pbkdf2-sha256`, `pbkdf2-sha512` and `pbkdf2`. `ScarPolicy.check` refuses settings that cost too much, and `Scar.decoy` costs as much as a real password and matches none. `antigen` decides how many hashes run at once.
 - HOTP, TOTP, recovery codes and random identifiers.
 
@@ -65,7 +66,7 @@ We wrote a part only where `std` and `tls` have none or keep it private.
 - `std.crypto` and `tls` are pre-alpha, and their authors advise against production use.
 - Wiping is incomplete. Copies can stay in registers, on the stack and in `Vec` storage that has moved. A trap ends the process without wiping, and memory is not locked against swapping.
 - `Factor.expose`, `Jwe.decrypt` and `Thrombin.decrypt` return bytes that the caller must protect.
-- Certificates are not checked as a chain. There is no path building, no revocation and no name constraints. `is_signed_by` checks one signature. `Certificate` does not compare its dates with the clock.
+- `check_attestation_chain` checks a chain in the order that it came in, up to a certificate that the caller trusts. It is not for TLS or signed documents: it does not look at names, purposes or revocation, and builds no path. A certificate with name constraints is refused. `is_signed_by` checks one signature. `Certificate` does not compare its dates with the clock.
 - Loading a private RSA key does not test whether its factors are prime, because that takes tens of milliseconds. Call `Thrombin.is_sound` on keys that an administrator uploads.
 
 ## Differences from Keycloak

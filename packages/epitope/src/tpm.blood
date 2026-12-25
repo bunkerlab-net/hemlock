@@ -1,0 +1,135 @@
+/// The attestation of TPM chips, which Windows Hello uses (WebAuthn, section 8.3). The structures are those
+/// of "Trusted Platform Module Library, Part 2: Structures", revision 1.59.
+namespace epitope
+
+priv const GENERATED_VALUE: u32 = 0xff544347
+priv const ST_ATTEST_CERTIFY: u16 = 0x8017
+priv const ALG_RSA: u16 = 0x0001
+priv const ALG_NULL: u16 = 0x0010
+priv const ALG_ECC: u16 = 0x0023
+
+/// 2.23.133.8.3, `tcg-kp-AIKCertificate`: a certificate for attestation keys.
+priv const OID_ATTESTATION_KEY: [u8; 5] = [0x67, 0x81, 0x05, 0x08, 0x03]
+/// 2.23.133.2.1 to 3: who made the chip, its model and its version.
+priv const OID_MANUFACTURER: [u8; 5] = [0x67, 0x81, 0x05, 0x02, 0x01]
+priv const OID_MODEL: [u8; 5] = [0x67, 0x81, 0x05, 0x02, 0x02]
+priv const OID_VERSION: [u8; 5] = [0x67, 0x81, 0x05, 0x02, 0x03]
+
+/// Bytes with their length in front.
+priv fn sized(mut r: std.bytes.Reader, data: [u8]) -> Option<Vec<u8>> {
+    let len = r.u16_be()?.to_u64()
+    let from = r.pos()
+    r.skip(len)?
+    .Some(std.slice.to_vec(data[from..from + len]))
+}
+
+/// A choice of algorithm that brings a hash along, unless it is `ALG_NULL`.
+priv fn skip_scheme(mut r: std.bytes.Reader) -> Option<()> { if r.u16_be()? != ALG_NULL { r.skip(2) } else { .Some(()) } }
+
+/// The key inside a `TPMT_PUBLIC`, and the hash that its name is made with.
+priv fn read_public(data: [u8]) -> Option<(u16, clot.Platelet)> {
+    let r = std.bytes.Reader.new(data)
+    let type = r.u16_be()?
+    let name_hash = r.u16_be()?
+    // The attributes and the policy.
+    r.skip(4)?
+    let _ = sized(mut r, data)?
+    // An algorithm to encrypt child keys, with its key size and mode.
+    if r.u16_be()? != ALG_NULL { r.skip(4)? }
+    skip_scheme(mut r)?
+    let key = if type == ALG_RSA {
+        r.skip(2)?
+        let exponent = r.u32_be()?
+        if exponent == 0 { exponent = 65_537 }
+        let bytes: Vec<u8> = []
+        bytes.push_u32_be(exponent)
+        let modulus = sized(mut r, data)?
+        (try clot.Platelet.rsa(modulus, bytes)).ok()?
+    } else if type == ALG_ECC {
+        let curve: clot.Curve = match r.u16_be()? { 3 => .P256, 4 => .P384, 5 => .P521, _ => return .None }
+        skip_scheme(mut r)?
+        let point: Vec<u8> = [4]
+        for _ in 0..2 {
+            let own = sized(mut r, data)?
+            // A chip may leave out zeros in front.
+            if own.len() > curve.len() { return .None }
+            for _ in own.len()..curve.len() { point.push(0) }
+            point.push_bytes(own)
+        }
+        (try clot.Platelet.ec(curve, point)).ok()?
+    } else { return .None }
+    if r.remaining() != 0 { return .None }
+    .Some((name_hash, move key))
+}
+
+/// What a `TPMS_ATTEST` says: a hash that the caller chose, and the name of the key that it certifies.
+priv struct Certified { extra: Vec<u8>, name: Vec<u8> }
+
+priv fn read_certified(data: [u8]) -> Certified fails { Rejected } {
+    let broken = bad_statement("certInfo cannot be read")
+    let r = std.bytes.Reader.new(data)
+    if r.u32_be() != .Some(GENERATED_VALUE) { fail bad_statement("certInfo was not made by a TPM") }
+    if r.u16_be() != .Some(ST_ATTEST_CERTIFY) { fail bad_statement("certInfo certifies no key") }
+    if sized(mut r, data).is_none() { fail broken }
+    let .Some(extra) = sized(mut r, data) else { fail broken }
+    // The clock with its counters, and the version of the firmware.
+    if r.skip(25).is_none() { fail broken }
+    let .Some(name) = sized(mut r, data) else { fail broken }
+    if sized(mut r, data).is_none() || r.remaining() != 0 { fail broken }
+    Certified { extra, name }
+}
+
+/// The name of a public area: its hash, after the number of the hash algorithm.
+priv fn name_of(hash: u16, area: [u8]) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    out.push_u16_be(hash)
+    match hash {
+        0x0004 => out.push_bytes(std.crypto.sha1(area)),
+        0x000b => out.push_bytes(std.crypto.sha256(area)),
+        0x000c => out.push_bytes(std.crypto.sha384(area)),
+        0x000d => out.push_bytes(std.crypto.sha512(area)),
+        _ => return .None,
+    }
+    .Some(move out)
+}
+
+/// Whether one of the names in a subject alternative name describes a TPM.
+priv fn names_chip(value: [u8]) -> bool {
+    let .Some(list) = whole_value(value, SEQUENCE) else { return false }
+    let .Some(names) = list.parts(value) else { return false }
+    for name in names {
+        // `directoryName` is number 4.
+        if name.number != 4 || name.class != OWN_NESTED { continue }
+        let own = name.contents(value)
+        if !clot.name_texts(own, OID_MANUFACTURER).is_empty() && !clot.name_texts(own, OID_MODEL).is_empty() && !clot.name_texts(own, OID_VERSION).is_empty() { return true }
+    }
+    false
+}
+
+fn Statement.check_tpm(s: Statement, own: Attested) -> Vec<clot.Certificate> fails { Rejected } {
+    if s.version != "2.0" { fail bad_statement("the TPM is not of version 2.0") }
+    let algorithm = s.algorithm_or_fail()?
+    let .Some((name_hash, key)) = read_public(s.public_area) else { fail bad_statement("pubArea cannot be read") }
+    if !key.equals(own.key.key) { fail bad_statement("pubArea is for another key") }
+
+    let certified = read_certified(s.cert_info)?
+    let .Some(hash) = algorithm.digest(s.signed) else { fail bad_statement("its algorithm has no hash") }
+    if !std.bytes.eq(certified.extra, hash) { fail bad_statement("certInfo is for another answer") }
+    let .Some(name) = name_of(name_hash, s.public_area) else { fail bad_statement("the hash of pubArea is not supported") }
+    if !std.bytes.eq(certified.name, name) { fail bad_statement("certInfo is for another key") }
+
+    let chain = s.certificates()?
+    let first = chain[0]
+    if !algorithm.is_signed(first.key, s.cert_info, s.signature) { fail Rejected.BadSignature }
+    // Section 8.3.1.
+    let about = pedigree(first)?
+    if about.version != 3 { fail bad_statement("its certificate is not of version 3") }
+    if !std.bytes.eq(first.subject_der(), [0x30, 0]) { fail bad_statement("its certificate has a subject") }
+    let .Some(names) = about.extension(clot.OID_SUBJECT_ALT_NAME) else { fail bad_statement("its certificate names no TPM") }
+    if !names_chip(names.value) { fail bad_statement("its certificate names no TPM") }
+    let is_for_keys = about.purposes.find_index { purpose => std.bytes.eq(purpose, OID_ATTESTATION_KEY) }
+    if is_for_keys.is_none() { fail bad_statement("its certificate is not for attestation keys") }
+    if about.is_authority { fail bad_statement("its certificate may sign others") }
+    check_model(about, own.aaguid)?
+    chain
+}

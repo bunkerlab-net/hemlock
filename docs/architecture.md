@@ -153,7 +153,7 @@ Each package is laid out like a Rust crate: `packages/<name>/package.blood`, `sr
 | `heart` | Server behind `hemlock start`: settings, listeners, the list of routes from all packages, shutdown | It pumps every request |
 | `aorta` | What all endpoints share: routes, requests and replies, base URLs, proxy and origin rules, browser headers, cookies, features | Every request leaves the heart through it |
 | `pulse` | ECS logs, metrics, health state | The signs of life |
-| `clot` | RSA, elliptic curves, ML-DSA, JOSE, password hashing, OTP | It seals |
+| `clot` | RSA, elliptic curves, ML-DSA, JOSE, certificate chains, password hashing, OTP | It seals |
 | `marrow` | Schema, migrations, repositories, leases | It makes the cells |
 | `plasma` | Realm, client, user, role, group and session types | It carries everything else |
 | `stem` | What a new realm contains, realm keys, the first start | Every other cell grows from stem cells |
@@ -162,7 +162,8 @@ Each package is laid out like a Rust crate: `packages/<name>/package.blood`, `sr
 | `vein` | OpenID Connect and OAuth 2.0, and what a realm publishes | It carries tokens back |
 | `artery` | SAML 2.0 | It carries assertions out |
 | `capillary` | Docker registry, SCIM, OID4VC and other small protocols | The finest vessels |
-| `antigen` | Passwords, one-time codes and recovery codes with their policies, authentication flows, authenticators, required actions | It proves self from other |
+| `antigen` | Passwords, one-time codes, recovery codes, security keys and passkeys with their policies, authentication flows, authenticators, required actions | It proves self from other |
+| `epitope` | The checks of W3C WebAuthn Level 3 for security keys and passkeys, without state | It is the part of an antigen that is recognized |
 | `lymph` | Authorization services, UMA, admin permissions | It decides what is allowed |
 | `graft` | Identity brokering, LDAP and Kerberos federation | It joins foreign tissue |
 | `serum` | Admin REST API, realm import and export | It is what you test and inject |
@@ -172,7 +173,7 @@ Each package is laid out like a Rust crate: `packages/<name>/package.blood`, `sr
 | `surgeon` | Kubernetes operator | It holds the scalpel |
 | `treadmill` | HTTP load tester behind `scripts/bench.sh` | It puts the heart under stress |
 | `assay` | Comparison with a real Keycloak, behind `scripts/conformance.sh` | It tests a sample against a known one |
-| `mirror` | Developer tools for `skin`: a preview of every page, and the generator of the message tables | It shows the skin |
+| `mirror` | Developer tools for `skin` and `antigen`: a preview of every page, pages for trying security keys, and the generators of the tables | It shows the skin |
 | `vial` | Prepared databases and requests for tests, used in `test_deps` only | It holds a sample ready to use |
 
 ## Cryptography

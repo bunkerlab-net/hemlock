@@ -83,11 +83,11 @@ These files are JavaScript. [conflicts.md](conflicts.md) lists what can replace 
 | PAGE-JS-04 | `kcNumberFormat.js` | Formats numbers while the user types | `themes/src/main/resources/theme/base/login/resources/js/kcNumberFormat.js` | default | skin | missing |
 | PAGE-JS-05 | `kcNumberUnFormat.js` | Removes the format before the form is sent | `themes/src/main/resources/theme/base/login/resources/js/kcNumberUnFormat.js` | default | skin | missing |
 | PAGE-JS-06 | `menu-button-links.js` | Keyboard control of the language menu | `themes/src/main/resources/theme/base/login/resources/js/menu-button-links.js` | default | skin | missing |
-| PAGE-JS-07 | `passkeysConditionalAuth.js` | Passkey autofill | `themes/src/main/resources/theme/base/login/resources/js/passkeysConditionalAuth.js` | default | skin | missing |
+| PAGE-JS-07 | `passkeysConditionalAuth.js` | Passkey autofill | `themes/src/main/resources/theme/base/login/resources/js/passkeysConditionalAuth.js` | default | skin | done |
 | PAGE-JS-08 | `passwordVisibility.js` | Shows and hides the password | `themes/src/main/resources/theme/base/login/resources/js/passwordVisibility.js` | default | skin | missing |
 | PAGE-JS-09 | `userProfile.js` | Runs the attribute scripts | `themes/src/main/resources/theme/base/login/resources/js/userProfile.js` | default | skin | missing |
-| PAGE-JS-10 | `webauthnAuthenticate.js` | Calls `navigator.credentials.get` | `themes/src/main/resources/theme/base/login/resources/js/webauthnAuthenticate.js` | default | skin | missing |
-| PAGE-JS-11 | `webauthnRegister.js` | Calls `navigator.credentials.create` | `themes/src/main/resources/theme/base/login/resources/js/webauthnRegister.js` | default | skin | missing |
+| PAGE-JS-10 | `webauthnAuthenticate.js` | Calls `navigator.credentials.get` | `themes/src/main/resources/theme/base/login/resources/js/webauthnAuthenticate.js` | default | skin | done |
+| PAGE-JS-11 | `webauthnRegister.js` | Calls `navigator.credentials.create` | `themes/src/main/resources/theme/base/login/resources/js/webauthnRegister.js` | default | skin | done |
 | PAGE-JS-12 | `password-policy.js` | Checks a new password against the policy | `themes/src/main/resources/theme/keycloak.v2/login/resources/js/password-policy.js` | default | skin | missing |
 | PAGE-JS-13 | `keycloak.v2` `userProfile.js` | Variant for the new theme | `themes/src/main/resources/theme/keycloak.v2/login/resources/js/userProfile.js` | default | skin | missing |
 

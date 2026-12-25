@@ -45,6 +45,13 @@ A realm refuses these keys with a clear message (`packages/stem`), and the custo
 - Keys in a Java key store file. The replicas have no files of their own, and the admin API can take the same key as provider `rsa` or `rsa-enc`.
 - RSA keys of 1024 bits, which can be broken. Keycloak still offers them.
 
+## Security keys
+
+- Passkeys from Apple devices with an `apple` attestation are accepted after the checks of WebAuthn. Keycloak refuses that format.
+- When a realm asks for no attestation and lists no AAGUIDs, an attestation that a browser sends all the same is not checked, so nobody is refused because of it. Keycloak checks it.
+- Else the certificates of an attestation have to lead to one that the server trusts. Keycloak uses the trust store of Java and `truststore-paths` for that. The certificates of most makers are not in the store of a system, so an administrator has to add them before a realm can ask for `direct` attestation.
+- The policies take `Ed448`, `ML-DSA-44`, `ML-DSA-65` and `ML-DSA-87` as further names of algorithms. Keycloak ignores names that it does not know, so an export with them can be imported there. A policy with no other name then offers ES256 and RS256 there.
+
 ## Post-quantum cryptography
 
 The customer wants Ed448, which Keycloak has, and post-quantum algorithms, which Keycloak plans for version 27. `clot` contains both, because Blood has neither.
@@ -52,7 +59,7 @@ The customer wants Ed448, which Keycloak has, and post-quantum algorithms, which
 | Use | Decision |
 |---|---|
 | Signed tokens | Add ML-DSA-44, ML-DSA-65 and ML-DSA-87 as [RFC 9964](https://www.rfc-editor.org/rfc/rfc9964.html) defines them, with their own realm key provider. New realms still sign with RS256, because most clients can't check ML-DSA yet. |
-| Security keys and passkeys | Accept ML-DSA in the unit that adds WebAuthn (U22). |
+| Security keys and passkeys | Accept ML-DSA-44, ML-DSA-65 and ML-DSA-87. A realm offers them once its policy names them. |
 | Encrypted tokens | Wait. ML-KEM has only an [unfinished draft](https://datatracker.ietf.org/doc/draft-ietf-jose-hpke-pq-pqt/). |
 | TLS | Wait for Blood, which doesn't offer X25519MLKEM768 yet. A gateway in front of Hemlock can offer it to browsers. |
 

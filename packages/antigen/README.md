@@ -1,8 +1,8 @@
 # antigen
 
-What proves that people are who they say they are. Today this package has passwords, one-time codes and
-recovery codes, with the rules of a realm about them. The behaviour is that of Keycloak 26.8.4. The tests
-take the steps that `scripts/record-antigen.sh` took with a real one, and compare every answer.
+What proves that people are who they say they are: passwords, one-time codes, recovery codes, security keys and passkeys,
+with the rules of a realm about them. The behaviour is that of Keycloak 26.8.4. The tests take the steps that
+`scripts/record-antigen.sh` took with a real one, and compare every answer.
 
 ## Use
 
@@ -34,6 +34,9 @@ provide { antigen.Hemostat.Live(antigen.HemostatOptions.fit(processors, workers)
 | Check a one-time code | `otp.devices`, then `otp.check` |
 | Set up an authenticator app | `otp.new_secret`, `OtpPolicy.uri`, `otp.secret_text`, then `otp.enrol` |
 | Recovery codes | `recovery.new_codes`, `recovery.store`, `recovery.check`, `recovery.supply` |
+| Register a security key or a passkey | `passkey.begin_registration`, then `passkey.register` |
+| Log in with one | `passkey.begin_login`, then `passkey.log_in` |
+| The keys of a user, for a page | `passkey.keys` |
 | Read, check and write a password policy | `policy.parse`, `Policy.check_lists`, `Policy.text` |
 | The rules that the admin pages offer | `policy.kinds` |
 | Store a list of forbidden passwords | `denylist.from_file`, then `denylist.save` |
@@ -48,9 +51,10 @@ provide { antigen.Hemostat.Live(antigen.HemostatOptions.fit(processors, workers)
   recovery codes. A code has only six digits.
 - **Answer `Busy` with status 503.** It is no wrong password, so do not count it.
 - **Log `ListMissing` and `Ready.warnings`.** Only an administrator can do something about them.
-- **Stay outside of transactions.** `password.check`, `password.prepare`, `credential.prepare` and
-  `otp.check` must not run inside one. The first three are slow. A code that was used up works again if the
-  transaction around `otp.check` fails. `credential.store` belongs in the transaction that creates the user.
+- **Stay outside of transactions.** `password.check`, `password.prepare`, `credential.prepare`, `otp.check`,
+  `passkey.register` and `passkey.log_in` must not run inside one. The first three are slow. A code or a challenge that
+  was used up works again if the transaction around the others fails. `credential.store` belongs in the transaction that
+  creates the user.
 - **Check the policy when a realm is saved.** `policy.parse` and then `check_lists`. Answer `Rejected` with
   status 400 and `errorMessage`.
 - **Refuse a blank password** at `reset-password` with "Empty password not allowed".
@@ -65,6 +69,40 @@ provide { antigen.Hemostat.Live(antigen.HemostatOptions.fit(processors, workers)
 `password.set` takes the required action `UPDATE_PASSWORD` away or adds it, as `is_temporary` says.
 `recovery.check` deletes the credential with its last code, and then adds `CONFIGURE_RECOVERY_AUTHN_CODES`.
 
+## Security keys and passkeys
+
+A realm has two policies: `Rules.security_keys` for keys that follow a password, and `Rules.passkeys` for keys that are
+used alone. `epitope` checks the answers of browsers, and `skin` has the script.
+
+```blood
+let site = antigen.passkey.Site.of_url(realm_address)
+
+// The page. Keep `page.note` in the login session on the server, and write `page.settings` into the form.
+let page = antigen.passkey.begin_login(rules, .Passwordless, site, known_user_id)?
+
+// The form comes back.
+let entered = antigen.passkey.log_in(rules, .Passwordless, site, known_user_id, note, form) catch {
+    antigen.passkey.Refusal { why } => return show_error(why.of_login()),
+    e => fail e,
+}
+```
+
+What callers must do for them:
+
+- **Keep the note on the server** and throw it away when the form comes. It has the challenge. A new page needs a new one.
+- **Pass the user who began to log in** as `user_id`, and `.None` if nobody did yet. `log_in` says whose key it was. Check
+  after it whether the account is enabled and not locked, and count refusals as failed logins.
+- **Give `Site.of_url` the address that the browser sees**, from the configured host name. Never take it from a header that
+  a client can set.
+- **Pass the certificates that the server trusts** to `register` as `roots`: those of the system, and those of the
+  makers that the administrator added. They count only for a realm that asks for an attestation or lists accepted
+  AAGUIDs. With none, a realm that asks for one accepts only keys that vouch for themselves.
+- **Offer passkeys on the login page** if `Rules.passkeys.is_offered` and the feature `passkeys` is on.
+- **Ask for the password again** before somebody registers or deletes a key, as Keycloak's `max_auth_age` does.
+- **Write `Report.event` and `Report.detail`** in the event, with `web_authn_registration_error` or
+  `web_authn_authentication_error` for the key of the message. What the browser said is part of it, so clients choose
+  that text.
+
 ## Two replicas at once
 
 - A TOTP code is stored when it is used, until its time is over. Only one login can store it. The time is that of the
@@ -73,6 +111,9 @@ provide { antigen.Hemostat.Live(antigen.HemostatOptions.fit(processors, workers)
 - `password.set` compares the stored passwords again when it has locked the user. If somebody changed them, it begins
   again.
 - A login that hashes a password anew leaves it alone if it was changed meanwhile.
+- A challenge is used up in one statement before anything is checked. A second answer to it is refused.
+- The count of a key changes only if nobody changed it since it was read. Of two logins with one count, one fails.
+- A table with the ids of all keys in a realm lets one registration win.
 
 ## What hashes cost
 
@@ -133,6 +174,9 @@ A password of any length is hashed. Limit the size of requests, or use the rule 
 | `credential.blood` | `CredentialRepresentation`: plain, hashed, and the forms from before Keycloak 7 |
 | `otp.blood` | One-time codes |
 | `recovery.blood` | Recovery codes |
+| `passkey.blood` | Security keys and passkeys: pages, registration, login and stored keys |
+| `key_policy.blood` | The two policies of a realm about them |
+| `makers.blood`, `makers_table.blood` | Which AAGUID is which model. `mirror.makers` writes the table |
 | `denylist.blood` | Forbidden passwords as Bloom filters |
 
 ## Differences from Keycloak
@@ -149,6 +193,11 @@ A password of any length is hashed. Limit the size of requests, or use the rule 
   status 400. `recoveryCodesWarningThreshold` works also when the feature is off.
 - **Old passwords.** A new password is compared with at most 100 of them.
 - **One-time codes** need 6 to 8 digits, HmacSHA1, HmacSHA256 or HmacSHA512, and look at most 100 codes ahead.
+- **Security keys.** The id of a key is registered once in a realm. `log_in` compares whether a key can have a backup with
+  what it said before. For that, `credentialData` has `backupEligible` and `backupState` in our database. Exports and the
+  admin API leave them out, so Keycloak can read them. A key from Keycloak gets them at its first login here.
+- **Attestations and algorithms** have the differences that [`epitope`](../epitope/README.md#differences-from-keycloak)
+  lists.
 - **Many logins at once** get `Busy` when too many wait already.
 - **Patterns** have the limits of [`phenotype.pattern`](../phenotype/README.md#differences-from-keycloak).
 
@@ -156,5 +205,8 @@ A password of any length is hashed. Limit the size of requests, or use the rule 
 
 `testdata/` was recorded by `scripts/record-antigen.sh`, which also gives Keycloak credentials that Hemlock made and logs
 in with them. The secrets in it belong to nothing.
+
+`testdata/passkeys.json` was recorded by `scripts/record-passkey.sh`: keys that a browser registered in Keycloak, which log
+in here. Keycloak also took the keys in `passkeys_made.json`, which the browser had registered with `mirror.passkey`.
 
 `blood test packages/antigen` uses SQLite only. `scripts/test-marrow.sh` also uses PostgreSQL.

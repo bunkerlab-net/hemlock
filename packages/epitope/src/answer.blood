@@ -1,0 +1,110 @@
+/// The two parts of every answer: what the browser saw (client data), and what the authenticator says
+/// (authenticator data).
+namespace epitope
+
+/// `CollectedClientData` of WebAuthn, section 5.8.1.
+struct ClientData { type: str, challenge: str, origin: str, is_cross_origin: bool, top_origin: Option<str> }
+
+priv fn text_member(n: std.json.DocNode, name: str) -> Option<str> fails { Rejected } {
+    let .Some(value) = n.get(name) else { return .None }
+    if value.is_null() { return .None }
+    if value.as_str() is .Some(found) { .Some(found) } else { fail malformed("client data") }
+}
+
+fn ClientData.read(json: [u8]) -> ClientData fails { Rejected } {
+    let what = "client data"
+    if json.len > 65_536 { fail malformed(what) }
+    // UTF-8 may start with a mark that is no part of the text.
+    let start: u64 = if std.bytes.starts_with(json, [0xef, 0xbb, 0xbf]) { 3 } else { 0 }
+    let doc = clot.strict_json(json[start..json.len]) catch { _ => fail malformed(what) }
+    let root = doc.root()
+    if !root.is_object() { fail malformed(what) }
+    let .Some(type) = text_member(root, "type")? else { fail malformed(what) }
+    let .Some(challenge) = text_member(root, "challenge")? else { fail malformed(what) }
+    let .Some(origin) = text_member(root, "origin")? else { fail malformed(what) }
+    let is_cross_origin = false
+    if root.get("crossOrigin") is .Some(value) {
+        if !value.is_null() { is_cross_origin = value.as_bool() ?? fail malformed(what) }
+    }
+    ClientData { type, challenge, origin, is_cross_origin, top_origin: text_member(root, "topOrigin")? }
+}
+
+/// An origin in the one form that can be compared. The host has no case, and the usual port says nothing.
+/// Whatever follows the port is left out, because people write such addresses in settings. An app has an
+/// origin such as `android:apk-key-hash:...`, which stays as it is.
+pub fn normal_origin(text: str) -> str {
+    let at = text.find("://") ?? return text.clone()
+    let scheme = std.text.ascii_lower_str(text[..at].clone())
+    if scheme != "https" && scheme != "http" { return text.clone() }
+    let rest = text[at + 3..]
+    let end: u64 = 0
+    let bytes: [u8] = rest
+    while end < bytes.len && bytes[end] != '/' && bytes[end] != '?' && bytes[end] != '#' { end += 1 }
+    let host = std.text.ascii_lower_str(rest[..end].clone())
+    let usual = if scheme == "https" { ":443" } else { ":80" }
+    if host.ends_with(usual) { host = host[..host.len() - usual.len()].clone() }
+    "$scheme://$host"
+}
+
+fn is_origin_of(origin: str, all: [str]) -> bool {
+    let own = normal_origin(origin)
+    for expected in all { if normal_origin(expected) == own { return true } }
+    false
+}
+
+/// The flags of authenticator data (section 6.1).
+@derive(Copy, Eq, Show)
+pub struct Flags { pub bits: u8 }
+
+/// Somebody touched the authenticator.
+pub fn Flags.is_present(f: Flags) -> bool { f.bits & 0x01 != 0 }
+/// The authenticator asked for a PIN, a finger or a face.
+pub fn Flags.is_verified(f: Flags) -> bool { f.bits & 0x04 != 0 }
+/// The credential can be on several devices, such as a passkey that a password manager syncs.
+pub fn Flags.can_have_backup(f: Flags) -> bool { f.bits & 0x08 != 0 }
+/// The credential is on several devices, or in a backup.
+pub fn Flags.has_backup(f: Flags) -> bool { f.bits & 0x10 != 0 }
+priv fn Flags.has_credential(f: Flags) -> bool { f.bits & 0x40 != 0 }
+priv fn Flags.has_extensions(f: Flags) -> bool { f.bits & 0x80 != 0 }
+
+/// A new credential inside authenticator data.
+struct Attested { aaguid: [u8; 16], id: Vec<u8>, key: CoseKey }
+
+struct AuthenticatorData { rp_id_hash: [u8; 32], flags: Flags, sign_count: u32, attested: Option<Attested> }
+
+fn AuthenticatorData.read(data: [u8]) -> AuthenticatorData fails { Rejected } {
+    let what = "authenticator data"
+    let r = std.bytes.Reader.new(data)
+    if r.skip(32).is_none() { fail malformed(what) }
+    let .Some(bits) = r.u8() else { fail malformed(what) }
+    let .Some(sign_count) = r.u32_be() else { fail malformed(what) }
+    let out = AuthenticatorData { rp_id_hash: [0; 32], flags: Flags { bits }, sign_count, attested: .None }
+    for i in 0..32 { out.rp_id_hash[i] = data[i] }
+    if out.flags.has_credential() {
+        let model = r.pos()
+        if r.skip(16).is_none() { fail malformed(what) }
+        let aaguid: [u8; 16] = [0; 16]
+        for i in 0..16 { aaguid[i] = data[model + i] }
+        let .Some(len) = r.u16_be() else { fail malformed(what) }
+        let id = r.pos()
+        if r.skip(len.to_u64()).is_none() { fail malformed(what) }
+        let end = r.pos()
+        let (key, used) = CoseKey.read(data[end..data.len])?
+        if r.skip(used).is_none() { fail malformed(what) }
+        out.attested = .Some(Attested { aaguid, id: std.slice.to_vec(data[id..end]), key: move key })
+    }
+    if out.flags.has_extensions() {
+        // What extensions say does not matter here, because no page asks for one.
+        let rest = data[r.pos()..data.len]
+        let doc = cbor.Doc.parse_with(rest, limits(true)) catch { _ => fail malformed(what) }
+        if doc.kind(doc.root()) != .Map || r.skip(doc.consumed_bytes()).is_none() { fail malformed(what) }
+    }
+    if r.remaining() != 0 { fail malformed(what) }
+    out
+}
+
+/// The model of an authenticator, such as `cd8c395c-26ed-eede-653b-00797d03ca3c`.
+fn aaguid_text(aaguid: [u8; 16]) -> str {
+    let all = std.enc.hex_str(aaguid)
+    "${all[..8]}-${all[8..12]}-${all[12..16]}-${all[16..20]}-${all[20..]}"
+}
