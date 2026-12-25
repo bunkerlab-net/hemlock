@@ -46,7 +46,7 @@ The endpoints are HTTP-SCIM and the resource types are HTTP-SCIMTYPE.
 
 | ID | Provider | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
-| PRV-EXT-01 | Device endpoint | `/realms/{realm}/device` | `services/src/main/java/org/keycloak/protocol/oidc/grants/device/endpoints/DeviceEndpointFactory.java` | default | vein | missing |
+| PRV-EXT-01 | Device endpoint | `/realms/{realm}/device` | `services/src/main/java/org/keycloak/protocol/oidc/grants/device/endpoints/DeviceEndpointFactory.java` | default | vein | done |
 | PRV-EXT-02 | AuthZEN | `/realms/{realm}/authzen` | `authzen/services/src/main/java/org/keycloak/authorization/authzen/AuthZenRealmResourceProviderFactory.java` | experimental | lymph | missing |
 | PRV-EXT-03 | Admin UI helpers | `/admin/realms/{realm}/ui-ext` | `rest/admin-ui-ext/src/main/java/org/keycloak/admin/ui/rest/AdminExtProvider.java` | default | serum | missing |
 | PRV-EXT-04 | Cache clearing | Four endpoints: realm, user, key and CRL cache | `model/storage-services/src/main/java/org/keycloak/services/resources/admin/ClearRealmCacheRealmAdminProvider.java`, `model/storage-services/src/main/java/org/keycloak/services/resources/admin/ClearUserCacheRealmAdminProvider.java`, `model/storage-services/src/main/java/org/keycloak/services/resources/admin/ClearKeysCacheRealmAdminProvider.java`, `model/storage-services/src/main/java/org/keycloak/services/resources/admin/ClearCrlCacheRealmAdminProvider.java` | default | serum | done |

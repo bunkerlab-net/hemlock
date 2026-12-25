@@ -1,0 +1,124 @@
+/// Pushed authorization requests (RFC 9126). A client sends its request to the server first and gets an address
+/// for it, so nobody can read or change the request on its way through the browser.
+namespace vein.push
+
+pub const PUSH: u32 = 1
+
+/// The address of a pushed request.
+@derive(std.Json, aorta.Described)
+pub struct PushedRequest {
+    /// The `request_uri` for the authorization endpoint. It leads to one login.
+    pub request_uri: str,
+    /// Seconds.
+    pub expires_in: i64,
+}
+
+pub fn describe(mut atlas: aorta.Atlas) { let _ = PushedRequest.describe(mut atlas) }
+
+priv fn fault(status: u16, description: str) -> aorta.Response { aorta.Response { status, description: description.clone(), content: [aorta.Content { schema: .Named("Fault") }] } }
+
+pub fn routes() -> Vec<aorta.Route> {
+    [aorta.Route {
+        id: PUSH, method: .Post, pattern: "/realms/{realm}/protocol/openid-connect/ext/par/request", max_body: 65_536,
+        operation: .Some(aorta.Operation {
+            id: "pushAuthorizationRequest", tag: "OpenID Connect", summary: "Takes the parameters of a login before the browser comes", access: .Client,
+            parameters: [aorta.Parameter { name: "realm", place: .Path, description: "The name of the realm", required: true }],
+            body: [aorta.Content { media: "application/x-www-form-urlencoded", schema: .Table(Box.new(aorta.Schema.Text)) }],
+            responses: [
+                aorta.Response { status: 201, description: "The address of the request", content: [aorta.Content { schema: .Named("PushedRequest") }] },
+                fault(400, "The request is not right"), fault(401, "The client could not prove who it is, or may not ask for this"), fault(403, "The realm is off, or wants HTTPS"),
+            ],
+        }),
+    }]
+}
+
+pub fn answer(visit: aorta.Visit) -> aorta.Reply
+    needs {
+        sql.Db, aorta.Genome, hilum.Memory, hilum.Trail, vein.Shelf, vein.badge.Ward, cannula.Cannula, spleen.Vault, pulse.Chart, std.Log, std.sys.Clock, std.sys.Random,
+    }
+    fails { aorta.Fault }
+{
+    if !aorta.Genome.is_on(.Par) { fail aorta.Fault.not_found() }
+    hilum.within(visit, { stay => try take(stay) })?
+}
+
+priv fn take(stay: hilum.Stay) -> aorta.Reply
+    needs { sql.Db, aorta.Genome, hilum.Memory, hilum.Trail, vein.Shelf, vein.badge.Ward, cannula.Cannula, spleen.Vault, std.Log, std.sys.Clock, std.sys.Random } fails { aorta.Fault }
+{
+    if move vein.counter.refuse_media(stay) is .Some(refusal) { return move refusal }
+    if move stay.refuse_http(vein.counter.open_cors()) is .Some(refusal) { return move refusal }
+    if move stay.refuse_disabled(vein.counter.open_cors()) is .Some(refusal) { return move refusal }
+    let form = stay.visit.form()?
+    let report = stay.event(.PushedAuthorizationRequest)
+    let now = stem.key.wall_ms()
+    let caller = vein.counter.identify(stay, form, mut report, now) catch {
+        vein.counter.Turned { why, .. } => {
+            let told = vein.Refusal { status: 401, error: "invalid_request", description: "Authentication failed.", event: why.event }
+            return refused(stay, mut report, told, vein.counter.open_cors())?
+        }
+        aorta.Fault { status, error, description } => fail aorta.Fault { status, error, description },
+    }
+    let has_object = form.any({ own => own.0 == "request" })
+    let plan = vein.keyring.refresh_if(stay, move caller, has_object, now) catch { problem => fail hilum.trouble(stay.visit, problem) }
+    defer std.sync.Shared.release(move plan)
+    let answer: Result<aorta.Reply, aorta.Fault> = std.sync.Shared.with(plan, { own => try accept(stay, own, form, mut report, now) })
+    move answer?
+}
+
+priv fn refused(stay: hilum.Stay, mut report: hilum.Report, why: vein.Refusal, cors: aorta.Cors) -> aorta.Reply needs { sql.Db, hilum.Trail, std.Log } fails { aorta.Fault } {
+    report.detail("detail", why.description)
+    vein.counter.refused(stay, mut report, why, .None, cors)?
+}
+
+priv fn accept(stay: hilum.Stay, plan: vein.plan.Plan, form: Vec<(str, str)>, mut report: hilum.Report, now: i64) -> aorta.Reply
+    needs { sql.Db, aorta.Genome, hilum.Trail, vein.badge.Ward, spleen.Vault, std.Log, std.sys.Random, hilum.Memory } fails { aorta.Fault }
+{
+    let cors = vein.counter.cors_for(stay, plan.client)
+    stay.visit.check_origin(cors)?
+    report.client(plan.client_id())
+    let ring = stay.ring()?
+    defer ring.release()
+    let uri = write(stay, ring, plan, form, now) catch {
+        vein.Refusal { status, error, description, event } => return refused(stay, mut report, vein.Refusal { status, error, description, event }, cors)?,
+        clot.Error.NoEntropy | clot.Error.BadKey { .. } | clot.Error.BadSignature | clot.Error.BadToken { .. } | clot.Error.Undecryptable | clot.Error.Unsupported { .. }
+            | clot.Error.BadCredential { .. } | clot.Error.Fault => fail vein.counter.broken(stay, "no random numbers"),
+        problem => fail hilum.trouble(stay.visit, problem),
+    }
+    stay.visit.with_cors(stay.guarded(aorta.Reply.json(201, PushedRequest { request_uri: uri, expires_in: lifespan(plan) })), cors)
+}
+
+/// How long the browser has to come, in seconds (`parRequestUriLifespan`).
+priv fn lifespan(plan: vein.plan.Plan) -> i64 {
+    let own: Option<i32> = if plasma.entry(plan.realm.attributes, "parRequestUriLifespan") is .Some(text) { phenotype.number.parse_int(text.to_owned()) } else { .None }
+    vein.or_else(own, 60)
+}
+
+priv fn bad(description: str) -> vein.Refusal { vein.refuse("invalid_request", description, "invalid_request") }
+
+/// Checks a request as the authorization endpoint does, and writes it down. Returns its address.
+priv fn write(stay: hilum.Stay, ring: stem.key.Ring, plan: vein.plan.Plan, form: Vec<(str, str)>, now: i64) -> str
+    needs { sql.Db, aorta.Genome, vein.badge.Ward, spleen.Vault, std.Log, std.sys.Random } fails { vein.Refusal, sql.Error, clot.Error }
+{
+    let has_object = form.any({ own => own.0 == "request" })
+    if form.any({ own => own.0 == "request_uri" }) { fail bad("It is not allowed to include request_uri to PAR.") }
+    let proof = vein.proof.of_request(stay, false, now)?
+    let p = vein.petition.read_pushed(ring, plan, form, now) catch {
+        vein.Refusal { status, description, event, .. } => fail vein.Refusal { status, error: if has_object { "invalid_request_object" } else { "invalid_request" }, description, event }
+    }
+    let known = p.known
+    if vein.redirect.resolve(vein.realm.address_of(stay), plan.client, known.get_cloned("redirect_uri"), vein.is_oidc(vein.note(known, "scope"))).is_none() {
+        fail vein.refuse("invalid_request", "Invalid parameter: redirect_uri", "invalid_redirect_uri")
+    }
+    let _ = vein.answer.check(plan, vein.answer.Asked {
+        response_type: known.get_cloned("response_type"), response_mode: known.get_cloned("response_mode"), scope: known.get_cloned("scope"), nonce: known.get_cloned("nonce"),
+        code_challenge: known.get_cloned("code_challenge"), code_challenge_method: known.get_cloned("code_challenge_method"), complaint: p.complaint.clone(), is_pushed: true,
+    }) catch {
+        vein.Refusal { error, .. } if error == "unsupported_response_type" => fail bad("Unsupported response type"),
+        // The client learns of a wrong scope in the words of this endpoint.
+        vein.Refusal { error, description, event, .. } if error == "invalid_scope" => fail vein.refuse("invalid_request", description, event),
+        problem => fail problem,
+    }
+    let signer = vein.note(known, "dpop_jkt")
+    if !proof.key.is_empty() && !signer.is_empty() && signer != proof.key { fail bad("DPoP Proof public key thumbprint does not match dpop_jkt.") }
+    vein.petition.keep(plan, p, has_object, proof.key, lifespan(plan) * 1_000, now)?
+}

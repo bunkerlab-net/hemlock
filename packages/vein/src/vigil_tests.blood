@@ -1,0 +1,291 @@
+/// Waiting for a user who agrees elsewhere: on several replicas at once, and the rules that no recording shows.
+namespace vein
+
+priv const DEVICE_GRANT: str = "[\"grant_type\",\"urn:ietf:params:oauth:grant-type:device_code\"]"
+priv const PHONE_GRANT: str = "[\"grant_type\",\"urn:openid:params:grant-type:ciba\"]"
+priv const PHONE_SECRET: str = "an id with the length of those for clients."
+
+/// Writes down a wait of the client, and what its user said if somebody did.
+priv fn plant_wait(kind: vein.vigil.Kind, secret: str, client: str, interval: i64, session: Option<str>, now: i64) needs { sql.Db } fails { sql.Error } {
+    let notes = std.BTreeMap.new<str, str>()
+    for own in [("client", client.clone()), ("scope", "openid"), ("user", "u-ann")] { notes.insert(own.0.clone(), own.1.clone()) }
+    let _ = vein.vigil.begin(CLINIC, kind, secret, "code of $secret", notes, vein.vigil.Pace { lifespan: 600, interval }, now)?
+    let .Some(id) = session else { return }
+    let more = std.BTreeMap.new<str, str>()
+    more.insert("session", id.clone())
+    if vein.vigil.find(CLINIC, kind, secret)? is .Some(vigil) { let _ = vigil.settle(CLINIC, true, more)? }
+}
+
+/// What several replicas get at once: a question before the user has answered, and two after that.
+priv fn waits() -> Vec<str> needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { sql.Error, clot.Error, stem.Refused, plasma.Rejected, marrow.client.Unsupported, std.sys.IoError, std.Malformed, Refusal }
+{
+    plant_clinic()?
+    provide { hilum.Memory.Live } {
+        let (round, now) = (Round.new()?, stem.key.wall_ms())
+        round.enter(parsed("{\"label\":\"w\",\"browser\":\"b\",\"client\":\"panel\",\"user\":\"ann\",\"scope\":\"openid\"}"), now)?
+        // The interval is longer than the test takes, on a busy machine too.
+        plant_wait(.Device, "asks", "panel", 600, .None, now)?
+        plant_wait(.Device, "agreed", "panel", 0, round.browsers.get_cloned("b"), now)?
+        plant_wait(.Phone, PHONE_SECRET, "pager", 0, .Some(""), now)?
+        [
+            token_step("[\"client_id\",\"panel\"],$DEVICE_GRANT,[\"device_code\",\"asks\"]"), token_step("[\"client_id\",\"panel\"],$DEVICE_GRANT,[\"device_code\",\"agreed\"]"),
+            token_step("[\"client_id\",\"pager\"],$PHONE_GRANT,[\"auth_req_id\",\"$PHONE_SECRET\"]"),
+        ]
+    }
+}
+
+priv fn shown_on_file(path: str, step: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    try { provide { sql.sqlite.Open(path, trusted: true) } { shown_with(step) } } catch { _ => "no database" }
+}
+
+priv fn shown_on_postgres(pool: sql.pg.Pool, step: str) -> str
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    provide { sql.pg.Pooled(pool) } { shown_with(step) }
+}
+
+/// The errors that the replicas answer with, in order. One without an error counts as `tokens`.
+priv fn errors_in(answers: Vec<str>) -> str {
+    let all: Vec<str> = []
+    for shown in answers {
+        let error = parsed(shown[shown.find("\n\n") ?? shown.len()..].clone()).field("error").word()
+        all.push(if !error.is_empty() { error } else if shown.starts_with("200\n") { "tokens" } else { shown.clone() })
+    }
+    all.sort()
+    std.text.join(all, " ")
+}
+
+/// What the replicas say to each of [[waits]].
+priv const EXPECTED: [str; 3] = [
+    "authorization_pending slow_down slow_down slow_down", "invalid_grant invalid_grant invalid_grant tokens", "invalid_grant invalid_grant invalid_grant tokens",
+]
+
+/// The browser has one session, and the phone gets one.
+priv fn count_sessions() -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT count(*) FROM user_session".scalar<i64>()? }
+
+test "of several replicas one lets a client ask, and one gives it tokens" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let path = vial.sqlite(marrow.migrations())?
+        let steps = provide { sql.sqlite.Open(path, trusted: true) } { waits()? }
+        for i in 0..steps.len() { std.r#test.assert_eq("step $i", errors_in(std.tasks.run_workers(COUNTERS, |_i: u64| -> str { shown_on_file(path, steps[i]) })), EXPECTED[i]) }
+        assert provide { sql.sqlite.Open(path, trusted: true) } { count_sessions()? } == 2
+    }
+}
+
+test "of several replicas on PostgreSQL one lets a client ask, and one gives it tokens" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            let steps = provide { sql.pg.Pooled(pool) } { waits()? }
+            for i in 0..steps.len() { std.r#test.assert_eq("step $i", errors_in(std.tasks.run_workers(COUNTERS, |_i: u64| -> str { shown_on_postgres(pool, steps[i]) })), EXPECTED[i]) }
+            assert provide { sql.pg.Pooled(pool) } { count_sessions()? } == 2
+        }
+    }
+}
+
+/// Every other replica hears yes, and the rest no. Returns what counted.
+priv fn say_something(i: u64) -> str needs { sql.Db } {
+    try {
+        let .Some(vigil) = vein.vigil.find(CLINIC, .Device, "both")? else { return "gone" }
+        if !vigil.settle(CLINIC, i % 2 == 0, std.BTreeMap.new())? { "late" } else if i % 2 == 0 { "Yes" } else { "No" }
+    } catch { _ => "failed" }
+}
+
+priv fn say_on_file(path: str, i: u64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    try { provide { sql.sqlite.Open(path, trusted: true) } { say_something(i) } } catch { _ => "no database" }
+}
+
+priv fn say_on_postgres(pool: sql.pg.Pool, i: u64) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    provide { sql.pg.Pooled(pool) } { say_something(i) }
+}
+
+/// Whether one answer counted, and the database has that one.
+priv fn has_one_answer(answers: Vec<str>, kept: Option<vein.vigil.Vigil>) -> bool {
+    let counted = [own.clone() for own in answers if own != "late"]
+    let .Some(vigil) = kept else { return false }
+    counted.len() == 1 && counted[0] == (match vigil.answer() { .Yes => "Yes", .No => "No", .Nothing => "" })
+}
+
+test "a user who says yes and no at once has said one of them" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let path = vial.sqlite(marrow.migrations())?
+        provide { sql.sqlite.Open(path, trusted: true) } { plant_wait(.Device, "both", "panel", 0, .None, stem.key.wall_ms())? }
+        let answers = std.tasks.run_workers(COUNTERS, |i: u64| -> str { say_on_file(path, i) })
+        assert has_one_answer(answers, provide { sql.sqlite.Open(path, trusted: true) } { vein.vigil.find(CLINIC, .Device, "both")? })
+    }
+}
+
+test "a user who says yes and no at once on PostgreSQL has said one of them" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } {
+                let _ = marrow.migrate()?
+                plant_wait(.Device, "both", "panel", 0, .None, stem.key.wall_ms())?
+            }
+            let answers = std.tasks.run_workers(COUNTERS, |i: u64| -> str { say_on_postgres(pool, i) })
+            assert has_one_answer(answers, provide { sql.pg.Pooled(pool) } { vein.vigil.find(CLINIC, .Device, "both")? })
+        }
+    }
+}
+
+test "the codes of the example in RFC 8628 lead to a login and to tokens" {
+    provide { std.sys.Host, std.Log.Null, aorta.Genome.Of(aorta.Genotype.resolve(aorta.GeneTherapy {})?), pulse.Vitals.Live([], pulse.EventMeter {}), pulse.Chart.Blank, cannula.Cannula.Off } {
+        provide {
+            sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true), hilum.Memory.Live, hilum.Trail.Live(hilum.LogStyle {}, pulse.EventMeter {}), Shelf.Live, spleen.Vault.Empty,
+            vein.badge.Ward.Of(vein.passport.Desk {}, []), vein.farewell.Herald.Mute, OpenDoor,
+        } {
+            plant_clinic()?
+            let (round, jars, now) = (Round.new()?, Jars {}, stem.key.wall_ms())
+            let notes = std.BTreeMap.new<str, str>()
+            notes.insert("client", "panel")
+            // Section 3.2, except that the test does not wait between two questions.
+            let pace = vein.vigil.Pace { lifespan: 1_800, interval: 0 }
+            assert vein.vigil.begin(CLINIC, .Device, "GmRhmhcxhwAzkoEqiMEg_DnyEysNkuNhszIySk9eS", "WDJBMJHT", notes, pace, now)?
+            // Another device cannot have the same code meanwhile.
+            assert !vein.vigil.begin(CLINIC, .Device, "another", "WDJBMJHT", notes, pace, now)?
+            // Without an interval nobody has to wait, also when a replica's clock is ahead of the database.
+            let .Some(waiting) = vein.vigil.find(CLINIC, .Device, "GmRhmhcxhwAzkoEqiMEg_DnyEysNkuNhszIySk9eS")? else { fail sql.Error.NotFound }
+            assert waiting.may_ask(CLINIC, now + 5_000)? && waiting.may_ask(CLINIC, now + 5_000)?
+            let ask = token_step("[\"client_id\",\"panel\"],$DEVICE_GRANT,[\"device_code\",\"GmRhmhcxhwAzkoEqiMEg_DnyEysNkuNhszIySk9eS\"]")
+            assert send(mut round, ask)?.field("error").word() == "authorization_pending"
+            // People type a code as they like (section 6.1).
+            let (shown, _) = browse(mut round, mut jars, click("b", "POST", "/device", [("device_user_code", " wdjb mjht ")]))?
+            let home = "http://vein.example/realms/clinic"
+            let to = headers_of(shown).get_cloned("location") ?? ""
+            assert to.starts_with("$home/login-actions/authenticate?") && !to.contains("WDJB")
+            shown = browse(mut round, mut jars, click("b", "GET", to.replace(home, ""), []))?.0
+            shown = browse(mut round, mut jars, click("b", "POST", between(shown, " action=\"$home", "\""), [("username", "ann"), ("password", "pw")]))?.0
+            to = headers_of(shown).get_cloned("location") ?? ""
+            shown = browse(mut round, mut jars, click("b", "GET", to.replace(home, ""), []))?.0
+            // The client asks for no consent anywhere else.
+            assert shown.contains("Grant Access to panel")
+            let answer: Vec<(str, str)> = [("session_code", between(shown, "name=\"session_code\" value=\"", "\"")), ("accept", "Yes")]
+            shown = browse(mut round, mut jars, click("b", "POST", between(shown, " action=\"/realms/clinic", "\""), answer))?.0
+            assert headers_of(shown).get_cloned("location") == .Some("$home/device/status")
+            let tokens = send(mut round, ask)?
+            assert tokens.field("access_token") is .Text(_) && tokens.field("id_token") is .Null
+            assert send(mut round, ask)?.field("error").word() == "invalid_grant"
+        }
+    }
+}
+
+test "a user who is locked gets no tokens for a device or from a phone" {
+    provide { std.sys.Host, std.Log.Null, aorta.Genome.Of(aorta.Genotype.resolve(aorta.GeneTherapy {})?), pulse.Vitals.Live([], pulse.EventMeter {}), pulse.Chart.Blank, cannula.Cannula.Off } {
+        provide {
+            sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true), hilum.Memory.Live, hilum.Trail.Live(hilum.LogStyle {}, pulse.EventMeter {}), Shelf.Live, spleen.Vault.Empty,
+            vein.badge.Ward.Of(vein.passport.Desk {}, []), vein.farewell.Herald.Mute, OpenDoor,
+        } {
+            let steps = waits()?
+            marrow.realm.update(CLINIC, plasma.Realm { brute_force_protected: .Some(true) })?
+            let now = stem.key.wall_ms()
+            let _ = sql"""
+                INSERT INTO login_failure (realm_id, user_id, failures, temporary_lockouts, secondary_failures, last_failure_at, last_ip, locked_until)
+                VALUES ($CLINIC, 'u-ann', 9, 1, 0, $now, '', ${now + 60_000})
+                """.exec()?
+            let round = Round.new()?
+            for step in [steps[1].clone(), steps[2].clone()] {
+                assert send(mut round, step)?.field("error").word() == "invalid_grant"
+                assert stored_events(CLINIC)?[0].field("error").word() == "user_temporarily_disabled"
+            }
+            assert count_sessions()? == 1
+            // The code is used up, also when the lock is over.
+            marrow.failure.clear(CLINIC, "u-ann")?
+            assert send(mut round, steps[1])?.field("error").word() == "invalid_grant"
+        }
+    }
+}
+
+test "the server says itself what it asks the user" {
+    let mood: std.sync.Shared<std.sync.Mutex<i64>> = std.sync.Shared.new_mutex(201)
+    defer std.sync.Shared.release_mutex(move mood)
+    let heard: std.sync.Shared<std.sync.Mutex<Vec<Heard>>> = std.sync.Shared.new_mutex([])
+    defer std.sync.Shared.release_mutex(move heard)
+    provide { std.sys.Host, std.Log.Null, aorta.Genome.Of(aorta.Genotype.resolve(aorta.GeneTherapy {})?), pulse.Vitals.Live([], pulse.EventMeter {}), pulse.Chart.Blank, Switchboard(mood, heard) } {
+        provide {
+            sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true), hilum.Memory.Live, hilum.Trail.Live(hilum.LogStyle {}, pulse.EventMeter {}), Shelf.Live, spleen.Vault.Empty,
+            vein.badge.Ward.Of(vein.passport.Desk {}, []), vein.farewell.Herald.Mute, OpenDoor,
+        } {
+            plant_clinic()?
+            let round = Round.new()?
+            let form = "[\"client_id\",\"pager-shy\"],[\"client_secret\",\"s\"],[\"scope\",\"openid\"],[\"login_hint\",\"ann\"],[\"is_consent_required\",\"no\"],[\"client_assertion_type\",\"x\"]"
+            let ring = "{\"method\":\"POST\",\"path\":\"/protocol/openid-connect/ext/ciba/auth\",\"form\":[$form]}"
+            provide { vein.badge.Ward.Of(vein.passport.Desk { channel: .Some("https://phones.example/channel") }, []) } { assert send(mut round, ring)?.field("interval") == .Number("5") }
+            let calls = std.sync.Shared.with_mutex(heard, { mut all => all.clone() })
+            let body = parsed(calls[0].body)
+            assert body.field("is_consent_required") == .Bool(true) && !body.names().contains("client_assertion_type") && !body.names().contains("acr_values")
+            // The token of the channel answers for the user, and is nobody's login.
+            change_clinic(parsed("{\"kind\":\"client\",\"id\":\"pager-shy\",\"set\":{\"consentRequired\":false,\"attributes\":{\"standard.token.exchange.enabled\":\"true\"}}}"))?
+            let trade = "[\"client_id\",\"pager-shy\"],[\"grant_type\",\"urn:ietf:params:oauth:grant-type:token-exchange\"],[\"subject_token_type\",\"urn:ietf:params:oauth:token-type:access_token\"]"
+            assert send(mut round, token_step("$trade,[\"subject_token\",\"${calls[0].token}\"]"))?.field("error_description").word() == "Invalid token"
+            // The phone has to reach the client's own levels, also when a request names none or too low ones.
+            change_clinic(parsed("{\"kind\":\"client\",\"id\":\"pager-shy\",\"set\":{\"attributes\":{\"acr.loa.map\":\"{\\\"silver\\\":1,\\\"gold\\\":2}\",\"minimum.acr.value\":\"gold\"}}}"))?
+            for sent in ["", ",[\"acr_values\",\"silver\"]"] {
+                provide { vein.badge.Ward.Of(vein.passport.Desk { channel: .Some("https://phones.example/channel") }, []) } { let _ = send(mut round, ring.replace("[\"scope\",\"openid\"]", "[\"scope\",\"openid\"]$sent"))? }
+            }
+            for own in std.sync.Shared.with_mutex(heard, { mut all => all.clone() })[1..] { assert parsed(own.body).field("acr_values").word() == "gold" }
+            // Without a channel nobody is asked, and nothing waits.
+            let before = sql"SELECT count(*) FROM single_use_object".scalar<i64>()?
+            assert send(mut round, ring)?.field("error").word() == "server_error"
+            assert sql"SELECT count(*) FROM single_use_object".scalar<i64>()? == before
+        }
+    }
+}
+
+/// The notes of the one login in progress, which ends with this.
+priv fn notes_in_progress() -> vein.claim.Claim needs { sql.Db } fails { sql.Error } {
+    let state = sql"SELECT state FROM authentication_session".scalar<str>()?
+    let _ = sql"DELETE FROM root_authentication_session".exec()?
+    parsed(state).field("clientNotes")
+}
+
+test "the action and the level that a client asks for reach the login on every way" {
+    provide { std.sys.Host, std.Log.Null, aorta.Genome.Of(aorta.Genotype.resolve(aorta.GeneTherapy {})?), pulse.Vitals.Live([], pulse.EventMeter {}), pulse.Chart.Blank, cannula.Cannula.Off } {
+        provide {
+            sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true), hilum.Memory.Live, hilum.Trail.Live(hilum.LogStyle {}, pulse.EventMeter {}), Shelf.Live, spleen.Vault.Empty,
+            vein.badge.Ward.Of(vein.passport.Desk {}, []), vein.farewell.Herald.Mute, OpenDoor,
+        } {
+            plant_clinic()?
+            let (round, jars) = (Round.new()?, Jars {})
+            let wish = "[\"kc_action\",\"delete_credential:some\"],[\"acr_values\",\"2 3\"]"
+            let rest = "[\"client_id\",\"nurse\"],[\"client_secret\",\"s\"],[\"response_type\",\"code\"],[\"scope\",\"openid\"],[\"redirect_uri\",\"http://app.example/cb\"]"
+            assert push(mut round, "[$rest,$wish]")? == "201 "
+            assert browse(mut round, mut jars, click("pushed", "GET", "/protocol/openid-connect/auth?client_id=nurse&request_uri={uri:own}", []))?.0.starts_with("302\n")
+            let ways: Vec<vein.claim.Claim> = [notes_in_progress()?]
+            let object = round.value(object_with(",\"kc_action\":\"delete_credential:some\",\"acr_values\":\"2 3\""), stem.key.wall_ms())?
+            assert !browse(mut round, mut jars, click("object", "GET", "/protocol/openid-connect/auth?client_id=asks-jar&response_type=code&scope=openid&request=$object", []))?.0.starts_with("400\n")
+            ways.push(notes_in_progress()?)
+            let begin = "{\"method\":\"POST\",\"path\":\"/protocol/openid-connect/auth/device\",\"form\":[[\"client_id\",\"panel\"],[\"client_secret\",\"s\"],[\"scope\",\"openid\"],$wish]}"
+            let code = send(mut round, begin)?.field("user_code").word()
+            assert browse(mut round, mut jars, click("device", "POST", "/device", [("device_user_code", code)]))?.0.starts_with("302\n")
+            ways.push(notes_in_progress()?)
+            for notes in ways {
+                assert notes.field("kc_action").word() == "delete_credential" && notes.field("kc_action_parameter").word() == "some"
+                assert notes.field("acr_values").word() == "2 3" && notes.field(antigen.level.REQUESTED).word() == "2"
+            }
+            // A client that insists on a level nobody knows hears of it before a user has to do anything.
+            let claims = "[\"claims\",\"{\\\"id_token\\\":{\\\"acr\\\":{\\\"essential\\\":true,\\\"values\\\":[\\\"gold\\\"]}}}\"]"
+            assert send(mut round, begin.replace(wish, claims))?.field("error").word() == "invalid_request"
+        }
+    }
+}
+
+test "without the features nobody waits for a user elsewhere" {
+    provide { std.sys.Host, std.Log.Null, aorta.Genome.Of(aorta.Genotype.resolve(aorta.GeneTherapy { disabled: ["device-flow", "ciba"] })?), pulse.Vitals.Live([], pulse.EventMeter {}), pulse.Chart.Blank, cannula.Cannula.Off } {
+        provide {
+            sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true), hilum.Memory.Live, hilum.Trail.Live(hilum.LogStyle {}, pulse.EventMeter {}), Shelf.Live, spleen.Vault.Empty,
+            vein.badge.Ward.Of(vein.passport.Desk {}, []), vein.farewell.Herald.Mute, OpenDoor,
+        } {
+            plant_clinic()?
+            let (round, jars) = (Round.new()?, Jars {})
+            let (begin, ring) = ("/protocol/openid-connect/auth/device", "/protocol/openid-connect/ext/ciba/auth")
+            for own in [("POST", begin.clone()), ("GET", "/device"), ("POST", "/device"), ("GET", "/device/status"), ("POST", ring.clone()), ("POST", "$ring/callback")] {
+                assert browse(mut round, mut jars, click("", own.0, own.1, []))?.0.starts_with("404\n")
+            }
+            for grant in [DEVICE_GRANT, PHONE_GRANT] { assert send(mut round, token_step("[\"client_id\",\"panel\"],$grant"))?.field("error").word() == "unsupported_grant_type" }
+        }
+    }
+}

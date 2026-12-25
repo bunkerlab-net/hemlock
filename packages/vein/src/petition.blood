@@ -1,0 +1,296 @@
+/// What a client asks for when it sends a browser: the parameters of the address, those of a request object
+/// that the client signed (RFC 9101), and those that it pushed before (RFC 9126).
+///
+/// The address has the least to say. What a request object or a pushed request has goes before it.
+namespace vein.petition
+
+/// The parameters that the server knows, in the order in which it reads them, and how long each may be.
+priv const KNOWN: [(str, u64); 21] = [
+    ("client_id", 4_000), ("response_type", 4_000), ("response_mode", 4_000), ("redirect_uri", 4_000), ("state", 4_000), ("scope", 4_000), ("resource", 4_000),
+    ("login_hint", 255), ("prompt", 4_000), ("kc_idp_hint", 4_000), ("kc_action", 4_000), ("nonce", 4_000), ("max_age", 4_000), ("claims", 4_000), ("acr_values", 4_000),
+    ("display", 4_000), ("ui_locales", 4_000), ("code_challenge", 4_000), ("code_challenge_method", 4_000), ("dpop_jkt", 4_000), ("request_uri", 512),
+]
+/// The login can do without these if they are too long.
+priv const IGNORED: [str; 6] = ["state", "login_hint", "kc_idp_hint", "kc_action", "display", "ui_locales"]
+/// These are not kept for steps and identity providers either.
+priv const PRIVATE: [str; 4] = ["request", "client_assertion_type", "client_assertion", "client_secret"]
+/// What a request object says about itself.
+priv const LABELS: [str; 7] = ["iss", "sub", "aud", "exp", "nbf", "iat", "jti"]
+/// The most parameters that a client can add of its own, and the longest name and value of one.
+priv const MAX_EXTRAS: u64 = 5
+priv const MAX_EXTRA: u64 = 2_000
+/// The longest request object.
+priv const MAX_OBJECT: u64 = 20_000
+/// The time that a client has to show its request object.
+priv const FETCH_LIMIT_MS: u64 = 5_000
+/// How far the clock of a client may be off, in seconds.
+priv const SKEW: i64 = 15
+
+/// The start of the address of every pushed request.
+pub const PUSHED: str = "urn:ietf:params:oauth:request_uri:"
+
+/// The parameters, as far as they can be used.
+struct Petition {
+    known: std.BTreeMap<str, str> = std.BTreeMap.new(),
+    /// Parameters of the client's own.
+    extras: std.BTreeMap<str, str> = std.BTreeMap.new(),
+    /// What the client hears once its redirect URI is known to be good.
+    complaint: Option<str> = .None,
+    /// The address of the pushed request that this is.
+    pushed: Option<str> = .None,
+}
+
+/// Where parameters come from.
+@derive(Copy, Eq)
+priv enum Source {
+    Address,
+    /// The form of a request that a client pushes. The client hears of everything that is wrong with it.
+    Form,
+    /// A pushed request, from the database.
+    Kept,
+    Object,
+    /// A request object that a client pushes. Only its parameters count.
+    FormObject,
+}
+
+fn values_of(pairs: Vec<(str, str)>, name: str) -> Vec<str> { [pair.1.clone() for pair in pairs if pair.0 == name] }
+
+priv fn without_control(value: str) -> str {
+    let clean = ""
+    for c in value.chars() { if !(c < 32 || c >= 127 && c < 160) { clean.push_scalar(c) } }
+    clean
+}
+
+/// A mistake that ends on a page. The reason goes into the event.
+priv fn useless(reason: str) -> vein.Refusal { vein.refuse("invalid_request", reason, "invalid_request") }
+
+/// Adds parameters. Fails with the reason if the request cannot be used at all.
+priv fn Petition.take(mut p: Petition, pairs: Vec<(str, str)>, from: Source) fails { vein.Refusal } {
+    let is_strict = from is .Form | .FormObject
+    let is_first = from is .Address | .Form
+    for (name, longest) in KNOWN {
+        let sent = values_of(pairs, name)
+        if sent.is_empty() { continue }
+        if sent.len() > 1 && p.complaint.is_none() { p.complaint = .Some("duplicated parameter") }
+        let value = without_control(sent[0])
+        let size = plasma.java.length(value)
+        if size > longest {
+            if is_strict { fail useless("The size of OIDC parameter '$name' is longer than allowed.") }
+            if IGNORED.any({ own => own == name }) { continue }
+            fail useless("The size of OIDC parameter '$name' is longer ($size) than allowed ($longest).")
+        }
+        if name == "max_age" && phenotype.number.parse_int(value).is_none() { fail useless("For input string: \"$value\"") }
+        let before = p.known.get_cloned(name) ?? value
+        if name == "client_id" && before != value { fail useless("The client_id parameter doesn't match the one from OIDC 'request' or 'request_uri'") }
+        if name == "response_type" && before != value { p.complaint = .Some("Parameter response_type does not match") }
+        p.known.insert(name.clone(), value)
+    }
+    for (name, value) in pairs {
+        if KNOWN.any({ own => own.0 == name }) || PRIVATE.any({ own => own == name }) || from is .Object | .FormObject && LABELS.any({ own => own == name }) { continue }
+        if is_first && values_of(pairs, name).len() > 1 && p.complaint.is_none() { p.complaint = .Some("duplicated parameter") }
+        if is_first && p.extras.contains(name) || plasma.java.is_blank(value) { continue }
+        let clean = without_control(value)
+        if why_not(p, name, clean) is .Some(why) {
+            if is_strict { fail useless(why) }
+            continue
+        }
+        p.extras.insert(name.clone(), clean)
+    }
+}
+
+/// Why a parameter of the client's own cannot be kept.
+priv fn why_not(p: Petition, name: str, value: str) -> Option<str> {
+    if !p.extras.contains(name) && p.extras.len() >= MAX_EXTRAS { return .Some("The maximum number of allowed parameters ($MAX_EXTRAS) is exceeded.") }
+    let (a, b) = (plasma.java.length(name), plasma.java.length(value))
+    if a > MAX_EXTRA { return .Some("The OIDC additional parameter name is longer ($a) than allowed ($MAX_EXTRA).") }
+    if b > MAX_EXTRA { return .Some("The OIDC additional parameter '$name's size is longer ($b) than allowed ($MAX_EXTRA).") }
+    .None
+}
+
+/// Whether the client wants request objects that this one does not bring.
+priv fn check_need(client: plasma.Client, has_object: bool, has_address: bool, is_pushing: bool) fails { vein.Refusal } {
+    match vein.attribute(client, "request.object.required") {
+        "request or request_uri" => if !has_object && !has_address { fail useless(if is_pushing { "Client is required to use 'request' parameter." } else { "Client is required to use 'request' or 'request_uri' parameter." }) },
+        "request only" => if !has_object { fail useless("Client is required to use 'request' parameter.") },
+        "request_uri only" => if !has_address && !is_pushing { fail useless("Client is required to use 'request_uri' parameter.") },
+        _ => {}
+    }
+}
+
+/// Whether a `request_uri` is one of a pushed request.
+fn is_pushed(uri: str) -> bool { std.text.ascii_lower_str(uri).starts_with(PUSHED) }
+
+/// Reads what a browser brings, or a device (`is_login` is false then). It can call the client, so never use it in
+/// a transaction.
+fn read(stay: hilum.Stay, ring: stem.key.Ring, plan: vein.plan.Plan, pairs: Vec<(str, str)>, now: i64, is_login: bool = true) -> Petition
+    needs { sql.Db, aorta.Genome, spleen.Vault, cannula.Cannula, std.Log, std.sys.Random } fails { vein.Refusal, sql.Error }
+{
+    let p = Petition {}
+    p.take(pairs, .Address)?
+    let (request, uri) = (values_of(pairs, "request"), p.known.get_cloned("request_uri"))
+    let is_short = uri is .Some(own) && is_pushed(own)
+    // OpenID Connect wants the type here even if a request object has one.
+    if is_login && vein.is_oidc(vein.note(p.known, "scope")) && !p.known.contains("response_type") && !is_short { p.complaint = .Some("Missing parameter: response_type") }
+    if p.complaint.is_some() { return p }
+    if !request.is_empty() && uri.is_some() { fail useless("Illegal to use both 'request' and 'request_uri' parameters together") }
+    if is_short && !is_login { fail useless("Specified 'request_uri' not allowed for this client.") }
+    check_need(plan.client, !request.is_empty(), uri.is_some(), false)?
+    if !request.is_empty() { p.take(open(ring, plan, request[0], now)?, .Object)?; return p }
+    let .Some(address) = uri else { return p }
+    if is_short { p.add_pushed(plan, address, now)? } else { p.take(open(ring, plan, fetch(stay, plan.client, address)?, now)?, .Object)? }
+    p
+}
+
+/// Reads what a client pushes.
+fn read_pushed(ring: stem.key.Ring, plan: vein.plan.Plan, pairs: Vec<(str, str)>, now: i64) -> Petition
+    needs { aorta.Genome, spleen.Vault, std.sys.Random } fails { vein.Refusal }
+{
+    let p = Petition {}
+    // The name of the client can be in the header or in an assertion.
+    p.known.insert("client_id", plan.client_id())
+    p.take(pairs, .Form)?
+    if p.complaint.is_some() { return p }
+    let request = values_of(pairs, "request")
+    check_need(plan.client, !request.is_empty(), false, true)?
+    if request.is_empty() { return p }
+    let whole = Petition {}
+    whole.known.insert("client_id", plan.client_id())
+    whole.take(open(ring, plan, request[0], now)?, .FormObject)?
+    whole
+}
+
+// ---------------------------------------------------------------- pushed requests
+
+/// Writes a pushed request down. Returns its address. `key` is the thumbprint of the key that signed it.
+/// It stays for a while after its end, so that the event of a browser that comes too late can say so.
+fn keep(plan: vein.plan.Plan, p: Petition, is_whole: bool, key: str, lifespan: i64, now: i64) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, clot.Error } {
+    let id = clot.random_uuid()?
+    let notes = std.BTreeMap.new<str, str>()
+    p.known.for_each { name, value => notes.insert("known:$name", value.clone()) }
+    p.extras.for_each { name, value => notes.insert("extra:$name", value.clone()) }
+    if !key.is_empty() { notes.insert("known:dpop_jkt", key.clone()) }
+    notes.insert("client", plan.key())
+    notes.insert("until", "${now + lifespan}")
+    if is_whole { notes.insert("whole", "true") }
+    let _ = marrow.once.put(plan.realm_id, plasma.SingleUseObject { key: "pushed:$id", notes, expires_at: now + lifespan + antigen.desk.lifespan_of(plan.realm) })?
+    "$PUSHED$id"
+}
+
+priv fn Petition.add_pushed(mut p: Petition, plan: vein.plan.Plan, uri: str, now: i64) needs { sql.Db } fails { vein.Refusal, sql.Error } {
+    let .Some(row) = marrow.once.peek(plan.realm_id, "pushed:${uri[PUSHED.len()..]}")? else { fail useless("PAR not found, not issued or used multiple times.") }
+    if vein.note(row.notes, "client") != plan.key() { fail useless("PAR was issued for a different client.") }
+    if now >= (phenotype.number.parse_long(vein.note(row.notes, "until")) ?? 0) { fail useless("PAR expired.") }
+    let pairs: Vec<(str, str)> = []
+    row.notes.for_each { name, value => if name.starts_with("known:") || name.starts_with("extra:") { pairs.push((name[6..].clone(), value.clone())) } }
+    if row.notes.contains("whole") {
+        p.known = std.BTreeMap.new()
+        p.extras = std.BTreeMap.new()
+    }
+    p.take(pairs, .Kept)?
+    p.pushed = .Some(uri.clone())
+}
+
+/// The longest time that a login with a pushed request can take, in milliseconds. Each step gives a login more time.
+priv const LONGEST_LOGIN: i64 = 86_400_000
+
+/// Uses a pushed request up, at the end of its login. Returns `true` to one login. The others may have begun before
+/// that, and the request itself can be gone by now.
+fn use_up(realm_id: str, uri: str, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let id = uri[std.num.min(PUSHED.len(), uri.len())..].clone()
+    let _ = marrow.once.consume(realm_id, "pushed:$id")?
+    marrow.once.put(realm_id, plasma.SingleUseObject { key: "pushed and used:$id", expires_at: now + LONGEST_LOGIN })?
+}
+
+// ---------------------------------------------------------------- request objects
+
+/// Gets the request object that the client keeps at an address.
+fn fetch(stay: hilum.Stay, client: plasma.Client, uri: str) -> str needs { cannula.Cannula, std.Log } fails { vein.Refusal } {
+    let .Some((url, is_named)) = vein.redirect.resolve_object(vein.realm.address_of(stay), client, uri) else { fail useless("Specified 'request_uri' not allowed for this client.") }
+    let request = cannula.Request.get(url)
+    // Where the setting names no host, the browser chose it.
+    request.source = if is_named { vein.source_of(client) } else { .Stranger }
+    let answer = cannula.Cannula.send(request.at_most(MAX_OBJECT).within(FETCH_LIMIT_MS)) catch { fault => fail hidden(stay, client, fault.name()) }
+    if !answer.is_ok() { fail hidden(stay, client, "the client answered with ${answer.status}") }
+    answer.text() catch { _ => fail hidden(stay, client, "the answer is not text") }
+}
+
+priv fn hidden(stay: hilum.Stay, client: plasma.Client, why: str) -> vein.Refusal needs { std.Log } {
+    std.Log.warn("the request object of a client could not be read", [.Str("error.message", why), .Str("hemlock.client", client.client_id ?? ""), .Str("http.request.id", stay.visit.request_id)])
+    useless("The request object at 'request_uri' could not be read")
+}
+
+/// Opens a request object, and returns its parameters.
+priv fn open(ring: stem.key.Ring, plan: vein.plan.Plan, text: str, now: i64) -> Vec<(str, str)> needs { aorta.Genome, spleen.Vault, std.sys.Random } fails { vein.Refusal } {
+    if text.len() > MAX_OBJECT { fail useless("The size of OIDC parameter 'request' is longer (${text.len()}) than allowed ($MAX_OBJECT).") }
+    let wanted = vein.attribute(plan.client, "request.object.signature.alg")
+    let body = text.trim().clone()
+    let is_sealed = std.text.split(body, ".").len() == 5
+    if is_sealed { body = unsealed(ring, plan.client, body, now)? }
+    // A sealed one can hold the parameters without a signature.
+    let payload = if is_sealed && header_of(body).is_none() {
+        if !wanted.is_empty() && wanted != "none" { fail useless("Request object signature algorithm is required but decrypted JWE content is not a signed JWS") }
+        body
+    } else { checked(plan, body, wanted, now)? }
+    let .Some(.Map(claims)) = vein.claim.Claim.parse(payload) else { fail useless("The request object has no parameters") }
+    if claims.contains("request_uri") { fail useless("The request_uri claim should not be set in the request object") }
+    check_time(claims, now)?
+    let out: Vec<(str, str)> = []
+    claims.for_each { name, value =>
+        match value { .Null => {}, .Text(own) => out.push((name.clone(), own.clone())), own => out.push((name.clone(), own.json())) }
+    }
+    out
+}
+
+priv fn time_in(claims: std.BTreeMap<str, vein.claim.Claim>, name: str) -> Option<i64> { if claims.get_cloned(name) is .Some(.Number(text)) { phenotype.number.parse_long(text) } else { .None } }
+
+/// Whether a request object counts now, if it says when it does.
+fn check_time(claims: std.BTreeMap<str, vein.claim.Claim>, now: i64) fails { vein.Refusal } {
+    let seconds = vein.to_seconds(now)
+    if time_in(claims, "exp") is .Some(end) { if seconds > end.saturating_add(SKEW) { fail useless("The request object has expired") } }
+    if time_in(claims, "nbf") is .Some(start) { if seconds < start.saturating_sub(SKEW) { fail useless("The request object is not valid yet") } }
+}
+
+/// The header of a signed token, if the text is one.
+fn header_of(text: str) -> Option<vein.claim.Claim> {
+    let parts = std.text.split(text, ".")
+    if parts.len() != 3 { return .None }
+    let bytes = std.enc.base64_decode_vec(parts[0], .UrlNoPad) catch { _ => return .None }
+    let .Some(header) = vein.claim.Claim.parse(std.text.from_utf8_lossy(bytes)) else { return .None }
+    if header is .Map(_) { .Some(header) } else { .None }
+}
+
+/// The payload of a signed token of the client. Without a setting, the client may also leave the signature out
+/// (`none`), as OpenID Connect allows.
+priv fn checked(plan: vein.plan.Plan, text: str, wanted: str, now: i64) -> str needs { aorta.Genome, spleen.Vault } fails { vein.Refusal } {
+    let .Some(header) = header_of(text) else { fail useless("Failed to parse JWT header") }
+    let algorithm = header.field("alg").word()
+    if algorithm.is_empty() { fail useless("Request object signed algorithm not specified") }
+    if !wanted.is_empty() && wanted != algorithm { fail useless("Request object signed with different algorithm than client requested algorithm") }
+    let unsigned = useless("Failed to verify signature on 'request' object")
+    if algorithm != "none" { return vein.badge.signed_by(plan, text, now) ?? { fail unsigned } }
+    let parts = std.text.split(text, ".")
+    if !parts[2].is_empty() { fail unsigned }
+    std.text.from_utf8_lossy(std.enc.base64_decode_vec(parts[1], .UrlNoPad) catch { _ => fail unsigned })
+}
+
+/// What a token holds that the client sealed for this realm.
+priv fn unsealed(ring: stem.key.Ring, client: plasma.Client, text: str, now: i64) -> str needs { std.sys.Random } fails { vein.Refusal } {
+    let token = clot.Jwe.parse(text) catch { _ => fail useless("Failed to parse JWE header") }
+    let (wrapping, cipher) = (vein.attribute(client, "request.object.encryption.alg"), vein.attribute(client, "request.object.encryption.enc"))
+    if !wrapping.is_empty() && wrapping != token.header.wrapping.name() { fail useless("Request object encrypted with different algorithm than client requested algorithm") }
+    if !cipher.is_empty() && cipher != token.header.cipher.name() { fail useless("Request object content encrypted with different algorithm than client requested algorithm") }
+    let found = ring.with { keys => unwrap(keys, token, now) }
+    let .Some(bytes) = found else { fail useless("Could not find private key for decrypting token") }
+    let plain = match bytes { .Ok(own) => own.clone(), .Err(_) => fail useless("Failed to decrypt JWT") }
+    std.text.from_utf8_lossy(plain)
+}
+
+priv fn unwrap(keys: stem.key.Keyring, token: clot.Jwe, now: i64) -> Option<Result<Vec<u8>, clot.Error>> needs { std.sys.Random } {
+    let name = token.header.wrapping.name()
+    let key = if token.header.kid is .Some(kid) { keys.find(kid, .Enc, name) } else { keys.active(.Enc, name, now) }
+    let .Some(own) = key else { return .None }
+    let .Some(pair) = own.pair() else { return .None }
+    let plain = try token.decrypt(pair, [token.header.wrapping], [token.header.cipher])
+    pair.wipe()
+    .Some(plain)
+}

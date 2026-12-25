@@ -13,16 +13,58 @@ Addresses are below `/realms/{realm}`, and `…` stands for `protocol/openid-con
 | `vein.counter` | `…/token`, `…/token/introspect`, `…/userinfo`, `…/revoke`, `clients-managements/*` | Tokens for codes, refresh tokens, passwords and clients themselves, and what is known about a token. The password is in `vein.direct` |
 | `vein.discharge` | `…/logout`, `…/logout/logout-confirm`, `…/logout/backchannel-logout` | The end of a session. The pages for browsers are in `vein.parting` |
 | `vein.window` | `…/login-status-iframe.html`, `…/3p-cookies/*`, `…/oauth/oob` | Pages for frames, and the page that shows a code |
+| `vein.push` | `…/ext/par/request` | An address for a request that a client pushes before the browser comes |
+| `vein.panel` | `…/auth/device`, `device`, `device/status` | Codes for devices without a browser, and the pages where their users enter them |
+| `vein.pager` | `…/ext/ciba/auth`, `…/ext/ciba/auth/callback` | Logins that a client begins for a user, who agrees on a phone |
 | `vein.signboard` | `.well-known/*` | Discovery |
 
 Start a new endpoint with [`hilum`](../hilum/README.md), and get the `Address` from `vein.realm.address_of(stay)`.
 
-- **A login:** `vein.doorstep` reads the parameters in `read`, where request objects and pushed requests plug in at `check_object`. `vein.Reception` is the part of OpenID Connect in a login: consent, the answer to the client, and what it hears when nobody logs in.
+- **A login:** `vein.doorstep` gets the parameters from `vein.petition`. `vein.Reception` is the part of OpenID Connect in a login: consent, the answer to the client, and what it hears when nobody logs in.
 - **A client:** `vein.borrow_plan(stay, client_id)` returns its plan from memory, for every endpoint.
 - **Which client asks:** `vein.counter.identify(stay, form, report, now)` finds the client and checks its proof in the way that its flow allows. It returns the plan, which the caller releases. An assertion works once across all replicas.
 - **A new grant** needs a row in `GRANTS` of `counter.blood`. Discovery reads that table.
 - **A password** goes through the direct grant flow with `antigen.direct`. A refusal there has written its event. The session, the client in it, the tokens and the event are stored together, so a client that may not have offline tokens leaves nothing behind.
 - **Discovery** names an endpoint if the server has a route for it, and with the login page and the logout page everything that needs them. So it needs no change when a package connects its routes.
+
+### Requests that a client signs or pushes
+
+`vein.petition.read` puts together what a client asks for: the parameters of the address, a request object from `request` or `request_uri`, and a pushed request. The address has the least to say. A request object can be signed, sealed for the realm, or both, and its `exp` and `nbf` count. The realm needs a key for encryption before a client can seal one. An address in `request_uri` has to fit the client's `request.uris`. The call takes up to 5 seconds, so never read a petition in a transaction.
+
+`vein.push` checks a request like `vein.doorstep`, writes it down and returns its address. The browser can use the address for `parRequestUriLifespan` seconds, 60 by default. A login that began in time may take longer. The one that ends first uses the request up, so each address leads to one code, whichever replica answers.
+
+### Bound tokens
+
+A token belongs to a key or a certificate if its claim `cnf` names one. `vein.proof` binds tokens and checks them:
+
+- `of_request` reads the proof of the header `DPoP` (RFC 9449) and the certificate of the client (RFC 8705) where a request asks for tokens. `of_token` does the same for a request that brings an access token, here and in the admin API.
+- Hand the `Proof` on to `vein.grant` and `vein.check`. Without one, they refuse every bound token.
+- A proof works once across all replicas, for 10 seconds, with 15 seconds of tolerance for the clock of the client. Each one is a small row in `single_use_object`, which the next cleaning removes, so a busy server keeps the proofs of 15 minutes.
+- A proof names one of the addresses that discovery names. A server with one name for browsers and another one in the cluster takes both.
+- The certificate comes from a trusted proxy, as for the login of a client.
+- A refresh token belongs to the certificate for every client that wants this, and to the key only for a public client. Another client proves who it is at each refresh.
+- Introspection and revocation ask nobody for a proof, because the client that asks may not be the one with the key. Introspection shows `cnf`.
+
+### Token exchange
+
+A client with `standard.token.exchange.enabled` brings an access token of which it is in the audience, and gets one of its own for the same user (`vein.trade`, RFC 8693). `audience` limits who the new token is for, and the roles in it. It ends with the old one, unless the client may have longer ones.
+
+A client that is not in the session stays a guest: `Login.is_guest` is on, the id of its token starts with `nt` or `ft`, and only the session has to be alive for the token to count. A refresh token puts the client into the session. The note `token_exchange_subject_client…` in its part names the client that had the first token. Whoever takes a token of that client back, or ends its part of the session, ends this one too.
+
+`vein.trade.read_assertion` reads an assertion of another issuer (RFC 7523) as far as that needs no identity provider, and refuses each one with the reason. No realm has a provider that vouches for assertions yet, so the feature `jwt-authorization-grant` stays off and nobody gets that far.
+
+### Users who agree elsewhere
+
+A device shows a code, and its user enters it in a browser (`vein.panel`, RFC 8628). Or a client names a user, and the server asks them on their phone (`vein.pager`, OpenID Connect CIBA). In both cases the client asks the token endpoint until the user has answered. `vein.vigil` keeps such a wait:
+
+- It has two names, one for the client and one for the side of the user. The database has only digests of them.
+- All replicas together let a client ask once in each interval. Any other question gets `slow_down`.
+- One answer of the user counts, and one request gets the tokens.
+- For 10 seconds and one interval after the end, the client hears `expired_token`. After that nobody knows the code.
+
+For a device, `vein.Reception` always asks the user for consent, also for a client that needs none, because the page names the client behind the code. The answer is stored together with the session and its event. A level or an action that the device asks for (`acr_values`, `claims`, `kc_action`) counts for the login of the user. For a phone, the level goes to the authentication channel, at least the lowest one of the client.
+
+For a phone, the server calls the authentication channel, a server of the administrator with the address in `Desk.channel`. Without one, discovery does not name CIBA. The bearer token of that call is good for one callback, and for nothing else. If it comes again, the wait ends and nobody gets in. A client with the mode `ping` hears from `ciba.backchannel.client.notification.endpoint` when to ask. The session begins when the client gets its tokens. The notes `ciba_backchannel_request_param_…` and `ciba_callback_response_param_…` of the client session have what the client and the channel sent besides the usual.
 
 ### Addresses of clients
 
@@ -64,10 +106,13 @@ An administrator who ends single sessions calls `marrow.session.end` in the tran
 | Token, `refresh_token` | `vein.grant.refresh` |
 | Token, `password` | `vein.direct.answer` does all of it: `vein.grant.check_password` before the password, `vein.scope.check`, `antigen.direct`, then `vein.grant.issue(.., .Password, ..)` |
 | Token, `client_credentials` | `vein.scope.check`, `vein.session.service`, then `vein.grant.issue(.., .ClientCredentials, ..)` |
+| Token, `token-exchange` | `vein.trade.exchange` does all of it |
+| Token, `device_code` | `vein.panel.redeem` does all of it |
+| Token, `ciba` | `vein.pager.redeem` does all of it |
 | UserInfo | `vein.check.read`, the plan of the client in `azp`, then `vein.check.user_info` |
 | Introspection | `vein.check.introspection_token`, `vein.check.read`, the plan of the client in `azp`, then `vein.check.introspect` |
 | Revocation | `vein.check.read`, then `vein.check.revoke` with the plan of the caller |
-| Admin API | `vein.check.read`, the plan of the client in `azp`, then `vein.check.accept_admin`, which checks the audience and the scope `kc-admin-api`. The caller checks the roles. |
+| Admin API | `vein.check.read`, the plan of the client in `azp`, `vein.proof.of_token`, then `vein.check.accept_admin`, which checks the audience and the scope `kc-admin-api`. The caller checks the roles. |
 
 When `read` returns nothing or the client is gone, UserInfo answers `vein.check.stranger` and introspection answers `vein.check.inactive`. Errors other than a `Refusal` are the server's own: answer them with status 500 and log them.
 
@@ -104,7 +149,7 @@ A client with a service account needs the client scope `service_account`. Whoeve
 - Introspection answers for access and refresh tokens. Everything else is inactive. It names the organizations behind a scope only to a client that has this scope.
 - A client with the pairwise mapper gets status 500 until the mapper has a salt and its redirect addresses share one host, or it names a sector.
 - ML-DSA is used only when the client or realm names it and an administrator added such a key.
-- A client that wants tokens bound to a certificate or a DPoP key gets none, because `vein` cannot bind them yet. Bound tokens that Keycloak made count only for introspection.
+- A client with `tls.client.certificate.bound.access.tokens` or `dpop.bound.access.tokens` gets no token without a certificate or a proof. This holds for the implicit flow too, where only a certificate can come along.
 
 ## Tests
 

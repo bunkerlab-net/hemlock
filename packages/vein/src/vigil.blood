@@ -1,0 +1,103 @@
+/// Waiting for a user who agrees somewhere else: on the page for device codes, or on a phone. Meanwhile the
+/// client asks again and again.
+///
+/// A wait has two names. The client knows one, and the side of the user the other. The database keeps only
+/// digests of both, so a copy of it lets nobody in. What the user says counts once, whichever replica hears it.
+namespace vein.vigil
+
+/// How long the client can still hear that the time is over, in seconds. The interval between two questions
+/// comes on top.
+priv const GRACE: i64 = 10
+
+@derive(Copy, Eq, Show)
+enum Kind { Device, Phone }
+
+priv fn Kind.name(k: Kind) -> str { match k { .Device => "device", .Phone => "phone" } }
+
+/// What the user said.
+@derive(Copy, Eq, Show)
+enum Answer { Nothing, Yes, No }
+
+priv const ANSWER: str = "answer"
+priv const INTERVAL: str = "interval"
+/// The `clientId` of the client that waits.
+const CLIENT: str = "client"
+
+struct Vigil {
+    kind: Kind,
+    digest: str,
+    /// What the client asked for, and what the user said.
+    notes: std.BTreeMap<str, str>,
+    /// When the database forgets it.
+    forgotten_at: i64,
+}
+
+/// How long the user has, and how often the client may ask. Both in seconds.
+@derive(Copy, Eq, Show)
+struct Pace { lifespan: i64, interval: i64 }
+
+priv fn digest_of(secret: str) -> str { std.enc.base64_str(std.crypto.sha256(secret), .UrlNoPad) }
+
+priv fn Vigil.name(v: Vigil) -> str { "${v.kind.name()}:${v.digest}" }
+
+priv fn code_name(kind: Kind, code: str) -> str { "${kind.name()} code:$code" }
+
+/// Begins to wait. The client asks with `secret`, and the user's side brings `code`. Returns `false` if another
+/// wait has this code.
+fn begin(realm_id: str, kind: Kind, secret: str, code: str, notes: std.BTreeMap<str, str>, pace: Pace, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let expires_at = now.saturating_add((pace.lifespan + pace.interval + GRACE) * 1_000)
+    let link = std.BTreeMap.new<str, str>()
+    link.insert("of", digest_of(secret))
+    if !marrow.once.put(realm_id, plasma.SingleUseObject { key: code_name(kind, code), notes: link, expires_at })? { return false }
+    let own = notes.clone()
+    own.insert(INTERVAL.clone(), "${pace.interval}")
+    marrow.once.put(realm_id, plasma.SingleUseObject { key: "${kind.name()}:${digest_of(secret)}", notes: own, expires_at })?
+}
+
+priv fn look_up(realm_id: str, kind: Kind, digest: str) -> Option<Vigil> needs { sql.Db } fails { sql.Error } {
+    let .Some(row) = marrow.once.peek(realm_id, "${kind.name()}:$digest")? else { return .None }
+    .Some(Vigil { kind, digest: digest.clone(), notes: row.notes, forgotten_at: row.expires_at })
+}
+
+/// The wait of a client that asks.
+fn find(realm_id: str, kind: Kind, secret: str) -> Option<Vigil> needs { sql.Db } fails { sql.Error } { look_up(realm_id, kind, digest_of(secret))? }
+
+/// The wait that the user's side names.
+fn find_by_code(realm_id: str, kind: Kind, code: str) -> Option<Vigil> needs { sql.Db } fails { sql.Error } {
+    let .Some(link) = marrow.once.peek(realm_id, code_name(kind, code))? else { return .None }
+    look_up(realm_id, kind, vein.note(link.notes, "of"))?
+}
+
+priv fn Vigil.interval(v: Vigil) -> i64 { phenotype.number.parse_long(vein.note(v.notes, INTERVAL)) ?? 0 }
+
+/// Whether the user is too late.
+fn Vigil.is_over(v: Vigil, now: i64) -> bool { now >= v.forgotten_at - (v.interval() + GRACE) * 1_000 }
+
+fn Vigil.answer(v: Vigil) -> Answer { match vein.note(v.notes, ANSWER) { "yes" => .Yes, "no" => .No, _ => .Nothing } }
+
+/// Whether the client may ask now. That counts as a question, so another one has to wait.
+fn Vigil.may_ask(v: Vigil, realm_id: str, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    if v.interval() == 0 { return true }
+    marrow.once.put(realm_id, plasma.SingleUseObject { key: "${v.name()} asked", expires_at: now.saturating_add(v.interval() * 1_000) })?
+}
+
+/// Writes down what the user says, with more notes. Returns `false` if somebody was faster.
+fn Vigil.settle(v: Vigil, realm_id: str, yes: bool, more: std.BTreeMap<str, str>) -> bool needs { sql.Db } fails { sql.Error } {
+    if v.answer() != .Nothing { return false }
+    let notes = v.notes.clone()
+    more.for_each { name, value => notes.insert(name.clone(), value.clone()) }
+    notes.insert(ANSWER.clone(), if yes { "yes" } else { "no" })
+    marrow.once.swap(realm_id, v.name(), v.notes, notes)?
+}
+
+/// Ends the wait. Returns `true` to one caller, who may give out tokens.
+fn Vigil.end(v: Vigil, realm_id: str) -> bool needs { sql.Db } fails { sql.Error } { marrow.once.consume(realm_id, v.name())?.is_some() }
+
+/// The user's side cannot use its name any more.
+fn forget_code(realm_id: str, kind: Kind, code: str) needs { sql.Db } fails { sql.Error } { let _ = marrow.once.consume(realm_id, code_name(kind, code))? }
+
+/// A whole number of seconds in a setting, or `default` if there is none.
+fn seconds_in(text: str, default: i64) -> i64 {
+    let .Some(own) = phenotype.number.parse_int(text.trim().clone()) else { return default }
+    if own < 0 { default } else { own.to_i64() }
+}

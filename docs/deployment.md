@@ -109,10 +109,14 @@ The gateway must know the address of the client itself. Behind another load bala
 
 ### Let clients prove who they are with a certificate
 
-A client can use a TLS certificate in place of a secret. The proxy that ends TLS checks it and passes it on in a header. Choose the proxy with `HEMLOCK_SPI_X509CERT_LOOKUP__PROVIDER`: `rfc9440`, `envoy`, `traefik`, `haproxy`, `apache` or `nginx`. The last three also need the name of the header, for example `HEMLOCK_SPI_X509CERT_LOOKUP__NGINX__SSL_CLIENT_CERT`.
+A client can use a TLS certificate in place of a secret, and its tokens can belong to one (`tls.client.certificate.bound.access.tokens`). The proxy that ends TLS checks it and passes it on in a header. Choose the proxy with `HEMLOCK_SPI_X509CERT_LOOKUP__PROVIDER`: `rfc9440`, `envoy`, `traefik`, `haproxy`, `apache` or `nginx`. The last three also need the name of the header, for example `HEMLOCK_SPI_X509CERT_LOOKUP__NGINX__SSL_CLIENT_CERT`.
 
-- **Whoever can send this header can be any client.** Hemlock starts with these settings only if `HEMLOCK_PROXY_HEADERS` is set too, and reads the header only from `HEMLOCK_PROXY_TRUSTED_ADDRESSES`. Your proxy must remove the header from every request that comes in. Hemlock refuses a request with two of them.
+- **Whoever can send this header can be any client, and use its tokens.** Set `HEMLOCK_PROXY_TRUSTED_ADDRESSES` to your proxies, because without it Hemlock believes the header from everybody, and warns about that when it starts. It starts with these settings only if `HEMLOCK_PROXY_HEADERS` is set too. Your proxy must remove the header from every request that comes in. Hemlock takes no certificate from a request with two of them.
 - A client that names an authority (`x509.casubjectdn`) needs a certificate below an authority from `HEMLOCK_TRUSTSTORE_PATHS`. The authorities of the system don't count here.
+
+### Ask users on their phones
+
+A client with OpenID Connect CIBA names a user, and that user agrees on a phone. Hemlock doesn't reach phones itself. It calls a server of yours, the authentication channel. Set its address in `HEMLOCK_SPI_CIBA_AUTH_CHANNEL__CIBA_HTTP_AUTH_CHANNEL__HTTP_AUTHENTICATION_CHANNEL_URI`. It gets the same call as from Keycloak, answers with status 201, and reports what the user said to `/realms/{realm}/protocol/openid-connect/ext/ciba/auth/callback`. Use HTTPS, because each call has a token that can answer for the user.
 
 ### Serve HTTPS without a gateway
 

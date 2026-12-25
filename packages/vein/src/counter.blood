@@ -17,12 +17,14 @@ priv const FORM: str = "application/x-www-form-urlencoded"
 
 /// How long a parameter may be. A longer one is left out, as in Keycloak.
 priv const MAX_PARAMETER: u64 = 4_000
+/// The same for a parameter that holds a token.
+priv const MAX_TOKEN: u64 = 20_000
 
 /// The answer of the token endpoint (RFC 6749, section 5.1). Mappers can add more members.
 @derive(aorta.Described)
 pub struct TokenResponse {
     pub access_token: str,
-    /// `Bearer`, unless the client wants it in lower case.
+    /// `Bearer`, unless the client wants it in lower case, or `DPoP` for a token that belongs to a key.
     pub token_type: str,
     /// Seconds.
     pub expires_in: i64,
@@ -180,9 +182,9 @@ fn borrow(stay: hilum.Stay, client_id: str) -> Option<std.sync.Shared<vein.plan.
 }
 
 /// Whether a name occurs twice in the form.
-priv fn is_repeated(form: Vec<(str, str)>) -> bool {
+priv fn is_repeated(form: Vec<(str, str)>, but: Vec<str> = []) -> bool {
     let seen: Set<str> = Set.new()
-    for own in form { if !seen.insert(own.0.clone()) { return true } }
+    for own in form { if !seen.insert(own.0.clone()) && !but.contains(own.0) { return true } }
     false
 }
 
@@ -191,17 +193,30 @@ priv fn repeated() -> vein.Refusal { vein.refuse("invalid_request", "duplicated 
 /// What the client gets for its request, or why not. Only a refusal with an event is worth one.
 struct Turned { why: vein.Refusal, has_event: bool = true }
 
-priv enum Grant { Code, Refresh, Client }
+priv enum Grant { Code, Refresh, Client, Exchange, Assertion, Device, Phone }
 
-/// The grants, by their names in requests and in discovery, with their events. The one without a [[Grant]] is in
-/// `vein.direct`.
-priv const GRANTS: [(str, Option<Grant>, plasma.EventType); 4] = [
-    ("authorization_code", .Some(.Code), .CodeToToken), ("refresh_token", .Some(.Refresh), .RefreshToken), ("password", .None, .Login),
-    ("client_credentials", .Some(.Client), .ClientLogin),
+/// The grant that needs a server to ask users on their phones.
+const PHONE_GRANT: str = "urn:openid:params:grant-type:ciba"
+
+/// The grants, by their names in requests and in discovery, with their events and the features that they need. The
+/// one without a [[Grant]] is in `vein.direct`.
+priv const GRANTS: [(str, Option<Grant>, plasma.EventType, Option<aorta.Gene>); 8] = [
+    ("authorization_code", .Some(.Code), .CodeToToken, .None), ("refresh_token", .Some(.Refresh), .RefreshToken, .None), ("password", .None, .Login, .None),
+    ("client_credentials", .Some(.Client), .ClientLogin, .None),
+    ("urn:ietf:params:oauth:grant-type:token-exchange", .Some(.Exchange), .TokenExchange, .Some(.TokenExchangeStandardV2)),
+    ("urn:ietf:params:oauth:grant-type:jwt-bearer", .Some(.Assertion), .JwtAuthorizationGrant, .Some(.JwtAuthorizationGrant)),
+    ("urn:ietf:params:oauth:grant-type:device_code", .Some(.Device), .Oauth2DeviceCodeToToken, .Some(.DeviceFlow)),
+    (PHONE_GRANT, .Some(.Phone), .AuthreqidToToken, .Some(.Ciba)),
 ]
 
+/// Whether the server has the feature that a grant needs.
+priv fn has_gene(gene: Option<aorta.Gene>) -> bool needs { aorta.Genome } { if gene is .Some(own) { aorta.Genome.is_on(own) } else { true } }
+
 /// The values of `grant_type` that work.
-pub fn grants() -> Vec<str> { [own.0.clone() for own in GRANTS] }
+pub fn grants() -> Vec<str> needs { aorta.Genome } { [own.0.clone() for own in GRANTS if has_gene(own.3)] }
+
+/// The parameters of a grant that hold a token. They can be longer.
+priv fn tokens_of(grant: Option<Grant>) -> Vec<str> { match grant { .Some(.Exchange) => ["subject_token", "actor_token"], .Some(.Assertion) => ["assertion"], _ => [] } }
 
 priv fn token(stay: hilum.Stay) -> aorta.Reply
     needs {
@@ -215,7 +230,7 @@ priv fn token(stay: hilum.Stay) -> aorta.Reply
     let form = read_form(stay.visit)?
     let .Some(name) = vein.badge.first(form, "grant_type") else { return told(stay, vein.refuse("invalid_request", "Missing form parameter: grant_type", ""), closed_cors()) }
     let chosen: Option<(Option<Grant>, plasma.EventType)> = .None
-    for own in GRANTS { if own.0 == name { chosen = .Some((own.1, own.2)) } }
+    for own in GRANTS { if own.0 == name && has_gene(own.3) { chosen = .Some((own.1, own.2)) } }
     let .Some((grant, type)) = chosen else { return told(stay, vein.refuse("unsupported_grant_type", "Unsupported grant_type", ""), closed_cors()) }
     let report = stay.event(type)
     report.detail(plasma.detail.GRANT_TYPE, name)
@@ -261,22 +276,28 @@ fn note_tokens(mut report: hilum.Report, answer: vein.grant.Answer) {
 }
 
 priv fn dispense(stay: hilum.Stay, plan: vein.plan.Plan, kind: Option<Grant>, sent: Vec<(str, str)>, mut report: hilum.Report, now: i64) -> aorta.Reply
-    needs { sql.Db, aorta.Genome, hilum.Memory, hilum.Trail, antigen.Library, antigen.Hemostat, antigen.Porter, antigen.Protocol, std.Log, std.sys.Clock, std.sys.Random } fails { aorta.Fault }
+    needs { sql.Db, aorta.Genome, hilum.Memory, hilum.Trail, vein.Shelf, vein.badge.Ward, antigen.Library, antigen.Hemostat, antigen.Porter, antigen.Protocol, std.Log, std.sys.Clock, std.sys.Random } fails { aorta.Fault }
 {
     let cors = cors_for(stay, plan.client)
     stay.visit.check_origin(cors)?
     if plan.client.bearer_only ?? false { return told(stay, vein.refuse("invalid_client", "Bearer-only not allowed", ""), cors) }
-    if is_repeated(sent) { return told(stay, repeated(), cors) }
-    let form = [own.clone() for own in sent if plasma.java.length(own.1) <= MAX_PARAMETER]
-    let .Some(grant) = kind else { return vein.direct.answer(stay, plan, form, mut report, cors, now)? }
+    // A token can be for several clients at once.
+    if is_repeated(sent, if kind is .Some(.Exchange) { ["audience", "resource"] } else { [] }) { return told(stay, repeated(), cors) }
+    let tokens = tokens_of(kind)
+    let form = [own.clone() for own in sent if plasma.java.length(own.1) <= if tokens.contains(own.0) { MAX_TOKEN } else { MAX_PARAMETER }]
+    let proof = vein.proof.of_request(stay, vein.has_flag(plan.client, vein.proof.WANTS_KEY), now) catch {
+        vein.Refusal { status, error, description, event } => return refused(stay, mut report, vein.Refusal { status, error, description: description.clone(), event }, .Some(description), cors)?,
+        problem => fail hilum.trouble(stay.visit, problem),
+    }
+    let .Some(grant) = kind else { return vein.direct.answer(stay, plan, form, mut report, cors, now, proof)? }
     let niche = hilum.Memory.niche()
     defer niche.close()
     let spoor = vein.grant.Spoor {}
-    let answer = serve(stay, niche, plan, grant, form, mut report, now, mut spoor) catch {
+    let answer = serve(stay, niche, plan, grant, form, mut report, now, mut spoor, proof) catch {
         vein.Refusal { status, error, description, event } => {
+            if spoor.token is .Some(old) { note_renewal(mut report, old); report.session_id(old.session_id ?? "") }
             if spoor.session is .Some(session) { report.session(session) }
             if !spoor.user_id.is_empty() { report.user(spoor.user_id) }
-            if spoor.token is .Some(old) { note_renewal(mut report, old) }
             let why = vein.Refusal { status, error, description, event }
             return refused(stay, mut report, why, .Some(spoor.reason ?? why.description), cors)?
         }
@@ -312,8 +333,8 @@ priv fn note_renewal(mut report: hilum.Report, old: vein.claim.Claims) {
 }
 
 /// Makes the tokens. Errors of the server come out as an answer of their own.
-priv fn serve(stay: hilum.Stay, niche: stem.key.Niche, plan: vein.plan.Plan, grant: Grant, form: Vec<(str, str)>, mut report: hilum.Report, now: i64, mut spoor: vein.grant.Spoor) -> vein.grant.Answer
-    needs { sql.Db, std.Log, std.sys.Clock, std.sys.Random } fails { vein.Refusal, aorta.Fault }
+priv fn serve(stay: hilum.Stay, niche: stem.key.Niche, plan: vein.plan.Plan, grant: Grant, form: Vec<(str, str)>, mut report: hilum.Report, now: i64, mut spoor: vein.grant.Spoor, proof: vein.proof.Proof) -> vein.grant.Answer
+    needs { sql.Db, hilum.Memory, hilum.Trail, vein.Shelf, std.Log, std.sys.Clock, std.sys.Random } fails { vein.Refusal, aorta.Fault }
 {
     let address = vein.realm.address_of(stay)
     let scope = vein.badge.first(form, "scope")
@@ -327,12 +348,18 @@ priv fn serve(stay: hilum.Stay, niche: stem.key.Niche, plan: vein.plan.Plan, gra
                     report.detail(plasma.detail.CODE_ID, parts[1])
                     report.session_id(parts[1])
                 }
-                vein.grant.exchange(niche, address, plan, code, vein.badge.first(form, "redirect_uri"), vein.badge.first(form, "code_verifier"), now, mut spoor)?
+                if vein.badge.first(form, "authorization_details") is .Some(text) {
+                    if vein.answer.check_details(text) is .Some(why) {
+                        spoor.reason = .Some(why.clone())
+                        fail vein.refuse("invalid_authorization_details", "Error when processing authorization_details: $why", "invalid_authorization_details")
+                    }
+                }
+                vein.grant.exchange(niche, address, plan, code, vein.badge.first(form, "redirect_uri"), vein.badge.first(form, "code_verifier"), now, mut spoor, proof)?
             }
             .Refresh => {
                 let old = vein.badge.first(form, "refresh_token")
                 if old.is_none() { fail vein.refuse("invalid_request", "No refresh token", "") }
-                vein.grant.refresh(niche, address, plan, old, scope, now, mut spoor)?
+                vein.grant.refresh(niche, address, plan, old, scope, now, mut spoor, proof)?
             }
             .Client => {
                 let client = plan.client
@@ -350,13 +377,18 @@ priv fn serve(stay: hilum.Stay, niche: stem.key.Niche, plan: vein.plan.Plan, gra
                 let login = vein.session.service(address, plan, scope ?? "", stay.visit.caller.address, now)?
                 report.detail(plasma.detail.USERNAME, login.session.login_username)
                 spoor.user_id = login.session.user_id.clone()
-                vein.grant.issue(niche, address, plan, login, .ClientCredentials, scope ?? "", now)?
+                vein.grant.issue(niche, address, plan, login, .ClientCredentials, scope ?? "", now, proof)?
             }
+            .Exchange => vein.trade.exchange(stay, niche, plan, form, mut report, now, mut spoor, proof)?,
+            .Assertion => vein.trade.read_assertion(plan, vein.badge.first(form, "assertion"), mut report)?,
+            .Device => vein.panel.redeem(niche, address, plan, form, mut report, now, mut spoor, proof)?,
+            .Phone => vein.pager.redeem(stay, niche, plan, form, mut report, now, proof)?,
         }
-        if !(grant is .Client) { keep_client_session(address, plan, made, form, now)? }
+        if grant is .Code | .Refresh { keep_client_session(address, plan, made, form, now)? }
         made
     } catch {
         vein.Refusal { status, error, description, event } => fail vein.Refusal { status, error, description, event },
+        aorta.Fault { status, error, description } => fail aorta.Fault { status, error, description },
         clot.Error.NoEntropy | clot.Error.BadKey { .. } | clot.Error.BadSignature | clot.Error.BadToken { .. } | clot.Error.Undecryptable | clot.Error.Unsupported { .. }
             | clot.Error.BadCredential { .. } | clot.Error.Fault => fail broken(stay, "a key does not work"),
         stem.Refused { message } => fail broken(stay, message),
@@ -393,74 +425,78 @@ priv fn note_client_session(plan: vein.plan.Plan, visit: plasma.ClientSession, o
     }
 }
 
-/// The token of an `Authorization` header. Another scheme, or more than one word after it, is none.
-priv fn bearer(visit: aorta.Visit) -> Option<str> {
-    let parts = [part.clone() for part in (visit.header("Authorization") ?? "").split(" ") if !part.is_empty()]
-    if parts.len() != 2 || std.text.ascii_lower_str(parts[0]) != "bearer" { return .None }
-    .Some(parts[1].clone())
-}
-
-/// The refusal of UserInfo. It is in a header, and the body stays empty.
-priv fn challenge(stay: hilum.Stay, why: vein.Refusal, cors: aorta.Cors) -> aorta.Reply {
+/// The refusal of UserInfo. It is in a header, and the body stays empty. `is_signed` says that the token came
+/// with the scheme `DPoP`.
+priv fn challenge(stay: hilum.Stay, why: vein.Refusal, cors: aorta.Cors, is_signed: bool = false) -> aorta.Reply {
     let own = cors.clone()
     own.exposed = ["Access-Control-Allow-Methods", "WWW-Authenticate"]
     // An error of the server is none of the token's.
     let shown = if why.status >= 500 { vein.refuse("", "", "") } else { why.clone() }
     let reply = aorta.Reply.empty(why.status.to_u16())
     reply.media = "text/plain;charset=utf-8"
-    stay.visit.with_cors(stay.guarded(move reply), own).with_header("WWW-Authenticate", shown.challenge(stay.estate.name))
+    stay.visit.with_cors(stay.guarded(move reply), own)
+        .with_header("WWW-Authenticate", if is_signed { vein.proof.challenge(shown, stay.estate.name) } else { shown.challenge(stay.estate.name) })
 }
 
 priv fn user_info(stay: hilum.Stay) -> aorta.Reply
-    needs { sql.Db, hilum.Memory, hilum.Trail, vein.Shelf, vein.badge.Ward, cannula.Cannula, std.Log, std.sys.Clock, std.sys.Random } fails { aorta.Fault }
+    needs { sql.Db, aorta.Genome, hilum.Memory, hilum.Trail, vein.Shelf, vein.badge.Ward, cannula.Cannula, std.Log, std.sys.Clock, std.sys.Random } fails { aorta.Fault }
 {
-    let sent = bearer(stay.visit)
+    let sent = vein.proof.brought_by(stay.visit)
     let form = if stay.visit.route == USER_INFO_POST { stay.visit.form()? } else { [] }
     let own = [field.1.clone() for field in form if field.0 == "access_token"]
     if own.len() > 1 { return challenge(stay, vein.refuse("invalid_request", "Duplicate parameter", ""), open_cors()) }
     if own.len() == 1 {
         if sent.is_some() { return challenge(stay, vein.refuse("invalid_request", "More than one method used for including an access token", ""), open_cors()) }
-        sent = .Some(own[0].clone())
+        sent = .Some(vein.proof.Brought { token: own[0].clone(), is_signed: false })
     }
     let report = stay.event(.UserInfoRequest)
     report.detail(plasma.detail.AUTH_METHOD, "validate_access_token")
-    let .Some(text) = sent else {
+    let .Some(brought) = sent else {
         report.detail(plasma.detail.REASON, "Missing token")
         stay.record_error(report, plasma.error.INVALID_TOKEN)?
         return challenge(stay, vein.Refusal { status: 401, error: "", event: "" }, open_cors())
     }
     let niche = hilum.Memory.niche()
     defer niche.close()
-    let claims = vein.check.read(niche, vein.realm.address_of(stay), stay.estate.id, stay.estate.version, text) catch { problem => fail hilum.trouble(stay.visit, problem) }
+    let claims = vein.check.read(niche, vein.realm.address_of(stay), stay.estate.id, stay.estate.version, brought.token) catch { problem => fail hilum.trouble(stay.visit, problem) }
     let found: Option<std.sync.Shared<vein.plan.Plan>> = if claims is .Some(known) { move borrow(stay, known.client_id ?? "")? } else { .None }
     let .Some(own_plan) = move found else {
         let why = vein.check.stranger(claims)
-        return challenged(stay, mut report, why, open_cors())?
+        return challenged(stay, mut report, why, open_cors(), brought.is_signed)?
     }
     let plan = vein.keyring.refresh_for_sealing(stay, move own_plan, stem.key.wall_ms()) catch { problem => fail hilum.trouble(stay.visit, problem) }
     defer std.sync.Shared.release(move plan)
     let .Some(known) = claims else { fail aorta.Fault.internal() }
-    let answer: Result<aorta.Reply, aorta.Fault> = std.sync.Shared.with(plan, { own => try show_user(stay, niche, own, known, mut report) })
+    let answer: Result<aorta.Reply, aorta.Fault> = std.sync.Shared.with(plan, { own => try show_user(stay, niche, own, known, brought, mut report) })
     move answer?
 }
 
-priv fn challenged(stay: hilum.Stay, mut report: hilum.Report, why: vein.Refusal, cors: aorta.Cors) -> aorta.Reply needs { sql.Db, hilum.Trail, std.Log } fails { aorta.Fault } {
+priv fn challenged(stay: hilum.Stay, mut report: hilum.Report, why: vein.Refusal, cors: aorta.Cors, is_signed: bool) -> aorta.Reply needs { sql.Db, hilum.Trail, std.Log } fails { aorta.Fault } {
     report.detail(plasma.detail.REASON, why.description)
     stay.record_error(report, why.event)?
-    challenge(stay, why, cors)
+    challenge(stay, why, cors, is_signed)
 }
 
-priv fn show_user(stay: hilum.Stay, niche: stem.key.Niche, plan: vein.plan.Plan, claims: vein.claim.Claims, mut report: hilum.Report) -> aorta.Reply
-    needs { sql.Db, hilum.Trail, std.Log, std.sys.Clock, std.sys.Random } fails { aorta.Fault }
+priv fn show_user(stay: hilum.Stay, niche: stem.key.Niche, plan: vein.plan.Plan, claims: vein.claim.Claims, brought: vein.proof.Brought, mut report: hilum.Report) -> aorta.Reply
+    needs { sql.Db, aorta.Genome, hilum.Trail, vein.badge.Ward, std.Log, std.sys.Clock, std.sys.Random } fails { aorta.Fault }
 {
     let cors = cors_for(stay, plan.client)
     stay.visit.check_origin(cors)?
     report.client(plan.client_id())
     let who: Option<vein.mapper.Login> = .None
-    let answer = vein.check.user_info(niche, vein.realm.address_of(stay), plan, claims, stem.key.wall_ms(), mut who) catch {
+    let now = stem.key.wall_ms()
+    let proof = vein.proof.of_token(stay, plan.client, claims, brought, now) catch {
+        vein.Refusal { description, .. } => {
+            report.detail(plasma.detail.REASON, description)
+            stay.record_error(report, plasma.error.INVALID_TOKEN)?
+            return challenge(stay, vein.check.stranger(.None), cors, brought.is_signed)
+        }
+        problem => fail hilum.trouble(stay.visit, problem),
+    }
+    let answer = vein.check.user_info(niche, vein.realm.address_of(stay), plan, claims, now, mut who, proof) catch {
         vein.Refusal { status, error, description, event } => {
             if who is .Some(login) { note_guest(mut report, login) } else { report.session_id(claims.session_id ?? "") }
-            return challenged(stay, mut report, vein.Refusal { status, error, description, event }, cors)?
+            return challenged(stay, mut report, vein.Refusal { status, error, description, event }, cors, brought.is_signed)?
         }
         clot.Error.NoEntropy | clot.Error.BadKey { .. } | clot.Error.BadSignature | clot.Error.BadToken { .. } | clot.Error.Undecryptable | clot.Error.Unsupported { .. }
             | clot.Error.BadCredential { .. } | clot.Error.Fault => fail broken(stay, "a key does not work"),
@@ -572,6 +608,7 @@ priv fn describe_token(stay: hilum.Stay, niche: stem.key.Niche, caller: vein.pla
         stem.Refused { message } => fail broken(stay, message),
         problem => fail hilum.trouble(stay.visit, problem),
     }
+    report.session_id(about.session_id)
     if about.who is .Some(login) { note_login(mut report, login) }
     if !about.event.is_empty() { return silent(stay, mut report, about.event, about.reason)? }
     stay.record(report)?
@@ -616,7 +653,8 @@ priv fn take_back(stay: hilum.Stay, plan: vein.plan.Plan, form: Vec<(str, str)>,
     defer niche.close()
     let claims: Option<vein.claim.Claims> = if token is .Some(text) { vein.check.read(niche, address, stay.estate.id, stay.estate.version, text) catch { problem => fail hilum.trouble(stay.visit, problem) } } else { .None }
     let who: Option<vein.mapper.Login> = .None
-    vein.check.revoke(address, plan, token, claims, now, mut who) catch {
+    let ended: Vec<str> = []
+    vein.check.revoke(address, plan, token, claims, now, mut who, mut ended) catch {
         vein.Refusal { status, error, description, event } => {
             // The login is over, and with it the token. That is what the client wanted.
             let is_over = claims.is_some() && status == 200 && (event == "user_session_not_found" || event == "session_expired" || event == "invalid_token")
@@ -636,6 +674,7 @@ priv fn take_back(stay: hilum.Stay, plan: vein.plan.Plan, form: Vec<(str, str)>,
             report.detail(plasma.detail.REFRESH_TOKEN_ID, own.id.clone() ?? "")
             report.detail(plasma.detail.REFRESH_TOKEN_TYPE, own.type.clone() ?? "")
         } else { report.detail(plasma.detail.TOKEN_ID, own.id.clone() ?? "") }
+        if !ended.is_empty() { report.detail(plasma.detail.TOKEN_EXCHANGE_REVOKED_CLIENTS, std.text.join(ended, ",")) }
     }
     stay.record(report)?
     stay.visit.with_cors(stay.guarded(aorta.Reply.empty(200)), cors)

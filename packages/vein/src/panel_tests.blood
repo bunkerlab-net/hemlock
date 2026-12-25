@@ -1,0 +1,169 @@
+/// Gives codes to devices, enters them in browsers, and asks users on their phones, as
+/// `scripts/record-endpoints.sh` did at Keycloak, and compares the answers.
+namespace vein
+
+/// What other servers got: the address, the token and the body.
+priv struct Heard { url: str, token: str, body: str }
+
+/// The server that asks the users, and the clients that hear when to ask. `mood` is the status of the first.
+priv layer Switchboard(mood: std.sync.Shared<std.sync.Mutex<i64>>, heard: std.sync.Shared<std.sync.Mutex<Vec<Heard>>>): cannula.Cannula {
+    fn send(request: cannula.Request) -> cannula.Response fails { cannula.Fault } {
+        let token = (request.headers.get("Authorization") ?? "").replace("Bearer ", "")
+        std.sync.Shared.with_mutex(heard, { mut all => all.push(Heard { url: request.url.clone(), token, body: std.text.from_utf8_lossy(request.body) }) })
+        let status = if request.url.ends_with("/channel") { std.sync.Shared.with_mutex(mood, { mut held => held }) } else if request.url.ends_with("/broken") { 500 } else { 204 }
+        cannula.Response { status: status.to_u16(), headers: http.ClientHeaders.new(), body: [] }
+    }
+    fn find(_host: str, _limit_ms: u64) -> Vec<str> fails { cannula.Fault } { fail cannula.Fault.Off }
+    fn roots() -> tls.TrustStore { tls.TrustStore.new() }
+    fn authorities() -> Vec<Vec<u8>> { [] }
+    fn attend() {}
+    fn dismiss() {}
+}
+
+/// The recorded steps where Hemlock differs on purpose.
+priv fn is_wanted(why: str) -> bool {
+    // A parameter that comes twice is a mistake, here as at every other endpoint.
+    why.contains("Keycloak answers 200 ") && why.contains("we answer 400 ") && why.contains("\"duplicated parameter\"")
+        // Nothing of a request for a login stays in a cache.
+        || why.ends_with("Keycloak has the header cache-control: no-cache, we have no-store") || why.contains("we have the header cache-control: no-store, ")
+        // Whoever brings the answer of a user hears that it arrived, and nothing else.
+        || why.contains("\"wildcardSubtype\"") || why.ends_with("application/json;charset=UTF-8, we have ")
+        // A client that sends a wrong request object gets JSON, as for every other mistake.
+        || why.ends_with("Keycloak has the header content-type: text/html;charset=utf-8, we have application/json") || why.ends_with("Keycloak has no error, we have \"invalid_request\"")
+        // The provider of a refresh token is named when the token is made.
+        || why.contains("refresh_token_provider_id: Keycloak has \"default\", we have null")
+}
+
+/// Where a page differs from the recorded one.
+priv fn differ_in_whole_page(theirs: vein.claim.Claim, html: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let texts: Vec<str> = [theirs.field("title").word(), theirs.field("page").word()]
+    for own in theirs.field("alerts").words() { texts.push(own.clone()) }
+    for own in theirs.field("scopes").words() { texts.push(own.clone()) }
+    for own in texts { if !html.contains(own) { out.push("the page does not say \"$own\"") } }
+    for own in theirs.field("fields").words() { if !html.contains("name=\"$own\"") { out.push("there is no field $own") } }
+    for own in theirs.field("again").words() { if !html.contains("href=\"$own\"") { out.push("there is no link to $own") } }
+    out
+}
+
+/// Compares what other servers got with the recording, and keeps the token for the callback.
+priv fn differ_in_calls(mut round: Round, step: vein.claim.Claim, ours: Vec<Heard>) -> Vec<str> needs { std.sys.Random } {
+    let theirs = step.field("told").items()
+    if theirs.len() != ours.len() { return ["Keycloak called ${step.field("told").json()}, we made ${ours.len()} calls"] }
+    let out: Vec<str> = []
+    for i in 0..theirs.len() {
+        let own = ours[i]
+        if own.url != "http://app.example${theirs[i].field("path").word()}" { out.push("Keycloak called ${theirs[i].field("path").word()}, we ${own.url}") }
+        let (a, b) = (vein.claim.Claim.parse(theirs[i].field("body").word()) ?? .Null, vein.claim.Claim.parse(own.body) ?? .Null)
+        if b.field("auth_req_id") is .Text(id) {
+            let is_known = round.held.keys_cloned().any({ name => name.starts_with("auth_req_id:") && round.held.get_cloned(name) == .Some(id.clone()) })
+            if !is_known || a.names() != b.names() || own.token != theirs[i].field("bearer").word() { out.push("the client heard ${own.body} with ${own.token}") }
+            continue
+        }
+        if differ("body", a, b, (0, 0), round.is_quick) is .Some(why) { out.push(why.clone()) }
+        if differ("bearer", theirs[i].field("bearer"), round.unfolded(.Text(own.token.clone())), (0, 0), round.is_quick) is .Some(why) { out.push(why.clone()) }
+        round.held.insert("bearer:${step.field("label").word()}", own.token.clone())
+    }
+    out
+}
+
+/// Lets time go by for everything that the server only remembers for a while.
+priv fn let_pass(seconds: i64) needs { sql.Db } fails { sql.Error } { let _ = sql"UPDATE single_use_object SET expires_at = expires_at - ${seconds * 1_000}".exec()? }
+
+/// The cookies that an answer changes, except for those that only help a login to begin.
+priv fn without_beginnings(all: Vec<str>) -> str {
+    std.text.join([one.clone() for one in all if !one.starts_with("AUTH_SESSION_ID ") && !one.starts_with("KC_AUTH_SESSION_HASH ") && one != "KC_RESTART goes"], ", ")
+}
+
+/// Codes that are new each time, with the recorded ones in their places.
+priv fn with_recorded_codes(mut round: Round, step: vein.claim.Claim, text: str) -> str {
+    let (theirs, ours) = (step.field("body"), vein.claim.Claim.parse(text) ?? .Null)
+    let out = text.clone()
+    for name in ["user_code", "device_code", "auth_req_id"] {
+        if ours.field(name) is .Text(own) {
+            round.held.insert("$name:${step.field("label").word()}", own.clone())
+            if name == "auth_req_id" || own.len() == theirs.field(name).word().len() { out = out.replace(own, theirs.field(name).word()).clone() }
+        }
+    }
+    out
+}
+
+/// Takes the steps of a recording, and prints every difference.
+priv fn waits_as_recorded(name: str, from: u64, to: u64, mood: std.sync.Shared<std.sync.Mutex<i64>>, heard: std.sync.Shared<std.sync.Mutex<Vec<Heard>>>) -> bool
+    needs {
+        std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, sql.Db, aorta.Genome, hilum.Memory, hilum.Trail, Shelf, vein.badge.Ward, vein.farewell.Herald, Door, cannula.Cannula, spleen.Vault, pulse.Chart,
+        pulse.Vitals, std.Log,
+    }
+    fails { sql.Error, clot.Error, stem.Refused, plasma.Rejected, marrow.client.Unsupported, std.sys.IoError, std.Malformed, http.Rejected, aorta.Fault }
+{
+    plant_clinic()?
+    let (round, jars) = (Round.new()?, Jars {})
+    let steps = recorded(name)?.items()
+    let wrong: Vec<str> = []
+    for i in from..std.num.min(to, steps.len()) {
+        let step = steps[i]
+        match step.field("do").word() {
+            "change" => { change_clinic(step)?; continue }
+            "pause" => { let_pass(number_of(step.field("seconds")))?; continue }
+            "phone" => { std.sync.Shared.with_mutex(mood, { mut held => held = number_of(step.field("status")) }); continue }
+            _ => {}
+        }
+        let (shown, cookies) = browse(mut round, mut jars, step)?
+        let calls = std.sync.Shared.with_mutex(heard, { mut all => let own = all.clone(); all.clear(); own })
+        // The router answers another method.
+        if shown == "no route" { if step.field("method").word() != "OPTIONS" { wrong.push("$i: no route") }; continue }
+        let what = "$i ${step.field("path").word()} ${step.field("form").json()}"
+        let split = shown.find("\n\n") ?? shown.len()
+        let (head, text) = (shown[..split].clone(), shown[std.num.min(split + 2, shown.len())..].clone())
+        let label = step.field("label").word()
+        let .Map(entries) = step else { continue }
+        let plain = entries.clone()
+        let kept: Vec<vein.claim.Claim> = []
+        let theirs: Vec<str> = []
+        for pair in step.field("kept").items() {
+            let own = pair.words()
+            if own[0] == "location" {
+                let mine = headers_of(shown).get_cloned("location") ?? ""
+                if without_ids(own[1]) != without_ids(mine) { wrong.push("$what: Keycloak goes to ${own[1]}, we go to $mine") }
+                round.held.insert("onward:$label", mine.replace("http://vein.example/realms/clinic", ""))
+            } else if own[0] == "set-cookie" { theirs.push(own[1].clone()) } else { kept.push(pair.clone()) }
+        }
+        plain.insert("kept", .List(kept))
+        // A login that a user refused is over here, so the browser begins the next one afresh.
+        let (gone, come) = (without_beginnings(cookies), without_beginnings(theirs))
+        if gone != come { wrong.push("$what: Keycloak changes the cookies $come, we $gone") }
+        head = std.text.join([line.clone() for line in head.lines() if !line.starts_with("Location: ") && !line.starts_with("Set-Cookie: ")], "\n")
+        if head.contains("text/html") {
+            for why in differ_in_whole_page(step.field("body"), text) { wrong.push("$what: $why") }
+            round.held.insert("action:$label", between(text, " action=\"", "\"").replace("http://vein.example", "").replace("/realms/clinic", ""))
+            round.held.insert("code:$label", between(text, "name=\"session_code\" value=\"", "\""))
+            plain.insert("body", .Text(""))
+            text = ""
+        } else { text = with_recorded_codes(mut round, step, text) }
+        // No user hears of a request that is refused.
+        let is_refused = step.field("status").json() == "200" && text.contains("\"duplicated parameter\"") && calls.is_empty()
+        if !is_refused { for why in differ_in_calls(mut round, step, calls) { wrong.push("$what: $why") } }
+        for why in round.judge(.Map(plain), "$head\n\n$text")? { if !is_wanted(why) { wrong.push("$what: $why") } }
+    }
+    for why in wrong { std.sys.Stdio.eprintln(why) }
+    wrong.is_empty()
+}
+
+priv fn waits_on_file(name: str, from: u64, to: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio }
+    fails { sql.Error, clot.Error, stem.Refused, plasma.Rejected, marrow.client.Unsupported, std.sys.IoError, std.Malformed, http.Rejected, aorta.Fault, std.os.Errno, aorta.Refusal, metrics.Error }
+{
+    let mood: std.sync.Shared<std.sync.Mutex<i64>> = std.sync.Shared.new_mutex(201)
+    defer std.sync.Shared.release_mutex(move mood)
+    let heard: std.sync.Shared<std.sync.Mutex<Vec<Heard>>> = std.sync.Shared.new_mutex([])
+    defer std.sync.Shared.release_mutex(move heard)
+    provide { std.Log.Null, aorta.Genome.Of(aorta.Genotype.resolve(aorta.GeneTherapy {})?), pulse.Vitals.Live([], pulse.EventMeter {}), pulse.Chart.Blank, Switchboard(mood, heard) } {
+        provide {
+            sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true), hilum.Memory.Live, hilum.Trail.Live(hilum.LogStyle {}, pulse.EventMeter {}), Shelf.Live,
+            spleen.Vault.Empty, vein.badge.Ward.Of(vein.passport.Desk { channel: .Some("http://app.example/channel") }, []), vein.farewell.Herald.Mute, OpenDoor,
+        } { waits_as_recorded(name, from, to, mood, heard)? }
+    }
+}
+
+test "devices get their codes and tokens as with Keycloak" { provide { std.sys.Host } { assert waits_on_file("device", 0, 200)? } }
+
+test "users are asked on their phones as with Keycloak" { provide { std.sys.Host } { assert waits_on_file("ciba", 0, 200)? } }

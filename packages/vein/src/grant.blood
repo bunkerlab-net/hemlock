@@ -38,28 +38,29 @@ pub fn check_password(client: plasma.Client) fails { vein.Refusal } {
     if client.consent_required ?? false { fail vein.refuse("invalid_client", "Client requires user consent", "consent_denied") }
 }
 
-/// Makes the tokens for a login with a password, after [[check_password]], or for one from
-/// [[vein.session.service]]. The caller has checked the user and the `scope`.
-pub fn issue(niche: stem.key.Niche, address: vein.Address, plan: vein.plan.Plan, login: vein.mapper.Login, grant: vein.token.Grant, scope: str, now: i64) -> Answer
+/// Makes the tokens for a login with a password, after [[check_password]], for one from [[vein.session.service]], or
+/// for a user who agreed elsewhere. The caller has checked the user and the `scope`.
+pub fn issue(niche: stem.key.Niche, address: vein.Address, plan: vein.plan.Plan, login: vein.mapper.Login, grant: vein.token.Grant, scope: str, now: i64, proof: vein.proof.Proof = vein.proof.Proof {}, nonce: Option<str> = .None) -> Answer
     needs { sql.Db, std.sys.Clock, std.sys.Random } fails { vein.Refusal, sql.Error, clot.Error, stem.Refused }
 {
     if grant is .Password { check_password(plan.client)? } else { check_client(plan.client)? }
-    make(niche, address, plan, login, grant, scope, .None, "", now)?
+    make(niche, address, plan, login, grant, scope, nonce, "", now, proof)?
 }
 
 /// Whether the client gets refresh tokens from this grant.
 priv fn is_renewable(plan: vein.plan.Plan, login: vein.mapper.Login) -> bool {
-    if login.is_transient { return false }
+    if login.is_transient || login.is_guest { return false }
     let own = vein.attribute(plan.client, "use.refresh.tokens")
     own.is_empty() || vein.is_true(own)
 }
 
-priv fn make(niche: stem.key.Niche, address: vein.Address, plan: vein.plan.Plan, login: vein.mapper.Login, grant: vein.token.Grant, scope: str, nonce: Option<str>, code: str, now: i64) -> Answer
+priv fn make(niche: stem.key.Niche, address: vein.Address, plan: vein.plan.Plan, login: vein.mapper.Login, grant: vein.token.Grant, scope: str, nonce: Option<str>, code: str, now: i64, proof: vein.proof.Proof) -> Answer
     needs { sql.Db, std.sys.Clock, std.sys.Random } fails { vein.Refusal, sql.Error, clot.Error, stem.Refused }
 {
     let draft = vein.mapper.draft(plan, login, scope, false, .None)?
     draft.nonce = nonce.clone()
     let access = vein.token.access(address, plan, login, mut draft, grant, now)?
+    vein.proof.bind(plan.client, proof, mut access)?
     let refresh: Option<vein.claim.Claims> = .None
     if is_renewable(plan, login) {
         let is_offline = login.session.offline || draft.granted.is_offline
@@ -77,11 +78,63 @@ priv fn make(niche: stem.key.Niche, address: vein.Address, plan: vein.plan.Plan,
     finish(niche, address, plan, login, mut draft, access, refresh, now)?
 }
 
+/// What a client wants for the token that it brings (RFC 8693).
+struct Trade {
+    scope: str,
+    /// The clients that the new token is for, or `.None` for all that the user can use.
+    audience: Option<Vec<str>> = .None,
+    /// One of the token types in [[vein.trade]].
+    kind: str,
+    /// When the token that came ends, in seconds. The new one ends then at the latest.
+    until: Option<i64> = .None,
+}
+
+/// Makes the tokens of an exchange. The caller has checked everything about the token that came.
+fn trade(niche: stem.key.Niche, address: vein.Address, plan: vein.plan.Plan, login: vein.mapper.Login, wish: Trade, now: i64, proof: vein.proof.Proof) -> Answer
+    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { vein.Refusal, sql.Error, clot.Error, stem.Refused }
+{
+    check_client(plan.client)?
+    let draft = vein.mapper.draft(plan, login, wish.scope, false, .None, wish.audience)?
+    let is_renewed = wish.kind == vein.trade.REFRESH_TOKEN
+    if is_renewed && draft.granted.is_offline {
+        if draft.granted.names.contains("offline_access") { fail vein.refuse("invalid_request", "Scope offline_access not allowed for token exchange", "invalid_request") }
+        fail vein.refuse("not_allowed", "Offline tokens not allowed for the user or client", "not_allowed")
+    }
+    // The scope changes nothing about the session.
+    draft.granted.is_offline = false
+    let access = vein.token.access(address, plan, login, mut draft, .Exchange, now)?
+    vein.proof.bind(plan.client, proof, mut access)?
+    if wish.until is .Some(end) { access.expires_at = .Some(std.num.min(access.expires_at ?? end, end)) }
+    let missing = [name.clone() for name in wish.audience ?? [] if !access.audience.contains(name)]
+    if !missing.is_empty() { fail vein.refuse("invalid_request", "Requested audience not available: ${std.text.join(missing, ", ")}", "invalid_request") }
+    let refresh: Option<vein.claim.Claims> = .None
+    if is_renewed {
+        let family = if plan.realm.revoke_refresh_token ?? false { clot.random_uuid()? } else { "" }
+        let own = vein.token.refresh(address, plan, login, access, draft.granted.all, false, draft.organization_alias(), family, now)?
+        if wish.audience is .Some(names) { own.other.insert(ONLY.clone(), vein.claim.Claim.texts(names)) }
+        if !marrow.session.touch(plan.realm_id, login.session.id, false, .Some(plan.key()), vein.lifespan.lifetimes(plan, now))? { fail ended() }
+        refresh = .Some(own)
+    }
+    finish(niche, address, plan, login, mut draft, access, refresh, now, wish.kind)?
+}
+
+/// The claim of a refresh token with the clients that its access tokens are for.
+priv const ONLY: str = "req-aud"
+
+/// The clients in [[ONLY]] that still count. `.None` if the token is for all.
+priv fn only_for(plan: vein.plan.Plan, old: vein.claim.Claims) -> Option<Vec<str>> needs { sql.Db } fails { sql.Error } {
+    if !old.other.contains(ONLY) { return .None }
+    let left: Vec<str> = []
+    for name in vein.claim.texts_of(old.other.get_cloned(ONLY)) { if marrow.client.glance(plan.realm_id, name)? is .Some(own) && (own.enabled ?? false) { left.push(name.clone()) } }
+    .Some(left)
+}
+
 /// The login ended while its tokens were made.
 priv fn ended() -> vein.Refusal { vein.bad_grant("Session not active", "user_session_not_found") }
 
-/// Adds the ID token, signs everything and writes the body.
-priv fn finish(niche: stem.key.Niche, address: vein.Address, plan: vein.plan.Plan, login: vein.mapper.Login, mut draft: vein.mapper.Draft, access: vein.claim.Claims, refresh: Option<vein.claim.Claims>, now: i64) -> Answer
+/// Adds the ID token, signs everything and writes the body. `traded` is the type of token that an exchange is for,
+/// or empty.
+priv fn finish(niche: stem.key.Niche, address: vein.Address, plan: vein.plan.Plan, login: vein.mapper.Login, mut draft: vein.mapper.Draft, access: vein.claim.Claims, refresh: Option<vein.claim.Claims>, now: i64, traded: str = "") -> Answer
     needs { sql.Db, std.sys.Clock, std.sys.Random } fails { vein.Refusal, sql.Error, clot.Error, stem.Refused }
 {
     let started = vein.to_seconds(now)
@@ -89,7 +142,7 @@ priv fn finish(niche: stem.key.Niche, address: vein.Address, plan: vein.plan.Pla
     draft.fill_answer(plan, login, mut body)
     let token = vein.token.sign_access(niche, plan, access)?
     body.insert("access_token", .Text(token.clone()))
-    body.insert("token_type", .Text(vein.token.bearer_type(plan)))
+    body.insert("token_type", .Text(access.type.clone() ?? ""))
     body.insert("expires_in", .number((access.expires_at ?? started) - started))
     body.insert("refresh_expires_in", .number(0))
     if refresh is .Some(claims) {
@@ -97,11 +150,18 @@ priv fn finish(niche: stem.key.Niche, address: vein.Address, plan: vein.plan.Pla
         body.insert("refresh_expires_in", .number((claims.expires_at ?? started) - started))
     }
     let identity: Option<vein.claim.Claims> = .None
-    if draft.granted.is_oidc {
+    if traded == vein.trade.ID_TOKEN {
+        // RFC 8693 has every new token at this place.
+        let claims = vein.token.identity(address, plan, login, mut draft, access, false, now)?
+        body.insert("access_token", .Text(vein.token.sign_identity(niche, plan, claims, vein.token.Bound {})?))
+        body.insert("token_type", .Text("N_A"))
+        identity = .Some(claims)
+    } else if draft.granted.is_oidc {
         let claims = vein.token.identity(address, plan, login, mut draft, access, false, now)?
         body.insert("id_token", .Text(vein.token.sign_identity(niche, plan, claims, vein.token.Bound { access: token })?))
         identity = .Some(claims)
     }
+    if !traded.is_empty() { body.insert("issued_token_type", .Text(traded.clone())) }
     body.insert("not-before-policy", .number(not_before(plan, login.bearer.user)))
     if !login.is_transient { body.insert("session_state", .Text(login.session.id.clone())) }
     body.insert("scope", .Text(draft.granted.text.clone()))
@@ -126,13 +186,15 @@ pub struct Request {
     pub nonce: Option<str> = .None,
     pub code_challenge: Option<str> = .None,
     pub code_challenge_method: Option<str> = .None,
+    /// The key with which the client will sign when it brings the code (RFC 9449, section 10).
+    pub dpop_jkt: Option<str> = .None,
     /// Parameters that the login adds to the answer, such as `kc_action_status`.
     pub more: Vec<(str, str)> = [],
 }
 
 /// Answers an authorization request: a code, tokens, or both, as its `response_type` says. The claims are
 /// those of the access token, if it made one, for the event that the caller writes.
-pub fn authorize(niche: stem.key.Niche, address: vein.Address, plan: vein.plan.Plan, login: vein.mapper.Login, request: Request, now: i64) -> (vein.answer.Answer, Option<vein.claim.Claims>)
+pub fn authorize(niche: stem.key.Niche, address: vein.Address, plan: vein.plan.Plan, login: vein.mapper.Login, request: Request, now: i64, proof: vein.proof.Proof = vein.proof.Proof {}) -> (vein.answer.Answer, Option<vein.claim.Claims>)
     needs { sql.Db, std.sys.Clock, std.sys.Random } fails { vein.Refusal, sql.Error, clot.Error, stem.Refused }
 {
     check_client(plan.client)?
@@ -155,6 +217,7 @@ pub fn authorize(niche: stem.key.Niche, address: vein.Address, plan: vein.plan.P
         let draft = vein.mapper.draft(plan, login, request.scope, false, .None)?
         draft.nonce = request.nonce.clone()
         let access = vein.token.access(address, plan, login, mut draft, .Direct, now)?
+        if kind.token { vein.proof.bind(plan.client, proof, mut access)? }
         let token = if kind.token { vein.token.sign_access(niche, plan, access)? } else { "" }
         if kind.id_token {
             let identity = vein.token.identity(address, plan, login, mut draft, access, vein.has_flag(plan.client, "id.token.as.detached.signature"), now)?
@@ -163,7 +226,7 @@ pub fn authorize(niche: stem.key.Niche, address: vein.Address, plan: vein.plan.P
         }
         if kind.token {
             fields.push(("access_token", token))
-            fields.push(("token_type", vein.token.bearer_type(plan)))
+            fields.push(("token_type", access.type.clone() ?? ""))
             fields.push(("expires_in", "${(access.expires_at ?? 0) - vein.to_seconds(now)}"))
         }
         // The tokens above belong to an offline session, so it must exist before the code comes back.
@@ -209,10 +272,10 @@ priv fn code_id(code: str) -> str { if (try code.find(".")).ok() is .Some(dot) {
 priv fn create_code(plan: vein.plan.Plan, login: vein.mapper.Login, request: Request, now: i64) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, clot.Error } {
     let id = clot.random_uuid()?
     let notes = std.BTreeMap.new<str, str>()
-    let known: [(str, Option<str>); 8] = [
+    let known: [(str, Option<str>); 9] = [
         ("client_uuid", .Some(plan.key())), ("user_session_id", .Some(login.session.id.clone())), ("scope", .Some(request.scope.clone())), ("nonce", request.nonce.clone()),
         ("redirectUri", request.sent_redirect_uri.clone()), ("code_challenge", request.code_challenge.clone()), ("code_challenge_method", request.code_challenge_method.clone()),
-        ("user_id", .Some(login.session.user_id.clone())),
+        ("user_id", .Some(login.session.user_id.clone())), ("dpop_jkt", request.dpop_jkt.clone()),
     ]
     for own in known { if own.1 is .Some(text) { notes.insert(own.0.clone(), text.clone()) } }
     let _ = marrow.once.put(plan.realm_id, plasma.SingleUseObject { key: "code:$id", notes, expires_at: now.saturating_add(code_lifespan(plan) * 1_000) })?
@@ -221,7 +284,7 @@ priv fn create_code(plan: vein.plan.Plan, login: vein.mapper.Login, request: Req
 
 /// Gives tokens for a code. A code works once, whichever replica gets it. A second use ends what the
 /// first one led to, because one of the two was not the client.
-pub fn exchange(niche: stem.key.Niche, address: vein.Address, plan: vein.plan.Plan, code: Option<str>, redirect_uri: Option<str>, verifier: Option<str>, now: i64, mut spoor: Spoor) -> Answer
+pub fn exchange(niche: stem.key.Niche, address: vein.Address, plan: vein.plan.Plan, code: Option<str>, redirect_uri: Option<str>, verifier: Option<str>, now: i64, mut spoor: Spoor, proof: vein.proof.Proof = vein.proof.Proof {}) -> Answer
     needs { sql.Db, std.sys.Clock, std.sys.Random } fails { vein.Refusal, sql.Error, clot.Error, stem.Refused }
 {
     check_client(plan.client)?
@@ -255,22 +318,26 @@ pub fn exchange(niche: stem.key.Niche, address: vein.Address, plan: vein.plan.Pl
     let .Some(client_session) = own else { fail ended() }
     if session.state != .LoggedIn || !vein.session.is_sound(plan, session)? || !vein.lifespan.is_alive(plan, session, client_session, now) { fail ended() }
     vein.pkce.verify(plan.client, record.notes.get_cloned("code_challenge"), record.notes.get_cloned("code_challenge_method"), verifier)?
+    let signer = vein.note(record.notes, "dpop_jkt")
+    if !signer.is_empty() && !proof.is_unread && proof.key != signer {
+        fail vein.refuse("invalid_request", if proof.key.is_empty() { "DPoP Proof missing" } else { "DPoP Proof public key thumbprint does not match dpop_jkt" }, "invalid_request")
+    }
     let scope = vein.note(record.notes, "scope")
     vein.scope.check_consent(plan, session.user_id, vein.note(client_session.notes, "kc.org"), scope, "not_allowed")?
     let login = vein.mapper.Login { bearer: bearer.clone(), session: session.clone(), client_session: client_session.clone() }
-    make(niche, address, plan, login, .Code, scope, record.notes.get_cloned("nonce"), id, now)?
+    make(niche, address, plan, login, .Code, scope, record.notes.get_cloned("nonce"), id, now, proof)?
 }
 
 /// Gives new tokens for a refresh token. `scope` can ask for less than the first token had. When the
 /// realm rotates refresh tokens, one token works as often as `refreshTokenMaxReuse` allows, however
 /// many requests bring it at once.
-pub fn refresh(niche: stem.key.Niche, address: vein.Address, plan: vein.plan.Plan, token: Option<str>, scope: Option<str>, now: i64, mut spoor: Spoor) -> Answer
+pub fn refresh(niche: stem.key.Niche, address: vein.Address, plan: vein.plan.Plan, token: Option<str>, scope: Option<str>, now: i64, mut spoor: Spoor, proof: vein.proof.Proof = vein.proof.Proof {}) -> Answer
     needs { sql.Db, std.sys.Clock, std.sys.Random } fails { vein.Refusal, sql.Error, clot.Error, stem.Refused }
 {
     check_client(plan.client)?
     let .Some(text) = token else { fail vein.refuse("invalid_request", "No refresh token", "invalid_token") }
     vein.scope.check(plan, scope)?
-    let old = open(niche, address, plan, text, now)?
+    let old = open(niche, address, plan, text, now, proof)?
     spoor.token = .Some(old.clone())
     let login = login_of(plan, old, now)?
     spoor.session = .Some(login.session.clone())
@@ -283,16 +350,20 @@ pub fn refresh(niche: stem.key.Niche, address: vein.Address, plan: vein.plan.Pla
     let before = old.scope.clone() ?? ""
     let asked = vein.scope.narrow(plan, before, scope)?
     vein.scope.check_consent(plan, login.session.user_id, vein.note(login.client_session.notes, "kc.org"), asked, "invalid_token")?
-    let draft = vein.mapper.draft(plan, login, asked, vein.is_oidc(before), .None)?
+    let only = only_for(plan, old)?
+    let draft = vein.mapper.draft(plan, login, asked, vein.is_oidc(before), .None, only)?
     // The new tokens are about the organization that the user chose at the login.
     let _ = draft.choose(old)
     draft.nonce = old.nonce.clone()
     let access = vein.token.access(address, plan, login, mut draft, .Refresh, now)?
+    vein.proof.bind(plan.client, proof, mut access)?
     let next: Option<vein.claim.Claims> = .None
     if is_renewable(plan, login) {
         let family = vein.claim.text_of(old.other.get_cloned("reuse_id"))
         if family.is_empty() && (plan.realm.revoke_refresh_token ?? false) { family = clot.random_uuid()? }
-        next = .Some(vein.token.refresh(address, plan, login, access, before, is_offline, organization, family, now)?)
+        let own = vein.token.refresh(address, plan, login, access, before, is_offline, organization, family, now)?
+        if only is .Some(names) { own.other.insert(ONLY.clone(), vein.claim.Claim.texts(names)) }
+        next = .Some(own)
     }
     record_use(plan, login, old, if next is .Some(claims) { claims.id.clone() } else { .None }, now)?
     finish(niche, address, plan, login, mut draft, access, next, now)?
@@ -301,16 +372,16 @@ pub fn refresh(niche: stem.key.Niche, address: vein.Address, plan: vein.plan.Pla
 priv fn bad(description: str) -> vein.Refusal { vein.bad_grant(description, "invalid_token") }
 
 /// Reads a refresh token of this client.
-priv fn open(niche: stem.key.Niche, address: vein.Address, plan: vein.plan.Plan, text: str, now: i64) -> vein.claim.Claims
+priv fn open(niche: stem.key.Niche, address: vein.Address, plan: vein.plan.Plan, text: str, now: i64, proof: vein.proof.Proof) -> vein.claim.Claims
     needs { sql.Db, std.sys.Clock, std.sys.Random } fails { vein.Refusal, sql.Error }
 {
-    let claims = open_any_age(niche, address, plan, text)?
+    let claims = open_any_age(niche, address, plan, text, proof)?
     if !vein.check.is_active(claims, now) { fail bad("Token is not active") }
     claims
 }
 
 /// [[open]] for a token that may have expired: a client can still sign its user out with it.
-fn open_any_age(niche: stem.key.Niche, address: vein.Address, plan: vein.plan.Plan, text: str) -> vein.claim.Claims
+fn open_any_age(niche: stem.key.Niche, address: vein.Address, plan: vein.plan.Plan, text: str, proof: vein.proof.Proof = vein.proof.Proof {}) -> vein.claim.Claims
     needs { sql.Db, std.sys.Clock, std.sys.Random } fails { vein.Refusal, sql.Error }
 {
     let .Some(claims) = vein.check.open(niche, plan.realm_id, plan.version, text)? else { fail bad("Invalid refresh token") }
@@ -318,7 +389,7 @@ fn open_any_age(niche: stem.key.Niche, address: vein.Address, plan: vein.plan.Pl
     if claims.issuer != .Some(address.issuer.clone()) { fail bad("Invalid token issuer. Expected '${address.issuer}'") }
     if vein.check.is_stale(plan, claims) { fail bad("Stale token") }
     if claims.client_id != .Some(plan.client_id()) { fail bad("Invalid refresh token. Token client and authorized client don't match") }
-    if vein.check.is_bound(claims) { fail vein.Refusal { status: 401, error: "unauthorized_client", description: vein.check.NO_CERTIFICATE, event: "not_allowed" } }
+    vein.proof.check_refresh(plan.client, claims, proof)?
     claims
 }
 

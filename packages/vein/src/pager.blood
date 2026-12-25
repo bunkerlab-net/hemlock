@@ -1,0 +1,483 @@
+/// Logins that a client begins for a user who is somewhere else (OpenID Connect CIBA). The server asks another
+/// server, the authentication channel, which reaches the user on a phone. That server calls back with what the user
+/// said. The client asks the token endpoint until then, or the server tells it when to ask.
+namespace vein.pager
+
+pub const RING: u32 = 1
+pub const CALL_BACK: u32 = 2
+
+/// What the client gets first.
+@derive(std.Json, aorta.Described)
+pub struct RingReceipt {
+    /// The client asks for the tokens with it.
+    pub auth_req_id: str,
+    /// Seconds.
+    pub expires_in: i64,
+    /// Seconds between two questions, if there have to be any.
+    @std.Json(omit_empty: true)
+    pub interval: Option<i64>,
+}
+
+/// What the authentication channel sends back. It can add members of its own.
+@derive(aorta.Described)
+pub struct UserAnswer {
+    /// `SUCCEED`, `CANCELLED` or `UNAUTHORIZED`.
+    pub status: str,
+}
+
+pub fn describe(mut atlas: aorta.Atlas) {
+    let _ = RingReceipt.describe(mut atlas)
+    let _ = UserAnswer.describe(mut atlas)
+}
+
+/// The setting of a client that may do this.
+priv const ENABLED: str = "oidc.ciba.grant.enabled"
+/// How long another server has to answer.
+priv const LIMIT_MS: u64 = 10_000
+/// The most that is read of its answer.
+priv const MAX_ANSWER: u64 = 65_536
+/// The most parameters that a client can add of its own, and the longest name and value of one.
+priv const MAX_EXTRAS: u64 = 5
+priv const MAX_EXTRA: u64 = 200
+/// The longest token that tells the client when to ask.
+priv const MAX_NOTE: u64 = 1_024
+priv const MAX_BINDING: u64 = 50
+
+priv fn fault(status: u16, description: str) -> aorta.Response { aorta.Response { status, description: description.clone(), content: [aorta.Content { schema: .Named("Fault") }] } }
+
+pub fn routes() -> Vec<aorta.Route> {
+    let realm = aorta.Parameter { name: "realm", place: .Path, description: "The name of the realm", required: true }
+    let pattern = "/realms/{realm}/protocol/openid-connect/ext/ciba/auth"
+    [
+        aorta.Route {
+            id: RING, method: .Post, pattern: pattern.clone(), max_body: 65_536,
+            operation: .Some(aorta.Operation {
+                id: "authenticateBackchannel", tag: "OpenID Connect", summary: "Asks a user on their phone to log in", access: .Client, parameters: [realm.clone()],
+                body: [aorta.Content { media: "application/x-www-form-urlencoded", schema: .Table(Box.new(aorta.Schema.Text)) }],
+                responses: [
+                    aorta.Response { description: "The user is asked", content: [aorta.Content { schema: .Named("RingReceipt") }] },
+                    fault(400, "The request is not right"), fault(401, "The client could not prove who it is, or may not do this"), fault(403, "The realm is off, or wants HTTPS"),
+                    fault(503, "Nobody could ask the user"),
+                ],
+            }),
+        },
+        aorta.Route {
+            id: CALL_BACK, method: .Post, pattern: "$pattern/callback", max_body: 65_536,
+            operation: .Some(aorta.Operation {
+                id: "answerBackchannel", tag: "OpenID Connect", summary: "Takes what a user said on the phone", access: .Bearer, parameters: [realm],
+                body: [aorta.Content { schema: .Named("UserAnswer") }],
+                responses: [
+                    aorta.Response { description: "Done" }, fault(400, "The answer is not right, or the client could not be told"), fault(401, "There is no token"),
+                    fault(403, "The token does not count, or was used before"), fault(415, "The body is not JSON"),
+                ],
+            }),
+        },
+    ]
+}
+
+pub fn answer(visit: aorta.Visit) -> aorta.Reply
+    needs { sql.Db, aorta.Genome, hilum.Memory, hilum.Trail, vein.Shelf, vein.badge.Ward, cannula.Cannula, spleen.Vault, pulse.Chart, std.Log, std.sys.Clock, std.sys.Random }
+    fails { aorta.Fault }
+{
+    if !aorta.Genome.is_on(.Ciba) { fail aorta.Fault.not_found() }
+    match visit.route {
+        RING => hilum.within(visit, { stay => try begin(stay) })?,
+        CALL_BACK => hilum.within(visit, { stay => try listen(stay) })?,
+        _ => fail aorta.Fault.not_found(),
+    }
+}
+
+// ---------------------------------------------------------------- the request
+
+/// A mistake that leaves no event.
+priv fn bad(description: str) -> vein.Refusal { vein.refuse("invalid_request", description, "") }
+
+/// A request that nobody can read. The event has the reason.
+priv fn useless(description: str) -> vein.Refusal { vein.refuse("invalid_request", description, "invalid_request") }
+
+priv fn unavailable(description: str) -> vein.Refusal { vein.Refusal { status: 503, error: "server_error", description: description.clone(), event: "" } }
+
+priv fn begin(stay: hilum.Stay) -> aorta.Reply
+    needs { sql.Db, aorta.Genome, hilum.Memory, hilum.Trail, vein.Shelf, vein.badge.Ward, cannula.Cannula, spleen.Vault, std.Log, std.sys.Clock, std.sys.Random } fails { aorta.Fault }
+{
+    // Only servers ask here, so no other site may read the answer.
+    let cors = vein.counter.closed_cors()
+    if move vein.counter.refuse_media(stay) is .Some(refusal) { return move refusal }
+    if move stay.refuse_http(cors) is .Some(refusal) { return move refusal }
+    if move stay.refuse_disabled(cors) is .Some(refusal) { return move refusal }
+    let form = stay.visit.form()?
+    let report = stay.event(.Login)
+    let now = stem.key.wall_ms()
+    let caller = vein.counter.identify(stay, form, mut report, now) catch {
+        vein.counter.Turned { why, .. } => return vein.counter.refused(stay, mut report, vein.Refusal { status: 401, ..why }, .None, cors)?,
+        aorta.Fault { status, error, description } => fail aorta.Fault { status, error, description },
+    }
+    let has_object = form.any({ own => own.0 == "request" || own.0 == "request_uri" })
+    let plan = vein.keyring.refresh_if(stay, move caller, has_object, now) catch { problem => fail hilum.trouble(stay.visit, problem) }
+    defer std.sync.Shared.release(move plan)
+    let answer: Result<aorta.Reply, aorta.Fault> = std.sync.Shared.with(plan, { own => try take(stay, own, form, mut report, now) })
+    move answer?
+}
+
+priv fn take(stay: hilum.Stay, plan: vein.plan.Plan, form: Vec<(str, str)>, mut report: hilum.Report, now: i64) -> aorta.Reply
+    needs { sql.Db, aorta.Genome, hilum.Memory, hilum.Trail, vein.badge.Ward, cannula.Cannula, spleen.Vault, std.Log, std.sys.Clock, std.sys.Random } fails { aorta.Fault }
+{
+    report.client(plan.client_id())
+    let receipt = ring(stay, plan, form, now) catch {
+        vein.Refusal { status, error, description, event } => return vein.counter.refused(stay, mut report, vein.Refusal { status, error, description: description.clone(), event }, .Some(description), vein.counter.closed_cors())?,
+        clot.Error.NoEntropy | clot.Error.BadKey { .. } | clot.Error.BadSignature | clot.Error.BadToken { .. } | clot.Error.Undecryptable | clot.Error.Unsupported { .. }
+            | clot.Error.BadCredential { .. } | clot.Error.Fault => fail vein.counter.broken(stay, "a key does not work"),
+        stem.Refused { message } => fail vein.counter.broken(stay, message),
+        problem => fail hilum.trouble(stay.visit, problem),
+    }
+    let reply = aorta.Reply.json(200, receipt)
+    reply.media = "application/json;charset=UTF-8"
+    stay.guarded(move reply).with_header("Cache-Control", "no-store")
+}
+
+/// What a client asks for.
+priv struct Wish {
+    known: std.BTreeMap<str, str> = std.BTreeMap.new(),
+    /// Parameters of the client's own, for the authentication channel.
+    extras: std.BTreeMap<str, str> = std.BTreeMap.new(),
+}
+
+/// The parameters that the server knows, and how long each may be.
+priv const KNOWN: [(str, u64); 9] = [
+    ("scope", 4_000), ("client_notification_token", 4_000), ("acr_values", 4_000), ("login_hint_token", 20_000), ("id_token_hint", 20_000), ("login_hint", 255),
+    ("binding_message", std.u64.MAX), ("user_code", 4_000), ("requested_expiry", 4_000),
+]
+/// The request fails if one of these is too long. Without them it would mean something else.
+priv const NEEDED: [str; 2] = ["client_notification_token", "user_code"]
+/// The channel does not hear of these.
+priv const PRIVATE: [str; 11] = [
+    "request", "request_uri", "client_id", "client_secret", "client_assertion", "client_assertion_type", "prompt", "nonce", "max_age", "ui_locales", "claims",
+]
+/// What the token for the channel says itself.
+priv const RESERVED: [str; 10] = ["sub", "aud", "azp", "iss", "jti", "exp", "iat", "nbf", "typ", "auth_result_id"]
+
+/// Adds parameters. What the client signed goes before the rest.
+priv fn Wish.add(mut w: Wish, pairs: Vec<(str, str)>, is_signed: bool) fails { vein.Refusal } {
+    for (name, value) in pairs {
+        if RESERVED.any({ own => own == name }) {
+            if is_signed { continue }
+            fail useless("Reserved protocol claim '$name' is not allowed as a CIBA request parameter.")
+        }
+        if vein.petition.values_of(pairs, name).len() > 1 { fail useless("duplicated parameter") }
+        if PRIVATE.any({ own => own == name }) { continue }
+        let longest: Option<u64> = .None
+        for own in KNOWN { if own.0 == name { longest = .Some(own.1) } }
+        let size = plasma.java.length(value)
+        let .Some(most) = longest else {
+            if plasma.java.is_blank(value) || size > MAX_EXTRA || plasma.java.length(name) > MAX_EXTRA { continue }
+            if w.extras.contains(name) || w.extras.len() < MAX_EXTRAS { w.extras.insert(name.clone(), value.clone()) }
+            continue
+        }
+        if size > most {
+            if is_signed || NEEDED.any({ own => own == name }) { fail useless("The size of parameter '$name' is longer than allowed.") }
+            continue
+        }
+        if name == "requested_expiry" && phenotype.number.parse_int(value).is_none() { fail useless("For input string: \"$value\"") }
+        w.known.insert(name.clone(), value.clone())
+    }
+}
+
+/// Reads the parameters, also those of a request object.
+priv fn read(stay: hilum.Stay, plan: vein.plan.Plan, form: Vec<(str, str)>, now: i64) -> Wish needs { aorta.Genome, cannula.Cannula, spleen.Vault, std.Log } fails { vein.Refusal } {
+    let wish = Wish {}
+    wish.add(form, false)?
+    let (object, uri) = (vein.badge.first(form, "request"), vein.badge.first(form, "request_uri"))
+    if object.is_some() && uri.is_some() { fail useless("Illegal to use both 'request' and 'request_uri' parameters together") }
+    if uri is .Some(address) { object = .Some(vein.petition.fetch(stay, plan.client, address)?) }
+    let .Some(text) = object else { return wish }
+    let .Some(.Map(claims)) = vein.claim.Claim.parse(payload_of(plan, text.trim().clone(), now)?) else { fail useless("The request object has no parameters") }
+    vein.petition.check_time(claims, now)?
+    let signed: Vec<(str, str)> = []
+    claims.for_each { name, value => match value { .Null => {}, .Text(own) => signed.push((name.clone(), own.clone())), own => signed.push((name.clone(), own.json())) } }
+    wish.add(signed, true)?
+    wish
+}
+
+/// What the client signed. It has to use the algorithm in its settings, and the server never accepts a shared
+/// secret here.
+priv fn payload_of(plan: vein.plan.Plan, text: str, now: i64) -> str needs { aorta.Genome, spleen.Vault } fails { vein.Refusal } {
+    if std.text.split(text, ".").len() == 5 { fail useless("Encrypted request object is not allowed") }
+    let .Some(header) = vein.petition.header_of(text) else { fail useless("Failed to parse JWT header") }
+    let name = header.field("alg").word()
+    if name.is_empty() { fail useless("Signed algorithm not specified") }
+    if name == "none" { fail useless("None signed algorithm is not allowed") }
+    let .Some(seal) = clot.Seal.from_name(name) else { fail useless("Not found provider for the algorithm $name") }
+    if seal.is_symmetric() { fail useless("Signed algorithm is not allowed") }
+    if vein.attribute(plan.client, "ciba.backchannel.auth.request.signing.alg") != name {
+        fail useless("Client requested algorithm not registered in advance or request signed with different algorithm other than client requested algorithm")
+    }
+    vein.badge.signed_by(plan, text, now) ?? { fail useless("Failed to verify signature") }
+}
+
+/// Whether a text can be shown on a phone beside the question.
+priv fn is_binding(text: str) -> bool {
+    let bytes: [u8] = text
+    if bytes.len == 0 || bytes.len > MAX_BINDING { return false }
+    for b in bytes { if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || "-._+/!?#".contains(std.text.from_utf8_lossy([b]))) { return false } }
+    true
+}
+
+/// The user that a request is about. The client does not learn why nobody is.
+priv fn find_user(realm: plasma.Realm, wish: Wish, now: i64) -> plasma.User needs { sql.Db } fails { vein.Refusal, sql.Error } {
+    let kind = vein.attribute_of(realm, "cibaAuthRequestedUserHint")
+    if kind.is_empty() { kind = "login_hint" }
+    if !["login_hint", "id_token_hint", "login_hint_token"].any({ own => own == kind }) { fail bad("invalid user hint") }
+    let .Some(hint) = wish.known.get_cloned(kind) else { fail bad("missing parameter : $kind") }
+    // As in Keycloak, only a name leads to a user.
+    if kind != "login_hint" { fail bad("invalid_user") }
+    let .One(user) = antigen.passage.lookup(realm, hint)? else { fail bad("invalid_user") }
+    if !(user.enabled ?? false) || antigen.guard.lock_of(realm, user, now)? != .Open { fail bad("invalid_user") }
+    user
+}
+
+/// The scopes of a request with those that the client always gets and that the user can see.
+priv fn whole_scope(plan: vein.plan.Plan, asked: str) -> str {
+    let names = vein.words(asked)
+    for own in plan.scopes {
+        let name = own.scope.name.clone() ?? ""
+        if own.is_default && vein.scope.shows_consent(own.scope) && !names.contains(name) { names.push(name) }
+    }
+    std.text.join(names, " ")
+}
+
+priv fn is_ping(plan: vein.plan.Plan) -> bool {
+    let own = vein.attribute(plan.client, "ciba.backchannel.token.delivery.mode")
+    if own.trim().is_empty() { own = vein.attribute_of(plan.realm, "cibaBackchannelTokenDeliveryMode") }
+    own == "ping"
+}
+
+/// Checks the request, writes it down, and asks the user.
+priv fn ring(stay: hilum.Stay, plan: vein.plan.Plan, form: Vec<(str, str)>, now: i64) -> RingReceipt
+    needs { sql.Db, aorta.Genome, hilum.Memory, cannula.Cannula, spleen.Vault, vein.badge.Ward, std.Log, std.sys.Clock, std.sys.Random }
+    fails { vein.Refusal, sql.Error, clot.Error, stem.Refused }
+{
+    let client = plan.client
+    if client.bearer_only ?? false { fail vein.Refusal { status: 401, error: "invalid_client", description: "Bearer-only not allowed", event: "" } }
+    if client.public_client ?? false { fail vein.Refusal { status: 401, error: "invalid_client", description: "Public client not allowed", event: "invalid_client" } }
+    if !vein.has_flag(client, ENABLED) { fail vein.Refusal { status: 401, error: "invalid_grant", description: "Client not allowed OIDC CIBA Grant", event: "not_allowed" } }
+    let wish = read(stay, plan, form, now)?
+    let user = find_user(plan.realm, wish, now)?
+    let .Some(scope) = wish.known.get_cloned("scope") else { fail bad("missing parameter : scope") }
+    vein.scope.check(plan, .Some(scope.clone())) catch {
+        vein.Refusal { status, error, description, .. } => fail vein.Refusal { status, error, description, event: "" },
+        problem => fail problem,
+    }
+    if wish.known.get_cloned("binding_message") is .Some(text) {
+        if !is_binding(text) { fail vein.refuse("invalid_binding_message", "the binding_message value has to be max 50 characters in length and must contain only basic plain-text characters without spaces", "") }
+    }
+    let note = wish.known.get_cloned("client_notification_token")
+    if note.is_some() && !is_ping(plan) { fail bad("Client Notification token supported only for the ping mode") }
+    if note is .Some(text) { if plasma.java.length(text) > MAX_NOTE { fail bad("Client Notification token length is limited to $MAX_NOTE characters") } }
+    if note.is_none() && is_ping(plan) { fail bad("Client Notification token needs to be provided with the ping mode") }
+    if wish.known.contains("user_code") { fail bad("User code not supported") }
+    let pace = vein.vigil.Pace {
+        lifespan: vein.vigil.seconds_in(vein.attribute_of(plan.realm, "cibaExpiresIn"), 120), interval: vein.vigil.seconds_in(vein.attribute_of(plan.realm, "cibaInterval"), 5),
+    }
+    let expiry = vein.vigil.seconds_in(vein.note(wish.known, "requested_expiry"), pace.lifespan)
+    let (secret, code) = (clot.random_token(32)?, clot.random_uuid()?)
+    let whole = whole_scope(plan, scope)
+    let notes = std.BTreeMap.new<str, str>()
+    for own in [(vein.vigil.CLIENT.clone(), plan.client_id()), ("scope", whole.clone()), ("user", user.id.clone() ?? "")] { notes.insert(own.0.clone(), own.1.clone()) }
+    if note is .Some(text) { notes.insert("notification token", text.clone()); notes.insert("request id", secret.clone()) }
+    wish.extras.for_each { name, value => notes.insert("$ASKED$name", value.clone()) }
+    // The user can be faster than the answer of the channel, so the request is there before the call.
+    let _ = vein.vigil.begin(plan.realm_id, .Phone, secret, code, notes, pace, now)?
+    let why = ask_channel(stay, plan, wish, user, whole, code, now, expiry)?
+    if !why.is_empty() {
+        vein.vigil.forget_code(plan.realm_id, .Phone, code)?
+        if vein.vigil.find(plan.realm_id, .Phone, secret)? is .Some(vigil) { let _ = vigil.end(plan.realm_id)? }
+        fail unavailable(why)
+    }
+    RingReceipt { auth_req_id: secret, expires_in: pace.lifespan, interval: if pace.interval > 0 { .Some(pace.interval) } else { .None } }
+}
+
+/// Asks the authentication channel to reach the user. Returns what the client hears if that failed, or nothing.
+priv fn ask_channel(stay: hilum.Stay, plan: vein.plan.Plan, wish: Wish, user: plasma.User, scope: str, code: str, now: i64, expiry: i64) -> str
+    needs { sql.Db, hilum.Memory, cannula.Cannula, vein.badge.Ward, std.Log, std.sys.Clock, std.sys.Random } fails { sql.Error, clot.Error, stem.Refused }
+{
+    let unsent = "Failed to send authentication request"
+    let .Some(url) = vein.badge.Ward.desk().channel else {
+        std.Log.error("nobody can be asked on a phone because the server has no authentication channel", [.Str("hemlock.realm", stay.estate.name)])
+        return unsent
+    }
+    let body = std.BTreeMap.new<str, vein.claim.Claim>()
+    wish.extras.for_each { name, value => body.insert(name.clone(), .Text(value.clone())) }
+    body.insert("scope", .Text(scope.clone()))
+    body.insert("login_hint", .Text(user.username.clone() ?? ""))
+    body.insert("is_consent_required", .Bool(plan.client.consent_required ?? false))
+    let levels = vein.acr.wanted(plan, vein.note(wish.known, "acr_values"))
+    for (name, text) in [("binding_message", vein.note(wish.known, "binding_message")), ("acr_values", levels)] {
+        if text.is_empty() { let _ = body.remove(name) } else { body.insert(name.clone(), .Text(text.clone())) }
+    }
+    let (issuer, seconds) = (vein.realm.address_of(stay).issuer.clone(), vein.to_seconds(now))
+    let claims = vein.claim.Claims {
+        id: .Some(code.clone()), type: .Some("Bearer"), issuer: .Some(issuer.clone()), audience: [issuer], subject: user.id.clone(), client_id: .Some(plan.client_id()), issued_at: .Some(seconds),
+        expires_at: .Some(seconds + expiry),
+    }
+    let niche = hilum.Memory.niche()
+    defer niche.close()
+    let token = vein.token.sign(niche, plan, vein.token.algorithm(plan, "access.token.signed.response.alg"), "JWT", claims, vein.token.Bound {})?
+    let status = post(url, token, vein.claim.encode(body), .Administrator, LIMIT_MS)
+    if status is .Ok(201) { return "" }
+    let why = match status { .Ok(own) => "status $own", .Err(own) => own.why }
+    std.Log.warn("the authentication channel did not take a request", [.Str("error.message", why), .Str("hemlock.realm", stay.estate.name), .Str("http.request.id", stay.visit.request_id)])
+    if status is .Ok(_) { "Unexpected response from authentication device" } else { unsent }
+}
+
+/// Why another server did not answer.
+priv struct Silence { why: str }
+
+/// Sends JSON with a bearer token, and returns the status of the answer.
+priv fn post(url: str, token: str, body: str, source: cannula.Source, limit_ms: u64) -> Result<u16, Silence> needs { cannula.Cannula } {
+    let request = try cannula.Request.post(url, "application/json", std.bytes.of_str(body))
+    let .Ok(own) = move request else { return .Err(Silence { why: "bad_request" }) }
+    let signed = try (move own).with_header("Authorization", "Bearer $token")
+    let .Ok(ready) = move signed else { return .Err(Silence { why: "bad_token" }) }
+    ready.source = source
+    match try cannula.Cannula.send((move ready).at_most(MAX_ANSWER).within(limit_ms)) { .Ok(answer) => .Ok(answer.status), .Err(fault) => .Err(Silence { why: fault.name() }) }
+}
+
+// ---------------------------------------------------------------- the answer of the user
+
+priv fn unknown_token(status: i64, event: str) -> vein.Refusal { vein.Refusal { status, error: "invalid_token", description: "Invalid token", event: event.clone() } }
+
+priv const STATUSES: [str; 3] = ["SUCCEED", "CANCELLED", "UNAUTHORIZED"]
+
+priv fn listen(stay: hilum.Stay) -> aorta.Reply
+    needs { sql.Db, hilum.Memory, hilum.Trail, vein.Shelf, cannula.Cannula, std.Log, std.sys.Clock, std.sys.Random } fails { aorta.Fault }
+{
+    let cors = vein.counter.closed_cors()
+    if move stay.refuse_disabled(cors) is .Some(refusal) { return move refusal }
+    let media = stay.visit.media()
+    if !media.is_empty() && !aorta.is_media(media, "application/json") { fail aorta.Fault { status: 415, error: "The content-type header value did not match the value in @Consumes" } }
+    let said = vein.claim.Claim.parse(std.text.from_utf8_lossy(stay.visit.request.body_bytes())) ?? .Null
+    let .Map(body) = said else { return vein.counter.told(stay, bad("Cannot parse the JSON"), cors) }
+    let status = said.field("status").word()
+    if !(said.field("status") is .Null) && !STATUSES.any({ own => own == status }) { return vein.counter.told(stay, vein.refuse("unknown_error", "Cannot parse the JSON", ""), cors) }
+    let report = stay.event(.Login)
+    hear(stay, body, status, mut report) catch {
+        vein.Refusal { status, error, description, event } => return vein.counter.refused(stay, mut report, vein.Refusal { status, error, description, event }, .None, cors)?,
+        aorta.Fault { status, error, description } => fail aorta.Fault { status, error, description },
+        problem => fail hilum.trouble(stay.visit, problem),
+    }
+    stay.guarded(aorta.Reply.empty(200)).with_header("Cache-Control", "no-store")
+}
+
+/// The wait that a token of the authentication channel is for.
+priv fn find_wait(stay: hilum.Stay) -> (vein.claim.Claims, vein.vigil.Vigil) needs { sql.Db, hilum.Memory, std.sys.Clock, std.sys.Random } fails { vein.Refusal, sql.Error } {
+    let .Some(brought) = vein.proof.brought_by(stay.visit) else { fail unknown_token(401, "") }
+    let (now, address) = (stem.key.wall_ms(), vein.realm.address_of(stay))
+    let niche = hilum.Memory.niche()
+    defer niche.close()
+    let read = vein.check.read(niche, address, stay.estate.id, stay.estate.version, brought.token)?
+    let .Some(claims) = read else { fail unknown_token(403, "invalid_token") }
+    if brought.is_signed || !vein.check.is_access(claims) || !claims.audience.contains(address.issuer) || !vein.check.is_active(claims, now) { fail unknown_token(403, "invalid_token") }
+    let code = claims.id.clone() ?? ""
+    let .Some(vigil) = vein.vigil.find_by_code(stay.estate.id, .Phone, code)? else { fail unknown_token(403, "") }
+    // A token that comes again is in the wrong hands, or the channel is confused. Nobody gets in then.
+    if vigil.answer() != .Nothing { abandon(stay, vigil, code)? }
+    if vigil.is_over(now) { fail unknown_token(403, "") }
+    (claims, vigil)
+}
+
+priv fn abandon(stay: hilum.Stay, vigil: vein.vigil.Vigil, code: str) needs { sql.Db } fails { vein.Refusal, sql.Error } {
+    vein.vigil.forget_code(stay.estate.id, .Phone, code)?
+    let _ = vigil.end(stay.estate.id)?
+    fail unknown_token(403, "")
+}
+
+/// Writes down what the user said, and tells the client to ask.
+priv fn hear(stay: hilum.Stay, body: std.BTreeMap<str, vein.claim.Claim>, status: str, mut report: hilum.Report)
+    needs { sql.Db, hilum.Memory, hilum.Trail, vein.Shelf, cannula.Cannula, std.Log, std.sys.Clock, std.sys.Random } fails { vein.Refusal, sql.Error, aorta.Fault }
+{
+    let (claims, vigil) = find_wait(stay)?
+    let foreign = bad("Invalid token recipient")
+    let .Some(plan) = move vein.borrow_plan(stay, claims.client_id ?? "")? else { fail foreign }
+    defer std.sync.Shared.release(move plan)
+    let (client_id, is_enabled, is_stale) = std.sync.Shared.with(plan, { own => (own.client_id(), own.client.enabled ?? false, vein.check.is_stale(own, claims)) })
+    if !is_enabled { fail foreign }
+    if is_stale { fail unknown_token(403, "invalid_token") }
+    if vein.note(vigil.notes, vein.vigil.CLIENT) != client_id { fail bad("Token recipient mismatch") }
+    report.client(client_id)
+    if status.is_empty() { fail useless("Invalid authentication status") }
+    let more = std.BTreeMap.new<str, str>()
+    body.for_each { name, value => if name != "status" && !(value is .Null) { more.insert("$ANSWERED$name", if value is .Text(text) { text.clone() } else { value.json() }) } }
+    if !vigil.settle(stay.estate.id, status == "SUCCEED", more)? { abandon(stay, vigil, claims.id ?? "")? }
+    if status != "SUCCEED" { stay.record_error(report, if status == "CANCELLED" { "not_allowed" } else { "consent_denied" })? }
+    let (is_told, url, source) = std.sync.Shared.with(plan, { own => (is_ping(own), vein.attribute(own.client, "ciba.backchannel.client.notification.endpoint"), vein.source_of(own.client)) })
+    if !is_told { return }
+    if url.is_empty() { fail useless("Client notification endpoint not set for the client with the ping mode") }
+    let note = std.BTreeMap.new<str, vein.claim.Claim>()
+    note.insert("auth_req_id", .Text(vein.note(vigil.notes, "request id")))
+    let answer = post(url, vein.note(vigil.notes, "notification token"), vein.claim.encode(note), source, LIMIT_MS)
+    if answer is .Ok(200) | .Ok(204) { return }
+    let why = match answer { .Ok(own) => "status $own", .Err(own) => own.why }
+    std.Log.warn("a client did not take the news that its user has answered", [.Str("error.message", why), .Str("hemlock.client", client_id), .Str("http.request.id", stay.visit.request_id)])
+    fail useless("Failed to send request to client notification endpoint")
+}
+
+// ---------------------------------------------------------------- the tokens
+
+/// What the client and the channel sent besides the usual is in the notes of the client session under these names,
+/// for mappers.
+priv const ASKED: str = "ciba_backchannel_request_param_"
+priv const ANSWERED: str = "ciba_callback_response_param_"
+
+/// Gives tokens for the user of a request, once the user has agreed.
+fn redeem(stay: hilum.Stay, niche: stem.key.Niche, plan: vein.plan.Plan, form: Vec<(str, str)>, mut report: hilum.Report, now: i64, proof: vein.proof.Proof) -> vein.grant.Answer
+    needs { sql.Db, hilum.Trail, std.Log, std.sys.Clock, std.sys.Random } fails { vein.Refusal, sql.Error, clot.Error, stem.Refused, aorta.Fault }
+{
+    if plan.client.public_client ?? false { fail vein.Refusal { status: 401, error: "unauthorized_client", description: "Public client not allowed to use OIDC CIBA Grant", event: "invalid_client" } }
+    if !vein.has_flag(plan.client, ENABLED) { fail vein.bad_grant("Client not allowed OIDC CIBA Grant", "not_allowed") }
+    let .Some(secret) = vein.badge.first(form, "auth_req_id") else { fail vein.refuse("invalid_request", "Missing parameter: auth_req_id", "invalid_code") }
+    if secret.len() != SECRET_LENGTH { fail vein.bad_grant("Invalid Auth Req ID", "") }
+    let gone = vein.bad_grant("Invalid auth_req_id", "")
+    let .Some(vigil) = vein.vigil.find(plan.realm_id, .Phone, secret)? else { fail gone }
+    if vein.note(vigil.notes, vein.vigil.CLIENT) != plan.client_id() { fail vein.bad_grant("unauthorized client", "invalid_oauth2_device_code") }
+    if vigil.is_over(now) { fail vein.refuse("expired_token", "authentication timed out", "") }
+    if !vigil.may_ask(plan.realm_id, now)? { fail vein.refuse("slow_down", "too early to access", "") }
+    match vigil.answer() {
+        .No => fail vein.refuse("access_denied", "not authorized", ""),
+        .Nothing => fail vein.refuse("authorization_pending", "The authorization request is still pending as the end-user hasn't yet been authenticated.", ""),
+        .Yes => {}
+    }
+    // From here on the request is used up, whatever happens.
+    if !vigil.end(plan.realm_id)? { fail gone }
+    let user_id = vein.note(vigil.notes, "user")
+    let (.Some(user), .Some(bearer)) = (marrow.user.find(plan.realm_id, user_id)?, marrow.bearer.find(plan.realm_id, user_id)?) else { fail vein.bad_grant("Could not identify user", "username_missing") }
+    if !(user.enabled ?? false) { fail vein.bad_grant("User disabled", "user_disabled") }
+    match antigen.guard.lock_of(plan.realm, user, now)? {
+        .Open => {}
+        .Temporary => fail vein.bad_grant("User disabled", plasma.error.USER_TEMPORARILY_DISABLED),
+        .Permanent => fail vein.bad_grant("User disabled", "user_disabled"),
+    }
+    if !(user.required_actions ?? []).is_empty() { fail vein.bad_grant(antigen.direct.NOT_READY, "resolve_required_actions") }
+    let (address, scope, id, name) = (vein.realm.address_of(stay), vein.note(vigil.notes, "scope"), user.id.clone() ?? "", user.username.clone() ?? "")
+    let session = plasma.UserSession {
+        id: clot.random_uuid()?, realm_id: plan.realm_id.clone(), user_id: id.clone(), login_username: name.clone(), ip_address: stay.visit.caller.address.clone(),
+        auth_method: vein.PROTOCOL.clone(), started_at: now, last_seen_at: now,
+    }
+    session.notes.insert("AUTH_TIME", "${vein.to_seconds(now)}")
+    let notes = std.BTreeMap.new<str, str>()
+    vigil.notes.for_each { name, value => if name.starts_with(ASKED) || name.starts_with(ANSWERED) { notes.insert(name.clone(), value.clone()) } }
+    notes.insert("iss", address.issuer.clone())
+    notes.insert("scope", scope.clone())
+    for own in [(plasma.detail.CONSENT, plasma.detail.CONSENT_VALUE_CONSENT_GRANTED), (plasma.detail.CODE_ID, session.id.clone()), (plasma.detail.USERNAME, name)] { report.detail(own.0, own.1) }
+    // A refusal leaves no session behind.
+    stay.transact({ mut diary =>
+        provide { sql.InTx(diary.tx()) } {
+            marrow.session.create(session)?
+            vein.scope.agree(plan, id, "", scope, now, true)?
+            let client_session = vein.session.enter(plan, session, notes, .None, now)?
+            vein.grant.issue(niche, address, plan, vein.mapper.Login { bearer: bearer.clone(), session: session.clone(), client_session }, .Phone, scope, now, proof)?
+        }
+    })?
+}
+
+/// How long the id of a request is.
+priv const SECRET_LENGTH: u64 = 43

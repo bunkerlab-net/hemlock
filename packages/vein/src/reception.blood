@@ -4,6 +4,10 @@ namespace vein
 /// The notes of a login in progress that this package sets and reads. The parameters of the request have
 /// their own names.
 const PROMPT: str = "prompt"
+/// The address of the pushed request that this login is about.
+const PUSHED_AT: str = "authorization_request_uri"
+/// The code that a device shows, if this login is for one. A request cannot set it.
+const DEVICE_CODE: str = "OAUTH2_DEVICE_VERIFIED_USER_CODE"
 
 fn prompts(notes: std.BTreeMap<str, str>) -> Vec<str> { std.text.split(note(notes, PROMPT), " ") }
 
@@ -56,7 +60,7 @@ priv fn words_of(why: antigen.Farewell) -> Refusal {
 }
 
 /// The part of OpenID Connect in a login. It has no state of its own, so make one where the database is.
-pub layer Reception: antigen.Protocol needs { sql.Db, hilum.Memory, Shelf, std.Log, std.sys.Clock, std.sys.Random } {
+pub layer Reception: antigen.Protocol needs { sql.Db, hilum.Memory, Shelf, vein.badge.Ward, std.Log, std.sys.Clock, std.sys.Random } {
     fn client(stay: hilum.Stay, client_id: str) -> Option<plasma.Client> fails { sql.Error, aorta.Fault } {
         let .Some(plan) = move borrow_plan(stay, client_id)? else { return .None }
         defer std.sync.Shared.release(move plan)
@@ -84,8 +88,9 @@ pub layer Reception: antigen.Protocol needs { sql.Db, hilum.Memory, Shelf, std.L
         let .Some(plan) = move borrow_plan(stay, client.client_id ?? "")? else { fail aorta.Fault.internal() }
         defer std.sync.Shared.release(move plan)
         let notes = tab.state.client_notes
-        let again = prompts(notes).contains("consent")
-        let asked: Result<vein.scope.Question, sql.Error> = std.sync.Shared.with(plan, { own => try vein.scope.to_ask(own, user_id, note(notes, "kc.org"), note(notes, "scope"), again) })
+        let is_for_device = notes.contains(DEVICE_CODE)
+        let again = is_for_device || prompts(notes).contains("consent")
+        let asked: Result<vein.scope.Question, sql.Error> = std.sync.Shared.with(plan, { own => try vein.scope.to_ask(own, user_id, note(notes, "kc.org"), note(notes, "scope"), again, is_for_device) })
         let question = asked?
         antigen.Consent { missing: [skin.ScopeLine { text: consent_text(own) } for own in question.missing], is_kept: question.known.is_some() }
     }
@@ -94,7 +99,8 @@ pub layer Reception: antigen.Protocol needs { sql.Db, hilum.Memory, Shelf, std.L
         let .Some(plan) = move provide { sql.InTx(tx) } { borrow_plan(stay, client.client_id ?? "")? } else { fail aorta.Fault.internal() }
         defer std.sync.Shared.release(move plan)
         let notes = tab.state.client_notes
-        let done: Result<(), sql.Error> = provide { sql.InTx(tx) } { std.sync.Shared.with(plan, { own => try vein.scope.agree(own, user_id, note(notes, "kc.org"), note(notes, "scope"), now) }) }
+        let is_for_device = notes.contains(DEVICE_CODE)
+        let done: Result<(), sql.Error> = provide { sql.InTx(tx) } { std.sync.Shared.with(plan, { own => try vein.scope.agree(own, user_id, note(notes, "kc.org"), note(notes, "scope"), now, is_for_device) }) }
         done?
     }
 
@@ -103,10 +109,25 @@ pub layer Reception: antigen.Protocol needs { sql.Db, hilum.Memory, Shelf, std.L
     {
         let .Some(plan) = move provide { sql.InTx(tx) } { borrow_plan(stay, client.client_id ?? "")? } else { fail aorta.Fault.internal() }
         defer std.sync.Shared.release(move plan)
+        if tab.state.client_notes.get_cloned(DEVICE_CODE) is .Some(code) {
+            event.detail("response_type", "code")
+            event.detail("response_mode", "query")
+            provide { sql.InTx(tx) } {
+                let entered: Result<(), Trouble> = std.sync.Shared.with(plan, { own => try join(own, tab, session, now) })
+                settle(stay, move entered)?
+                return antigen.desk.go_to(vein.panel.end(stay, code, .Some(session.id.clone()), now)?)
+            }
+        }
         let niche = hilum.Memory.niche()
         defer niche.close()
+        // A request that the client pushed counts once. In this transaction, no other login can use it too.
+        if tab.state.client_notes.get_cloned(PUSHED_AT) is .Some(uri) {
+            let is_first = provide { sql.InTx(tx) } { vein.petition.use_up(session.realm_id, uri, now)? }
+            if !is_first { fail aorta.Fault { status: 400, error: "invalid_request", description: .Some("PAR request_uri already consumed or not found") } }
+        }
+        let proof = vein.proof.Proof { certificate: vein.proof.certificate_of(stay) }
         let made: Result<(vein.answer.Answer, Option<vein.claim.Claims>), Trouble> = provide { sql.InTx(tx) } {
-            std.sync.Shared.with(plan, { own => try let_in(stay, niche, own, tab, session, now) })
+            std.sync.Shared.with(plan, { own => try let_in(stay, niche, own, tab, session, now, proof) })
         }
         let (answer, access) = settle(stay, move made)?
         let kind = tab.state.client_notes.get_cloned("response_type")
@@ -119,7 +140,12 @@ pub layer Reception: antigen.Protocol needs { sql.Db, hilum.Memory, Shelf, std.L
         handed_over(stay, answer)
     }
 
-    fn turn_away(stay: hilum.Stay, client: plasma.Client, data: antigen.identity.ClientData, why: antigen.Farewell, now: i64) -> aorta.Reply fails { sql.Error, clot.Error, aorta.Fault } {
+    fn turn_away(stay: hilum.Stay, client: plasma.Client, data: antigen.identity.ClientData, notes: std.BTreeMap<str, str>, why: antigen.Farewell, now: i64) -> aorta.Reply
+        fails { sql.Error, clot.Error, aorta.Fault }
+    {
+        if notes.get_cloned(DEVICE_CODE) is .Some(code) {
+            return antigen.desk.go_to(if why is .ConsentDenied { vein.panel.end(stay, code, .None, now)? } else { vein.panel.status_address(stay, "server_error") })
+        }
         let .Some(plan) = move borrow_plan(stay, client.client_id ?? "")? else { fail aorta.Fault.internal() }
         defer std.sync.Shared.release(move plan)
         let mode = vein.answer.Mode.for_refusal(data.response_mode, data.response_type)
@@ -160,10 +186,10 @@ priv fn action_words(tab: plasma.AuthenticationSession) -> Vec<(str, str)> {
 }
 
 /// Puts the client into the session and makes its answer.
-priv fn let_in(stay: hilum.Stay, niche: stem.key.Niche, plan: vein.plan.Plan, tab: plasma.AuthenticationSession, session: plasma.UserSession, now: i64) -> (vein.answer.Answer, Option<vein.claim.Claims>)
+priv fn let_in(stay: hilum.Stay, niche: stem.key.Niche, plan: vein.plan.Plan, tab: plasma.AuthenticationSession, session: plasma.UserSession, now: i64, proof: vein.proof.Proof) -> (vein.answer.Answer, Option<vein.claim.Claims>)
     needs { sql.Db, std.sys.Clock, std.sys.Random } fails { Trouble }
 {
-    greet(stay, niche, plan, tab, session, now) catch {
+    greet(stay, niche, plan, tab, session, now, proof) catch {
         // Everything that the client could do wrong was checked before the login. What is left is what this user
         // may not have, or a setting that changed in the meantime.
         Refusal { status, error, description, .. } => fail Trouble.Refused { fault: aorta.Fault { status: status.to_u16(), error, description: .Some(description) } },
@@ -174,23 +200,37 @@ priv fn let_in(stay: hilum.Stay, niche: stem.key.Niche, plan: vein.plan.Plan, ta
     }
 }
 
-priv fn greet(stay: hilum.Stay, niche: stem.key.Niche, plan: vein.plan.Plan, tab: plasma.AuthenticationSession, session: plasma.UserSession, now: i64) -> (vein.answer.Answer, Option<vein.claim.Claims>)
+/// Puts the client into the session with what the login found out.
+priv fn step_in(plan: vein.plan.Plan, tab: plasma.AuthenticationSession, session: plasma.UserSession, redirect_uri: Option<str>, now: i64) -> plasma.ClientSession needs { sql.Db, std.sys.Random } fails { sql.Error, clot.Error } {
+    let notes = tab.state.client_notes.clone()
+    let level = tab.state.auth_notes.get_cloned(antigen.level.REACHED) ?? "-1"
+    notes.insert("level-of-authentication", level)
+    if tab.state.auth_notes.contains(antigen.passage.SSO_AUTH) { notes.insert("SSO_AUTH", "true") }
+    vein.session.enter(plan, session, notes, redirect_uri, now)?
+}
+
+/// [[step_in]] for a client that gets its answer later.
+priv fn join(plan: vein.plan.Plan, tab: plasma.AuthenticationSession, session: plasma.UserSession, now: i64) needs { sql.Db, std.sys.Random } fails { Trouble } {
+    let _ = step_in(plan, tab, session, .None, now) catch {
+        clot.Error.NoEntropy | clot.Error.BadKey { .. } | clot.Error.BadSignature | clot.Error.BadToken { .. } | clot.Error.Undecryptable | clot.Error.Unsupported { .. }
+            | clot.Error.BadCredential { .. } | clot.Error.Fault => fail Trouble.Keys { reason: "no random numbers" },
+        problem => fail Trouble.Database { problem },
+    }
+}
+
+priv fn greet(stay: hilum.Stay, niche: stem.key.Niche, plan: vein.plan.Plan, tab: plasma.AuthenticationSession, session: plasma.UserSession, now: i64, proof: vein.proof.Proof) -> (vein.answer.Answer, Option<vein.claim.Claims>)
     needs { sql.Db, std.sys.Clock, std.sys.Random } fails { Refusal, sql.Error, clot.Error, stem.Refused }
 {
     let asked = tab.state.client_notes
     let shape = vein.answer.shape_of(plan.client, asked.get_cloned("response_type"), asked.get_cloned("response_mode"))?
     let redirect_uri = tab.state.redirect_uri.clone() ?? ""
-    let notes = asked.clone()
-    let level = tab.state.auth_notes.get_cloned(antigen.level.REACHED) ?? "-1"
-    notes.insert("level-of-authentication", level)
-    if tab.state.auth_notes.contains(antigen.passage.SSO_AUTH) { notes.insert("SSO_AUTH", "true") }
-    let entered = vein.session.enter(plan, session, notes, .Some(redirect_uri.clone()), now)?
+    let entered = step_in(plan, tab, session, .Some(redirect_uri.clone()), now)?
     let .Some(bearer) = marrow.bearer.find(plan.realm_id, session.user_id)? else { fail sql.Error.NotFound }
     let login = vein.mapper.Login { bearer, session: session.clone(), client_session: entered }
     let request = vein.grant.Request {
         shape, redirect_uri, sent_redirect_uri: asked.get_cloned("redirect_uri"), scope: note(asked, "scope"), state: asked.get_cloned("state"), nonce: asked.get_cloned("nonce"),
         more: action_words(tab),
-        code_challenge: asked.get_cloned("code_challenge"), code_challenge_method: asked.get_cloned("code_challenge_method"),
+        code_challenge: asked.get_cloned("code_challenge"), code_challenge_method: asked.get_cloned("code_challenge_method"), dpop_jkt: asked.get_cloned("dpop_jkt"),
     }
-    vein.grant.authorize(niche, vein.realm.address_of(stay), plan, login, request, now)?
+    vein.grant.authorize(niche, vein.realm.address_of(stay), plan, login, request, now, proof)?
 }

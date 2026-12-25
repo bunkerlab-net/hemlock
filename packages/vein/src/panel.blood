@@ -1,0 +1,336 @@
+/// Logins for devices without a browser (RFC 8628). The device shows a code. Its user enters the code on a page
+/// of the realm with another device, logs in there and lets the client in. Meanwhile the first device asks the
+/// token endpoint again and again.
+namespace vein.panel
+
+pub const BEGIN: u32 = 1
+pub const PREFLIGHT: u32 = 2
+pub const ENTER: u32 = 3
+pub const ENTER_FORM: u32 = 4
+pub const STATUS: u32 = 5
+
+/// What the device gets first.
+@derive(std.Json, aorta.Described)
+pub struct DeviceCodes {
+    /// The device keeps this one to itself, and asks for the tokens with it.
+    pub device_code: str,
+    /// The device shows this one.
+    pub user_code: str,
+    pub verification_uri: str,
+    /// The same with the code in it, for a QR code.
+    pub verification_uri_complete: str,
+    /// Seconds.
+    pub expires_in: i64,
+    /// Seconds between two questions.
+    pub interval: i64,
+}
+
+pub fn describe(mut atlas: aorta.Atlas) { let _ = DeviceCodes.describe(mut atlas) }
+
+/// The setting of a client that may do this.
+const ENABLED: str = "oauth2.device.authorization.grant.enabled"
+/// The field of the page.
+priv const FIELD: str = "device_user_code"
+/// RFC 8628, section 6.1: consonants, which make no words.
+priv const LETTERS: str = "BCDFGHJKLMNPQRSTVWXZ"
+
+priv fn realm_slot() -> aorta.Parameter { aorta.Parameter { name: "realm", place: .Path, description: "The name of the realm", required: true } }
+
+priv fn page_route(id: u32, method: http.Method, below: str, name: str, summary: str, parameters: Vec<aorta.Parameter>) -> aorta.Route {
+    let all: Vec<aorta.Parameter> = [realm_slot()]
+    for own in parameters { all.push(own.clone()) }
+    aorta.Route {
+        id, method, pattern: "/realms/{realm}/device$below", max_body: 65_536,
+        operation: .Some(aorta.Operation {
+            id: name.clone(), tag: "Login", summary: summary.clone(), access: .Open, parameters: all,
+            responses: [aorta.Response { description: "The page", content: [aorta.Content { media: "text/html", schema: .Text }] }],
+        }),
+    }
+}
+
+priv fn fault(status: u16, description: str) -> aorta.Response { aorta.Response { status, description: description.clone(), content: [aorta.Content { schema: .Named("Fault") }] } }
+
+pub fn routes() -> Vec<aorta.Route> {
+    let pattern = "/realms/{realm}/protocol/openid-connect/auth/device"
+    [
+        aorta.Route {
+            id: BEGIN, method: .Post, pattern: pattern.clone(), max_body: 65_536,
+            operation: .Some(aorta.Operation {
+                id: "authorizeDevice", tag: "OpenID Connect", summary: "Gives a device a code that its user enters elsewhere", access: .Client, parameters: [realm_slot()],
+                body: [aorta.Content { media: "application/x-www-form-urlencoded", schema: .Table(Box.new(aorta.Schema.Text)) }],
+                responses: [
+                    aorta.Response { description: "The codes", content: [aorta.Content { schema: .Named("DeviceCodes") }] },
+                    fault(400, "The request is not right, or the client may not do this"), fault(401, "The client is unknown, or could not prove who it is"), fault(403, "The realm is off, or wants HTTPS"),
+                ],
+            }),
+        },
+        aorta.Route {
+            id: PREFLIGHT, method: .Options, pattern,
+            operation: .Some(aorta.Operation {
+                id: "preflightDevice", tag: "OpenID Connect", summary: "CORS preflight", access: .Open, parameters: [realm_slot()],
+                responses: [aorta.Response { description: "What another site may send" }, fault(404, "There is no such realm")],
+            }),
+        },
+        page_route(ENTER, .Get, "", "showDevicePage", "The page where a user enters the code of a device", [aorta.Parameter { name: "user_code", place: .Query, description: "The code, if the user need not enter it" }]),
+        page_route(ENTER_FORM, .Post, "", "sendDeviceCode", "Takes the code of a device, and begins the login", []),
+        page_route(STATUS, .Get, "/status", "showDeviceStatus", "The last page of the login for a device", [aorta.Parameter { name: "error", place: .Query, description: "Why the device does not get in" }]),
+    ]
+}
+
+pub fn answer(visit: aorta.Visit) -> aorta.Reply
+    needs {
+        sql.Db, aorta.Genome, hilum.Memory, hilum.Trail, vein.Shelf, vein.badge.Ward, antigen.Library, antigen.Protocol, cannula.Cannula, spleen.Vault, pulse.Chart, std.Log, std.sys.Clock,
+        std.sys.Random,
+    }
+    fails { aorta.Fault }
+{
+    if !aorta.Genome.is_on(.DeviceFlow) { fail aorta.Fault.not_found() }
+    match visit.route {
+        BEGIN => hilum.within(visit, { stay => try start(stay) })?,
+        PREFLIGHT => hilum.within(visit, { stay => .Ok(stay.guarded(visit.preflight(aorta.Cors { credentials: true, methods: ["POST", "OPTIONS"] }))) })?,
+        ENTER | ENTER_FORM => hilum.within(visit, { stay => try antigen.desk.open(stay, "OAUTH2_DEVICE_VERIFY_USER_CODE", { d, mut t => try enter(d, mut t) }) })?,
+        STATUS => hilum.within(visit, { stay => .Ok(show_status(stay)) })?,
+        _ => fail aorta.Fault.not_found(),
+    }
+}
+
+// ---------------------------------------------------------------- the device
+
+priv fn start(stay: hilum.Stay) -> aorta.Reply
+    needs { sql.Db, aorta.Genome, hilum.Memory, hilum.Trail, vein.Shelf, vein.badge.Ward, cannula.Cannula, spleen.Vault, std.Log, std.sys.Clock, std.sys.Random } fails { aorta.Fault }
+{
+    if vein.counter.refuse_media(stay).is_some() { return vein.counter.told(stay, vein.refuse("invalid_request", "Invalid Content-Type header", ""), vein.counter.closed_cors()) }
+    if move stay.refuse_http(vein.counter.open_cors()) is .Some(refusal) { return move refusal }
+    if move stay.refuse_disabled(vein.counter.open_cors()) is .Some(refusal) { return move refusal }
+    let form = stay.visit.form()?
+    let report = stay.event(.Oauth2DeviceAuth)
+    let now = stem.key.wall_ms()
+    let caller = vein.counter.identify(stay, form, mut report, now) catch {
+        vein.counter.Turned { why, .. } => return vein.counter.refused(stay, mut report, why, .None, vein.counter.open_cors())?,
+        aorta.Fault { status, error, description } => fail aorta.Fault { status, error, description },
+    }
+    let has_object = form.any({ own => own.0 == "request" || own.0 == "request_uri" })
+    let plan = vein.keyring.refresh_if(stay, move caller, has_object, now) catch { problem => fail hilum.trouble(stay.visit, problem) }
+    defer std.sync.Shared.release(move plan)
+    let answer: Result<aorta.Reply, aorta.Fault> = std.sync.Shared.with(plan, { own => try give_codes(stay, own, form, mut report, now) })
+    move answer?
+}
+
+priv fn give_codes(stay: hilum.Stay, plan: vein.plan.Plan, form: Vec<(str, str)>, mut report: hilum.Report, now: i64) -> aorta.Reply
+    needs { sql.Db, aorta.Genome, hilum.Memory, hilum.Trail, cannula.Cannula, spleen.Vault, std.Log, std.sys.Random } fails { aorta.Fault }
+{
+    let cors = vein.counter.cors_for(stay, plan.client)
+    stay.visit.check_origin(cors)?
+    report.client(plan.client_id())
+    if may_not(plan.client) is .Some(why) { return vein.counter.refused(stay, mut report, why, .Some(why.description.clone()), cors)? }
+    let codes = draw(stay, plan, form, now) catch {
+        vein.Refusal { status, error, description, event } => {
+            let why = vein.Refusal { status, error, description, event }
+            return vein.counter.refused(stay, mut report, why, .Some(why.description.clone()), cors)?.with_header("Cache-Control", antigen.desk.NO_STORE)
+        }
+        aorta.Fault { status, error, description } => fail aorta.Fault { status, error, description },
+        clot.Error.NoEntropy | clot.Error.BadKey { .. } | clot.Error.BadSignature | clot.Error.BadToken { .. } | clot.Error.Undecryptable | clot.Error.Unsupported { .. }
+            | clot.Error.BadCredential { .. } | clot.Error.Fault => fail vein.counter.broken(stay, "no random numbers"),
+        problem => fail hilum.trouble(stay.visit, problem),
+    }
+    stay.visit.with_cors(stay.guarded(aorta.Reply.json(200, codes)), cors).with_header("Cache-Control", antigen.desk.NO_STORE)
+}
+
+/// Why a client may not ask for codes.
+priv fn may_not(client: plasma.Client) -> Option<vein.Refusal> {
+    if !vein.has_flag(client, ENABLED) {
+        return .Some(vein.refuse("unauthorized_client", "Client is not allowed to initiate OAuth 2.0 Device Authorization Grant. The flow is disabled for the client.", "not_allowed"))
+    }
+    if client.bearer_only ?? false {
+        return .Some(vein.Refusal { status: 403, error: "unauthorized_client", description: "Bearer-only applications are not allowed to initiate browser login.", event: "not_allowed" })
+    }
+    .None
+}
+
+/// How long the codes of a client live, and how often it may ask.
+priv fn pace_of(plan: vein.plan.Plan) -> vein.vigil.Pace {
+    let (lifespan, interval) = ((plan.realm.oauth2_device_code_lifespan ?? 600).to_i64(), (plan.realm.oauth2_device_polling_interval ?? 5).to_i64())
+    vein.vigil.Pace {
+        lifespan: vein.vigil.seconds_in(vein.attribute(plan.client, "oauth2.device.code.lifespan"), lifespan), interval: vein.vigil.seconds_in(vein.attribute(plan.client, "oauth2.device.polling.interval"), interval),
+    }
+}
+
+/// What the login of the user has to know of the request.
+priv const FOR_LOGIN: [str; 4] = ["scope", "acr_values", "claims", "kc_action"]
+
+/// Checks the request, and writes it down under two new codes.
+priv fn draw(stay: hilum.Stay, plan: vein.plan.Plan, form: Vec<(str, str)>, now: i64) -> DeviceCodes
+    needs { sql.Db, aorta.Genome, hilum.Memory, cannula.Cannula, spleen.Vault, std.Log, std.sys.Random } fails { vein.Refusal, sql.Error, clot.Error, aorta.Fault }
+{
+    let ring = stay.ring()?
+    defer ring.release()
+    let petition = vein.petition.read(stay, ring, plan, form, now, false)?
+    if petition.complaint is .Some(text) { fail vein.refuse("invalid_grant", text, "invalid_request") }
+    let known = petition.known
+    vein.pkce.check(plan.client, known.get_cloned("code_challenge"), known.get_cloned("code_challenge_method"))?
+    vein.scope.check(plan, known.get_cloned("scope"))?
+    let _ = vein.acr.goal(plan, vein.note(known, "claims"), vein.note(known, "acr_values"))?
+    let notes = std.BTreeMap.new<str, str>()
+    notes.insert(vein.vigil.CLIENT.clone(), plan.client_id())
+    for name in FOR_LOGIN { if known.get_cloned(name) is .Some(text) { notes.insert(name.clone(), text) } }
+    for name in ["nonce", "code_challenge", "code_challenge_method"] { if known.get_cloned(name) is .Some(text) { notes.insert(name.clone(), text) } }
+    let secret = clot.random_token(32)?
+    let pace = pace_of(plan)
+    let code = clot.random_text(8, LETTERS)?
+    while !vein.vigil.begin(plan.realm_id, .Device, secret, code, notes, pace, now)? { code = clot.random_text(8, LETTERS)? }
+    let (own, shown) = (vein.attribute_of(plan.realm, "shortVerificationUri"), "${code[..4]}-${code[4..]}")
+    let address = if own.is_empty() { page_address(stay) } else { own }
+    DeviceCodes { device_code: secret, user_code: shown, verification_uri: address, verification_uri_complete: "$address?user_code=$shown", expires_in: pace.lifespan, interval: pace.interval }
+}
+
+/// Gives tokens for the code of a device, once its user has agreed.
+fn redeem(niche: stem.key.Niche, address: vein.Address, plan: vein.plan.Plan, form: Vec<(str, str)>, mut report: hilum.Report, now: i64, mut spoor: vein.grant.Spoor, proof: vein.proof.Proof) -> vein.grant.Answer
+    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { vein.Refusal, sql.Error, clot.Error, stem.Refused }
+{
+    if !vein.has_flag(plan.client, ENABLED) { fail vein.bad_grant("Client not allowed OAuth 2.0 Device Authorization Grant", "not_allowed") }
+    let .Some(secret) = vein.badge.first(form, "device_code") else { fail vein.refuse("invalid_request", "Missing parameter: device_code", "invalid_oauth2_device_code") }
+    let gone = vein.bad_grant("Device code not valid", "invalid_oauth2_device_code")
+    let .Some(vigil) = vein.vigil.find(plan.realm_id, .Device, secret)? else { fail gone }
+    if vein.note(vigil.notes, vein.vigil.CLIENT) != plan.client_id() { fail vein.bad_grant("unauthorized client", "invalid_oauth2_device_code") }
+    if vigil.is_over(now) { fail vein.refuse("expired_token", "Device code is expired", "expired_oauth2_device_code") }
+    if !vigil.may_ask(plan.realm_id, now)? { fail vein.refuse("slow_down", "Slow down", "slow_down") }
+    match vigil.answer() {
+        .No => fail vein.refuse("access_denied", "The end user denied the authorization request", "access_denied"),
+        .Nothing => fail vein.refuse("authorization_pending", "The authorization request is still pending", ""),
+        .Yes => {}
+    }
+    vein.pkce.verify(plan.client, vigil.notes.get_cloned("code_challenge"), vigil.notes.get_cloned("code_challenge_method"), vein.badge.first(form, "code_verifier"))?
+    let session_id = vein.note(vigil.notes, SESSION)
+    report.detail(plasma.detail.CODE_ID, session_id)
+    let found = marrow.session.find_with_client(plan.realm_id, session_id, false, plan.key(), vein.lifespan.lifetimes(plan, now))?
+    let .Some((session, own)) = found else { fail vein.refuse("authorization_pending", "The authorization request is verified but can not lookup the user session yet", "") }
+    // From here on the code is used up, whatever happens.
+    if !vigil.end(plan.realm_id)? { fail gone }
+    let .Some(bearer) = marrow.bearer.find(plan.realm_id, session.user_id)? else { fail vein.bad_grant("User not found", "user_not_found") }
+    spoor.session = .Some(session.clone())
+    spoor.user_id = session.user_id.clone()
+    if !(bearer.user.enabled ?? false) { fail vein.bad_grant("User disabled", "user_disabled") }
+    match antigen.guard.lock_of(plan.realm, bearer.user, now)? {
+        .Open => {}
+        .Temporary => fail vein.bad_grant("Invalid user credentials", plasma.error.USER_TEMPORARILY_DISABLED),
+        .Permanent => fail vein.bad_grant("Invalid user credentials", "user_disabled"),
+    }
+    let ended = vein.bad_grant("Session not active", "user_session_not_found")
+    let .Some(client_session) = own else { fail ended }
+    if session.state != .LoggedIn || !vein.session.is_sound(plan, session)? || !vein.lifespan.is_alive(plan, session, client_session, now) { fail ended }
+    let scope = vein.note(vigil.notes, "scope")
+    vein.scope.check_consent(plan, session.user_id, vein.note(client_session.notes, "kc.org"), scope, "not_allowed")?
+    let login = vein.mapper.Login { bearer: bearer.clone(), session: session.clone(), client_session: client_session.clone() }
+    vein.grant.issue(niche, address, plan, login, .Device, scope, now, proof, vigil.notes.get_cloned("nonce"))?
+}
+
+// ---------------------------------------------------------------- the user
+
+/// The note of a wait with the session of the user who agreed.
+priv const SESSION: str = "session"
+
+fn page_address(stay: hilum.Stay) -> str { "${stay.issuer()}/device" }
+
+/// The last page. `error` is empty if the device gets in.
+fn status_address(stay: hilum.Stay, error: str) -> str { if error.is_empty() { "${page_address(stay)}/status" } else { "${page_address(stay)}/status?error=$error" } }
+
+priv const PAGE_TEXTS: [(str, str); 2] = [("access_denied", "oauth2DeviceConsentDeniedMessage"), ("expired_token", "oauth2DeviceExpiredUserCodeMessage")]
+
+priv fn show_status(stay: hilum.Stay) -> aorta.Reply {
+    let error = vein.badge.first(stay.visit.query(), "error") ?? ""
+    let key = "oauth2DeviceVerificationFailedMessage"
+    for own in PAGE_TEXTS { if own.0 == error { key = own.1.clone() } }
+    stay.page(200, skin.TongueWishes {}, { frame =>
+        skin.info_page(frame, if error.is_empty() {
+            skin.InfoView { header_key: .Some("oauth2DeviceVerificationCompleteHeader"), text: frame.tongue.say("oauth2DeviceVerificationCompleteMessage", []) }
+        } else {
+            skin.InfoView { header_key: .Some("oauth2DeviceVerificationFailedHeader"), text: frame.tongue.say(key, []), onward: .Some(.Action { url: web(page_address(stay)) }) }
+        })
+    })
+}
+
+priv fn web(address: str) -> skin.Url { skin.Url.web(address) ?? skin.Url.nowhere() }
+
+/// The page for the code. `error` is a message key, or empty.
+priv fn show_page(d: antigen.desk.Desk, sent: str, error: str) -> aorta.Reply {
+    let action = web(page_address(d.stay))
+    d.stay.page(200, skin.TongueWishes {}, { frame =>
+        skin.device_code_page(skin.Frame { action: action.clone(), ..frame.clone() }, skin.DeviceCodeView { code: sent.clone(), error: if error.is_empty() { "" } else { frame.tongue.say(error, []) } })
+    }).with_header("Cache-Control", antigen.desk.NO_STORE)
+}
+
+/// A code as the user typed it. Only its letters count.
+priv fn plain(text: str) -> str {
+    let out = ""
+    for c in std.text.ascii_upper_str(text).chars() { if c >= 'A' && c <= 'Z' { out.push_scalar(c) } }
+    out
+}
+
+priv fn enter(d: antigen.desk.Desk, mut t: antigen.desk.Tray) -> aorta.Reply
+    needs { sql.Db, hilum.Memory, vein.Shelf, vein.badge.Ward, antigen.Protocol, std.Log, std.sys.Clock, std.sys.Random } fails { aorta.Fault }
+{
+    check_code(d, mut t) catch {
+        aorta.Fault { status, error, description } => fail aorta.Fault { status, error, description },
+        clot.Error.Unsupported { what } => fail antigen.desk.unsealed(d.stay, what),
+        clot.Error.BadKey { why } => fail antigen.desk.unsealed(d.stay, why),
+        clot.Error.NoEntropy | clot.Error.BadSignature | clot.Error.BadToken { .. } | clot.Error.Undecryptable | clot.Error.BadCredential { .. } | clot.Error.Fault =>
+            fail antigen.desk.unsealed(d.stay, "a key does not work"),
+        problem => fail hilum.trouble(d.stay.visit, problem),
+    }
+}
+
+priv const INVALID: str = "oauth2DeviceInvalidUserCodeMessage"
+
+/// Begins the login for a code that is good, or shows the page.
+priv fn check_code(d: antigen.desk.Desk, mut t: antigen.desk.Tray) -> aorta.Reply
+    needs { sql.Db, hilum.Memory, vein.Shelf, vein.badge.Ward, antigen.Protocol, std.Log, std.sys.Clock, std.sys.Random } fails { sql.Error, clot.Error, aorta.Fault }
+{
+    if move d.check_realm(mut t) is .Some(reply) { return move reply }
+    let sent = (if d.request.is_post { d.request.field(FIELD) } else { d.request.parameter("user_code") }) ?? ""
+    if sent.is_empty() { return show_page(d, "", "") }
+    let code = plain(sent)
+    let found = vein.vigil.find_by_code(d.volume.rules.realm_id, .Device, code)?
+    let .Some(vigil) = found else { return refuse_code(d, mut t, sent, INVALID, "device code not found (it may already have been used)") }
+    if vigil.answer() != .Nothing { return refuse_code(d, mut t, sent, INVALID, if vigil.answer() == .No { "device code denied" } else { "device code already used and not yet deleted" }) }
+    if vigil.is_over(d.now) { return refuse_code(d, mut t, sent, "oauth2DeviceExpiredUserCodeMessage", "device code expired") }
+    let client_id = vein.note(vigil.notes, vein.vigil.CLIENT)
+    let .Some(plan) = move vein.borrow_plan(d.stay, client_id)? else { return refuse_code(d, mut t, sent, INVALID, "the client of the device code is gone") }
+    defer std.sync.Shared.release(move plan)
+    let (client, wish) = std.sync.Shared.with(plan, { own => (own.client.clone(), try vein.acr.goal(own, vein.note(vigil.notes, "claims"), vein.note(vigil.notes, "acr_values"))) })
+    let .Ok(goal) = wish else { return refuse_code(d, mut t, sent, INVALID, "the client insists on a level that nobody knows any more") }
+    if !(client.enabled ?? false) || may_not(client).is_some() { return refuse_code(d, mut t, sent, INVALID, "the client may not use device codes any more") }
+    t.event.client_id = client_id.clone()
+    t.event.detail("scope", vein.note(vigil.notes, "scope"))
+    t.events.push(t.event.clone())
+    let tab = d.new_tab(mut t, client)?
+    tab.state = plasma.AuthenticationState { protocol: .Some(vein.PROTOCOL.clone()), action: .Some(antigen.passage.AUTHENTICATE.clone()) }
+    tab.state.auth_notes.insert(antigen.passage.CURRENT_PATH.clone(), "authenticate")
+    tab.state.client_notes.insert(vein.DEVICE_CODE.clone(), code)
+    tab.state.client_notes.insert("iss", d.stay.issuer())
+    for name in FOR_LOGIN { if vigil.notes.get_cloned(name) is .Some(text) { vein.doorstep.remember(mut tab.state, name, text) } }
+    if goal.level is .Some(own) { tab.state.client_notes.insert(antigen.level.REQUESTED.clone(), "$own") }
+    if goal.is_essential { tab.state.client_notes.insert(antigen.level.IS_FORCED.clone(), "true") }
+    d.set_restart(mut t, client, tab)?
+    let _ = d.keep(mut tab)?
+    antigen.desk.go_to(d.current(client_id, tab))
+}
+
+priv fn refuse_code(d: antigen.desk.Desk, mut t: antigen.desk.Tray, sent: str, key: str, reason: str) -> aorta.Reply {
+    t.event.detail("reason", reason)
+    t.report("invalid_oauth2_user_code")
+    show_page(d, sent, key)
+}
+
+/// Tells the device what its user said: the session of a user who agreed, or `.None`. Returns the address of the
+/// last page. In a transaction, both count or neither.
+fn end(stay: hilum.Stay, code: str, session_id: Option<str>, now: i64) -> str needs { sql.Db } fails { sql.Error } {
+    let realm_id = stay.estate.id
+    let .Some(vigil) = vein.vigil.find_by_code(realm_id, .Device, code)? else { return status_address(stay, "expired_token") }
+    if vigil.answer() == .No { return status_address(stay, "access_denied") }
+    let more = std.BTreeMap.new<str, str>()
+    if session_id is .Some(id) { more.insert(SESSION.clone(), id.clone()) }
+    if vigil.is_over(now) || !vigil.settle(realm_id, session_id.is_some(), more)? { return status_address(stay, "expired_token") }
+    if session_id.is_none() { return status_address(stay, "access_denied") }
+    vein.vigil.forget_code(realm_id, .Device, code)?
+    status_address(stay, "")
+}

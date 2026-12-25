@@ -56,6 +56,8 @@ pub struct Tray {
     /// The login behind the identity cookie, once somebody has asked.
     priv known: Option<antigen.passage.Known> = .None,
     priv has_looked: bool = false,
+    /// Whether the browser has other logins in progress, as far as [[Desk.new_tab]] saw.
+    priv has_others: bool = false,
     /// The user of the login in progress, if this request has read them already.
     person: Option<plasma.User> = .None,
 }
@@ -198,21 +200,26 @@ pub fn Desk.check_realm(d: Desk, mut t: Tray) -> Option<aorta.Reply> {
 // The browser's logins in progress.
 
 /// How long a login in progress lives after its last request, in milliseconds.
-pub fn Desk.lifespan(d: Desk) -> i64 {
-    let realm = d.stay.realm()
+pub fn lifespan_of(realm: plasma.Realm) -> i64 {
     let longest = std.num.max(realm.access_code_lifespan_login ?? 0, std.num.max(realm.access_code_lifespan_user_action ?? 0, realm.access_code_lifespan ?? 0))
     std.num.max(longest.to_i64(), 1) * 1_000
 }
+
+pub fn Desk.lifespan(d: Desk) -> i64 { lifespan_of(d.stay.realm()) }
 
 /// The id in `AUTH_SESSION_ID`, if it is ours.
 pub fn Desk.root(d: Desk, t: Tray) -> Option<str> { if t.crumbs.get(.AuthSessionId) is .Some(cookie) { antigen.identity.open_id(d.ring, cookie) } else { .None } }
 
 /// A login in a new tab, which nobody has stored yet. A browser without logins in progress gets a new id, so
-/// nobody can choose it for somebody else.
+/// nobody can choose it for somebody else. With a session it is the session's, so that all tabs that open at
+/// once belong together.
 pub fn Desk.new_tab(d: Desk, mut t: Tray, client: plasma.Client) -> plasma.AuthenticationSession needs { sql.Db, std.sys.Random } fails { sql.Error, clot.Error } {
     let known = d.root(t)
-    let root = if known is .Some(own) && marrow.login.is_open(d.volume.rules.realm_id, own, d.now)? { own.clone() } else {
-        let fresh = clot.random_uuid()?
+    let root = if known is .Some(own) && marrow.login.is_open(d.volume.rules.realm_id, own, d.now)? {
+        t.has_others = true
+        own.clone()
+    } else {
+        let fresh = if d.known(mut t)? is .Some(visit) { visit.session.id.clone() } else { clot.random_uuid()? }
         t.set(.AuthSessionId, antigen.identity.seal_id(d.ring, fresh, d.now)?, .BrowserSession)
         t.set(.AuthSessionIdHash, antigen.identity.tab_hash(fresh), .Seconds(60))
         fresh
@@ -535,7 +542,7 @@ priv fn Desk.answer_silently(d: Desk, mut t: Tray, mut p: antigen.passage.Passag
     }
     antigen.guard.give_back(mut p)?
     t.take_events(mut p)
-    antigen.Protocol.turn_away(d.stay, p.client, antigen.identity.ClientData.of(p.tab.state), why, d.now)?.with_header("Cache-Control", NO_STORE)
+    d.turn_away(p.client, p.tab, why)?
 }
 
 /// Behind the flow, an event says what came of it.
@@ -592,7 +599,11 @@ pub fn Desk.leave(d: Desk, mut t: Tray, client: plasma.Client, tab: plasma.Authe
         .Last => t.crumbs.expire(.AuthRestart),
         .Others => {}
     }
-    antigen.Protocol.turn_away(d.stay, client, antigen.identity.ClientData.of(tab.state), why, d.now)?.with_header("Cache-Control", NO_STORE)
+    d.turn_away(client, tab, why)?
+}
+
+priv fn Desk.turn_away(d: Desk, client: plasma.Client, tab: plasma.AuthenticationSession, why: antigen.Farewell) -> aorta.Reply needs { antigen.Protocol } fails { sql.Error, clot.Error, aorta.Fault } {
+    antigen.Protocol.turn_away(d.stay, client, antigen.identity.ClientData.of(tab.state), tab.state.client_notes, why, d.now)?.with_header("Cache-Control", NO_STORE)
 }
 
 fn Tray.take_events(mut t: Tray, mut p: antigen.passage.Passage) {
@@ -627,14 +638,25 @@ pub fn Desk.finish(d: Desk, mut t: Tray, mut p: antigen.passage.Passage) -> aort
     t.event.user_id = user_id
     t.event.detail("username", p.note(antigen.passage.ATTEMPTED_USERNAME) ?? own.username.clone() ?? "")
     if is_remembered { t.event.detail("remember_me", "true") }
-    let .Some(end) = move d.settle(t, p, own, is_remembered)? else {
+    let settled = d.settle(t, p, own, is_remembered) catch {
+        // The protocol cannot answer this request any more. What the login stored is gone with it.
+        aorta.Fault { status: 400, error, description } => {
+            antigen.guard.give_back(mut p)?
+            t.event.detail("reason", description ?? "")
+            t.report(error)
+            return d.failure_for(.Some(p.client.to_owned()), 400, "invalidRequestMessage", "")
+        }
+        problem => fail problem,
+    }
+    let .Some(end) = move settled else {
         antigen.guard.give_back(mut p)?
         return d.lost(mut t, p.client)?
     }
     let Ending { reply, session, is_last } = move end
     p.turn = .None
     t.events = []
-    if is_last { t.crumbs.expire(.AuthRestart) }
+    // A login that went through at once was never stored.
+    if is_last || p.tab.version < 0 && !t.has_others { t.crumbs.expire(.AuthRestart) }
     d.set_identity(mut t, session)?
     reply.with_header("Cache-Control", NO_STORE)
 }
@@ -783,7 +805,7 @@ priv fn Desk.already_in(d: Desk, mut t: Tray, client: Option<plasma.Client>, dat
 {
     if client is .Some(own) && data is .Some(sent) {
         if antigen.Protocol.may_return(d.stay, own, sent.redirect_uri) {
-            let reply = antigen.Protocol.turn_away(d.stay, own, sent, .LoggedInAlready, d.now)?
+            let reply = antigen.Protocol.turn_away(d.stay, own, sent, std.BTreeMap.new(), .LoggedInAlready, d.now)?
             t.event.detail("redirected_to_client", "true")
             t.event.detail("redirect_uri", sent.redirect_uri)
             t.event.detail("response_type", sent.response_type ?? "code")

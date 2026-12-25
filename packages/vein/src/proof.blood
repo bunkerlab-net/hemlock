@@ -1,0 +1,291 @@
+/// Tokens that only work in the right hands. A client signs each request with a key (DPoP, RFC 9449), or it
+/// has a certificate for its connection (RFC 8705). The claim `cnf` of a token names one or both, and
+/// whoever brings the token has to show them again.
+namespace vein.proof
+
+/// How far the clock of a client may be off, in seconds.
+priv const SKEW: i64 = 15
+/// How long a signature counts, in seconds, besides [[SKEW]].
+priv const LIFETIME: i64 = 10
+
+/// The algorithms for proofs, by their names. The key of the client decides.
+pub const ALGORITHMS: [str; 10] = ["RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512", "EdDSA"]
+
+/// The settings of a client that wants its tokens bound.
+pub const WANTS_KEY: str = "dpop.bound.access.tokens"
+pub const WANTS_CERTIFICATE: str = "tls.client.certificate.bound.access.tokens"
+
+/// What the refusal of a bad proof has as the `error` of its event.
+const EVENT: str = "invalid_dpop_proof"
+
+/// What a request shows about its sender. Each is a thumbprint, or "" if the request shows none.
+pub struct Proof {
+    /// Of the key that signed the request (`jkt`).
+    pub key: str = "",
+    /// Of the certificate of the connection (`x5t#S256`).
+    pub certificate: str = "",
+    /// Whether the server reads no signed requests (`dpop` among the features), so no client can need one.
+    pub is_unread: bool = false,
+}
+
+/// One thumbprint in the claim `cnf`.
+fn bound_to(claims: vein.claim.Claims, name: str) -> str {
+    let .Some(all) = claims.other.get_cloned("cnf") else { return "" }
+    all.field(name).word()
+}
+
+const KEY: str = "jkt"
+const CERTIFICATE: str = "x5t#S256"
+/// Keycloak notes in a token what kind of key it is.
+priv const KIND: str = "kc-jkt-type"
+
+/// The claim `cnf` for tokens that belong to these, or `.None` for a token that anybody can use.
+fn claim_for(key: str, certificate: str) -> Option<vein.claim.Claim> {
+    if key.is_empty() && certificate.is_empty() { return .None }
+    let all = std.BTreeMap.new<str, vein.claim.Claim>()
+    if !key.is_empty() { all.insert(KEY.clone(), .Text(key.clone())); all.insert(KIND.clone(), .Text("DPoP")) }
+    if !certificate.is_empty() { all.insert(CERTIFICATE.clone(), .Text(certificate.clone())) }
+    .Some(.Map(all))
+}
+
+/// Binds an access token to what the request shows. A client that wants this and shows nothing gets no token.
+fn bind(client: plasma.Client, proof: Proof, mut claims: vein.claim.Claims) fails { vein.Refusal } {
+    let wants_certificate = vein.has_flag(client, WANTS_CERTIFICATE)
+    if wants_certificate && proof.certificate.is_empty() { fail vein.refuse("invalid_request", "Client Certification missing for MTLS HoK Token Binding", "invalid_request") }
+    if proof.key.is_empty() && vein.has_flag(client, WANTS_KEY) && !proof.is_unread { fail missing() }
+    if !proof.key.is_empty() { claims.type = .Some("DPoP") }
+    if claim_for(proof.key, if wants_certificate { proof.certificate } else { "" }) is .Some(own) { claims.other.insert("cnf", own.clone()) }
+}
+
+/// The same claim for the refresh token beside `access`. A client that proves who it is at each refresh may
+/// change its key.
+fn claim_for_refresh(client: plasma.Client, access: vein.claim.Claims) -> Option<vein.claim.Claim> {
+    claim_for(if client.public_client ?? false { bound_to(access, KEY) } else { "" }, bound_to(access, CERTIFICATE))
+}
+
+priv fn missing() -> vein.Refusal { bad("DPoP proof is missing") }
+
+priv fn bad(why: str) -> vein.Refusal { vein.refuse("invalid_request", why, EVENT) }
+
+const NO_CERTIFICATE: str = "Client certificate missing, or its thumbprint and one in the token did NOT match"
+
+/// Checks a refresh token against the request that brings it.
+fn check_refresh(client: plasma.Client, claims: vein.claim.Claims, proof: Proof) fails { vein.Refusal } {
+    let (key, certificate) = (bound_to(claims, KEY), bound_to(claims, CERTIFICATE))
+    let is_foreign = certificate != proof.certificate && !certificate.is_empty()
+    if is_foreign || certificate.is_empty() && vein.has_flag(client, WANTS_CERTIFICATE) {
+        fail vein.Refusal { status: 401, error: "unauthorized_client", description: NO_CERTIFICATE, event: "not_allowed" }
+    }
+    if key.is_empty() && vein.has_flag(client, WANTS_KEY) && (client.public_client ?? false) && !proof.is_unread { fail useless("DPoP proof key binding is required") }
+    let .Some(own) = claims.other.get_cloned("cnf") else { return }
+    if key.is_empty() && certificate.is_empty() { fail useless("Invalid refresh token confirmation") }
+    if key.is_empty() { return }
+    let kind = own.field(KIND).word()
+    if !kind.is_empty() && kind != "DPoP" { fail useless("Unknown jkt type: $kind") }
+    if proof.key.is_empty() { fail useless("DPoP proof is missing") }
+    if proof.key != key { fail useless("DPoP confirmation doesn't match DPoP proof") }
+}
+
+priv fn useless(why: str) -> vein.Refusal { vein.bad_grant(why, "invalid_token") }
+
+/// Whether the access token came with the key that it belongs to, or needs none.
+fn has_key(client: plasma.Client, claims: vein.claim.Claims, proof: Proof) -> bool {
+    let key = bound_to(claims, KEY)
+    let is_signed = std.text.ascii_lower_str(claims.type ?? "") == "dpop"
+    if key.is_empty() && !is_signed && (proof.is_unread || !vein.has_flag(client, WANTS_KEY)) { return true }
+    is_signed && !key.is_empty() && key == proof.key
+}
+
+/// The same for the certificate.
+fn has_certificate(client: plasma.Client, claims: vein.claim.Claims, proof: Proof) -> bool {
+    let own = bound_to(claims, CERTIFICATE)
+    if own.is_empty() { return !vein.has_flag(client, WANTS_CERTIFICATE) }
+    own == proof.certificate
+}
+
+/// Checks an access token that a client wants to exchange. A token that belongs to somebody can only be exchanged
+/// by the client that it was made for, and only with its key or certificate.
+fn check_subject(client: plasma.Client, claims: vein.claim.Claims, proof: Proof) fails { vein.Refusal } {
+    let (key, certificate) = (bound_to(claims, KEY), bound_to(claims, CERTIFICATE))
+    if claims.other.contains("cnf") {
+        if claims.client_id != client.client_id { fail vein.refuse("invalid_request", "Sender-constrained token exchange rejected as the token was not issued for the requesting client", "invalid_request") }
+        if !certificate.is_empty() && certificate != proof.certificate { fail vein.refuse("invalid_request", NO_CERTIFICATE, "not_allowed") }
+        if !key.is_empty() && proof.key.is_empty() { fail missing() }
+        if !key.is_empty() && proof.key != key { fail bad("DPoP confirmation doesn't match DPoP proof") }
+    }
+    if vein.has_flag(client, WANTS_CERTIFICATE) && proof.certificate.is_empty() { fail vein.refuse("invalid_request", "Client Certification missing for MTLS HoK Token Binding", "invalid_request") }
+}
+
+// ---------------------------------------------------------------- signed requests
+
+/// What a signature has to be for.
+struct Occasion {
+    realm_id: str,
+    method: str,
+    /// The addresses of the endpoint, of which the client names one. A query does not count.
+    urls: Vec<str>,
+    /// The access token that the request brings along.
+    token: Option<str> = .None,
+}
+
+priv fn lower(text: Option<str>) -> str { std.text.ascii_lower_str(text ?? "") }
+
+priv fn port_of(own: phenotype.uri.Uri) -> i32 { own.port ?? if lower(own.scheme) == "https" { 443 } else { 80 } }
+
+/// Whether two paths have the same steps, however they are encoded.
+priv fn is_same_path(theirs: str, ours: str) -> bool {
+    let (a, b) = (theirs.split("/"), ours.split("/"))
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] == b[i] { continue }
+        let (x, y) = ("", "")
+        try { std.url.decode_segment(a[i], mut x)?; std.url.decode_segment(b[i], mut y)? } catch { _ => return false }
+        if x != y { return false }
+    }
+    true
+}
+
+/// Whether two addresses mean the same endpoint. `.None` if the first one is no address.
+priv fn is_same_place(theirs: str, ours: str) -> Option<bool> {
+    let a = phenotype.uri.parse(theirs) catch { _ => return .None }
+    let b = phenotype.uri.parse(ours) catch { _ => return .Some(false) }
+    .Some(lower(a.scheme) == lower(b.scheme) && lower(a.host) == lower(b.host) && port_of(a) == port_of(b) && a.user_info.is_none() && is_same_path(a.path ?? "", b.path ?? ""))
+}
+
+priv fn failed(why: str) -> vein.Refusal { bad("DPoP verification failure: $why") }
+
+/// Checks a proof, and that no replica has seen it before. Returns the thumbprint of its key.
+fn check_key(text: str, occasion: Occasion, now: i64) -> str needs { sql.Db } fails { vein.Refusal, sql.Error } {
+    if text.trim().is_empty() { fail missing() }
+    let parts = std.text.split(text, ".")
+    let head = if parts.len() == 3 { std.enc.base64_decode_vec(parts[0], .UrlNoPad) catch { _ => [] } } else { [] }
+    let header = vein.claim.Claim.parse(std.text.from_utf8_lossy(head)) ?? .Null
+    if !(header is .Map(_)) { fail bad("DPoP header verification failure") }
+    let type = header.field("typ")
+    if type.word() != "dpop+jwt" { fail bad("Invalid or missing type in DPoP header: ${if type is .Text(own) { own.clone() } else { "null" }}") }
+    let algorithm = header.field("alg").word()
+    if algorithm.is_empty() { fail bad("No alg in DPoP header") }
+    if !ALGORITHMS.any({ own => own == algorithm }) { fail bad("Unsupported DPoP algorithm: $algorithm") }
+    let .Some(how) = clot.Seal.from_name(algorithm) else { fail bad("Unsupported DPoP algorithm: $algorithm") }
+    let own = header.field("jwk")
+    if !(own is .Map(_)) { fail bad("No JWK in DPoP header") }
+    if !["RSA", "EC", "OKP"].any({ kind => kind == own.field("kty").word() }) { fail bad("Unsupported key type in DPoP header") }
+    if own.names().any({ name => ["d", "p", "q", "dp", "dq", "qi", "oth", "k", "priv"].any({ hidden => hidden == name }) }) { fail bad("Private key material must not be present in DPoP JWK") }
+    let token = clot.Jws.parse(text) catch { _ => fail bad("No public key in DPoP header") }
+    let .Some(jwk) = token.header.jwk else { fail bad("No public key in DPoP header") }
+    let payload = token.verify(jwk.key, [how]) catch { _ => fail failed("Invalid token signature") }
+    let claims = vein.claim.Claims.parse(payload) catch { _ => fail failed("Failed to read access token from JWT") }
+    check_occasion(claims, occasion, now)?
+    let signer = jwk.key.thumbprint()
+    // Another replica may have seen it, and its clock can be ahead of ours.
+    let last = (claims.issued_at ?? 0).saturating_add(LIFETIME + 2 * SKEW).saturating_mul(1_000)
+    let used = plasma.SingleUseObject { key: "proof:$signer\n${claims.id ?? ""}\n${vein.claim.text_of(claims.other.get_cloned("htu"))}", notes: std.BTreeMap.new(), expires_at: last }
+    if !marrow.once.put(occasion.realm_id, used)? { fail bad("DPoP proof has already been used") }
+    signer
+}
+
+priv fn check_occasion(claims: vein.claim.Claims, occasion: Occasion, now: i64) fails { vein.Refusal } {
+    let (url, method) = (vein.claim.text_of(claims.other.get_cloned("htu")), vein.claim.text_of(claims.other.get_cloned("htm")))
+    let .Some(issued) = claims.issued_at else { fail bad("DPoP mandatory claims are missing") }
+    let is_named = !(claims.id ?? "").trim().is_empty() && !url.trim().is_empty() && !method.trim().is_empty()
+    if !is_named { fail bad("DPoP mandatory claims are missing") }
+    let places = [is_same_place(url, own) for own in occasion.urls]
+    if places.contains(.None) { fail bad("Malformed HTTP URL in DPoP proof") }
+    if !places.contains(.Some(true)) { fail bad("DPoP HTTP URL mismatch") }
+    if method != occasion.method { fail bad("DPoP HTTP method mismatch") }
+    let seconds = vein.to_seconds(now)
+    if issued > seconds + SKEW || issued < seconds - LIFETIME - SKEW { fail bad("DPoP proof is not active") }
+    let .Some(token) = occasion.token else { return }
+    let hash = vein.claim.text_of(claims.other.get_cloned("ath"))
+    if hash.is_empty() { fail bad("No access token hash in DPoP proof") }
+    if hash != std.enc.base64_str(std.crypto.sha256(token), .UrlNoPad) { fail bad("DPoP proof access token hash mismatch") }
+}
+
+// ---------------------------------------------------------------- from a request
+
+/// The addresses of this request for applications. A server can have one name for browsers and another one inside of the
+/// cluster, and the admin API can have a name of its own.
+priv fn places_of(stay: hilum.Stay) -> Vec<str> {
+    let below = stay.visit.path_below()
+    let out = [stay.frontend().join(below), stay.backchannel().join(below)]
+    if below.starts_with("admin/") { out.push(stay.administration().join(below)) }
+    out
+}
+
+/// The header `DPoP`, or `.None` without one. Two of them are none that anybody can check.
+priv fn proof_in(visit: aorta.Visit) -> Option<str> {
+    let all = [line.1.clone() for line in visit.headers() if std.text.ascii_lower_str(line.0) == "dpop"]
+    if all.is_empty() { .None } else { .Some(std.text.join(all, ",")) }
+}
+
+/// The certificate of the client, if a trusted proxy passed one on that can be read.
+fn certificate_of(stay: hilum.Stay) -> str needs { vein.badge.Ward, std.Log } {
+    let chain = vein.passport.certificates(vein.badge.Ward.desk(), stay.visit) catch { _ => {
+        std.Log.warn("the certificate of a client could not be read", [.Str("hemlock.realm", stay.estate.name), .Str("http.request.id", stay.visit.request_id)])
+        return ""
+    } }
+    if chain.get_view(0) is .Some(own) { own.x5t_s256() } else { "" }
+}
+
+/// Reads what a request for tokens shows. `is_wanted` says that the client has to sign.
+pub fn of_request(stay: hilum.Stay, is_wanted: bool, now: i64) -> Proof needs { sql.Db, aorta.Genome, vein.badge.Ward, std.Log } fails { vein.Refusal, sql.Error } {
+    let proof = Proof { certificate: certificate_of(stay), is_unread: !aorta.Genome.is_on(.Dpop) }
+    if proof.is_unread { return proof }
+    let sent = proof_in(stay.visit)
+    if sent.is_none() && !is_wanted { return proof }
+    proof.key = check_key(sent ?? "", Occasion { realm_id: stay.estate.id.clone(), method: stay.visit.request.method().name(), urls: places_of(stay) }, now)?
+    proof
+}
+
+/// How a request brought its access token.
+pub struct Brought {
+    pub token: str,
+    /// Whether the header `Authorization` has the scheme `DPoP`.
+    pub is_signed: bool,
+}
+
+/// The token of the header `Authorization`. Another scheme, or more than one word after it, is none.
+pub fn brought_by(visit: aorta.Visit) -> Option<Brought> {
+    let lines = [line.1.clone() for line in visit.headers() if std.text.ascii_lower_str(line.0) == "authorization"]
+    // Of two tokens, nobody can say which one counts.
+    if lines.len() != 1 { return .None }
+    let parts = [part.clone() for part in lines[0].split(" ") if !part.is_empty()]
+    if parts.len() != 2 { return .None }
+    match std.text.ascii_lower_str(parts[0]) {
+        "bearer" => .Some(Brought { token: parts[1].clone(), is_signed: false }),
+        "dpop" => .Some(Brought { token: parts[1].clone(), is_signed: true }),
+        _ => .None,
+    }
+}
+
+/// Reads what the request with an access token shows, and refuses it if the token needs more. The
+/// description says why, and it is for the event: the client only learns that the token does not count.
+pub fn of_token(stay: hilum.Stay, client: plasma.Client, claims: vein.claim.Claims, brought: Brought, now: i64) -> Proof
+    needs { sql.Db, aorta.Genome, vein.badge.Ward, std.Log } fails { vein.Refusal, sql.Error }
+{
+    let proof = Proof { certificate: certificate_of(stay), is_unread: !aorta.Genome.is_on(.Dpop) }
+    let is_bound = std.text.ascii_lower_str(claims.type ?? "") == "dpop"
+    if proof.is_unread {
+        if brought.is_signed || is_bound { fail bad("Token type is incorrect") }
+        return proof
+    }
+    if is_bound && !brought.is_signed { fail bad("The access token type is DPoP but Authorization Header is not DPoP") }
+    if !is_bound && brought.is_signed { fail bad("The access token type is not DPoP but Authorization Header is DPoP") }
+    if !brought.is_signed {
+        if vein.has_flag(client, WANTS_KEY) { fail bad("This client requires DPoP, but no DPoP Authorization header is present") }
+        return proof
+    }
+    let occasion = Occasion { realm_id: stay.estate.id.clone(), method: stay.visit.request.method().name(), urls: places_of(stay), token: .Some(brought.token.clone()) }
+    proof.key = check_key(proof_in(stay.visit) ?? "", occasion, now)?
+    if !claims.other.contains("cnf") { fail bad("No DPoP confirmation in access token") }
+    let own = bound_to(claims, KEY)
+    if own.is_empty() { fail bad("No DPoP key thumbprint in access token") }
+    if own != proof.key { fail bad("DPoP confirmation doesn't match DPoP proof") }
+    proof
+}
+
+/// The `WWW-Authenticate` header for a token that came with a signature.
+pub fn challenge(why: vein.Refusal, realm: str) -> str {
+    let out = why.challenge(realm)
+    "DPoP algs=\"${std.text.join([own.clone() for own in ALGORITHMS], " ")}\", ${out[7..]}"
+}

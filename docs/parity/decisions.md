@@ -53,7 +53,16 @@ The tests take 31 recorded walks through a login of Keycloak 26.8.4, with its re
 | `client_data` that cannot be read | The reason in the event is "Invalid client data", without the words of a Java library. |
 | `AUTH_SESSION_ID` | Has no route suffix, because every replica finds the login in the database. |
 | `KC_RESTART` | Encrypted JSON with Keycloak's field names, without a signed token inside. |
-| `request`, `request_uri` and pushed requests | Refused with a clear reason until the unit that reads them. |
+| Request objects | `exp` and `nbf` count, with 15 seconds of tolerance. |
+| Pushed requests | One that is refused leaves one event. The client reads the reason in `error_description`, also where Keycloak sends the name of a text, `invalidRequestMessage`. A login can take longer than the request lives, as long as it began in time. |
+| DPoP | As in Keycloak, the server hands out no nonces, and accepts a proof with one. A proof names an address that discovery names: the one for browsers, or the one in the request with `HEMLOCK_HOSTNAME_BACKCHANNEL_DYNAMIC`. The admin API also takes its own. A logout with a bound refresh token takes a proof. A proof with a key that is none is answered with 400. |
+| Tokens that belong to a certificate | The admin API takes one only with its certificate, as UserInfo does. |
+| `authorization_details` | No type is known by default, as in Keycloak, so each use is refused with a reason. |
+| Token exchange | A token gets the scope `openid` only if the client asks for it in this exchange. One of an online session is always an online one, also with `offline_access`. A refusal because of a certificate leaves an event. |
+| Assertions as a grant | The feature `jwt-authorization-grant` is off until identity providers can vouch for assertions. Until then the answer is `unsupported_grant_type`, and discovery does not name the grant. |
+| Codes for devices | Eight consonants, as RFC 8628 suggests, shown as `XXXX-XXXX`. Only the letters of what a user types count, so case, spaces and dashes don't matter. A device that sends a request object nobody can read gets JSON. When a user refuses, the login ends, so the browser begins the next one afresh. |
+| Levels and actions for devices | `acr_values`, `claims` and `kc_action` in the request of a device count for the login of its user. A level that nobody knows is refused at once if the client insists on it. |
+| CIBA | Discovery names it only if the server has an authentication channel, because no request succeeds without one. The token for the channel is good for its callback and nothing else. A parameter that comes twice is refused. `exp` and `nbf` of a request object count. The members of a call to the authentication channel that the server fills in always win over those of the client. The answer to a callback has no body. `auth_req_id` is a random text, and the request behind it is in the database. |
 | Too long parameters | `state`, `login_hint`, `kc_idp_hint`, `kc_action`, `display` and `ui_locales` are ignored, as in Keycloak. A request in which another one is too long is refused. |
 | `form_post` | A page in our own look with a button. The form has the attribute `data-relay`, and the script file sends such a form at once. |
 | `auth-spnego` | The check of tickets works, and Hemlock finds nobody for one until it has users from Kerberos and LDAP. The feature `kerberos` counts as off before that, and the step still asks for a ticket unless an administrator turns the feature off. |

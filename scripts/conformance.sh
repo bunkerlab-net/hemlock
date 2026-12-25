@@ -92,8 +92,6 @@ case $candidate in
 esac
 
 status=0
-# Hemlock has no login with a password at its token endpoint yet, so the tool makes the tokens with the keys in the database.
-if [ -n "$server" ]; then set -- --mint "$work/hemlock.db" "$@"; fi
 target/assay --reference "$reference" --candidate "$candidate" --json target/assay-report.json "$@" || status=$?
 if [ -n "$server" ] && ! kill -0 "$server" 2>/dev/null; then
     echo "Hemlock stopped during the run:" >&2
