@@ -103,11 +103,11 @@ Keycloak reads an option from the command line (`--db-url`), the environment (`K
 
 | ID | Option | Does | Default | Set at | Becomes in Hemlock | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|---|
-| CFG-EXP-01 | `file` | Export: write one file |  | start | flag `--file` of the export command | `quarkus/config-api/src/main/java/org/keycloak/config/ExportOptions.java` | default | scalpel | missing |
-| CFG-EXP-02 | `dir` | Export: write a directory |  | start | flag `--dir` of the export command | `quarkus/config-api/src/main/java/org/keycloak/config/ExportOptions.java` | default | scalpel | missing |
-| CFG-EXP-03 | `realm` | Export: one realm only |  | start | flag `--realm` of the export command | `quarkus/config-api/src/main/java/org/keycloak/config/ExportOptions.java` | default | scalpel | missing |
-| CFG-EXP-04 | `users-per-file` | Export: users in each file | `50` | start | flag `--users-per-file` of the export command | `quarkus/config-api/src/main/java/org/keycloak/config/ExportOptions.java` | default | scalpel | missing |
-| CFG-EXP-05 | `users` | Export: `skip`, `realm_file`, `same_file` or `different_files` | `different_files` | start | flag `--users` of the export command | `quarkus/config-api/src/main/java/org/keycloak/config/ExportOptions.java` | default | scalpel | missing |
+| CFG-EXP-01 | `file` | Export: write one file |  | start | flag `--file` of the export command | `quarkus/config-api/src/main/java/org/keycloak/config/ExportOptions.java` | default | serum | done |
+| CFG-EXP-02 | `dir` | Export: write a directory |  | start | flag `--dir` of the export command | `quarkus/config-api/src/main/java/org/keycloak/config/ExportOptions.java` | default | serum | done |
+| CFG-EXP-03 | `realm` | Export: one realm only |  | start | flag `--realm` of the export command | `quarkus/config-api/src/main/java/org/keycloak/config/ExportOptions.java` | default | serum | done |
+| CFG-EXP-04 | `users-per-file` | Export: users in each file | `50` | start | flag `--users-per-file` of the export command | `quarkus/config-api/src/main/java/org/keycloak/config/ExportOptions.java` | default | serum | done |
+| CFG-EXP-05 | `users` | Export: `skip`, `realm_file`, `same_file` or `different_files` | `different_files` | start | flag `--users` of the export command | `quarkus/config-api/src/main/java/org/keycloak/config/ExportOptions.java` | default | serum | done |
 
 ## Features
 
@@ -182,9 +182,9 @@ Keycloak reads an option from the command line (`--db-url`), the environment (`K
 
 | ID | Option | Does | Default | Set at | Becomes in Hemlock | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|---|
-| CFG-IMP-01 | `file` | Import: read one file |  | start | flag `--file` of the import command | `quarkus/config-api/src/main/java/org/keycloak/config/ImportOptions.java` | default | scalpel | missing |
-| CFG-IMP-02 | `dir` | Import: read a directory |  | start | flag `--dir` of the import command | `quarkus/config-api/src/main/java/org/keycloak/config/ImportOptions.java` | default | scalpel | missing |
-| CFG-IMP-03 | `override` | Import: replace existing data | `true` | start | flag `--override` of the import command | `quarkus/config-api/src/main/java/org/keycloak/config/ImportOptions.java` | default | scalpel | missing |
+| CFG-IMP-01 | `file` | Import: read one file |  | start | flag `--file` of the import command | `quarkus/config-api/src/main/java/org/keycloak/config/ImportOptions.java` | default | serum | done |
+| CFG-IMP-02 | `dir` | Import: read a directory |  | start | flag `--dir` of the import command | `quarkus/config-api/src/main/java/org/keycloak/config/ImportOptions.java` | default | serum | done |
+| CFG-IMP-03 | `override` | Import: replace existing data | `true` | start | flag `--override` of the import command | `quarkus/config-api/src/main/java/org/keycloak/config/ImportOptions.java` | default | serum | done |
 
 ## Logging
 
@@ -374,8 +374,8 @@ Keycloak reads an option from the command line (`--db-url`), the environment (`K
 | CLI-KC-02 | `start-dev` | Start in development mode: HTTP on, hostname not strict, theme caches off | `--import-realm`, `--dry-run`, all server options | `HEMLOCK_PROFILE=dev` | `quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/cli/command/StartDev.java` | default | heart | missing |
 | CLI-KC-03 | `build` | Build an image with the build options fixed | all build options | n/a: Hemlock has no build step, and every option is read at start | `quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/cli/command/Build.java` | default | scalpel | n/a |
 | CLI-KC-04 | `show-config` | Print the current options; secrets are masked | `all` | `show-config` | `quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/cli/command/ShowConfig.java` | default | scalpel | missing |
-| CLI-KC-05 | `export` | Export realms to a file or directory | `--dir`, `--file`, `--realm`, `--users`, `--users-per-file` | `export` | `quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/cli/command/Export.java` | default | scalpel | missing |
-| CLI-KC-06 | `import` | Import realms from a file or directory | `--dir`, `--file`, `--override` | `import` | `quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/cli/command/Import.java` | default | scalpel | missing |
+| CLI-KC-05 | `export` | Export realms to a file or directory | `--dir`, `--file`, `--realm`, `--users`, `--users-per-file` | `export` | `quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/cli/command/Export.java` | default | serum | done |
+| CLI-KC-06 | `import` | Import realms from a file or directory | `--dir`, `--file`, `--override` | `import` | `quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/cli/command/Import.java` | default | serum | done |
 | CLI-KC-07 | `bootstrap-admin user` | Create a temporary admin user in the master realm | `--username`, `--username:env`, `--password:env`, `--no-prompt` | `bootstrap-admin user` | `quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/cli/command/BootstrapAdminUser.java` | default | scalpel | missing |
 | CLI-KC-08 | `bootstrap-admin service` | Create a temporary admin service account in the master realm | `--client-id`, `--client-id:env`, `--client-secret:env`, `--no-prompt` | `bootstrap-admin service` | `quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/cli/command/BootstrapAdminService.java` | default | scalpel | missing |
 | CLI-KC-09 | `tools completion` | Print a bash and zsh completion script |  | `completion` | `quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/cli/command/Completion.java` | default | scalpel | missing |

@@ -42,6 +42,16 @@ The first five have no default, so a door without a right or without a deed does
 
 A door with `need: .Later` decides itself, because its right depends on the body. It has to call `turn.allow(...)`. If it does not, nothing is committed and the answer is 500. The same happens to a `Change` that records no event, unless it says with `turn.leave()` that nothing changed.
 
+## Files
+
+`import_realms`, `export_realms` and `import_at_start` in `bank.blood` serve the commands. `POST /admin/realms` takes the same way in:
+
+1. `rejuvenate.blood` gives the file of an older Keycloak the form of today.
+2. `read_in` checks everything, adds what every realm has, and makes the keys and password hashes.
+3. `take_in`, `settlers.blood` and `finish_in` store the realm in one transaction, with 1,000 users at a time.
+
+Each step can add a note about what was left out or is not used yet. The notes end up in the log.
+
 ## Adding a door
 
 1. Add a line to the table of its file, and a name to `Act` in `act.blood`.

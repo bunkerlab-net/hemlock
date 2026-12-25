@@ -100,7 +100,12 @@ The tests take 31 recorded walks through a login of Keycloak 26.8.4, with its re
 | Deleting a flow that a login uses, and an unknown requirement of a step | Answer 400 with the reason. |
 | Flows that run each other | The list of their steps and a copy answer 400, and no login runs them. |
 | Key stores of Java for the key of a client | Answer 501. A certificate, a public key or a JSON Web Key Set does the same. |
-| Lists in a new realm, and authorization services of a client | Answer 501 and name the field, until the units that read them. |
+| Authorization services of a client | Creating or changing a client answers 501 and names the field, until the unit that reads them. Imports take them. |
+| A mistake in an import | Answers 400 with the reason, and nothing of the realm stays. |
+| What an import cannot use yet | It is stored where there is a place for it. The log names what is not used and what was left out. |
+| `partialImport` | Whoever may not give an admin role cannot bring it with a file: 403. An overwritten default role changes in place, so nobody loses it. |
+| Dates of consents in an import | They stay as in the file. |
+| Exports into a folder | The files can be read by their owner only. Files with users from an earlier export of the same realm go away. |
 
 ## Open
 

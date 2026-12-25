@@ -87,6 +87,23 @@ The first replica that starts on an empty database creates the realm `master`. S
 
 In the cluster, put them in a Secret and set `extraEnvVarsSecret` to its name. Hemlock ignores them on every later start, so remove the Secret after the first one. Both accounts are temporary: replace them with accounts of your own.
 
+## Bring your realms from Keycloak
+
+`hemlock import` reads the files that `kc.sh export` writes, also those of older versions. `hemlock export` writes files that `kc.sh import` reads:
+
+```sh
+hemlock import --dir export
+hemlock export --dir backup --realm shop --users different_files --users-per-file 1000
+```
+
+- Both need `HEMLOCK_DB_URL`. Use `--file` for a single file.
+- An import replaces a realm that is there already. With `--override false` it leaves that realm alone.
+- A realm goes in completely or not at all. Read the warnings: they name what Hemlock left out or does not use yet.
+- A folder needs less memory than one file: 100,000 users took 90 MB from a folder and 620 MB from one file.
+- An export contains password hashes, client secrets and private keys. Keep it as safe as the database.
+
+`hemlock start --import-realm`, or `HEMLOCK_IMPORT_REALM=true`, imports the files in `HEMLOCK_IMPORT_DIR` (`data/import`) at the start and skips realms that exist. In these files `${NAME:default}` takes the value of the environment variable `NAME`.
+
 ## Change the settings
 
 Hemlock reads its settings from environment variables. `hemlock start --help` lists them all with their defaults. Most have the name of the Keycloak option: `--http-port` becomes `HEMLOCK_HTTP_PORT`. The [parity list](parity/configuration.md) shows every Keycloak option and its replacement.
