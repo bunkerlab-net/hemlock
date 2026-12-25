@@ -4,20 +4,21 @@ ARG TARGETARCH
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates clang curl git lld musl-dev
 WORKDIR /opt/blood
 RUN set -eu; case "$TARGETARCH" in \
-      amd64) arch=x86_64; sha=f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b ;; \
-      arm64) arch=arm64; sha=2a40114ff137097ea3910351f8859762712af567d5d4387ccf92ed15071da468 ;; \
+      amd64) arch=x86_64; sha=22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a ;; \
+      arm64) arch=arm64; sha=d91624e00ac7560d213b17b6e0e44bd147710971a15a4fbd6985bf6efb506d7e ;; \
       *) exit 1 ;; \
     esac; \
-    curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.22/blood-0.0.22-linux-${arch}.tar.gz" -o blood.tar.gz; \
+    curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-${arch}.tar.gz" -o blood.tar.gz; \
     echo "$sha  blood.tar.gz" | sha256sum -c -; \
     tar xzf blood.tar.gz; rm blood.tar.gz
-ENV PATH=/opt/blood:$PATH BLOOD_CPU=generic
+# Blood keeps a store for each checkout and starts a new one when the folder is not the same one as before, as in
+# every build here. `BLOOD_DB` names a store that stays.
+ENV PATH=/opt/blood:$PATH BLOOD_CPU=generic BLOOD_DB=/root/.cache/blood/store
 WORKDIR /src
 COPY workspace.blood package.lock ./
 COPY packages/ packages/
 ARG ENTRY=hemlock.main
-RUN --mount=type=cache,target=/root/.cache/blood,sharing=locked \
-    --mount=type=cache,target=/src/.blood,id=hemlock-${TARGETARCH},sharing=locked \
+RUN --mount=type=cache,target=/root/.cache/blood,id=blood-${TARGETARCH},sharing=locked \
     set -eu; \
     blood pkg fetch; \
     blood build "$ENTRY" --release --target "$(uname -m)-unknown-linux-musl" -o /hemlock; \
