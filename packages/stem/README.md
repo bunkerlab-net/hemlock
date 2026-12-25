@@ -33,7 +33,7 @@ also has `bootstrap-admin-expiration`, but 26.8.4 reads it and does nothing with
 
 ## Realms
 
-- `stem.sprout(id, settings, features, creator)` makes a realm. Either all of it is there or nothing.
+- `stem.sprout(id, settings, features, creator)` makes a realm, and `stem.transplant` makes one with keys that exist already. Either all of it is there or nothing.
 - `stem.seed` describes a new realm in the form of an export, without touching a database. Change a
   default there.
 - `stem.add_admin` and `stem.add_admin_client` add an administrator to a server that already runs.

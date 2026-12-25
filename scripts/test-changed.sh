@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Compiles, and runs the tests that reach the given files and those that Git is about to delete. CI
-# runs all tests.
+# Compiles everything, and runs the tests of the packages that the given files and those that Git is
+# about to delete belong to. Finding the tests of other packages that a change reaches takes Blood most
+# of a minute, so that is left to CI, which runs all tests.
 #
 # Usage: scripts/test-changed.sh FILE...
 set -euo pipefail
@@ -9,36 +10,27 @@ cd "$(dirname "$0")/.."
 # hk does not mention deleted files, and leaves out a step that has no others.
 mapfile -t deleted < <(git diff --cached --name-only --no-renames --diff-filter=D)
 
-targets=()
+declare -A packages=()
 compile=false
-all=false
 for file in "$@" "${deleted[@]}"; do
     case "$file" in
-        package.lock | workspace.blood | packages/*) compile=true ;;
-    esac
-    case "$file" in
-        # These can change what any test does.
-        package.lock | workspace.blood | */package.blood) all=true ;;
-        # The compiler has already checked that nothing needs a deleted source file.
-        packages/*/src/*.blood) if [ -e "$file" ]; then targets+=("$file"); fi ;;
         *.md | */NOTICE) ;;
-        # Tests read this file while they run, which the compiler cannot see, even if it is deleted.
+        package.lock | workspace.blood) compile=true ;;
         packages/*)
+            compile=true
             package=$(cut -d/ -f1,2 <<< "$file")
-            if [ -d "$package" ]; then targets+=("$package"); fi
+            if [ -d "$package" ]; then packages[$package]=1; fi
             ;;
     esac
 done
 if $compile; then blood check; fi
-# As in CI, where machines are slow. Here, others may use the processor at the same time.
-limit=(--timeout 120)
-if $all; then exec blood test "${limit[@]}"; fi
-if [ "${#targets[@]}" -eq 0 ]; then exit 0; fi
+if [ "${#packages[@]}" -eq 0 ]; then exit 0; fi
 
-# `blood test` exits with 2 when no test reaches the files, which is fine, but also when code does not
-# compile. Only its message tells the two apart.
+# `blood test` exits with 2 when a package has no tests, which is fine, but also when code does not
+# compile. Only its message tells the two apart. The time limit for one test is that of CI, because
+# others may use the processor at the same time.
 code=0
-output=$(blood test --all-reaching "${targets[@]}" "${limit[@]}" 2>&1) || code=$?
+output=$(blood test "${!packages[@]}" --timeout 120 2>&1) || code=$?
 printf '%s\n' "$output"
 if [ "$code" -eq 2 ] && [[ $output == *"refused : no matching tests"* ]]; then exit 0; fi
 exit "$code"

@@ -1,10 +1,10 @@
-#!/bin/sh
-# Runs every test that needs a database on SQLite and on PostgreSQL 19. It fails if any of the tests
+#!/usr/bin/env bash
+# Runs the tests of every package that stores something, on SQLite and on PostgreSQL 19. It fails if any of the tests
 # did not really use PostgreSQL. Needs Docker.
 #
 # POSTGRES_CONTAINER names a running container to use, as CI does. Without it, the script starts
 # one and removes it again. Arguments go to `blood test`, for example: scripts/test-marrow.sh -k lease
-set -eu
+set -euo pipefail
 cd "$(dirname "$0")/.."
 
 container="${POSTGRES_CONTAINER:-}"
@@ -35,17 +35,23 @@ done
 port="$(docker port "$container" 5432/tcp | sed -n '1s/.*://p')"
 echo "Testing on PostgreSQL 19, port $port"
 
+# How a test takes a PostgreSQL schema of its own.
+uses='let pool = \([a-z]*\.\)\{0,1\}postgres_specimen(url)?'
+# CI runs all tests here, so that none runs twice.
+packages=()
+if [ -z "${CI:-}" ]; then mapfile -t packages < <(grep -l "$uses" packages/*/src/*_tests.blood | cut -d / -f 1,2 | sort -u); fi
+
 # Blood would otherwise repeat the verdict of a run without a database.
 BLOOD_NO_VERDICT_CACHE=1 \
 HEMLOCK_TEST_PG_URL="postgres://postgres:marrow@127.0.0.1:$port/postgres?sslmode=disable" \
-    blood test packages/plasma packages/marrow packages/stem packages/phenotype packages/antigen packages/hilum packages/vein "$@"
+    blood test "${packages[@]}" --timeout 120 "$@"
 
 # Each test that uses PostgreSQL creates a schema of its own, so the server knows how many did.
 used="$(docker exec "$container" psql --username postgres --tuples-only --no-align \
     --command "SELECT count(*) FROM pg_namespace WHERE nspname LIKE 't\_%'")"
 expected=1
 if [ "$#" -eq 0 ]; then
-    expected="$(cat packages/marrow/src/*_tests.blood packages/stem/src/*_tests.blood packages/phenotype/src/*_tests.blood packages/antigen/src/*_tests.blood packages/hilum/src/*_tests.blood packages/vein/src/*_tests.blood | grep -c 'let pool = \([a-z]*\.\)\{0,1\}postgres_specimen(url)?')"
+    expected="$(cat packages/*/src/*_tests.blood | grep -c "$uses")"
     # One test also needs a Keycloak checkout, which CI does not have.
     if [ ! -d "${HEMLOCK_KEYCLOAK_SRC:-.tmp/ref/keycloak}" ]; then
         echo "Storing Keycloak's test realms WAS NOT TESTED: set HEMLOCK_KEYCLOAK_SRC"
