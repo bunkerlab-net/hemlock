@@ -2,7 +2,9 @@
 
 Keycloak features that do not fit the rules of this project: Blood code only, official Blood packages only, SQLite and PostgreSQL only, all state in the database. Each entry gives the affected rows, the evidence and the options. The customer decides, so no entry recommends an option.
 
-Facts about Blood come from its 0.0.22 packages. Paths that start with `pkg/` or `docs/` are in the Blood source tree. `ui.web` is an official package outside that tree; version `3d91bc78` was read. Statements marked "inferred" were not tested.
+Facts about Blood come from its 0.0.23 packages. Paths that start with `pkg/` or `docs/` are in the Blood source tree. `ui.web` is an official package outside that tree; version `3d91bc78` was read. Statements marked "inferred" were not tested.
+
+The build depends on Blood in one place that will change: the `Dockerfile` and the workflows keep the compile cache with `BLOOD_DB`, which Blood plans to remove around 2027-01-23 ([anomalyco/blood#3969](https://github.com/anomalyco/blood/issues/3969)).
 
 ## Overview
 
@@ -234,12 +236,12 @@ Options:
 
 Affects all inbound and outbound connections.
 
-Evidence: `pkg/http/README.md` says that `ClientFetch` "dials IPv4 only", the HTTP/2 dialer "connects to IPv4 only", and the server listens on IPv4 addresses. `pkg/pg/README.md` says the same for `dial_tcp`. Keycloak supports IPv6 and dual-stack clusters.
+Evidence: `pkg/http/README.md` says that `ClientFetch` "dials IPv4 only", the HTTP/2 dialer "connects to IPv4 only", and the server listens on IPv4 addresses. `pkg/pg/README.md` says the same for `dial_tcp`. The pooled HTTP client, `Client.Reactor`, tries IPv6 addresses after the IPv4 ones since 0.0.23, and only `hemlock apply` uses it. Keycloak supports IPv6 and dual-stack clusters.
 
 Options:
 
 1. Support IPv4 clusters only.
-2. Write our own dialer and listener on `std.sys`, if the system calls allow it (not checked).
+2. Write our own dialer and listener on `std.sys.Net`, which has IPv6 sockets.
 3. Ask the Blood project for IPv6.
 
 ### CONF-17 Missing algorithms
@@ -345,18 +347,18 @@ Options for each option:
 
 Affects CFG-TRC, CFG-TEL, OPER-SPEC-22.
 
-Evidence: Keycloak's default is `tracing-protocol=grpc` with port 4317. The exporter in `pkg/otel` sends OTLP over HTTP, and `pkg/http/README.md` says "gRPC framing and compression live outside `pkg/http`".
+Evidence: Keycloak's default is `tracing-protocol=grpc` with port 4317. The exporter in `pkg/otel` sends OTLP over HTTP only. `pkg/grpc` has a gRPC client over HTTP/2.
 
 Options:
 
 1. Support `http/protobuf` only and change the default to port 4318.
-2. Write gRPC framing on top of HTTP/2.
+2. Send the spans with `pkg/grpc`.
 
 ### CONF-24 Java formats and small libraries
 
 Affects DEF-KEY-10, CFG-KS, PRV-SRV-07, HTTP-CLI-34, HTTP-CLI-35, SAML-INST-05, SAML-INST-11, ADM-WF-01, FED-MAP-18.
 
-Evidence: Blood has no package for ASN.1, X.509 creation, PKCS#12, JKS, ZIP, YAML, XPath, SMTP, LDAP or HTML templates. Each has a place on the wire: key store download, installation ZIP files, workflows in YAML, the XPath mapper, email and LDAP.
+Evidence: Blood has packages for ZIP (`pkg/zip`), YAML (`pkg/yaml`) and HTML templates (`pkg/html`), and none for ASN.1, X.509 creation, PKCS#12, JKS, XPath, SMTP or LDAP. Each has a place on the wire: key store download, installation ZIP files, workflows in YAML, the XPath mapper, email and LDAP.
 
 Options:
 
