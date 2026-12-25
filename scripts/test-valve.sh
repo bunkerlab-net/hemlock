@@ -125,4 +125,48 @@ expect "who are you" "$(visit www.example.org)"
 
 curl --silent --max-time 5 --noproxy '*' "http://127.0.0.1:$door/quit" > /dev/null 2>&1 || true
 wait "$server" || { cat "$dir/door.log" >&2; exit 1; }
+
+# The whole login of the server, up to the code for the application.
+kinit john@EXAMPLE.ORG <<< secret > /dev/null
+HEMLOCK_TEST_KRB5_HALL=$dir start timeout 280 blood test packages/heart -k "real browsers" --timeout 90 > "$dir/hall.log" 2>&1
+hall=${running[3]}
+tries=0
+until [ -s "$dir/hall" ]; do
+    tries=$((tries + 1))
+    if [ "$tries" -gt 1200 ] || ! kill -0 "$hall" 2> /dev/null; then cat "$dir/hall.log" >&2; exit 1; fi
+    sleep 0.2
+done
+site=$(< "$dir/hall")
+until curl --silent --output /dev/null --max-time 2 --noproxy '*' "http://127.0.0.1:$site/realms/hall"; do sleep 0.2; done
+# browse JAR ADDRESS [CURL OPTION...] shows the head and the body.
+browse() { local jar=$1 to=$2; shift 2; curl --silent --show-error --include --max-time 10 --noproxy '*' --resolve "www.example.org:$site:127.0.0.1" --cookie "$dir/$jar" --cookie-jar "$dir/$jar" "$@" "$to"; }
+login="http://www.example.org:$site/realms/hall/protocol/openid-connect/auth?redirect_uri=http%3A%2F%2Fapp.example%2Fcb&response_type=code&scope=openid&state=s1&client_id"
+ticket() { browse "$1" "$login=$2" --negotiate --user : "${@:3}"; }
+expect "code=" "$(ticket john tickets)"
+expect "WWW-Authenticate: Negotiate o" "$(ticket john2 tickets)"
+expect "code=" "$(browse john "$login=app&prompt=none")"
+expect "code=" "$(ticket john3 only)"
+# The ticket takes the place of nothing else.
+expect 'id="password"' "$(ticket john4 more)"
+# Somebody else's realm, somebody whom the server does not know, and a used token.
+kinit mary@SALES.EXAMPLE.ORG <<< secret > /dev/null
+expect 'id="password"' "$(ticket mary tickets)"
+kinit lax@EXAMPLE.ORG <<< secret > /dev/null
+expect 'id="password"' "$(ticket lax tickets)"
+kinit john@EXAMPLE.ORG <<< secret > /dev/null
+ticket john5 tickets --verbose --output /dev/null 2> "$dir/trace"
+token=$(sed -n 's/^> Authorization: //p' "$dir/trace" | tr -d '\r' | tail -n 1)
+expect 'id="password"' "$(browse thief "$login=tickets" --header "Authorization: $token")"
+# Without a ticket the page goes on to the password.
+kdestroy
+page=$(ticket nobody tickets)
+expect "HTTP/1.1 401" "$page"
+expect "data-relay" "$page"
+action() { sed -n 's/.*<form id="'"$1"'"[^>]* action="\([^"]*\)".*/\1/p' | sed -e 's/&amp;/\&/g' -e 1q; }
+form=$(browse nobody "$(action kc-relay-form <<< "$page")" --data continue=CONTINUE)
+expect 'id="password"' "$form"
+expect "code=" "$(browse nobody "$(action kc-form-login <<< "$form")" --data username=john --data password=pw)"
+expect "HTTP/1.1 401" "$(ticket nobody2 only)"
+touch "$dir/over"
+wait "$hall" || { cat "$dir/hall.log" >&2; exit 1; }
 echo "Everything is tested on MIT Kerberos"

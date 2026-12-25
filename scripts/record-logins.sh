@@ -190,7 +190,9 @@ def page: gsub("\\s+"; " ") | (index("<body") // 0) as $body | .[$body:] as $all
     labels: [$all | scan("<label([^>]*)>(.*?)</label>") | (.[0] | attribute("for")) as $for | select($for) | "\($for): \(.[1] | plain)"],
     buttons: [$all | scan("<(button|input)([^>]*)>") | .[1] | select(test("type=\"submit\"")) | "\(attribute("id") // "") \(attribute("name") // "") \(attribute("value") // "")"],
     choices: [$all | scan("<button[^>]*name=\"authenticationExecution\"[^>]*>") | attribute("value")],
-    links: [$all | scan("<a [^>]*>") | attribute("href") | select(. and (startswith("javascript") | not)) | address]
+    keys: [$all | scan("id=\"kc-webauthn-authenticator-(?:label|transport)-[^>]*>(.*?)</div>") | .[0] | plain],
+    ask: ([scan("(isUserIdentified|userVerification|rpId|createTimeout|mediation|authenticatorAttachment) : \"?([^\",]*)")] | map({(.[0]): .[1]}) | add),
+    links: [$all | scan("<a [^>]*>") | attribute("href") | select(. and . != "#" and (startswith("javascript") | not)) | address]
 } | with_entries(select(.value != null and .value != [] and .value != ""));
 '
 
@@ -218,6 +220,7 @@ note() {
             location: (if $location == "" then null else ($location | address) end),
             cookies: ($head | '"$cookies_of"'),
             page: (if ($body | contains("<html")) then ($body | page) else null end),
+            asks: ($head | [scan("(?i)www-authenticate: ([^\r]*)")] | .[0][0]? // ""),
             body: (if ($body | contains("<html")) or $body == "" then null else $body end),
             events: ($events | map({type, error, client: .clientId, user: .userId, session: (if .sessionId then "*" else null end),
                 details: (.details // {} | with_entries(if .key == "code_id" or .key == "token_id" then .value = "*" else . end))} | with_entries(select(.value != null and .value != {}))) | sort_by(.type, .error))
@@ -243,6 +246,8 @@ fetch() {
     fi
     browse --cookie "$work/jar-${tab:0:1}" --cookie-jar "$work/jar-${tab:0:1}" --header 'Accept: text/html' --header 'Accept-Language: en' \
         --dump-header "$work/head" --output "$work/body" "$@"
+    # The page for browsers without a ticket has its tags in capital letters.
+    sed -i -e 's/<HTML>/<html>/' -e 's/<FORM METHOD="POST" ACTION=/<form method="post" action=/' "$work/body"
     # What the tab shows now, unless one can only go back from there.
     if grep -q '<form\|id="loginRestartLink"\|login-actions/\(action-token\|required-action\)' "$work/body"; then
         [ ! -e "$work/tab-$tab" ] || cp "$work/tab-$tab" "$work/tab-$tab-before"
@@ -294,6 +299,8 @@ go() { local tab=$1; shift; fields_of "$@"; fetch "$tab" --get "$host/realms/$re
 send() { local tab=$1; shift; fields_of "$@"; fetch "$tab" "$host/realms/$realm/protocol/openid-connect/auth" "${fields[@]}"; note send "$tab" "$(pairs "$@")"; }
 # basic TAB NAME PASSWORD NAME=VALUE... Opens it with a password in a header.
 basic() { local tab=$1 user=$2; shift 2; fields_of "$@"; fetch "$tab" --user "$user" --get "$host/realms/$realm/protocol/openid-connect/auth" "${fields[@]}"; note basic "$tab" "$(pairs "user=$user" "$@")"; }
+# bring TAB HEADER NAME=VALUE... Opens it with an `Authorization` header.
+bring() { local tab=$1 header=$2; shift 2; fields_of "$@"; fetch "$tab" --header "Authorization: $header" --get "$host/realms/$realm/protocol/openid-connect/auth" "${fields[@]}"; note bring "$tab" "$(pairs "header=$header" "$@")"; }
 # fill TAB NAME=VALUE... Sends the main form.
 fill() { local tab=$1; shift; fields_of "$@"; [ $# -gt 0 ] || fields=(--data ''); action_of "$work/tab-$tab" > "$work/tab-$tab-sent"; printf '%s\n' "${fields[@]}" > "$work/tab-$tab-fields"
     fetch "$tab" "$(< "$work/tab-$tab-sent")" "${fields[@]}"; note fill "$tab" "$(pairs "$@")"; }
@@ -309,6 +316,66 @@ other() { fetch "$1" "$(action_of "$work/tab-$1" kc-select-try-another-way-form)
 # pick TAB AUTHENTICATOR Chooses one of those on the page. Several flows can have the same authenticator.
 pick() { local id; id=$(sed -n "s/^s.\(.*\).$2.g\$/\1/p" "$work/names" | while read -r own; do ! grep -q "$own" "$work/tab-$1" || echo "$own"; done | sed -n 1p)
     fetch "$1" "$(action_of "$work/tab-$1")" --data "authenticationExecution=${id:-$2}"; note pick "$1" "$(pairs "authenticationExecution=$2")"; }
+# present TAB KEY NAME=VALUE... Answers the page with a security key, as a browser does. The key is a text, and the
+#     private part is the same for all. `handle` names the user, and `origin`, `host`, `flags`, `type` and
+#     `challenge` change what is signed. Every other name is a field that is sent instead.
+present() {
+    local tab=$1 id=$2 pair handle='' origin=$host site=localhost flags=05 type=webauthn.get challenge client data signature
+    shift 2
+    challenge=$(sed -n 's/.*challenge : "\([^"]*\)".*/\1/p' "$work/tab-$tab" | sed -n 1p)
+    local -A send=()
+    for pair in "$@"; do
+        case ${pair%%=*} in
+            handle) handle=$(sed -n "s/^s.\(.*\).id-${pair#*=}.g\$/\1/p" "$work/names" | sed -n 1p) ;;
+            origin) origin=${pair#*=} ;; host) site=${pair#*=} ;; flags) flags=${pair#*=} ;; type) type=${pair#*=} ;; challenge) challenge=${pair#*=} ;;
+            *) send[${pair%%=*}]=${pair#*=} ;;
+        esac
+    done
+    client="{\"type\":\"$type\",\"challenge\":\"$challenge\",\"origin\":\"$origin\",\"crossOrigin\":false}"
+    { printf '%s' "$site" | openssl dgst -sha256 -binary; printf %b "\\x$flags\\x00\\x00\\x00\\x00"; } > "$work/data"
+    { cat "$work/data"; printf '%s' "$client" | openssl dgst -sha256 -binary; } > "$work/signed"
+    openssl dgst -sha256 -sign "$work/fob" -keyform DER -out "$work/signature" "$work/signed"
+    data=$(url64 < "$work/data") signature=$(url64 < "$work/signature")
+    fields=()
+    for pair in "clientDataJSON=$(printf '%s' "$client" | url64)" "authenticatorData=$data" "signature=$signature" "credentialId=$(printf '%s' "$id" | url64)" "userHandle=$(printf '%s' "$handle" | url64)" error=; do
+        fields+=(--data-urlencode "${pair%%=*}=${send[${pair%%=*}]-${pair#*=}}")
+        unset "send[${pair%%=*}]"
+    done
+    for pair in "${!send[@]}"; do fields+=(--data-urlencode "$pair=${send[$pair]}"); done
+    action_of "$work/tab-$tab" webauth > "$work/tab-$tab-sent"
+    printf '%s\n' "${fields[@]}" > "$work/tab-$tab-fields"
+    fetch "$tab" "$(< "$work/tab-$tab-sent")" "${fields[@]}"
+    note present "$tab" "$(pairs "key=$id" "$@")"
+}
+# enroll TAB KEY NAME=VALUE... Registers a security key on the page, as a browser does. The names are those of `present`,
+#     and `aaguid` is the model of the key in 32 digits.
+enroll() {
+    local tab=$1 id=$2 pair origin=$host site=localhost flags=45 type=webauthn.create challenge client aaguid=00000000000000000000000000000000
+    shift 2
+    challenge=$(sed -n 's/.*challenge : "\([^"]*\)".*/\1/p' "$work/tab-$tab" | sed -n 1p)
+    local -A send=()
+    for pair in "$@"; do
+        case ${pair%%=*} in
+            origin) origin=${pair#*=} ;; host) site=${pair#*=} ;; flags) flags=${pair#*=} ;; type) type=${pair#*=} ;; challenge) challenge=${pair#*=} ;; aaguid) aaguid=${pair#*=} ;;
+            *) send[${pair%%=*}]=${pair#*=} ;;
+        esac
+    done
+    client="{\"type\":\"$type\",\"challenge\":\"$challenge\",\"origin\":\"$origin\",\"crossOrigin\":false}"
+    # The key as COSE: EC2, ES256, P-256, and its two halves.
+    { printf '%s' "$site" | openssl dgst -sha256 -binary; printf %b "\\x$flags\\x00\\x00\\x00\\x00$(printf %s "$aaguid" | sed 's/../\\x&/g')\\x00\\x$(printf %02x ${#id})"; printf '%s' "$id"
+        printf '\xa5\x01\x02\x03\x26\x20\x01\x21\x58\x20'; dd if="$work/point" bs=32 count=1 status=none; printf '\x22\x58\x20'; dd if="$work/point" bs=32 skip=1 status=none; } > "$work/data"
+    { printf '\xa3\x63fmt\x64none\x67attStmt\xa0\x68authData\x58'; printf %b "\\x$(printf %02x "$(wc -c < "$work/data")")"; dd if="$work/data" status=none; } > "$work/attestation"
+    fields=()
+    for pair in "clientDataJSON=$(printf '%s' "$client" | url64)" "attestationObject=$(url64 < "$work/attestation")" "publicKeyCredentialId=$(printf '%s' "$id" | url64)" "authenticatorLabel=$id" transports=usb authenticatorAttachment=cross-platform error=; do
+        fields+=(--data-urlencode "${pair%%=*}=${send[${pair%%=*}]-${pair#*=}}")
+        unset "send[${pair%%=*}]"
+    done
+    for pair in "${!send[@]}"; do fields+=(--data-urlencode "$pair=${send[$pair]}"); done
+    action_of "$work/tab-$tab" register > "$work/tab-$tab-sent"
+    printf '%s\n' "${fields[@]}" > "$work/tab-$tab-fields"
+    fetch "$tab" "$(< "$work/tab-$tab-sent")" "${fields[@]}"
+    note enroll "$tab" "$(pairs "key=$id" "$@")"
+}
 # follow TAB             Goes where the last answer pointed.
 follow() { fetch "$1" "$(< "$work/tab-$1-next")"; note follow "$1" '[]'; }
 # reload TAB             Loads the page again, which Keycloak's pages do without the code of the form.
@@ -419,6 +486,19 @@ device='{"type":"otp","secretData":"{\"value\":\"12345678901234567890\"}","crede
 paper=$(for own in AAAABBBBCCCC DDDDEEEEFFFF GGGGHHHHIIII; do printf '%s' "$own" | openssl dgst -sha512 -binary | base64 --wrap 0; echo; done |
     jq --raw-input . | jq --slurp --compact-output '{type: "recovery-authn-codes", userLabel: "Recovery codes",
         secretData: ({codes: (to_entries | map({number: (.key + 1), encodedHashedValue: .value}))} | tojson), credentialData: ({algorithm: "RS512", totalCodes: 3, remainingCodes: 3} | tojson)}')
+# The one security key of these walks. It belongs to nothing.
+url64() { base64 --wrap 0 | tr '+/' '-_' | tr -d '='; }
+base64 --decode > "$work/fob" <<< MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgaxBfQB69cnN0G3fH7tYwAoG8U+RiZ0xO6WC6I+Bz0DWhRANCAARMwvDY2iTivdJFQyBnashFucOGSnC4082GUA8AmmsFP9pwAWx+qsvvadY008q0j/2nQkFowl/Gx2v9Nelsw5EJ
+openssl pkey -inform DER -in "$work/fob" -pubout -outform DER | tail -c 64 > "$work/point"
+cose=$({ printf %b '\xa5\x01\x02\x03\x26\x20\x01\x21\x58\x20'; head -c 32 "$work/point"; printf %b '\x22\x58\x20'; tail -c 32 "$work/point"; } | url64)
+# fob TYPE ID LABEL [TRANSPORT...]
+fob() {
+    local type=$1 id=$2 label=$3
+    shift 3
+    jq --null-input --compact-output --arg type "$type" --arg id "$(printf '%s' "$id" | base64 --wrap 0)" --arg label "$label" --arg cose "$cose" '{type: $type, secretData: "{}",
+        credentialData: ({aaguid: "00000000-0000-0000-0000-000000000000", credentialId: $id, counter: 0, credentialPublicKey: $cose, attestationStatementFormat: "none", transports: $ARGS.positional} | tojson)}
+        + (if $label == "" then {} else {userLabel: $label} end)' --args "$@"
+}
 password='{"type":"password","value":"pw"}'
 with() { local list; list=$(printf '%s\n' "$@" | jq --slurp --compact-output .); echo "{\"credentials\":$list}"; }
 want=(client_id=app redirect_uri=http://app.example/cb response_type=code scope=openid state=s1)
@@ -673,6 +753,161 @@ if begin devices "$(realm_of "[$app]" "[$(person ann "$(with "$password" "$devic
     finish
 fi
 
+keys='{"flows":[
+    {"alias":"second","steps":[{"step":"auth-username-password-form"},{"step":"webauthn-authenticator"}]},
+    {"alias":"either","steps":[{"step":"auth-username-password-form"},{"flow":"either proof","steps":[{"step":"webauthn-authenticator","is":"ALTERNATIVE"},{"step":"auth-otp-form","is":"ALTERNATIVE"}]}]},
+    {"alias":"alone","steps":[{"step":"webauthn-authenticator-passwordless"}]},
+    {"alias":"first","steps":[{"step":"webauthn-authenticator-passwordless","is":"ALTERNATIVE"},{"step":"auth-username-password-form","is":"ALTERNATIVE"}]},
+    {"alias":"named","steps":[{"step":"auth-username-form"},{"step":"webauthn-authenticator-passwordless"}]},
+    {"alias":"offered","steps":[{"step":"auth-username-password-form"},{"flow":"offered key","is":"CONDITIONAL","steps":[{"step":"conditional-user-configured"},{"step":"webauthn-authenticator"}]}]}]}'
+doors=$(jq --compact-output '[.flows[] | {clientId: .alias, publicClient: true, redirectUris: ["http://app.example/*"], flow: .alias}]' <<< "$keys")
+door() { echo "client_id=$1 redirect_uri=http://app.example/cb response_type=code scope=openid state=s1"; }
+if begin keys "$(realm_of "$doors" "[$(person ann "$(with "$password" "$(fob webauthn ann-blue Blue usb nfc)" "$(fob webauthn-passwordless ann-pass Phone internal)")"),$(person bo),$(person cy "$(with "$password" "$device" "$(fob webauthn cy-red Red usb)" "$(fob webauthn cy-none '')")"),$(person dee "$(with "$(fob webauthn-passwordless dee-pass Laptop internal)" | jq -c '. + {enabled: false}')")]" "$keys")"; then
+    go a1 $(door second)
+    fill a1 username=ann password=pw
+    reload a1
+    # What a browser says when somebody stops it, and the way back.
+    present a1 ann-blue "error=NotAllowedError: The operation either timed out or was not allowed."
+    reload a1
+    fill a1 authenticationExecution=nonsense isSetRetry=retry
+    go a1 $(door second)
+    fill a1 username=ann password=pw
+    for said in WebAuthnUnsupportedBrowser "InvalidStateError: x" "SecurityError: x" "AbortError: x"; do
+        present a1 ann-blue "error=$said"
+        pick a1 webauthn-authenticator
+    done
+    # One thing wrong at a time.
+    for wrong in challenge=bm9uc2Vuc2U origin=http://evil.example host=evil.example flags=04 type=webauthn.create signature= credentialId= handle=bo; do
+        present a1 ann-blue "$wrong"
+        pick a1 webauthn-authenticator
+    done
+    present a1 nobody
+    pick a1 webauthn-authenticator
+    present a1 cy-red
+    pick a1 webauthn-authenticator
+    # A passkey is no second factor.
+    present a1 ann-pass
+    pick a1 webauthn-authenticator
+    present a1 ann-blue
+    # The form works once.
+    again a1
+    state ann
+    go b1 $(door second)
+    fill b1 username=bo password=pw
+    go c1 $(door either)
+    fill c1 username=cy password=pw
+    other c1
+    pick c1 webauthn-authenticator
+    present c1 cy-none handle=cy
+    lose c KEYCLOAK_IDENTITY
+    go c1 $(door offered)
+    fill c1 username=cy password=pw
+    present c1 cy-red
+    go d1 $(door offered)
+    fill d1 username=bo password=pw
+    # Without a name.
+    go e1 $(door alone)
+    present e1 ann-pass
+    pick e1 webauthn-authenticator-passwordless
+    present e1 ann-pass handle=bo
+    pick e1 webauthn-authenticator-passwordless
+    present e1 ann-pass userHandle=bm9ib2R5
+    pick e1 webauthn-authenticator-passwordless
+    present e1 ann-blue handle=ann
+    pick e1 webauthn-authenticator-passwordless
+    present e1 ann-pass handle=ann flags=01
+    pick e1 webauthn-authenticator-passwordless
+    present e1 ann-pass handle=ann
+    go e1 $(door alone) prompt=login
+    present e1 ann-pass
+    go f1 $(door alone)
+    present f1 dee-pass handle=dee
+    go f1 $(door alone)
+    fill f1 cancel=
+    go f1 $(door alone)
+    fill f1
+    go g1 $(door first)
+    fill g1 username=ann password=pw
+    go g1 $(door first)
+    other g1
+    lose g KEYCLOAK_IDENTITY
+    go g1 $(door first)
+    present g1 ann-pass handle=ann
+    go h1 $(door named)
+    fill h1 username=bo
+    go h1 $(door named)
+    fill h1 username=ann
+    present h1 ann-pass
+    finish
+fi
+
+tickets='{"flows":[
+    {"alias":"ticket","steps":[{"step":"auth-spnego","is":"ALTERNATIVE"},{"step":"auth-username-password-form","is":"ALTERNATIVE"}]},
+    {"alias":"only","steps":[{"step":"auth-spnego"}]}]}'
+doors=$(jq --compact-output '[.flows[] | {clientId: .alias, publicClient: true, redirectUris: ["http://app.example/*"], flow: .alias}]' <<< "$tickets")
+if begin tickets "$(realm_of "$doors" "[$(person ann)]" "$tickets")"; then
+    go a1 $(door ticket)
+    fill a1
+    fill a1 username=ann password=pw
+    go b1 $(door ticket) prompt=none
+    go b1 $(door only)
+    for header in 'Negotiate bm9uc2Vuc2U=' Negotiate 'Negotiate a b' 'Bearer x'; do
+        bring c1 "$header" $(door ticket)
+        bring c1 "$header" $(door only)
+    done
+    finish
+fi
+
+offers='{"webAuthnPolicyPasswordlessPasskeysEnabled":true,"rememberMe":true,"flows":[
+    {"alias":"names","steps":[{"step":"auth-username-form"},{"step":"auth-password-form"}]},
+    {"alias":"both","steps":[{"step":"auth-username-password-form"},{"step":"webauthn-authenticator"}]}]}'
+doors=$(jq --compact-output '[.flows[] | {clientId: .alias, publicClient: true, redirectUris: ["http://app.example/*"], flow: .alias}]' <<< "$offers")
+if begin passkeys "$(realm_of "$(jq --compact-output --argjson app "$app" '[$app] + .' <<< "$doors")" "[$(person ann "$(with "$password" "$device" "$(fob webauthn-passwordless ann-pass Phone internal)")"),$(person bo),$(person cy "$(with "$(fob webauthn-passwordless cy-pass Laptop internal)")")]" "$offers")"; then
+    go a1 "${want[@]}"
+    present a1 ann-pass "error=NotAllowedError: x"
+    present a1 ann-pass handle=bo
+    fill a1 username=ann password=x
+    # The passkey counts as both factors.
+    present a1 ann-pass handle=ann rememberMe=on
+    state ann
+    go a1 "${want[@]}" prompt=login
+    present a1 ann-pass "error=NotAllowedError: x"
+    present a1 cy-pass handle=cy
+    present a1 ann-pass
+    lose a KEYCLOAK_IDENTITY
+    go b1 "${want[@]}"
+    fill b1 username=ann password=pw
+    fill b1 otp=@code0
+    # Step by step.
+    go c1 $(door names)
+    present c1 ann-pass handle=ann
+    go d1 $(door names)
+    fill d1 username=ann
+    present d1 ann-pass signature=AAAA
+    present d1 ann-pass
+    go e1 $(door names)
+    fill e1 username=bo
+    fill e1 password=pw
+    go f1 $(door names)
+    fill f1 username=cy
+    fill f1 password=pw
+    present f1 cy-pass
+    # A passkey is no security key.
+    go g1 $(door both)
+    present g1 ann-pass handle=ann
+    change user cy '{"enabled":false}'
+    go h1 "${want[@]}"
+    present h1 cy-pass handle=cy
+    change realm "" '{"bruteForceProtected":true,"failureFactor":2,"waitIncrementSeconds":60,"maxFailureWaitSeconds":60,"quickLoginCheckMilliSeconds":0}'
+    go i1 "${want[@]}"
+    present i1 bo-pass handle=bo
+    present i1 bo-pass handle=bo
+    present i1 bo-pass handle=bo
+    state bo
+    fill i1 username=bo password=pw
+    finish
+fi
+
 factors='{"browserFlow":"choice","flows":[{"alias":"choice","steps":[{"step":"auth-cookie","is":"ALTERNATIVE"},{"flow":"choice forms","is":"ALTERNATIVE","steps":[
     {"step":"auth-username-form"},{"flow":"choice proof","steps":[
         {"step":"auth-password-form","is":"ALTERNATIVE"},{"step":"auth-otp-form","is":"ALTERNATIVE"},{"step":"auth-recovery-authn-code-form","is":"ALTERNATIVE"}]}]}]}]}'
@@ -919,3 +1154,5 @@ fi
 
 # shellcheck disable=SC1091 # It is checked as a file of its own.
 . scripts/walks-rites.sh
+# shellcheck disable=SC1091 # So is this one.
+. scripts/walks-sigils.sh

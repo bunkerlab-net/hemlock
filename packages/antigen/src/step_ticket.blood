@@ -1,0 +1,125 @@
+/// `auth-spnego`: lets somebody in with the Kerberos ticket of the browser.
+///
+/// The answer 401 asks for a ticket. A browser that has one sends the request again with it. Every other browser
+/// shows the page of the answer, which goes on to the next step.
+namespace antigen.step.ticket
+
+/// The kind of credential, for conditions and tokens.
+priv const KERBEROS: str = "kerberos"
+/// The note of the user session with a ticket that the browser passed on. It is as good as a password.
+priv const DELEGATED: str = "gss_delegation_credential"
+/// Set in a login that began in another one, for example for a forgotten password.
+priv const FORKED_FROM: str = "forked.from"
+/// How long a browser may take for its next token, in milliseconds.
+priv const PAUSE: i64 = 60_000
+
+fn open(mut p: antigen.passage.Passage, step: antigen.pathway.Step) -> antigen.step.Verdict
+    needs { sql.Db, antigen.Porter, std.Log } fails { sql.Error, antigen.passage.Stop }
+{
+    let .Some(header) = authorization(p.request) else {
+        if p.note(FORKED_FROM).is_some() { return .Passed }
+        return ask(step, valve.CHALLENGE)
+    }
+    let words = header.split(" ")
+    if !words[0].eq_ignore_ascii_case(valve.CHALLENGE) { return .Passed }
+    if words.len() != 2 { fail antigen.passage.stop(.Nothing) }
+    greet(mut p, step, header)?
+}
+
+priv fn authorization(request: antigen.passage.Request) -> Option<str> {
+    for own in request.headers { if own.0.eq_ignore_ascii_case("authorization") { return .Some(own.1.clone()) } }
+    .None
+}
+
+priv fn ask(step: antigen.pathway.Step, header: str) -> antigen.step.Verdict { .Ask { screen: antigen.screen.page(.Ticket { header: header.clone(), can_go_on: !step.is_required() }) } }
+
+/// A provider of user storage that takes tickets, with its settings.
+priv struct Gate { provider: plasma.Component, settings: valve.Settings }
+
+priv fn value_of(own: plasma.Component, name: str) -> str {
+    let .Some(config) = own.config else { return "" }
+    let values = config.get_cloned(name) ?? []
+    if values.is_empty() { "" } else { values[0].clone() }
+}
+
+/// The providers of the realm, in the order in which they are asked.
+priv fn gates(realm_id: str) -> Vec<Gate> needs { sql.Db, std.Log } fails { sql.Error } {
+    let found: Vec<(i64, Gate)> = []
+    for own in marrow.component.list(realm_id, .None, .Some(marrow.component.USER_STORAGE), .None)? {
+        let config = own.config.clone() ?? std.BTreeMap.new()
+        let uses = match own.provider_id ?? "" { "ldap" => valve.Uses.of_ldap(config), "kerberos" => valve.Uses.of_kerberos(config), _ => continue }
+        if !uses.tickets || value_of(own, "enabled").eq_ignore_ascii_case("false") { continue }
+        let settings = valve.Settings.from_config(config) catch { problem => { log_trouble(realm_id, own, "$problem"); continue } }
+        found.push((antigen.level.number(.Some(value_of(own, "priority"))) ?? 0, Gate { provider: own.clone(), settings }))
+    }
+    found.sort_by { (a: (i64, Gate), b: (i64, Gate)) -> std.Ordering => a.0.cmp(b.0) }
+    [own.1.clone() for own in found]
+}
+
+priv fn log_trouble(realm_id: str, provider: plasma.Component, reason: str) needs { std.Log } {
+    std.Log.error("nobody can log in with a ticket at a provider", [.Str("hemlock.realm.id", realm_id), .Str("provider", provider.name ?? ""), .Str("reason", reason)])
+}
+
+priv fn log_refusal(realm_id: str, provider: plasma.Component, reason: str) needs { std.Log } {
+    std.Log.warn("a Kerberos ticket was refused", [.Str("hemlock.realm.id", realm_id), .Str("provider", provider.name ?? ""), .Str("reason", reason)])
+}
+
+/// What the first answer to a browser leaves for the second one. A browser sends its request again, which begins a new
+/// login in the same browser, so this belongs to all logins that the browser has in progress.
+priv fn memory_name(p: antigen.passage.Passage) -> str { "negotiate.${p.tab.root_id}" }
+
+priv fn recall(p: antigen.passage.Passage) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    if marrow.once.consume(p.rules.realm_id, memory_name(p))? is .Some(own) { own.notes.get_cloned("offers") } else { .None }
+}
+
+priv fn remember(p: antigen.passage.Passage, memory: str) needs { sql.Db } fails { sql.Error } {
+    let notes = std.BTreeMap.new<str, str>()
+    notes.insert("offers", memory.clone())
+    let _ = marrow.once.put(p.rules.realm_id, plasma.SingleUseObject { key: memory_name(p), notes, expires_at: marrow.database_time()? + PAUSE })?
+}
+
+/// Asks the providers one after the other. A token counts once, so after the first `Welcome` the others only hear
+/// who it was.
+priv fn greet(mut p: antigen.passage.Passage, step: antigen.pathway.Step, header: str) -> antigen.step.Verdict
+    needs { sql.Db, antigen.Porter, std.Log } fails { sql.Error, antigen.passage.Stop }
+{
+    let memory = recall(p)?
+    let realm_id = p.rules.realm_id.clone()
+    let all = gates(realm_id)?
+    if all.is_empty() { std.Log.warn("a browser sent a Kerberos ticket, but the realm has no user storage that takes one", [.Str("hemlock.realm.id", realm_id)]) }
+    let takes_ticket = !all.is_empty() && marrow.mapper.reads_note(realm_id, DELEGATED)?
+    let known: Option<valve.Principal> = .None
+    let proof: Option<str> = .None
+    let delegated: Option<std.Redacted<str>> = .None
+    for gate in all {
+        if known.is_none() {
+            let greeting = antigen.Porter.greet(gate.settings, header, memory, takes_ticket) catch {
+                valve.Error.Setup { why } | valve.Error.Untrusted { why } => { log_trouble(realm_id, gate.provider, why); continue }
+                valve.Error.Unreachable { .. } | valve.Error.Clock | valve.Error.Refused { .. } | valve.Error.NoEntropy => { log_trouble(realm_id, gate.provider, "the ticket could not be checked"); continue }
+                _ => ?
+            }
+            match move greeting {
+                .Welcome { principal, header: answer, delegated: ticket } => {
+                    known = .Some(principal)
+                    proof = answer
+                    delegated = move ticket
+                }
+                .Again { header: question, memory: next } => {
+                    remember(p, next)?
+                    return ask(step, question)
+                }
+                .Refused { reason } => {
+                    log_refusal(realm_id, gate.provider, "$reason")
+                    continue
+                }
+            }
+        }
+        let .Some(principal) = known else { continue }
+        let .Some(user) = antigen.Porter.user_of(realm_id, gate.provider, principal)? else { continue }
+        p.set_user(user)?
+        p.proof = proof
+        if delegated is .Some(ticket) { p.tab.state.user_session_notes.insert(DELEGATED.clone(), ticket.expose().to_owned()) }
+        return .Done { credential: KERBEROS.clone() }
+    }
+    .Passed
+}

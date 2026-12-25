@@ -41,7 +41,7 @@ The customer's answers to [conflicts.md](conflicts.md), given on 2026-12-24.
 
 ## Logging in
 
-The tests take 25 recorded walks through a login of Keycloak 26.8.4, with its required actions, mails and registration, and compare every answer, cookie, page and event. `packages/heart/src/walk_tests.blood` lists where Hemlock differs on purpose. These differences are visible to users, clients or administrators:
+The tests take 31 recorded walks through a login of Keycloak 26.8.4, with its required actions, mails, registration and security keys, and compare every answer, cookie, page and event. `packages/heart/src/walk_tests.blood` lists where Hemlock differs on purpose. These differences are visible to users, clients or administrators:
 
 | What | Hemlock |
 |---|---|
@@ -56,6 +56,9 @@ The tests take 25 recorded walks through a login of Keycloak 26.8.4, with its re
 | `request`, `request_uri` and pushed requests | Refused with a clear reason until the unit that reads them. |
 | Too long parameters | `state`, `login_hint`, `kc_idp_hint`, `kc_action`, `display` and `ui_locales` are ignored, as in Keycloak. A request in which another one is too long is refused. |
 | `form_post` | A page in our own look with a button. The form has the attribute `data-relay`, and the script file sends such a form at once. |
+| `auth-spnego` | The check of tickets works, and Hemlock finds nobody for one until it has users from Kerberos and LDAP. The feature `kerberos` counts as off before that, and the step still asks for a ticket unless an administrator turns the feature off. |
+| A ticket that takes several steps | What the first step left is in the database under the login in progress, for one answer. |
+| A browser that has not proved itself to `auth-spnego` | The page to go on has our own look. If the flow has no other way, it says that Kerberos is not set up. |
 | A required action that has no page yet | The login stops and the page names the action. |
 | A forgotten password | The request stores the typed name and answers, with the same work for every name. A background task finds out who has the name, sends the mail and writes the events, about a second later. While the mail server is away, it tries again for about five minutes. |
 | The link for a new password | Also ends when the user gets another password in the meantime. In another browser, a link that takes away all one-time code devices first shows a page with a button. |
@@ -93,6 +96,16 @@ A realm refuses these keys with a clear message (`packages/stem`), and the custo
 
 ## Security keys
 
+- A key passes a temporary lock, as in Keycloak, and never counts as a failed try. The lock still holds for passwords, one-time codes and recovery codes in the same login, and a login with a key alone does not end it. A permanent lock and a disabled account keep everybody out.
+- The pages say the same for a locked user as for a wrong password or name.
+- While somebody has only typed a name, the password page offers passkeys for everybody and does not list those of the user. A realm that lets passkeys be registered without `residentKey` `required` lists them, because such a key can't say whose it is. The page for a security key leaves out the names of the keys then. In a flow that offers a security key before the password, the choice itself still says that the user has one.
+- A name in the form of a passkey counts for nothing. Only the key says who it is.
+- A challenge works once, for the page that got it and across all replicas. A form without an answer uses it up as well.
+- Nobody can register a key that somebody else in the realm has already. The page says that the registration did not work.
+- "Sign out from other devices" ends the other sessions after the new key is stored. An answer that is refused changes nothing.
+- Who tried once with a key that a client asked for can still cancel. The page to try again is a form that works without the script.
+- A login takes the further origins of the policy, as a registration does.
+- Without the feature `web-authn`, a flow with such a step lets nobody in, and `kc_action` for a key ends with the status `error`.
 - Passkeys from Apple devices with an `apple` attestation are accepted after the checks of WebAuthn. Keycloak refuses that format.
 - When a realm asks for no attestation and lists no AAGUIDs, an attestation that a browser sends all the same is not checked, so nobody is refused because of it. Keycloak checks it.
 - Else the certificates of an attestation have to lead to one that the server trusts. Keycloak uses the trust store of Java and `truststore-paths` for that. The certificates of most makers are not in the store of a system, so an administrator has to add them before a realm can ask for `direct` attestation.

@@ -126,6 +126,20 @@ Hemlock calls other servers for identity providers, logout, keys of clients and 
 - **Private addresses.** Users and clients can make Hemlock call a URL of their choice. Such calls can't reach private networks. If your clients run there, set `ALLOWED_PRIVATE_ADDRESSES` to their addresses, for example `10.20.0.0/16`, and never to more than you need. URLs that an administrator sets, such as those of identity providers and the logout and key addresses of a client, have no such limit, but a redirect to another host does. A server that a client registers itself (`clients-managements/register-node`) may be in a private network, but not on the machine of Hemlock or at a link-local address, unless the setting allows that address. If your cluster uses public addresses for its own services, block them for Hemlock with a network policy.
 - **Limits.** Each call ends after 30 seconds (`TOTAL_TIMEOUT_MILLIS`) and takes at most 10 MB.
 
+### Accept only some makers of security keys
+
+A realm can ask security keys for an attestation, or list the models that it accepts. Then the certificate of the maker has to lead to one that you trust, and no image has these. Put the root certificates that the makers publish into the files of `HEMLOCK_TRUSTSTORE_PATHS`. Without them, such a realm accepts only keys that vouch for themselves, and with a list of models none at all.
+
+### Log in with Kerberos
+
+The step `auth-spnego` asks browsers for a ticket. It needs a user from a Kerberos or LDAP provider, and Hemlock doesn't have those yet.
+
+- **The key table.** Export the key of `HTTP/login.example.org@EXAMPLE.ORG` with AES, and mount the file from a Secret at the path that the provider names in `keyTab`. The host is the one in the address of the browser.
+- **`krb5.conf`.** Mount it from a ConfigMap and set `HEMLOCK_KRB5_CONFIG` to its path. Without it, Hemlock reads `/etc/krb5.conf` if that exists.
+- **A slow server.** `HEMLOCK_KERBEROS_TIMEOUT_MS` limits a password check with the Kerberos server. The default is 10000.
+
+Hemlock reads both files at each login, so a new key counts without a restart. Every replica needs them. Use a gateway or the HTTP port, because tickets of Active Directory are too large for the [HTTPS port](#serve-https-without-a-gateway).
+
 ### Read secrets from files
 
 Realm settings can name a secret as `${vault.smtp}` and leave the value in Kubernetes. Create a Secret with one key for each: `main_smtp` is the secret `smtp` of the realm `main`, and an underscore inside a name is doubled. Mount it with `extraVolumes` and `extraVolumeMounts`:

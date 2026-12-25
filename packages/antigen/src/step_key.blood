@@ -1,0 +1,120 @@
+/// The steps that ask for a security key or a passkey, and the passkeys that the pages for a name and a
+/// password offer. `antigen.passkey` checks the keys.
+namespace antigen.step.key
+
+/// The note with the challenge of the page. The form uses it up.
+priv const CHALLENGE: str = "WEBAUTH_CHALLENGE"
+
+priv fn policy_of(kind: antigen.step.Kind) -> antigen.passkey.Kind { if kind is .SecurityKey { .SecondFactor } else { .Passwordless } }
+
+/// Whether the realm and the server offer passkeys next to the password.
+priv fn is_on(p: antigen.passage.Passage) -> bool { p.rules.passkeys.is_offered }
+
+/// Whether this login has used a passkey already, which takes the place of the password.
+fn is_done(p: antigen.passage.Passage) -> bool { is_on(p) && p.tab.state.authenticated_user_id.is_some() && p.used().contains(antigen.PASSKEY) }
+
+/// Whether a passkey can take the place of the password now. A user who is known has to have one.
+fn is_offered(mut p: antigen.passage.Passage) -> bool needs { sql.Db } fails { sql.Error } {
+    is_on(p) && (p.tab.state.authenticated_user_id.is_none() || p.has_credential(antigen.PASSKEY)?)
+}
+
+/// Whether somebody typed the name of the user and has proved nothing yet. The pages do not say then which passkeys the
+/// user has, or if there are any.
+priv fn is_stranger(p: antigen.passage.Passage) -> bool {
+    let .Some(id) = p.tab.state.authenticated_user_id.clone() else { return false }
+    if !p.used().is_empty() { return false }
+    if p.known is .Some(own) { own.user.id != .Some(id) } else { true }
+}
+
+/// Whether to keep from the browser that the user is known. A passkey that names its user works all the same.
+priv fn is_quiet(p: antigen.passage.Passage) -> bool { p.rules.passkeys.names_user() && is_stranger(p) }
+
+/// Whether the form of a page that offers passkeys brings one, or what the browser said instead.
+fn is_sent(p: antigen.passage.Passage) -> bool { is_on(p) && !p.request.has("cancel") && (p.request.has("authenticatorData") || p.request.has("error")) }
+
+/// A new challenge for a page.
+priv fn sheet(mut p: antigen.passage.Passage, kind: antigen.passkey.Kind) -> antigen.passkey.LoginPage needs { sql.Db, std.sys.Random } fails { sql.Error, clot.Error } {
+    let user_id: Option<str> = if kind is .Passwordless && is_quiet(p) { .None } else { p.tab.state.authenticated_user_id.clone() }
+    let page = antigen.passkey.begin_login(p.rules, kind, antigen.passkey.Site.of_url(p.issuer), user_id)?
+    p.set_note(CHALLENGE, page.note)
+    page
+}
+
+fn open(kind: antigen.step.Kind, mut p: antigen.passage.Passage) -> antigen.step.Verdict needs { sql.Db, std.sys.Random } fails { sql.Error, clot.Error } {
+    let page = sheet(mut p, policy_of(kind))?
+    .Ask { screen: antigen.screen.page(if kind is .PasskeyPage { .PasskeyPage { page } } else { .SecurityKey { page, shows_keys: kind is .SecurityKey && !is_stranger(p) } }) }
+}
+
+/// Adds the passkeys to a page for a name or a password, if they are offered now.
+fn with_offer(mut p: antigen.passage.Passage, verdict: antigen.step.Verdict) -> antigen.step.Verdict needs { sql.Db, std.sys.Random } fails { sql.Error, clot.Error } {
+    match verdict {
+        .Ask { screen } => .Ask { screen: offered(mut p, screen)? },
+        .AskAgain { screen } => .AskAgain { screen: offered(mut p, screen)? },
+        .Failed { screen } => .Failed { screen: offered(mut p, screen)? },
+        .Done { credential } => .Done { credential: credential.clone() },
+        .Passed => .Passed,
+    }
+}
+
+priv fn offered(mut p: antigen.passage.Passage, screen: antigen.screen.Screen) -> antigen.screen.Screen needs { sql.Db, std.sys.Random } fails { sql.Error, clot.Error } {
+    let own = screen.clone()
+    if own.kind is .Login { .. } | .Username { .. } | .Password && (is_on(p) && is_quiet(p) || is_offered(mut p)?) { own.offer = .Some(sheet(mut p, .Passwordless)?) }
+    own
+}
+
+priv fn form_of(r: antigen.passage.Request) -> antigen.passkey.LoginForm {
+    antigen.passkey.LoginForm {
+        credential_id: r.field("credentialId") ?? "", client_data_json: r.field("clientDataJSON") ?? "", authenticator_data: r.field("authenticatorData") ?? "",
+        signature: r.field("signature") ?? "", user_handle: r.field("userHandle") ?? "", error: r.field("error") ?? "",
+    }
+}
+
+/// Reads the form `webauth`. Nobody can guess a key, so it passes a temporary lock, and a wrong one does not count as a
+/// failed try. An account that is disabled stays closed. A name in the form says nothing, because only the key does.
+fn send(kind: antigen.step.Kind, mut p: antigen.passage.Passage) -> antigen.step.Verdict needs { sql.Db } fails { sql.Error, antigen.passage.Stop } {
+    let policy = policy_of(kind)
+    if policy is .Passwordless {
+        if p.request.has("cancel") { return antigen.step.form.cancel(mut p) }
+        // The form of a page without an answer of a key.
+        if plasma.java.is_blank(p.request.field("username") ?? "") && !p.request.has("userHandle") { return .Passed }
+        if p.request.has("rememberMe") { antigen.step.form.remember(mut p) }
+    }
+    p.event.detail("credential_type", policy.type_name())
+    // Whatever comes of it, the next page has a challenge of its own.
+    let note = p.note(CHALLENGE) ?? ""
+    p.drop_note(CHALLENGE)
+    let form = form_of(p.request)
+    let entered = antigen.passkey.log_in(p.rules, policy, antigen.passkey.Site.of_url(p.issuer), p.tab.state.authenticated_user_id.clone(), note, form) catch {
+        antigen.passkey.Refusal { why } => return refuse(kind, mut p, why, form)?,
+        _ => ?
+    }
+    // The key says who it is, and nothing about whether the account is disabled.
+    let user = marrow.user.find(p.rules.realm_id, entered.user_id)?
+    let .Some(own) = user else { return refuse(kind, mut p, .Unknown, form)? }
+    p.set_user(own)?
+    p.event.detail("web_authn_authenticator_user_verification_checked", "${entered.is_verification_checked}")
+    p.event.detail("public_key_credential_id", entered.key_id)
+    .Done { credential: policy.type_name() }
+}
+
+/// The page after a key that did not work. The steps for keys alone have one of their own.
+priv fn problem(kind: antigen.step.Kind, p: antigen.passage.Passage, key: str) -> antigen.screen.Screen {
+    if kind is .SecurityKey | .Passkey | .PasskeyPage { antigen.screen.page(.KeyProblem).with_fault("", key) } else { antigen.step.form.again(kind, p, "", key) }
+}
+
+priv fn refuse(kind: antigen.step.Kind, mut p: antigen.passage.Passage, why: antigen.passkey.Why, form: antigen.passkey.LoginForm) -> antigen.step.Verdict needs { sql.Db } fails { sql.Error } {
+    let said = why.of_login()
+    p.event.detail("web_authn_authentication_error", said.message.key)
+    p.event.detail("web_authn_authentication_error_detail", said.detail ?? "")
+    if why is .OtherUser { user_id } {
+        p.event.detail("first_authenticated_user_id", p.tab.state.authenticated_user_id ?? "")
+        p.event.detail("web_authn_authenticated_user_id", user_id)
+    }
+    if why is .Unknown {
+        let named = antigen.passkey.user_named(form.user_handle) ?? p.tab.state.authenticated_user_id.clone() ?? ""
+        p.event.detail("web_authn_authenticated_user_id", named)
+        if !named.is_empty() && marrow.user.find(p.rules.realm_id, named)?.is_some() { p.event.detail("public_key_credential_id", form.credential_id) }
+    }
+    p.report(said.event)
+    .Ask { screen: problem(kind, p, said.message.key) }
+}

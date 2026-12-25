@@ -12,6 +12,8 @@ with the rules of a realm about them, and the flows in which a browser logs some
 | `passage` | One request in a login: what is known, who the user is, what happened |
 | `cascade`, `choice`, `level` | The engine: which step is next, which ones the user can choose from, which level is reached |
 | `step`, `step_*` | The steps. Each answers with a verdict: done, not me, or a screen |
+| `step_key`, `duty_key` | Security keys and passkeys: the steps, the passkeys next to a password, and the registration |
+| `step_ticket`, `porter` | Kerberos tickets, and who has one. `Porter.user_of` finds nobody until there are users from Kerberos and LDAP |
 | `guard` | The lock after failed logins |
 | `identity` | The cookies |
 | `library` | Flows, rules and gates of each realm, kept while the version of the realm is current |
@@ -41,7 +43,7 @@ What the next units add, and where:
 
 | Unit | Place |
 | --- | --- |
-| Security keys, passkeys, Kerberos | A `Kind` in `step.blood`, its verdict, and a screen. Registering a key is a [required action](#required-actions) |
+| Users from Kerberos and LDAP | `Porter.user_of`: the user of a provider for a principal whose ticket was right |
 | Organizations | The step `organization` lets everybody pass until then. An invitation is one more kind of link, and `counter.register` gets it in `token` |
 | Identity providers | The screen `Broker` sends the browser to `/realms/{realm}/broker/{alias}/login` |
 | Another protocol | A layer for `antigen.Protocol` |
@@ -157,7 +159,7 @@ provide { antigen.Hemostat.Live(options, places) } {
 | Check a one-time code | `otp.devices`, then `otp.check` |
 | Set up an authenticator app | `otp.new_secret`, `OtpPolicy.uri`, `otp.secret_text`, then `otp.enrol` |
 | Recovery codes | `recovery.new_codes`, `recovery.store`, `recovery.check`, `recovery.supply` |
-| Register a security key or a passkey | `passkey.begin_registration`, then `passkey.register` |
+| Register a security key or a passkey | `passkey.begin_registration`, then `passkey.register`, or `passkey.check` and `Found.store` in a transaction |
 | Log in with one | `passkey.begin_login`, then `passkey.log_in` |
 | The keys of a user, for a page | `passkey.keys` |
 | Read, check and write a password policy | `policy.parse`, `Policy.check_lists`, `Policy.text` |
@@ -175,7 +177,7 @@ provide { antigen.Hemostat.Live(options, places) } {
 - **Answer `Busy` with status 503.** It is no wrong password, so do not count it.
 - **Log `ListMissing` and `Ready.warnings`.** Only an administrator can do something about them.
 - **Stay outside of transactions.** `password.check`, `password.prepare`, `credential.prepare`, `otp.check`,
-  `passkey.register` and `passkey.log_in` must not run inside one. The first three are slow. A code or a challenge that
+  `passkey.register`, `passkey.check` and `passkey.log_in` must not run inside one. The first three are slow. A code or a challenge that
   was used up works again if the transaction around the others fails. `credential.store` belongs in the transaction that
   creates the user.
 - **Check the policy when a realm is saved.** `policy.parse` and then `check_lists`. Answer `Rejected` with
@@ -214,12 +216,12 @@ What callers must do for them:
 
 - **Keep the note on the server** and throw it away when the form comes. It has the challenge. A new page needs a new one.
 - **Pass the user who began to log in** as `user_id`, and `.None` if nobody did yet. `log_in` says whose key it was. Check
-  after it whether the account is enabled and not locked, and count refusals as failed logins.
+  after it whether the account is enabled. A temporary lock and refusals do not matter, because nobody guesses a key.
 - **Give `Site.of_url` the address that the browser sees**, from the configured host name. Never take it from a header that
   a client can set.
-- **Pass the certificates that the server trusts** to `register` as `roots`: those of the system, and those of the
-  makers that the administrator added. They count only for a realm that asks for an attestation or lists accepted
-  AAGUIDs. With none, a realm that asks for one accepts only keys that vouch for themselves.
+- **Pass the certificates of the makers** that the administrator trusts to `register` as `roots`: `Cannula.authorities`. They
+  count only for a realm that asks for an attestation or lists accepted AAGUIDs. With none, a realm that asks for one
+  accepts only keys that vouch for themselves.
 - **Offer passkeys on the login page** if `Rules.passkeys.is_offered` and the feature `passkeys` is on.
 - **Ask for the password again** before somebody registers or deletes a key, as Keycloak's `max_auth_age` does.
 - **Write `Report.event` and `Report.detail`** in the event, with `web_authn_registration_error` or

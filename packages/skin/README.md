@@ -43,7 +43,7 @@ The script finds the elements by the ids of Keycloak's templates, and the fields
 
 | Element | What it has |
 | --- | --- |
-| `form#register` | `data-webauthn` with `RegisterPage.settings`, and the hidden fields `clientDataJSON`, `attestationObject`, `publicKeyCredentialId`, `authenticatorLabel`, `transports`, `authenticatorAttachment` and `error` |
+| `form#register` | `data-webauthn` with `RegisterPage.settings`, the texts `data-label` and `data-label-prompt`, and the hidden fields `clientDataJSON`, `attestationObject`, `publicKeyCredentialId`, `authenticatorLabel`, `transports`, `authenticatorAttachment` and `error` |
 | `#registerWebAuthn` | The button that begins a registration |
 | `form#webauth` | `data-webauthn` with `LoginPage.settings`, and the hidden fields `clientDataJSON`, `authenticatorData`, `signature`, `credentialId`, `userHandle` and `error` |
 | `#authenticateWebAuthnButton` | The button or link that begins a login |
@@ -59,7 +59,8 @@ If something goes wrong, the field `error` has what the browser said, and the fo
 enough: further ones do nothing until the server answers. If somebody goes back to the page, the button works again, but the
 challenge was used, so the server has to answer with a new page.
 
-No page is drawn for this yet. `mirror.passkey` has small ones for trying the script.
+The buttons are hidden until the script runs, and a browser without scripts reads why nothing happens. `key.blood` has the
+pages, and `KeyOffer` is what `login_page`, `login_username_page` and `login_password_page` take to offer passkeys.
 
 ### Frames and the end of a logout
 
@@ -80,7 +81,10 @@ application in a frame and then goes on. Without the script it has a link.
 | `register_page`, `update_profile_page`, `update_email_page` | `register`, `login-update-profile`, `update-email` |
 | `forgotten_page`, `otp_reset_page`, `confirm_address_page` | `login-reset-password`, `login-reset-otp`, `login-verify-email` |
 | `terms_page`, `delete_credential_page`, `delete_account_page` | `terms`, `delete-credential`, `delete-account-confirm` |
+| `key_page`, `passkey_page` | `webauthn-authenticate`, `login-passkeys-conditional-authenticate` |
+| `key_register_page`, `key_problem_page` | `webauthn-register`, `webauthn-error` |
 | `relay_page` | The page of `form_post` |
+| `ticketless_page` | The page for a browser without a Kerberos ticket |
 | `info_page`, `error_page`, `code_page`, `CLI_SPLASH` | `info`, `error`, `code`, `cli_splash` |
 | `expired_page`, `logout_page`, `consent_page` | `login-page-expired`, `logout-confirm`, `login-oauth-grant` |
 | `farewell_page` | `frontchannel-logout` |
@@ -89,7 +93,6 @@ Not drawn yet, with the unit of [order.md](../../docs/parity/order.md) that need
 
 | Keycloak template | Unit |
 | --- | --- |
-| `webauthn-authenticate`, `webauthn-register`, `webauthn-error`, `passkeys`, `login-passkeys-conditional-authenticate` | U22 |
 | `login-x509-info` | U26 |
 | `login-oauth2-device-verify-user-code` | U30 |
 | `saml-post-form` | U42 |

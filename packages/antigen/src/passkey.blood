@@ -101,7 +101,13 @@ pub fn Why.of_registration(r: Why) -> Report {
         .LabelTaken => { is_browser = true; "webauthn-error-duplicated-device" }
         _ => usual,
     }
-    Report { message: antigen.Violation { key, words }, event: if is_browser { "invalid_user_credentials" } else { "invalid_registration" }, detail: .Some(r.text()) }
+    // The words of Keycloak for a registration.
+    let text = match r {
+        .Incomplete => "Input data does not match expected form",
+        .Answer { why: .WrongOrigin { origin } } => "The collectedClientData origin '$origin' doesn't match any of the preconfigured server origin.",
+        _ => r.text(),
+    }
+    Report { message: antigen.Violation { key, words }, event: if is_browser { "invalid_user_credentials" } else { "invalid_registration" }, detail: .Some(text) }
 }
 
 /// What to say after a login that did not work.
@@ -114,7 +120,9 @@ pub fn Why.of_login(r: Why) -> Report {
         .Unknown => ("webauthn-error-user-not-found", "user_not_found", false),
         _ => ("webauthn-error-auth-verification", "invalid_user_credentials", true),
     }
-    Report { message: antigen.Violation { key }, event, detail: if has_detail { .Some(r.text()) } else { .None } }
+    // The words of Keycloak for a login.
+    let text = if r is .Answer { why: .BadSignature } { "Assertion signature is not valid." } else { r.text() }
+    Report { message: antigen.Violation { key }, event, detail: if has_detail { .Some(text) } else { .None } }
 }
 
 // ---------------------------------------------------------------- challenges
@@ -288,14 +296,6 @@ pub fn keys(rules: antigen.Rules, kind: Kind, user_id: str) -> Vec<Key> needs { 
 
 fn policy_of(rules: antigen.Rules, kind: Kind) -> view KeyPolicy from { rules } { match kind { .SecondFactor => rules.security_keys, .Passwordless => rules.passkeys } }
 
-/// Texts of the page in the language of the user.
-pub struct Texts {
-    /// `webauthn-registration-init-label`, the first idea for a label.
-    pub label: str,
-    /// `webauthn-registration-init-label-prompt`, the question for one.
-    pub label_prompt: str,
-}
-
 /// What a page needs for a registration.
 pub struct RegisterPage {
     /// Keep it on the server until the form comes back, and give it to [[register]] then.
@@ -304,8 +304,8 @@ pub struct RegisterPage {
     pub settings: str,
 }
 
-/// The names in the settings are those of Keycloak's `registerByWebAuthn`.
-pub fn begin_registration(rules: antigen.Rules, kind: Kind, site: Site, user_id: str, username: str, texts: Texts) -> RegisterPage needs { sql.Db, std.sys.Random } fails { sql.Error, clot.Error } {
+/// The names in the settings are those of Keycloak's `registerByWebAuthn`. The page adds the texts that ask for a label.
+pub fn begin_registration(rules: antigen.Rules, kind: Kind, site: Site, user_id: str, username: str) -> RegisterPage needs { sql.Db, std.sys.Random } fails { sql.Error, clot.Error } {
     let policy = policy_of(rules, kind)
     let challenge = new_challenge(policy.register_lifespan)?
     let known: Vec<str> = if policy.is_once_each { [own.key_id.clone() for own in keys(rules, kind, user_id)?] } else { [] }
@@ -324,8 +324,6 @@ pub fn begin_registration(rules: antigen.Rules, kind: Kind, site: Site, user_id:
         o.field_str("userVerificationRequirement", policy.user_verification)
         o.field_i64("createTimeout", policy.timeout.to_i64())
         o.field_str("excludeCredentialIds", std.text.join(known, ","))
-        o.field_str("initLabel", texts.label)
-        o.field_str("initLabelPrompt", texts.label_prompt)
     }
     RegisterPage { note: challenge.note(), settings: out.finish() }
 }
@@ -376,14 +374,15 @@ priv fn KeyPolicy.check_attachment(p: KeyPolicy, attachment: str) fails { Refusa
     if p.attachment != attachment { fail Refusal { why: .AttachmentWrong { attachment: attachment.clone(), wanted: p.attachment.clone() } } }
 }
 
-/// Checks the answer of the browser and stores the new key. `note` is that of the page, and `roots` are the
-/// certificates that the server trusts. A challenge that was looked at is used up, also if the answer was wrong,
-/// so the next attempt needs a new page.
+/// A key that was checked, and that nobody has stored yet.
+pub struct Found { kind: Kind, id: Vec<u8>, aaguid: str, own: plasma.Credential }
+
+/// Checks the answer of the browser. `note` is that of the page, and `roots` are the certificates of the makers that
+/// the server trusts. A challenge that was looked at is used up, also if the answer was wrong, so the next attempt
+/// needs a new page.
 ///
 /// Do not call this inside a transaction: if that failed later, the challenge would work once more.
-pub fn register(rules: antigen.Rules, kind: Kind, site: Site, roots: [clot.Certificate], user_id: str, note: str, form: RegisterForm) -> Enrolled
-    needs { sql.Db, std.sys.Random } fails { sql.Error, clot.Error, Refusal }
-{
+pub fn check(rules: antigen.Rules, kind: Kind, site: Site, roots: [clot.Certificate], note: str, form: RegisterForm) -> Found needs { sql.Db } fails { sql.Error, Refusal } {
     if !form.error.is_empty() { fail Refusal { why: .Browser { error: form.error.clone() } } }
     let policy = policy_of(rules, kind)
     let challenge = spend(rules.realm_id, note)?
@@ -398,28 +397,37 @@ pub fn register(rules: antigen.Rules, kind: Kind, site: Site, roots: [clot.Certi
         public_key: std.enc.base64_str(made.key.write(), .UrlNoPad), format: .Some(made.format.clone()), transports: .Some(transports_of(form.transports)),
         can_have_backup: .Some(made.flags.can_have_backup()), has_backup: .Some(made.flags.has_backup()),
     }
-    let id = antigen.new_id()?
-    let label = form.authenticator_label.clone()
     let own = plasma.Credential {
-        type: .Some(kind.type_name()), user_label: .Some(label.clone()), created_date: .Some(now), secret_data: .Some("{}"), credential_data: .Some(data.write(.None)),
+        type: .Some(kind.type_name()), user_label: .Some(form.authenticator_label.clone()), created_date: .Some(now), secret_data: .Some("{}"), credential_data: .Some(data.write(.None)),
     }
-    sql.tx_write(|mut tx: sql.Tx| -> () {
-        provide { sql.InTx(tx.id()) } {
-            let stored = antigen.lock(rules.realm_id, user_id)?
-            antigen.check_label(stored, kind.type_name(), id, own.user_label) catch {
-                antigen.Refused.LabelTaken => fail Refusal { why: .LabelTaken },
-                _ => fail Refusal { why: .LabelUnusable },
-            }
-            marrow.credential.create(rules.realm_id, user_id, id, own, now)?
-            if !marrow.credential.claim_key(rules.realm_id, id, made.id)? { fail Refusal { why: .IdTaken } }
-        }
-    })?
-    Enrolled { id, key_id: std.enc.base64_str(made.id, .UrlNoPad), label, aaguid: made.aaguid.clone() }
+    Found { kind, id: made.id.clone(), aaguid: made.aaguid.clone(), own }
+}
+
+/// Stores the key, in the transaction of the caller.
+pub fn Found.store(f: Found, rules: antigen.Rules, user_id: str) -> Enrolled needs { sql.Db, std.sys.Random } fails { sql.Error, clot.Error, Refusal } {
+    let id = antigen.new_id()?
+    let stored = antigen.lock(rules.realm_id, user_id)?
+    antigen.check_label(stored, f.kind.type_name(), id, f.own.user_label) catch {
+        antigen.Refused.LabelTaken => fail Refusal { why: .LabelTaken },
+        _ => fail Refusal { why: .LabelUnusable },
+    }
+    marrow.credential.create(rules.realm_id, user_id, id, f.own, f.own.created_date ?? 0)?
+    if !marrow.credential.claim_key(rules.realm_id, id, f.id)? { fail Refusal { why: .IdTaken } }
+    Enrolled { id, key_id: std.enc.base64_str(f.id, .UrlNoPad), label: f.own.user_label.clone() ?? "", aaguid: f.aaguid.clone() }
+}
+
+/// [[check]] and then [[Found.store]], where nothing else changes with them.
+pub fn register(rules: antigen.Rules, kind: Kind, site: Site, roots: [clot.Certificate], user_id: str, note: str, form: RegisterForm) -> Enrolled
+    needs { sql.Db, std.sys.Random } fails { sql.Error, clot.Error, Refusal }
+{
+    let found = check(rules, kind, site, roots, note, form)?
+    sql.tx_write(|mut tx: sql.Tx| -> Enrolled { provide { sql.InTx(tx.id()) } { found.store(rules, user_id)? } })?
 }
 
 // ---------------------------------------------------------------- login
 
 /// What a page needs for a login with a key.
+@derive(Eq, Show)
 pub struct LoginPage {
     /// Keep it on the server until the form comes back, and give it to [[log_in]] then.
     pub note: str,
@@ -472,10 +480,17 @@ pub struct Entered {
     pub is_verification_checked: bool,
 }
 
+/// The user in a `userHandle`, or `.None` if it names nobody.
+fn user_named(handle: str) -> Option<str> {
+    if plasma.java.is_blank(handle) { return .None }
+    let .Some(bytes) = from_base64url(handle) else { return .None }
+    (try std.bytes.to_str(bytes)).ok()
+}
+
 /// Who the answer is about. A key that is stored on its authenticator names the user itself.
 priv fn find_user(user_id: Option<str>, handle: str) -> str fails { Refusal } {
     if plasma.java.is_blank(handle) { return user_id.clone() ?? fail Refusal { why: .Unknown } }
-    let named = std.bytes.to_str(decoded(handle)?) catch { _ => fail Refusal { why: .Unknown } }
+    let named = user_named(handle) ?? fail Refusal { why: .Unknown }
     if user_id is .Some(own) { if own != named { fail Refusal { why: .OtherUser { user_id: named } } } }
     named
 }

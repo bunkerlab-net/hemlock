@@ -33,11 +33,11 @@ Everything Keycloak shows to people. Templates are FreeMarker files in `themes/s
 | PAGE-LOGIN-25 | `select-authenticator.ftl` | Choose another authentication method | `themes/src/main/resources/theme/base/login/select-authenticator.ftl` | default | skin | done |
 | PAGE-LOGIN-26 | `select-organization.ftl` | Choose an organization | `themes/src/main/resources/theme/base/login/select-organization.ftl` | default | skin | missing |
 | PAGE-LOGIN-27 | `login-x509-info.ftl` | Confirm the certificate identity | `themes/src/main/resources/theme/base/login/login-x509-info.ftl` | default | skin | missing |
-| PAGE-LOGIN-28 | `webauthn-authenticate.ftl` | Log in with a security key | `themes/src/main/resources/theme/base/login/webauthn-authenticate.ftl` | default | skin | missing |
-| PAGE-LOGIN-29 | `webauthn-register.ftl` | Register a security key | `themes/src/main/resources/theme/base/login/webauthn-register.ftl` | default | skin | missing |
-| PAGE-LOGIN-30 | `webauthn-error.ftl` | Security key failed | `themes/src/main/resources/theme/base/login/webauthn-error.ftl` | default | skin | missing |
-| PAGE-LOGIN-31 | `passkeys.ftl` | Shared part: passkey script for other pages | `themes/src/main/resources/theme/base/login/passkeys.ftl` | default | skin | missing |
-| PAGE-LOGIN-32 | `login-passkeys-conditional-authenticate.ftl` | Passkey login with autofill | `themes/src/main/resources/theme/base/login/login-passkeys-conditional-authenticate.ftl` | default | skin | missing |
+| PAGE-LOGIN-28 | `webauthn-authenticate.ftl` | Log in with a security key | `themes/src/main/resources/theme/base/login/webauthn-authenticate.ftl` | default | skin | done |
+| PAGE-LOGIN-29 | `webauthn-register.ftl` | Register a security key | `themes/src/main/resources/theme/base/login/webauthn-register.ftl` | default | skin | done |
+| PAGE-LOGIN-30 | `webauthn-error.ftl` | Security key failed | `themes/src/main/resources/theme/base/login/webauthn-error.ftl` | default | skin | done |
+| PAGE-LOGIN-31 | `passkeys.ftl` | Shared part: passkey script for other pages | `themes/src/main/resources/theme/base/login/passkeys.ftl` | default | skin | done |
+| PAGE-LOGIN-32 | `login-passkeys-conditional-authenticate.ftl` | Passkey login with autofill | `themes/src/main/resources/theme/base/login/login-passkeys-conditional-authenticate.ftl` | default | skin | done |
 | PAGE-LOGIN-33 | `delete-credential.ftl` | Confirm that a credential is deleted | `themes/src/main/resources/theme/base/login/delete-credential.ftl` | default | skin | done |
 | PAGE-LOGIN-34 | `delete-account-confirm.ftl` | Confirm that the account is deleted | `themes/src/main/resources/theme/base/login/delete-account-confirm.ftl` | default | skin | done |
 | PAGE-LOGIN-35 | `logout-confirm.ftl` | Confirm logout | `themes/src/main/resources/theme/base/login/logout-confirm.ftl` | default | skin | done |

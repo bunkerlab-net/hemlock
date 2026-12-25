@@ -48,7 +48,7 @@ provide { graft.Clamp.Live(places, graft.share_of_one(options.places())) } {
 
 ## Settings
 
-`Options` has them. The part of the server that uses this package has to add them to `heart.settings()`, which refuses names that it does not know.
+`Options` has them. `heart` reads them, and `antigen.Porter` passes them on.
 
 | Name | Meaning | Default |
 | --- | --- | --- |
