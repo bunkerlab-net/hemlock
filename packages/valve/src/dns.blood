@@ -1,0 +1,144 @@
+/// Finds the KDCs of a realm through SRV records (RFC 2782 and RFC 4120, section 7.2.3).
+///
+/// Blood asks the system for addresses only, so this asks the name servers itself, over TCP, which every
+/// server has to offer (RFC 7766). A wrong answer cannot let anybody in: see `check_password`.
+namespace valve
+
+priv const MAX_KDCS: u64 = 8
+priv const MAX_NAME_SERVERS: u64 = 3
+/// How many steps a compressed name may take.
+priv const MAX_LABELS: u64 = 128
+
+priv struct Service { priority: u16, weight: u16, post: Post }
+
+/// The KDCs of a realm in the order of their priority.
+fn locate(realm: str, resolver: str, deadline: u64) -> Vec<Post> needs { graft.Supply, std.sys.Fs } fails { Error } {
+    let servers = name_servers(resolver)
+    let why = "DNS has no KDC for it"
+    // Whoever has only the second record still listens on TCP, as every KDC must.
+    for proto in ["_tcp", "_udp"] {
+        let name = "_kerberos.$proto.$realm"
+        for i in 0..servers.len() {
+            let now = lumen.now_ns()
+            let share = deadline.saturating_sub(now) / (servers.len() - i + 1)
+            match try ask_name_server(servers[i], name, now + share) {
+                .Err(fault) => { why = "the name server ${servers[i].host} does not answer: $fault"; continue }
+                .Ok(found) => {
+                    if !found.is_empty() { return found }
+                    break
+                }
+            }
+        }
+    }
+    fail Error.Unreachable { realm: realm.clone(), why }
+}
+
+/// Reads `/etc/resolv.conf`. Without one, the server is on this machine.
+priv fn name_servers(path: str) -> Vec<Post> needs { std.sys.Fs } {
+    let servers: Vec<Post> = []
+    let text = match try std.sys.Fs.read_regular_bounded(path, 65_536) { .Ok(bytes) => std.text.from_utf8_lossy(bytes), .Err(_) => "" }
+    for line in text.lines() {
+        let words = std.text.split_whitespace(line)
+        if words.len() < 2 || words[0] != "nameserver" || servers.len() == MAX_NAME_SERVERS { continue }
+        // Tests add a port.
+        if Post.parse(words[1]) is .Some(post) { servers.push(Post { host: post.host, port: if words[1].contains(":") { post.port } else { 53 } }) }
+    }
+    if servers.is_empty() { servers.push(Post { host: "127.0.0.1", port: 53 }) }
+    servers
+}
+
+priv fn ask_name_server(server: Post, name: str, deadline: u64) -> Vec<Post> needs { graft.Supply } fails { graft.Error } {
+    let random = std.sys.Random.bytes(2) catch { std.os.Errno { .. } => fail graft.Error.NoEntropy }
+    if random.len() != 2 { fail graft.Error.NoEntropy }
+    let id = (random[0].to_u16() << 8) | random[1].to_u16()
+    let .Some(query) = srv_query(name, id) else { fail graft.Error.BadName }
+    let reply = converse(server, query, .Two, 65_535, deadline)?
+    read_services(reply, id)?
+}
+
+/// A question for the SRV records of a name, or `.None` if it is not a name.
+fn srv_query(name: str, id: u16) -> Option<Vec<u8>> {
+    if name.len() > 250 { return .None }
+    let out: Vec<u8> = []
+    out.push_u16_be(id)
+    // One question, and the server shall look for the answer.
+    out.push_bytes([1, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+    for label in name.split(".") {
+        let bytes: [u8] = label
+        if bytes.len == 0 || bytes.len > 63 { return .None }
+        for byte in bytes { if !std.text.is_ascii_alnum(byte) && byte != '-' && byte != '_' { return .None } }
+        out.push(bytes.len.to_u8())
+        out.push_bytes(bytes)
+    }
+    // The end of the name, SRV, internet.
+    out.push_bytes([0, 0, 33, 0, 1])
+    .Some(out)
+}
+
+priv fn bad_answer(why: str) -> graft.Error { graft.Error.Garbled { why: why.clone() } }
+
+/// Reads a name from `at` on, and moves `at` behind it. A name may point to an earlier place.
+priv fn read_domain(bytes: [u8], mut at: u64) -> str fails { graft.Error } {
+    let labels: Vec<str> = []
+    let pos = at
+    let jumped = false
+    for _ in 0..MAX_LABELS {
+        let .Some(len) = graft.byte_at(bytes, pos) else { fail bad_answer("a name ends too early") }
+        if len >= 0xc0 {
+            let .Some(low) = graft.byte_at(bytes, pos + 1) else { fail bad_answer("a name ends too early") }
+            if !jumped { at = pos + 2 }
+            jumped = true
+            pos = ((len & 0x3f).to_u64() << 8) | low.to_u64()
+            continue
+        }
+        if len == 0 {
+            if !jumped { at = pos + 1 }
+            return std.text.join(labels, ".")
+        }
+        let from = pos + 1
+        let to = from + len.to_u64()
+        if len > 63 || to > bytes.len { fail bad_answer("a name is damaged") }
+        labels.push(clean_text(bytes[from..to]) catch { _ => fail bad_answer("a name is not text") })
+        pos = to
+    }
+    fail bad_answer("a name has no end")
+}
+
+priv fn short(bytes: [u8], at: u64) -> u16 fails { graft.Error } {
+    if at + 2 > bytes.len { fail bad_answer("the answer ends too early") }
+    std.bytes.load_u16_be(bytes, at)
+}
+
+/// The services in an answer, best first. A name that does not exist has none.
+fn read_services(bytes: [u8], id: u16) -> Vec<Post> fails { graft.Error } {
+    let flags = short(bytes, 2)?
+    if short(bytes, 0)? != id || flags & 0x8000 == 0 { fail bad_answer("the answer is for another question") }
+    let code = flags & 0x000f
+    if code == 3 { return [] }
+    if code != 0 { fail bad_answer("the name server has error $code") }
+    let questions = short(bytes, 4)?
+    let answers = short(bytes, 6)?
+    let at: u64 = 12
+    for _ in 0..questions {
+        let _ = read_domain(bytes, mut at)?
+        at += 4
+    }
+    let found: Vec<Service> = []
+    for _ in 0..answers {
+        let _ = read_domain(bytes, mut at)?
+        let kind = short(bytes, at)?
+        let len = short(bytes, at + 8)?.to_u64()
+        let data = at + 10
+        at = data + len
+        // An answer may also have an alias.
+        if kind != 33 { continue }
+        let (priority, weight, port) = (short(bytes, data)?, short(bytes, data + 2)?, short(bytes, data + 4)?)
+        let target = data + 6
+        let host = read_domain(bytes, mut target)?
+        // An empty name says that there is no such service.
+        if !host.is_empty() && port != 0 { found.push(Service { priority, weight, post: Post { host, port } }) }
+    }
+    found.sort_by({ (a: Service, b: Service) -> std.Ordering => if a.priority != b.priority { a.priority.cmp(b.priority) } else { b.weight.cmp(a.weight) } })
+    found.truncate(MAX_KDCS)
+    [Post { host: service.post.host.clone(), port: service.post.port } for service in found]
+}

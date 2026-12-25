@@ -1,0 +1,187 @@
+/// Opening tickets with our own keys, and deciding whether they count.
+namespace valve
+
+/// The checksum type that carries the flags of a GSS login (RFC 4121, section 4.1.1).
+priv const GSS_CHECKSUM: i64 = 0x8003
+priv const GSS_DELEGATE: u32 = 1
+priv const GSS_MUTUAL: u32 = 2
+
+/// When it is, and how much clocks may differ. Both in milliseconds.
+@derive(Copy)
+struct Moment { now: i64, skew: i64 }
+
+/// Our keys and the settings about them.
+struct Ring { settings: Settings, entries: Vec<KeyEntry> }
+
+fn Ring.load(settings: Settings) -> Ring needs { std.sys.Fs } fails { Error } {
+    Ring { settings: settings.clone(), entries: load_key_table(settings.key_table)? }
+}
+
+priv fn KeyEntry.is_for(e: KeyEntry, service: str, realm: str) -> bool {
+    std.text.eq_ignore_ascii_case(e.service, service) && std.text.eq_ignore_ascii_case(e.realm, realm)
+}
+
+/// What comes before the host, such as `HTTP`.
+priv fn service_class(service: str) -> str { std.text.ascii_upper_str(service.split("/")[0]) }
+
+/// Whether a ticket for this service is for us. All names of an account of Active Directory share one
+/// key, so the key alone does not tell. Another name counts if it is of the same kind and an
+/// administrator has put it into the key table.
+priv fn Ring.serves(r: Ring, service: str, realm: str) -> bool {
+    let own = r.settings
+    if std.text.eq_ignore_ascii_case(service, own.service) && std.text.eq_ignore_ascii_case(realm, own.service_realm) { return true }
+    if own.service != "*" && service_class(service) != service_class(own.service) { return false }
+    r.entries.any({ e => e.is_for(service, realm) })
+}
+
+/// Opens a ticket. The key with the version that the ticket names goes first. The others follow,
+/// because `ktpass` may write another version than the directory uses.
+fn Ring.open_ticket(r: Ring, ticket: Ticket) -> TicketPart fails { Refusal } {
+    let etype = ticket.sealed.etype
+    let service = ticket.service.shown()
+    let .Some(enctype) = clot.Enctype.from_number(etype) else { fail Refusal.OldEncryption { etype } }
+    if ticket.service.text().is_none() || !r.serves(service, ticket.realm) { fail Refusal.ForeignService { service: "$service@${ticket.realm}" } }
+    let tried = false
+    for named in [true, false] {
+        for entry in r.entries {
+            if entry.key.enctype != enctype || !entry.is_for(service, ticket.realm) || (ticket.sealed.version == .Some(entry.version)) != named { continue }
+            tried = true
+            let plain = entry.key.decrypt(USE_TICKET, ticket.sealed.cipher) catch { _ => continue }
+            let part = try TicketPart.read(plain)
+            std.crypto.Wipe.wipe_in_place(mut plain)
+            return match move part { .Ok(good) => good, .Err(fault) => fail garbled(fault) }
+        }
+    }
+    if tried { fail Refusal.Undecryptable }
+    fail Refusal.NoKey { service, version: ticket.sealed.version, etype }
+}
+
+fn garbled(fault: graft.BerError) -> Refusal { Refusal.Garbled { why: "${fault.fault} at ${fault.at}" } }
+
+fn RawKey.into_key(move k: RawKey) -> clot.EnctypeKey fails { Refusal } {
+    let etype = k.etype
+    let .Some(enctype) = clot.Enctype.from_number(etype) else { fail Refusal.OldEncryption { etype } }
+    let key = try clot.EnctypeKey.new(enctype, k.bytes)
+    k.wipe()
+    match move key { .Ok(good) => good, .Err(_) => fail Refusal.Garbled { why: "a key has the wrong length" } }
+}
+
+priv fn is_below(realm: str, parent: str) -> bool { realm.ends_with(".$parent") }
+
+/// Whether `realm` is on the way from one realm to another in a tree of names: from the first one up to
+/// the closest realm above both, and down to the second.
+fn is_on_way(realm: str, from: str, to: str) -> bool {
+    if realm == from || realm == to { return true }
+    if !is_below(from, realm) && !is_below(to, realm) { return false }
+    // A realm above both is only on the way if nothing below it is above both.
+    let closest = to.clone()
+    while !(closest == from || is_below(from, closest)) {
+        closest = (try std.text.split_once(closest, ".")).ok().map({ move pair => pair.after.clone() }) ?? ""
+        if closest.is_empty() { return true }
+    }
+    realm.len() >= closest.len()
+}
+
+/// Checks the realms that a ticket came through. The KDC says with a flag that it has done so.
+/// Otherwise each has to be known: on the way, or allowed by the settings.
+priv fn check_way(part: TicketPart, settings: Settings) fails { Refusal } {
+    if part.transit.is_empty() || has_flag(part.flags, FLAG_TRANSIT_CHECKED) { return }
+    let realms = clean_text(part.transit) catch { _ => fail Refusal.Garbled { why: "the list of realms is not text" } }
+    if part.transit_kind != 1 { fail Refusal.Detour { realms } }
+    for realm in realms.split(",") {
+        // Shortened names are not expanded, so they match nothing here.
+        if !settings.allows(realm) && !is_on_way(realm, part.realm, settings.service_realm) { fail Refusal.Detour { realms } }
+    }
+}
+
+/// Whom an opened ticket stands for, if it counts now.
+fn TicketPart.vouch(part: TicketPart, settings: Settings, at: Moment) -> Principal fails { Refusal } {
+    if has_flag(part.flags, FLAG_INVALID) { fail Refusal.NotYetValid }
+    if part.starts_at > at.now + at.skew { fail Refusal.NotYetValid }
+    if part.ends_at < at.now - at.skew { fail Refusal.Expired }
+    if part.is_restricted { fail Refusal.Restricted }
+    // RFC 8062: a KDC may give anybody a ticket under this name.
+    if part.client.parts.is_empty() || part.client.parts[0] == "WELLKNOWN" || part.realm.starts_with("WELLKNOWN:") { fail Refusal.Anonymous }
+    check_way(part, settings)?
+    let .Some(principal) = Principal.of(part.client, part.realm) else { fail Refusal.Garbled { why: "the name of the user is not usable" } }
+    principal
+}
+
+/// A login that is right so far. Nobody has checked yet whether it is a copy.
+struct Admission {
+    principal: Principal,
+    session: clot.EnctypeKey,
+    subkey: Option<clot.EnctypeKey>,
+    time: i64,
+    micros: i64,
+    /// Whether the browser wants a proof that we could open the ticket.
+    wants_proof: bool,
+    /// A KRB-CRED with the ticket that the user passes on.
+    passed_on: Option<Vec<u8>>,
+    /// The same for every copy of this login, and different for every other.
+    print: str,
+}
+
+/// The key for signatures, which the browser may have chosen itself.
+fn Admission.signing_key(a: Admission) -> view clot.EnctypeKey from { a } { if a.subkey is .Some(key) { key } else { a.session } }
+
+/// Checks an AP-REQ from a GSS login.
+fn Ring.admit(r: Ring, request: [u8], at: Moment) -> Admission fails { Refusal } {
+    let message = ApRequest.read(request) catch { fault => fail garbled(fault) }
+    if has_flag(message.options, OPTION_USER_TO_USER) { fail Refusal.Mismatch { why: "the ticket is for a user and not for a service" } }
+    let part = r.open_ticket(message.ticket)?
+    let principal = part.vouch(r.settings, at)?
+    let session = (std.mem.replace(mut part.key, RawKey { etype: 0, bytes: [] })).into_key()?
+
+    if message.authenticator.etype != session.enctype.number() { fail Refusal.Mismatch { why: "the authenticator has another encryption than the ticket" } }
+    let plain = session.decrypt(USE_AUTHENTICATOR, message.authenticator.cipher) catch { _ => fail Refusal.Mismatch { why: "the sender does not have the key of the ticket" } }
+    let read = try Authenticator.read(plain)
+    std.crypto.Wipe.wipe_in_place(mut plain)
+    let proof = match move read { .Ok(good) => move good, .Err(fault) => fail garbled(fault) }
+    if proof.is_restricted { fail Refusal.Restricted }
+    if !proof.client.is_same(part.client) || proof.realm != part.realm { fail Refusal.Mismatch { why: "the authenticator names another user than the ticket" } }
+    if proof.micros < 0 || proof.micros > 999_999 { fail Refusal.Garbled { why: "the time of the authenticator is wrong" } }
+    let difference_ms = proof.time + proof.micros / 1_000 - at.now
+    if difference_ms > at.skew || difference_ms < -at.skew { fail Refusal.Clock { difference_ms } }
+
+    let .Some((kind, checksum)) = proof.checksum else { fail Refusal.Mismatch { why: "the authenticator has no GSS flags" } }
+    if kind != GSS_CHECKSUM { fail Refusal.Mismatch { why: "the authenticator has no GSS flags" } }
+    let (flags, passed_on) = read_gss_flags(checksum)?
+    // It may have the key of a ticket that is passed on.
+    std.crypto.Wipe.wipe_in_place(mut checksum)
+    let subkey: Option<clot.EnctypeKey> = match std.mem.replace(mut proof.subkey, .None) { .Some(raw) => .Some(raw.into_key()?), .None => .None }
+    Admission {
+        principal, session, subkey, time: proof.time, micros: proof.micros, wants_proof: flags & GSS_MUTUAL != 0, passed_on,
+        print: std.enc.hex_32(std.crypto.sha256(message.authenticator.cipher)),
+    }
+}
+
+/// Reads the flags, and the ticket that is passed on. Between them are channel bindings, which name the
+/// TLS connection of the browser. A gateway may end that connection, so they are not compared.
+priv fn read_gss_flags(checksum: [u8]) -> (u32, Option<Vec<u8>>) fails { Refusal } {
+    let r = std.bytes.Reader.new(checksum)
+    let len = r.u32_le()
+    let bindings = r.skip(16)
+    let .Some(flags) = r.u32_le() else { fail Refusal.Garbled { why: "the GSS flags are too short" } }
+    if len != .Some(16) || bindings.is_none() { fail Refusal.Garbled { why: "the GSS flags have another form" } }
+    if flags & GSS_DELEGATE == 0 || r.u16_le() != .Some(1) { return (flags, .None) }
+    let .Some(size) = r.u16_le() else { return (flags, .None) }
+    (flags, r.take(size.to_u64()).map({ move bytes => bytes.to_vec() }))
+}
+
+/// The AP-REP: the time of the browser, under the key that only the ticket had.
+fn Admission.proof(a: Admission) -> Vec<u8> needs { std.sys.Random } fails { clot.Error } {
+    let inner = Writer.new()
+    let part = inner.open(application(AP_REP_PART))
+    inner.time(0, a.time)
+    inner.number(1, a.micros)
+    inner.number(3, 0)
+    inner.close(part)
+    let w = Writer.new()
+    let message = w.open(application(AP_REP))
+    w.number(0, 5)
+    w.number(1, AP_REP.to_i64())
+    w.sealed(2, a.session, .None, USE_AP_REP, inner.finish())?
+    w.close(message)
+    w.finish()
+}

@@ -7,8 +7,10 @@ with the rules of a realm about them. The behaviour is that of Keycloak 26.8.4. 
 ## Use
 
 ```blood
-// One for the whole replica. All listeners share it, and so its limits hold for all of them.
-provide { antigen.Hemostat.Live(antigen.HemostatOptions.fit(processors, workers)) } {
+// One for the whole replica. All listeners share it, and so its limits hold for all of them. `options` is
+// `antigen.HemostatOptions.fit(processors, workers)`, and `places` is a `std.sync.Semaphore` with
+// `options.places()` permits, which `graft.Clamp` gets too.
+provide { antigen.Hemostat.Live(options, places) } {
     // What the realm and the server settings say. Make it anew when the realm changes.
     let rules = antigen.Rules.of_realm(realm, antigen.policy.Hashing.default())?
 
@@ -144,6 +146,9 @@ Helm chart. Whoever raises one of them has to raise the other.
 Each request that waits for its turn holds a worker. `HemostatOptions.fit(processors, workers)` leaves a quarter of the
 workers of each listener free, so that the server still answers everything else. The rest hash or wait, for up to 10
 seconds, and the next login gets `Busy` at once.
+
+A login that waits for a directory or a Kerberos server holds a worker too. It takes its place from the same `places`
+(`graft.Clamp`), so both kinds together never have more than three quarters.
 
 With 16 workers, 2 hashes at once and 200 logins with `pbkdf2`, a request for something else waited 90 seconds when
 every login could wait, and less than a millisecond when only 10 could.

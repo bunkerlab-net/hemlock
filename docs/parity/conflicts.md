@@ -35,6 +35,7 @@ Facts about Blood come from its 0.0.22 packages. Paths that start with `pkg/` or
 | CONF-25 | Regular expressions | Official packages only | A few patterns behave differently |
 | CONF-26 | Names of configuration options | Our naming | `KC_*` settings need a translation |
 | CONF-27 | Swagger UI | Blood only | No interactive API page |
+| CONF-28 | Large request heads on the HTTPS port | Official packages only | Large Kerberos tickets and tokens need a gateway |
 
 ## Browser code
 
@@ -265,6 +266,31 @@ Options:
 
 1. Leave it out, and refuse to start if `fips-mode` is on.
 2. Call a certified library through FFI.
+
+### CONF-28 Large request heads on the HTTPS port
+
+Affects HTTP-RULE-11 and FED-KRB-01, on port 8443 only. Port 8080 takes the 65,535 bytes of Keycloak.
+
+Evidence: Blood's server gives each connection 8,192 bytes and 32 lines for the head of a request, and has no setting for them. It also ends TLS itself, so Hemlock cannot read the head first, as it does on port 8080. Blood already has the limits for one connection (`Conn.with_limits`), but the server never calls it.
+
+The change in Blood is in `pkg/http/h1/conn.blood`:
+
+```blood
+// Two more fields of `Config`, with the limits of today:
+pub max_head: u64 = http.MAX_HEAD,
+pub max_headers: u64 = http.MAX_HEADERS,
+
+// `fresh_state`, which makes the state of every connection, uses them instead of 8192 and 32:
+max_head: sat_u32(cfg.max_head), max_body: 0, max_headers: std.num.min(cfg.max_headers, 0xffff).to_u16(),
+```
+
+Hemlock then sets 98,318 bytes and 256 lines, as in `packages/heart/src/shunt.blood`. Inferred: nothing else has to change, because the server reads 4 KiB at a time and keeps what it has.
+
+Options:
+
+1. Propose the change to the Blood project, and keep a gateway in front until then.
+2. End TLS in Hemlock with `pkg/tls`, as `lumen` does for outbound calls. This adds code that needs an audit.
+3. Keep the limit, and say so in the documentation.
 
 ## Data and files
 

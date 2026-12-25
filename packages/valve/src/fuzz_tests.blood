@@ -1,0 +1,156 @@
+/// Random and damaged input for everything that reads bytes or text from outside. A trap ends the whole
+/// test run, so these tests pass only if every reader returns an error instead.
+namespace valve
+
+/// Inputs for each seed. The runner uses eight seeds.
+priv const ROUNDS: u64 = 1_500
+
+priv fn random_bytes(mut rng: std.rand.Rng, limit: u64) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    for _ in 0..rng.below(limit) { bytes.push(rng.next().to_u8()) }
+    bytes
+}
+
+priv fn read_all(bytes: [u8]) {
+    let _ = try TicketPart.read(bytes)
+    let _ = try Authenticator.read(bytes)
+    let _ = try ApRequest.read(bytes)
+    for kind in [AS_REP, TGS_REP] { let _ = try KdcReply.read(bytes, kind) }
+    let _ = try KdcReplyPart.read(bytes)
+    let _ = try KdcError.read(bytes)
+    let _ = try read_cred(bytes)
+    let _ = try read_cred_part(bytes)
+    let _ = try read_key_table(bytes)
+    let _ = try read_services(bytes, 7)
+    for n: u64 in 0..70 { let _ = has_flag(bytes, n) }
+    let text = std.text.from_utf8_lossy(bytes)
+    let _ = try Krb5Config.parse(text.lines())
+    let _ = Post.parse(text)
+    let _ = srv_query(text, 7)
+}
+
+/// One valid message of each kind.
+priv fn valid_messages() -> Vec<Vec<u8>> needs { std.sys.Random } fails { clot.Error } {
+    let r = Recipe { limits: [1, 4], own_limits: [1], now: NOW }
+    let session = r.session()?
+    let error = Writer.new()
+    let message = error.open(application(KRB_ERROR))
+    error.number(0, 5)
+    error.number(1, 30)
+    error.time(4, NOW)
+    error.number(5, 0)
+    error.number(6, 25)
+    error.text(9, HERE)
+    error.name(10, Name.krbtgt(HERE))
+    error.bytes(12, OCTETS, hints(18, "EXAMPLE.ORGjohn", .Some(4_096)))
+    error.close(message)
+    // The part of a reply and of a KRB-CRED that is encrypted, as it is after decryption.
+    let part = Writer.new()
+    let inside = part.open(application(AS_REP_PART))
+    part.key(0, session)
+    let last = part.open(context(1))
+    part.close(last)
+    part.number(2, 7)
+    part.flags(4, [FLAG_FORWARDABLE])
+    for n: u8 in 5..8 { part.time(n, NOW) }
+    part.text(9, HERE)
+    part.name(10, Name.krbtgt(HERE))
+    part.close(inside)
+    let passed_on = cred("john", .None, NOW)?
+    let (ticket, open) = (r.ticket()?, (try read_cred(passed_on)).ok())
+    [
+        ticket_part(r, session), r.authenticator()?, r.request()?, error.finish(), our_table()?, part.finish(), passed_on,
+        if open is .Some(both) { both.1.cipher.clone() } else { [] },
+        reply(AS_REP, Name.parse("john"), HERE, ticket, session, USE_AS_REP, session, 7, Name.krbtgt(HERE), HERE, NOW)?,
+        std.bytes.of_str("[realms]\nA.ORG =\n{\nkdc = a:88\n}\n[libdefaults]\nclockskew = 5"), srv_query("_kerberos._tcp.A.ORG", 7) ?? [],
+        dns_answer(0, [(10, 1, 88, "kdc"), (0, 0, 0, "")]),
+    ]
+}
+
+priv fn damage(mut bytes: Vec<u8>, mut rng: std.rand.Rng) {
+    for _ in 0..rng.below(4) + 1 {
+        if bytes.is_empty() { return }
+        let at = rng.below(bytes.len())
+        match rng.below(5) {
+            0 => bytes[at] = rng.next().to_u8(),
+            1 => bytes[at] = bytes[at] ^ (1u8 << rng.below(8).to_u8()),
+            2 => bytes.truncate(at),
+            3 => { let _ = try bytes.remove(at) }
+            // The bytes that decide lengths and structure.
+            _ => bytes[at] = [0x00u8, 0x30, 0x7f, 0x80, 0x84, 0xff, 0xc0, 0x60][rng.below(8)],
+        }
+    }
+}
+
+test "random bytes never trap" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for _ in 0..ROUNDS { read_all(random_bytes(mut rng, 120)) }
+}
+
+test "damaged messages never trap" (seed: u64) {
+    provide { std.sys.Random.Live } {
+        let rng = std.rand.seeded(seed ^ 0x9e37)
+        let valid = valid_messages()?
+        for _ in 0..ROUNDS {
+            let bytes = valid[rng.below(valid.len())].clone()
+            damage(mut bytes, mut rng)
+            read_all(bytes)
+        }
+    }
+}
+
+test "a damaged token never lets anybody in" (seed: u64) {
+    provide { std.sys.Random.Live } {
+        let rng = std.rand.seeded(seed ^ 0x51ed)
+        let ring = our_ring()?
+        let r = Recipe { now: NOW }
+        let request = r.request()?
+        assert ring.admit(request, Moment { now: NOW, skew: 300_000 })?.principal.to_text() == "john@EXAMPLE.ORG"
+        let tokens = [framed(request), offered([KERBEROS, NTLM], framed(request), sign(r.subkey()?, false, "x")), offered([NTLM, KERBEROS], "", ""), continued(framed(request), "")]
+        let memory = std.enc.base64_str(offer_list([NTLM, KERBEROS]), .Standard)
+        for _ in 0..ROUNDS / 8 {
+            let token = tokens[rng.below(tokens.len())].clone()
+            damage(mut token, mut rng)
+            let checked: Vec<u8> = []
+            for before in [Option.Some(memory.clone()), .None] {
+                let step = try read_token(token, before)
+                // Both ways often find the same request, and often the damage missed it. One check is enough.
+                if step is .Ok(.Check { request: found, .. }) && found != checked && found != request {
+                    checked = found.clone()
+                    if (try ring.admit(found, Moment { now: NOW, skew: 300_000 })) is .Ok(admission) {
+                        // The damage hit something outside of the request, or a part that has no meaning, such
+                        // as the version of the key.
+                        assert admission.principal.to_text() == "john@EXAMPLE.ORG"
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Whether the check of a login notices a change in each byte of this part of the request.
+priv fn all_noticed(request: [u8], part: [u8]) -> bool fails { clot.Error, Error } {
+    let ring = our_ring()?
+    let start = std.bytes.find(request, 0, request.len, part)
+    for i in 0..part.len {
+        let bytes = request.to_vec()
+        bytes[start + i] = bytes[start + i] ^ 0x10
+        if (try ring.admit(bytes, Moment { now: NOW, skew: 300_000 })).is_ok() { return false }
+    }
+    true
+}
+
+// Two tests, because they run at the same time.
+test "every changed byte of an encrypted ticket is noticed" {
+    provide { std.sys.Random.Live } {
+        let request = (Recipe { now: NOW }).request()?
+        assert all_noticed(request, ApRequest.read(request)?.ticket.sealed.cipher)?
+    }
+}
+
+test "every changed byte of an encrypted authenticator is noticed" {
+    provide { std.sys.Random.Live } {
+        let request = (Recipe { now: NOW }).request()?
+        assert all_noticed(request, ApRequest.read(request)?.authenticator.cipher)?
+    }
+}

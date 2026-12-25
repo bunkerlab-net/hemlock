@@ -102,7 +102,7 @@ The gateway must know the address of the client itself. Behind another load bala
 
 Set `HEMLOCK_HTTPS_CERTIFICATE_FILE` and `HEMLOCK_HTTPS_CERTIFICATE_KEY_FILE` to open port 8443 with TLS 1.3. The first certificate must be the one of the server, and not of a certificate authority. Restart Hemlock when the certificate changes. The TLS code hasn't been audited, so prefer a gateway.
 
-This port refuses requests with more than 8 KiB or 32 lines of headers, which some browsers with Kerberos tickets send. Port 8080 has the limits of Keycloak.
+This port refuses requests with more than 8 KiB or 32 lines of headers ([CONF-28](parity/conflicts.md#conf-28-large-request-heads-on-the-https-port)). Browsers with Kerberos tickets of Active Directory and clients with ML-DSA tokens can send more. Port 8080 has the limits of Keycloak, so put a gateway in front of it for them.
 
 ### Reach other servers
 

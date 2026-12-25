@@ -1,0 +1,157 @@
+namespace valve
+
+/// Everything that a login needs from the machine, with one database for all replicas.
+struct House { options: Options, settings: Settings, database: str, takes_tickets: bool = false }
+
+fn House.build() -> House needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random }
+    fails { sql.Error, std.sys.IoError, std.os.Errno, clot.Error }
+{
+    // An empty `krb5.conf`, so that the one of this machine does not matter.
+    House { options: Options { config: .Some(own_file("krb5", "")?) }, settings: our_settings(own_file("keytab", our_table()?)?), database: vial.sqlite(marrow.migrations())? }
+}
+
+fn now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+/// What a login takes from the machine.
+bundle Ground = { std.sys.Fs, std.sys.Clock, std.sys.Random }
+
+fn House.meet(h: House, value: str, memory: Option<str>) -> Greeting needs { Ground } fails { Error, sql.Error } {
+    provide { sql.sqlite.Open(h.database, trusted: true) } { greet(h.options, h.settings, value, memory, h.takes_tickets)? }
+}
+
+priv fn House.refusal(h: House, value: str) -> Refusal needs { Ground } fails { Error, sql.Error, std.NotFound } {
+    match h.meet(value, .None)? { .Refused { reason } => reason, _ => fail std.NotFound {} }
+}
+
+/// Takes our answer apart: the state, the mechanism, the token and the signature.
+priv fn read_answer(value: str) -> (u8, str, Option<Vec<u8>>, Option<Vec<u8>>) fails { std.Malformed, graft.BerError, std.NotFound } {
+    let token = std.enc.base64_decode_vec(value.strip_prefix("Negotiate ")?, .Standard)?
+    let r = graft.BerReader.new(body_of(body_of(token, context(1))?, SEQUENCE)?)
+    let state = read_bytes(mut r, 0, 0x0a)?
+    let mechanism = std.enc.hex_str(read_bytes(mut r, 1, 0x06)?)
+    let own: Option<Vec<u8>> = if sees(r, 2) { .Some(read_bytes(mut r, 2, OCTETS)?) } else { .None }
+    let signature: Option<Vec<u8>> = if sees(r, 3) { .Some(read_bytes(mut r, 3, OCTETS)?) } else { .None }
+    (state[0], mechanism, own, signature)
+}
+
+test "a browser gets in with SPNEGO and with a bare token, once" {
+    provide { std.sys.Host } {
+        let house = House.build()?
+        let r = Recipe { now: now() }
+        let value = header(offered([KERBEROS, NTLM], framed(r.request()?), ""))
+        let .Welcome { principal, header: answer, delegated } = house.meet(value, .None)? else { fail std.NotFound {} }
+        assert principal.to_text() == "john@EXAMPLE.ORG" && delegated.is_none()
+        let (state, mechanism, own, signature) = read_answer(answer ?? "")?
+        assert state == 0 && mechanism == KERBEROS[4..].clone() && own.is_some() && signature.is_none()
+        // Another replica has the same database.
+        assert house.refusal(value)? is .Replayed
+
+        // Without SPNEGO, the answer is a bare token too.
+        let bare = header(framed(r.request()?))
+        let .Welcome { header: proof, .. } = house.meet(bare, .None)? else { fail std.NotFound {} }
+        assert std.enc.base64_decode_vec((proof ?? "").strip_prefix("Negotiate ")?, .Standard)?[0] == 0x60
+        assert house.refusal(bare)? is .Replayed
+        // Nobody asked for a proof.
+        let quiet = header(framed((Recipe { gss_flags: 0, now: now() }).request()?))
+        let .Welcome { header: nothing, .. } = house.meet(quiet, .None)? else { fail std.NotFound {} }
+        assert nothing.is_none()
+    }
+}
+
+test "of many replicas with one token, one lets the user in" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let house = House.build()?
+        let value = header(framed((Recipe { now: now() }).request()?))
+        let results = std.tasks.run_workers(6, |_i: u64| -> str {
+            let greeting: Option<Greeting> = try house.meet(value, .None)
+            match move greeting { .Some(.Welcome { .. }) => "in", .Some(.Refused { reason: .Replayed }) => "copy", .Some(_) => "other", .None => "failed" }
+        })
+        assert results.filter({ result => result == "in" }).len() == 1
+        assert !results.contains("other")
+    }
+}
+
+test "old versions of Windows name Kerberos in their own way" {
+    provide { std.sys.Host } {
+        let house = House.build()?
+        let value = header(offered([WINDOWS, KERBEROS], framed((Recipe { now: now() }).request()?), ""))
+        let .Welcome { header: answer, .. } = house.meet(value, .None)? else { fail std.NotFound {} }
+        assert read_answer(answer ?? "")?.1 == WINDOWS[4..].clone()
+    }
+}
+
+test "a browser that prefers another way needs a second step" {
+    provide { std.sys.Host } {
+        let house = House.build()?
+        let offers = [NTLM.clone(), KERBEROS.clone()]
+        let .Again { header: question, memory } = house.meet(header(offered(offers, "NTLMSSP\0 and more", "")), .None)? else { fail std.NotFound {} }
+        let (state, mechanism, own, _) = read_answer(question)?
+        assert state == 3 && mechanism == KERBEROS[4..].clone() && own.is_none()
+        // Starting again does not lead anywhere.
+        assert house.meet(header(offered(offers, "NTLMSSP\0 and more", "")), .Some(memory.clone()))? is .Refused { .. }
+
+        let r = Recipe { now: now() }
+        let signed = sign(r.subkey()?, false, offer_list(offers))
+        let forged = sign(r.subkey()?, false, offer_list([KERBEROS]))
+        assert house.meet(header(continued(framed(r.request()?), forged)), .Some(memory.clone()))? is .Refused { reason: .Mismatch { .. } }
+        let .Welcome { header: answer, .. } = house.meet(header(continued(framed(r.request()?), signed)), .Some(memory.clone()))? else { fail std.NotFound {} }
+        let (done, _, proof, signature) = read_answer(answer ?? "")?
+        assert done == 0 && proof.is_some()
+        // The browser can tell that nobody has changed its list.
+        assert is_signature(r.subkey()?, true, offer_list(offers), signature ?? [])
+        // Without the memory there is nothing to go on with.
+        assert house.meet(header(continued(framed(r.request()?), signed)), .None)? is .Refused { reason: .Mismatch { .. } }
+        assert house.meet(header(continued(framed(r.request()?), "")), .Some("%"))? is .Refused { reason: .Mismatch { .. } }
+    }
+}
+
+test "what a browser offers is short, because we keep it" {
+    provide { std.sys.Host } {
+        let house = House.build()?
+        let others: Vec<str> = [NTLM.clone(), KERBEROS.clone()]
+        for _ in 0u64..100 { others.push(NTLM.clone()) }
+        assert house.refusal(header(offered(others, "", "")))? is .Garbled { .. }
+    }
+}
+
+test "a token stays used for as long as any replica could take it" {
+    provide { std.sys.Host } {
+        let house = House.build()?
+        provide { sql.sqlite.Open(house.database, trusted: true) } {
+            for skew in [0i64, 300_000] {
+                let start = now()
+                assert is_first_use("print-$skew", skew)? && !is_first_use("print-$skew", skew)?
+                let .Some(kept) = marrow.once.peek(USED_TOKENS, "print-$skew")? else { fail std.NotFound {} }
+                // Both ends of the allowed difference, and as much again between the clocks of two replicas.
+                assert kept.expires_at > start + 3 * skew
+            }
+        }
+    }
+}
+
+test "everything else is refused with a reason" {
+    provide { std.sys.Host } {
+        let house = House.build()?
+        for other in ["", "Basic am9objpwdw==", "Bearer Negotiate"] { assert house.refusal(other)? is .NotNegotiate }
+        for damaged in ["Negotiate", "negotiate a b", "Negotiate !", "Negotiate AAAA", header("`")] { assert house.refusal(damaged)? is .Garbled { .. } }
+        assert house.refusal(header("NTLMSSP\0 and more"))? is .Ntlm
+        assert house.refusal(header(offered([NTLM], "NTLMSSP\0", "")))? is .Ntlm
+        assert house.refusal(header(offered(["06032b0601"], "", "")))? is .NoKerberos
+        assert house.refusal(header(offered([], "", "")))? is .NoKerberos
+        assert house.refusal("Negotiate ${std.text.repeat("A", 400_000)}")? is .Garbled { .. }
+        assert house.refusal(header(framed((Recipe { lock: 8, now: now() }).request()?)))? is .Undecryptable
+        // A refused token was not used up.
+        let late = Recipe { drift: -400_000, now: now() }
+        assert house.refusal(header(framed(late.request()?)))? is .Clock { .. }
+    }
+}
+
+test "without our key table nobody gets in" {
+    provide { std.sys.Host } {
+        let house = House.build()?
+        house.settings.key_table = "/nowhere/keytab"
+        let value = header(framed((Recipe { now: now() }).request()?))
+        let why = try { let _ = house.meet(value, .None)?; "" } catch { Error.Setup { why } => why, _ => "other" }
+        assert why.contains("key table cannot be read")
+    }
+}

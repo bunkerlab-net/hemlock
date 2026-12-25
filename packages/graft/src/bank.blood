@@ -14,6 +14,9 @@ priv const MAX_TREE_DEPTH: u64 = 64
 /// How many names `Bank.rename_aside` tries.
 priv const RENAME_ATTEMPTS: u64 = 5
 
+/// A time that never comes.
+const FOREVER: u64 = std.u64.MAX
+
 /// What an operation needs from the machine.
 pub bundle Supply = { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
 
@@ -119,11 +122,14 @@ pub fn Bank.drain(b: Bank) needs { Supply } {
     }
 }
 
-/// Connects to the first server that answers, and binds. The caller must look at the reply.
-priv fn Bank.join(b: Bank, request: Request, controls: [Control]) -> (Shunt, Reply) needs { Supply } fails { Error } {
+/// Connects to the first server that answers, and binds. The caller must look at the reply. All servers
+/// share the time until `until`.
+priv fn Bank.join(b: Bank, request: Request, controls: [Control], until: u64) -> (Shunt, Reply) needs { Supply } fails { Error } {
     let last = Error.BadUrl { why: "it is empty" }
-    for endpoint in b.donor.endpoints {
-        match move try b.join_one(endpoint, request, controls) {
+    let count = b.donor.endpoints.len()
+    for i in 0..count {
+        let now = lumen.now_ns()
+        match move try b.join_one(b.donor.endpoints[i], request, controls, now + until.saturating_sub(now) / (count - i)) {
             .Ok(joined) => return move joined,
             .Err(fault) => {
                 let busy = fault.code() == .Some(.Busy) || fault.code() == .Some(.Unavailable)
@@ -135,9 +141,9 @@ priv fn Bank.join(b: Bank, request: Request, controls: [Control]) -> (Shunt, Rep
     fail last
 }
 
-priv fn Bank.join_one(b: Bank, endpoint: Endpoint, request: Request, controls: [Control]) -> (Shunt, Reply) needs { Supply } fails { Error } {
-    let shunt = Shunt.open(b.donor, endpoint, b.roots)?
-    let answer = try shunt.ask(request, controls)
+priv fn Bank.join_one(b: Bank, endpoint: Endpoint, request: Request, controls: [Control], until: u64) -> (Shunt, Reply) needs { Supply } fails { Error } {
+    let shunt = Shunt.open(b.donor, endpoint, b.roots, until)?
+    let answer = try shunt.ask(request, controls, until)
     match move answer {
         .Ok(reply) => {
             // A server that cannot serve anybody now is as good as one that is down.
@@ -165,12 +171,12 @@ priv fn login_fault(move fault: Error) -> Error {
 }
 
 /// A new connection that is logged in as the service account.
-priv fn Bank.dial(b: Bank) -> Shunt needs { Supply } fails { Error } {
+priv fn Bank.dial(b: Bank, until: u64) -> Shunt needs { Supply } fails { Error } {
     let request: Request = match b.donor.login {
         .Some(login) => .Bind { credential: login.clone() },
         .None => .BindAnonymously,
     }
-    let (shunt, reply) = b.join(request, []) catch { fault => fail login_fault(fault) }
+    let (shunt, reply) = b.join(request, [], until) catch { fault => fail login_fault(fault) }
     let settled = try reply.settle(request)
     if settled is .Err(fault) {
         shunt.close()
@@ -179,8 +185,9 @@ priv fn Bank.dial(b: Bank) -> Shunt needs { Supply } fails { Error } {
     move shunt
 }
 
-fn Bank.lend(b: Bank, fresh: bool) -> Loan needs { Supply } fails { Error } {
-    let patience = std.time.millis(std.num.min(b.donor.connect_limit_ms, 3_600_000).to_i64())
+fn Bank.lend(b: Bank, fresh: bool, until: u64) -> Loan needs { Supply } fails { Error } {
+    let wait_ms = std.num.min(b.donor.connect_limit_ms, until.saturating_sub(lumen.now_ns()) / 1_000_000)
+    let patience = std.time.millis(std.num.min(wait_ms, 3_600_000).to_i64())
     let permitted = std.sync.Shared.with(b.permits) { s => s.acquire_timeout(1, patience) }
     if !permitted { fail Error.TimedOut { phase: .Queue } }
     errdefer b.return_permit()
@@ -197,7 +204,7 @@ fn Bank.lend(b: Bank, fresh: bool) -> Loan needs { Supply } fails { Error } {
             }
         }
     }
-    Loan { shunt: b.dial()?, reused: false }
+    Loan { shunt: b.dial(until)?, reused: false }
 }
 
 priv fn Bank.return_permit(b: Bank) { std.sync.Shared.with(b.permits) { s => s.release(1) } }
@@ -241,8 +248,8 @@ priv fn Bank.controls(b: Bank) -> Vec<Control> { if b.donor.referrals { [] } els
 priv fn Bank.ask(b: Bank, request: Request, controls: [Control]) -> (Outcome, Reply) needs { Supply } fails { Error } {
     let harmless = request is .Compare { .. }
     loop (fresh: bool = false) {
-        let loan = b.lend(fresh)?
-        let answer = try loan.shunt.ask(request, controls)
+        let loan = b.lend(fresh, FOREVER)?
+        let answer = try loan.shunt.ask(request, controls, FOREVER)
         let reused = loan.reused
         b.take_back(move loan)
         match move answer {
@@ -254,15 +261,22 @@ priv fn Bank.ask(b: Bank, request: Request, controls: [Control]) -> (Outcome, Re
 }
 
 /// Opens a connection, logs in as the service account and closes the connection again.
-pub fn Bank.probe(b: Bank) needs { Supply } fails { Error } { b.dial()?.close() }
+pub fn Bank.probe(b: Bank) needs { Supply } fails { Error } { b.dial(FOREVER)?.close() }
+
+/// Takes a place for a login. All servers of this bank are one directory.
+priv fn Bank.enter(b: Bank) needs { Clamp } fails { Busy } { Clamp.enter(b.donor.endpoints[0].host)? }
+priv fn Bank.leave(b: Bank) needs { Clamp } { Clamp.leave(b.donor.endpoints[0].host) }
 
 /// Checks a user's password by logging in with it, on a connection that serves nothing else.
 ///
-/// An empty name or password fails with `EmptyCredential` and is never sent.
-pub fn Bank.crossmatch(b: Bank, dn: Dn, password: str) -> Crossmatch needs { Supply } fails { Error } {
+/// An empty name or password fails with `EmptyCredential` and is never sent. `Busy` says that too many
+/// logins wait for directories already.
+pub fn Bank.crossmatch(b: Bank, dn: Dn, password: str) -> Crossmatch needs { Supply, Clamp } fails { Error, Busy } {
     let request: Request = .Bind { credential: Credential.new(dn.text, password)? }
     let controls: Vec<Control> = if b.donor.ask_policy { [Control.password_policy()] } else { [] }
-    let (shunt, reply) = b.join(request, controls)?
+    b.enter()?
+    defer b.leave()
+    let (shunt, reply) = b.join(request, controls, lumen.deadline_in(b.donor.login_limit_ms))?
     shunt.close()
     let policy = policy_verdict(reply.controls)
     let settled = try reply.settle(request)
@@ -280,11 +294,19 @@ pub fn Bank.search(b: Bank, move search: Search) -> Harvest needs { Supply } fai
     b.search_until(move search, lumen.deadline_in(b.donor.total_limit_ms))?
 }
 
+/// Runs a search that a login waits for, such as the one for the user. It has the same limits as a password
+/// check.
+pub fn Bank.look_up(b: Bank, move search: Search) -> Harvest needs { Supply, Clamp } fails { Error, Busy } {
+    b.enter()?
+    defer b.leave()
+    b.search_until(move search, lumen.deadline_in(b.donor.login_limit_ms))?
+}
+
 priv fn Bank.search_until(b: Bank, move search: Search, until: u64) -> Harvest needs { Supply } fails { Error } {
     let request: Request = .Search { search: move search }
     let controls = b.controls()
     loop (fresh: bool = false) {
-        let loan = b.lend(fresh)?
+        let loan = b.lend(fresh, until)?
         let room = b.donor.result_limit
         let answer = try loan.shunt.search(request, controls, mut room, until)
         let reused = loan.reused
@@ -300,12 +322,13 @@ priv fn Bank.search_until(b: Bank, move search: Search, until: u64) -> Harvest n
     }
 }
 
-/// Runs a search in pages of `page` entries and returns them all.
+/// Runs a search in pages of `page` entries and returns them all. Together they may have as many bytes as one
+/// answer.
 pub fn Bank.search_all(b: Bank, move search: Search, page: u32) -> Harvest needs { Supply } fails { Error } {
     let drip = b.start_drip(move search, page)?
     let all = Harvest { entries: [], references: [], cut_short: false }
     let result: Result<(), Error> = try {
-        while b.next_page(mut drip)? is .Some(more) {
+        while b.turn_page(mut drip)? is .Some(more) {
             let Harvest { entries, references, cut_short } = more
             all.entries.append_move(move entries)
             all.references.append_move(move references)
@@ -322,7 +345,7 @@ pub fn Bank.search_all(b: Bank, move search: Search, page: u32) -> Harvest needs
 /// in the result to it. The caller must call `end_drip`, also after a failure.
 pub fn Bank.start_drip(b: Bank, move search: Search, page: u32) -> Drip needs { Supply } fails { Error } {
     Drip {
-        loan: b.lend(false)?,
+        loan: b.lend(false, FOREVER)?,
         request: .Search { search: move search },
         page: std.num.clamp(page, 1, 0x7fff_ffff),
         cookie: [],
@@ -334,15 +357,21 @@ pub fn Bank.start_drip(b: Bank, move search: Search, page: u32) -> Drip needs { 
     }
 }
 
-/// The next page, or `.None` after the last one. A page may be empty although more follow.
+/// The next page, or `.None` after the last one. A page may be empty although more follow. Each page may have
+/// `Donor.result_limit` bytes.
 pub fn Bank.next_page(b: Bank, mut d: Drip) -> Option<Harvest> needs { Supply } fails { Error } {
+    d.room = b.donor.result_limit
+    b.turn_page(mut d)?
+}
+
+priv fn Bank.turn_page(b: Bank, mut d: Drip) -> Option<Harvest> needs { Supply } fails { Error } {
     if d.finished { return .None }
     let controls = b.controls()
     controls.push(Control.paged(d.page, d.cookie))
     let until = lumen.now_ns().saturating_add(d.patience_ns)
     let answer = try d.loan.shunt.search(d.request, controls, mut d.room, until)
     if answer is .Err(fault) && fault is .Dropped { .. } && d.loan.reused && !d.started {
-        let old = std.mem.replace(mut d.loan.shunt, b.dial()?)
+        let old = std.mem.replace(mut d.loan.shunt, b.dial(until)?)
         old.cut()
         d.loan.reused = false
         answer = try d.loan.shunt.search(d.request, controls, mut d.room, until)

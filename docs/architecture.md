@@ -11,7 +11,7 @@ This page describes the target design. It does not report what works today.
 3. **All state is in the database.** A replica keeps nothing that another replica needs: no files, no volumes, no sticky sessions. This covers user sessions, authentication sessions, authorization codes, action tokens, replay caches, login failures, signing keys and job leases.
 4. **Memory holds only disposable copies.** A cache entry must be safe to lose at any moment, and its version in the database decides whether it is current.
 5. **A trap kills the server.** A handler must never index, add or convert request data with an operation that can trap. Use `get_view`, `checked_add` and the other forms that return an error.
-6. **Handlers run on workers.** The reactor thread only answers liveness and routes requests. Database work, hashing and signing run under `http.BodyPlan.Worker`.
+6. **Handlers run on workers.** The reactor thread only answers liveness and routes requests. Database work, hashing and signing run under `http.BodyPlan.Worker`. Logins that hash a password or wait for a directory [share one limit](../packages/antigen/README.md#when-many-log-in-at-once), so that some workers always stay free for everything else.
 7. **SQL runs on both databases.** Every query works on SQLite and PostgreSQL and is tested on both.
 8. **Secrets never reach logs, errors or metrics labels.**
 
@@ -185,7 +185,7 @@ Each package is laid out like a Rust crate: `packages/<name>/package.blood`, `sr
 | `heart` | Server behind `hemlock start`: settings, listeners, the list of routes from all packages, shutdown | It pumps every request |
 | `aorta` | What all endpoints share: routes, requests and replies, base URLs, proxy and origin rules, browser headers, cookies, features | Every request leaves the heart through it |
 | `pulse` | ECS logs, metrics, traces, what a log line says about its request, health state | The signs of life |
-| `clot` | RSA, elliptic curves, ML-DSA, JOSE, certificate chains, password hashing, OTP | It seals |
+| `clot` | RSA, elliptic curves, ML-DSA, JOSE, certificate chains, password hashing, OTP, the encryption of Kerberos | It seals |
 | `marrow` | Schema, migrations, repositories, leases | It makes the cells |
 | `plasma` | Realm, client, user, role, group and session types | It carries everything else |
 | `stem` | What a new realm contains, realm keys, the first start | Every other cell grows from stem cells |
@@ -197,7 +197,8 @@ Each package is laid out like a Rust crate: `packages/<name>/package.blood`, `sr
 | `antigen` | Passwords, one-time codes, recovery codes, security keys and passkeys with their policies, authentication flows, authenticators, required actions | It proves self from other |
 | `epitope` | The checks of W3C WebAuthn Level 3 for security keys and passkeys, without state | It is the part of an antigen that is recognized |
 | `lymph` | Authorization services, UMA, admin permissions | It decides what is allowed |
-| `graft` | Identity brokering, LDAP and Kerberos federation | It joins foreign tissue |
+| `graft` | Identity brokering, LDAP federation, users of other systems | It joins foreign tissue |
+| `valve` | Kerberos: tickets of browsers, key tables, passwords that a KDC checks | It lets through in one direction only |
 | `serum` | Admin REST API, realm import and export | It is what you test and inject |
 | `skin` | Login, account and admin pages, and the text and look of mails | It is what people see |
 | `syringe` | Sending mails: SMTP client, mail format, settings of the mail server and their test | It gives one dose to one person |

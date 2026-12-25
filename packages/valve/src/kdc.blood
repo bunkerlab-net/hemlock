@@ -1,0 +1,445 @@
+/// Checking a typed password with the KDC (RFC 4120, sections 3.1 and 3.3), over TCP.
+///
+/// Whoever answers in place of the KDC can say yes to any password. So the check does not end with the
+/// yes: the KDC also has to give a ticket for our own service, and only the real one can make a ticket
+/// that our key table opens.
+namespace valve
+
+/// A ticket of Active Directory has up to 64 KB, and a reply has two of them at most.
+priv const MAX_REPLY: u64 = 262_144
+
+/// How many realms may lie between the user and our service.
+priv const MAX_HOPS: u64 = 8
+
+/// How long our tickets are good for. They serve only this one check.
+priv const TICKET_LIFE_MS: i64 = 600_000
+
+/// The fewest iterations that a KDC may ask for. With less, whoever plays the KDC could guess the
+/// password from our message much faster. Both kinds of AES have at least this many by default.
+priv const MIN_ITERATIONS: u32 = 4_096
+
+/// Our encryptions, best first, in the order of Java.
+priv const ETYPES: [i64; 4] = [18, 17, 20, 19]
+
+/// Error codes (RFC 4120, section 7.5.9).
+priv const KDC_ERR_NAME_EXP: i64 = 1
+priv const KDC_ERR_C_PRINCIPAL_UNKNOWN: i64 = 6
+priv const KDC_ERR_S_PRINCIPAL_UNKNOWN: i64 = 7
+priv const KDC_ERR_POLICY: i64 = 12
+priv const KDC_ERR_ETYPE_NOSUPP: i64 = 14
+priv const KDC_ERR_CLIENT_REVOKED: i64 = 18
+priv const KDC_ERR_KEY_EXPIRED: i64 = 23
+priv const KDC_ERR_PREAUTH_FAILED: i64 = 24
+priv const KDC_ERR_PREAUTH_REQUIRED: i64 = 25
+priv const KDC_ERR_SVC_UNAVAILABLE: i64 = 29
+priv const KRB_AP_ERR_SKEW: i64 = 37
+priv const KDC_ERR_WRONG_REALM: i64 = 68
+
+/// What a password check found.
+@derive(Eq, Show)
+pub enum Verdict {
+    /// The password is right, and the KDC is the real one.
+    Match { principal: Principal },
+    /// Nobody gets in. Tell the user no more than that, and log the reason.
+    Mismatch { reason: Fault },
+}
+
+/// Why a password does not count. All but `Wrong` come from the KDC without a proof.
+@derive(Eq, Show)
+pub enum Fault {
+    Wrong,
+    /// The username is empty, or no name that a KDC could have.
+    BadName,
+    /// The username names a realm that is not allowed. No KDC was asked.
+    RealmNotAllowed { realm: str },
+    UnknownUser,
+    /// The password is too old, or an administrator wants a new one.
+    PasswordExpired,
+    /// The account is locked or turned off.
+    Locked,
+    AccountExpired,
+    /// A rule of the KDC, such as the hours in which the user may log in.
+    Forbidden,
+    /// The KDC has no AES key for the user. Active Directory makes one when the password changes.
+    NoAesKey,
+    /// The user belongs to another realm. The username must name it.
+    Elsewhere { realm: str },
+}
+
+/// How many bytes say how long a message on a TCP connection is.
+@derive(Copy)
+enum Prefix { Two, Four }
+
+/// Sends one message and reads the reply, on a connection of its own.
+fn converse(server: Post, message: [u8], prefix: Prefix, limit: u64, deadline: u64) -> Vec<u8> needs { graft.Supply } fails { graft.Error } {
+    let ips = std.sys.Dns.resolve(server.host) catch { fault => fail graft.Error.Unreachable { host: server.host.clone(), why: "$fault" } }
+    let addrs = std.sys.SocketAddr.from_dns(ips, server.port) catch { std.Malformed { .. } => fail graft.Error.Unreachable { host: server.host.clone(), why: "the name has no usable address" } }
+    let framed = std.bytes.Bytes.new()
+    match prefix { .Two => framed.push_u16_be(message.len.to_u16()), .Four => framed.push_u32_be(message.len.to_u32()) }
+    framed.push_bytes(message)
+    let last = graft.Error.Unreachable { host: server.host.clone(), why: "the name has no address" }
+    for i in 0..addrs.len() {
+        // An address that does not answer leaves time for the ones after it.
+        let now = lumen.now_ns()
+        let until = now + deadline.saturating_sub(now) / (addrs.len() - i)
+        match try converse_with(addrs[i], server.host, framed, prefix, limit, until) {
+            .Ok(reply) => return reply,
+            .Err(fault) => last = fault,
+        }
+    }
+    fail last
+}
+
+priv fn converse_with(addr: std.sys.SocketAddr, host: str, framed: std.bytes.Bytes, prefix: Prefix, limit: u64, until: u64) -> Vec<u8>
+    needs { graft.Supply } fails { graft.Error }
+{
+    let line = lumen.Lumen.open(addr, host, until) catch { fault => fail graft.severance(fault) }
+    defer line.close()
+    line.write(framed, until) catch { fault => fail graft.severance(fault) }
+    let head: u64 = match prefix { .Two => 2, .Four => 4 }
+    let rx = std.bytes.Bytes.new()
+    loop {
+        if rx.len() >= head {
+            let len: u64 = match prefix { .Two => std.bytes.load_u16_be(rx, 0).to_u64(), .Four => std.bytes.load_u32_be(rx, 0).to_u64() }
+            if len > limit { fail graft.Error.TooLarge }
+            if rx.len() >= head + len { return rx.view_range(head, head + len).to_vec() }
+        }
+        let is_open = line.read(mut rx, until) catch { fault => fail graft.severance(fault) }
+        if !is_open { fail graft.Error.Dropped { why: "the server closed the connection before its answer was complete" } }
+    }
+}
+
+/// How to reach the KDCs during one check.
+priv struct Route {
+    config: Krb5Config,
+    resolver: str,
+    deadline: u64,
+    /// The KDCs of the realms so far, with the one that answered last in front.
+    posts: Map<str, Vec<Post>>,
+}
+
+/// Asks the KDCs of a realm in their order until one answers. Those that did not answer go last from then
+/// on, as in Java, or each of our messages would wait for them again.
+priv fn Route.ask(mut r: Route, realm: str, message: [u8]) -> Vec<u8> needs { graft.Supply, std.sys.Fs } fails { Error } {
+    let posts = r.posts.remove(realm) ?? r.config.posts(realm, r.resolver, r.deadline)?
+    let why = "there is no KDC"
+    for i in 0..posts.len() {
+        let now = lumen.now_ns()
+        if now >= r.deadline { break }
+        let share = (r.deadline - now) / (posts.len() - i)
+        let reply = converse(posts[i], message, .Four, MAX_REPLY, now + share) catch { fault => { why = "${posts[i].host}: $fault"; continue } }
+        // Such a KDC asks us to try another one.
+        if is_kdc_error(reply) && (try KdcError.read(reply)) is .Ok(error) && error.code == KDC_ERR_SVC_UNAVAILABLE { why = "${posts[i].host} is not available"; continue }
+        let order = posts.slice(i, posts.len())
+        order.append_move(posts.slice(0, i))
+        r.posts.insert(realm.clone(), order)
+        return reply
+    }
+    fail Error.Unreachable { realm: realm.clone(), why }
+}
+
+priv fn damaged(fault: graft.BerError) -> Error { Error.Untrusted { why: "a message of the KDC is damaged: ${fault.fault} at ${fault.at}" } }
+priv fn untrusted(why: str) -> Error { Error.Untrusted { why: why.clone() } }
+
+/// What an error of the KDC says about the user, or fails if it is about something else.
+priv fn fault_of(error: KdcError) -> Fault fails { Error } {
+    match error.code {
+        KDC_ERR_NAME_EXP => .AccountExpired,
+        KDC_ERR_C_PRINCIPAL_UNKNOWN => .UnknownUser,
+        KDC_ERR_POLICY => .Forbidden,
+        KDC_ERR_ETYPE_NOSUPP => .NoAesKey,
+        KDC_ERR_CLIENT_REVOKED => .Locked,
+        KDC_ERR_KEY_EXPIRED => .PasswordExpired,
+        KDC_ERR_PREAUTH_FAILED => .Wrong,
+        KDC_ERR_WRONG_REALM => .Elsewhere { realm: error.client_realm.clone() ?? "" },
+        KRB_AP_ERR_SKEW => fail Error.Clock,
+        code => fail Error.Refused { code },
+    }
+}
+
+priv fn wall_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+priv fn new_nonce() -> i64 needs { std.sys.Random } fails { Error } {
+    let random = std.sys.Random.bytes(4) catch { std.os.Errno { .. } => fail Error.NoEntropy }
+    if random.len() != 4 { fail Error.NoEntropy }
+    // Some servers read it as a signed number.
+    (std.bytes.load_u32_be(random, 0) & 0x7fff_ffff).to_i64()
+}
+
+/// The body of a request, which the checksum of a TGS-REQ covers.
+priv fn request_body(client: Option<Name>, realm: str, service: Name, nonce: i64, options: [u64]) -> Vec<u8> needs { std.sys.Clock } {
+    let w = Writer.new()
+    let body = w.open_item()
+    w.flags(0, options)
+    if client is .Some(name) { w.name(1, name) }
+    w.text(2, realm)
+    w.name(3, service)
+    w.time(5, wall_ms() + TICKET_LIFE_MS)
+    w.number(7, nonce)
+    let etypes = w.open(context(8))
+    for etype in ETYPES { w.item(etype) }
+    w.close(etypes)
+    w.close_item(body)
+    w.finish()
+}
+
+/// A whole request. `proof` is the one `PA-DATA` that it may have, with its type.
+priv fn request(kind: u8, proof: Option<(i64, Vec<u8>)>, body: [u8]) -> Vec<u8> {
+    let w = Writer.new()
+    let message = w.open(application(kind))
+    w.number(1, 5)
+    w.number(2, kind.to_i64())
+    if proof is .Some(data) {
+        let list = w.open(context(3))
+        let item = w.open_item()
+        w.number(1, data.0)
+        w.bytes(2, OCTETS, data.1)
+        w.close_item(item)
+        w.close(list)
+    }
+    w.raw(4, body)
+    w.close(message)
+    w.finish()
+}
+
+/// Makes the user's key as the KDC says, with the first encryption in its list that we have.
+priv fn password_key(hints: Vec<Hint>, only: Option<i64>, client: Name, realm: str, password: str) -> Option<clot.EnctypeKey> fails { Error } {
+    for hint in hints {
+        let .Some(enctype) = clot.Enctype.from_number(hint.etype) else { continue }
+        if only is .Some(etype) && etype != hint.etype { continue }
+        let iterations = enctype.default_iterations()
+        if hint.params is .Some(params) {
+            if params.len() != 4 { fail untrusted("the KDC gives unknown parameters for the password") }
+            iterations = std.bytes.load_u32_be(params, 0)
+        }
+        if iterations < MIN_ITERATIONS || iterations > clot.MAX_ITERATIONS { fail Error.Untrusted { why: "the KDC asks for $iterations iterations for a password" } }
+        let salt = hint.salt ?? default_salt(client, realm)
+        let key = clot.EnctypeKey.from_password(enctype, password, salt, iterations) catch { fault => fail crypto_error(fault) }
+        return .Some(move key)
+    }
+    .None
+}
+
+priv fn default_salt(client: Name, realm: str) -> str { "$realm${std.text.join(client.parts, "")}" }
+
+/// A ticket of the KDC, and the key that belongs to it.
+priv struct Pass { ticket: Ticket, key: clot.EnctypeKey }
+
+/// What we asked a KDC for, to compare its answer with.
+priv struct Inquiry {
+    client: Name,
+    client_realm: str,
+    /// The realm of the KDC, which is also the one of the ticket that it gives.
+    realm: str,
+    service: Name,
+    /// Whether the ticket may be for the KDC of a closer realm instead.
+    may_refer: bool,
+    nonce: i64,
+}
+
+/// Fails if a reply names another user. This part of it has no proof yet.
+priv fn Inquiry.check_client(q: Inquiry, reply: KdcReply) fails { Error } {
+    if !reply.client.is_same(q.client) || !std.text.eq_ignore_ascii_case(reply.realm, q.client_realm) { fail untrusted("the KDC answered for another user") }
+}
+
+/// Opens a reply and compares it with the question (RFC 4120, sections 3.1.5 and 3.3.4).
+priv fn Inquiry.open_reply(q: Inquiry, reply: KdcReply, key: clot.EnctypeKey, usage: u32, skew: i64) -> KdcReplyPart needs { std.sys.Clock } fails { Error } {
+    q.check_client(reply)?
+    let plain = key.decrypt(usage, reply.sealed.cipher) catch { _ => fail untrusted("the reply of the KDC does not open") }
+    let read = try KdcReplyPart.read(plain)
+    std.crypto.Wipe.wipe_in_place(mut plain)
+    let part = match move read { .Ok(good) => move good, .Err(fault) => fail damaged(fault) }
+    if part.nonce != q.nonce { fail untrusted("the reply of the KDC is for another question") }
+    let is_right = std.text.eq_ignore_ascii_case(part.realm, q.realm) && (q.may_refer || part.service.is_same_service(q.service))
+    let is_whole = std.text.eq_ignore_ascii_case(part.realm, reply.ticket.realm) && part.service.is_same_service(reply.ticket.service)
+    if !is_right || !is_whole { fail untrusted("the reply of the KDC is for another service") }
+    // The ticket is new, so it starts when the KDC thinks that it is now.
+    let now = wall_ms()
+    if part.starts_at > now + skew || part.starts_at < now - skew || part.ends_at < now - skew { fail Error.Clock }
+    part
+}
+
+priv fn into_pass(move reply: KdcReply, move part: KdcReplyPart) -> Pass fails { Error } {
+    let KdcReply { ticket, .. } = move reply
+    let KdcReplyPart { key, .. } = move part
+    let session = key.into_key() catch { reason => fail Error.Untrusted { why: "$reason" } }
+    Pass { ticket, key: session }
+}
+
+/// Logs in at the user's realm. The result is a ticket for its KDC.
+priv fn Route.log_in(mut r: Route, client: Name, realm: str, password: str) -> Result<Pass, Fault> needs { graft.Supply, std.sys.Fs } fails { Error } {
+    let q = Inquiry { client: client.clone(), client_realm: realm.clone(), realm: realm.clone(), service: Name.krbtgt(realm), may_refer: false, nonce: new_nonce()? }
+    // The first question has no proof. The answer says how to make the key.
+    let answer = r.ask(realm, request(AS_REQ, .None, request_body(.Some(client.clone()), realm, q.service, q.nonce, [])))?
+    let key: Option<clot.EnctypeKey> = .None
+    if is_kdc_error(answer) {
+        let error = KdcError.read(answer) catch { fault => fail damaged(fault) }
+        if error.code != KDC_ERR_PREAUTH_REQUIRED { return .Err(fault_of(error)?) }
+        let .Some(own) = password_key(error.hints, .None, client, realm, password)? else { return .Err(.NoAesKey) }
+        q.nonce = new_nonce()?
+        let proof = timestamp(own)?
+        answer = r.ask(realm, request(AS_REQ, .Some((PA_TIMESTAMP, proof)), request_body(.Some(client.clone()), realm, q.service, q.nonce, [])))?
+        if is_kdc_error(answer) {
+            let refusal = KdcError.read(answer) catch { fault => fail damaged(fault) }
+            return .Err(fault_of(refusal)?)
+        }
+        key = .Some(move own)
+    }
+    let reply = KdcReply.read(answer, AS_REP) catch { fault => fail damaged(fault) }
+    q.check_client(reply)?
+    if key is .Some(own) && own.enctype.number() == reply.sealed.etype {
+        let part = q.open_reply(reply, own, USE_AS_REP, r.config.skew_ms)?
+        return .Ok(into_pass(move reply, move part)?)
+    }
+    // The KDC wanted no proof, or it chose another encryption for the answer.
+    let own = match password_key(reply.hints, .Some(reply.sealed.etype), client, realm, password)? {
+        .Some(good) => move good,
+        .None => {
+            let hint = Hint { etype: reply.sealed.etype, salt: .None, params: .None }
+            let .Some(plain) = password_key([move hint], .None, client, realm, password)? else { return .Err(.NoAesKey) }
+            move plain
+        }
+    }
+    let plain = own.decrypt(USE_AS_REP, reply.sealed.cipher) catch { _ => return .Err(.Wrong) }
+    std.crypto.Wipe.wipe_in_place(mut plain)
+    let part = q.open_reply(reply, own, USE_AS_REP, r.config.skew_ms)?
+    .Ok(into_pass(move reply, move part)?)
+}
+
+/// The time under the user's key, which proves to the KDC that we have it.
+priv fn timestamp(key: clot.EnctypeKey) -> Vec<u8> needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    let ns = std.sys.Clock.wall().ns
+    let w = Writer.new()
+    let item = w.open_item()
+    w.time(0, ns / 1_000_000)
+    w.number(1, ns / 1_000 % 1_000_000)
+    w.close_item(item)
+    sealed_value(key, USE_TIMESTAMP, w.finish()) catch { fault => fail crypto_error(fault) }
+}
+
+/// Asks the KDC of `at` for a ticket for `service`, with a ticket that we have.
+priv fn Route.ask_ticket(mut r: Route, pass: Pass, client: Name, client_realm: str, at: str, service: Name, may_refer: bool) -> (KdcReply, KdcReplyPart)
+    needs { graft.Supply, std.sys.Fs } fails { Error }
+{
+    let q = Inquiry { client: client.clone(), client_realm: client_realm.clone(), realm: at.clone(), service: service.clone(), may_refer, nonce: new_nonce()? }
+    let options: Vec<u64> = if may_refer { [OPTION_CANONICALIZE] } else { [] }
+    let body = request_body(.None, at, service, q.nonce, options)
+    let ns = std.sys.Clock.wall().ns
+    let inner = Writer.new()
+    let proof = inner.open(application(AUTHENTICATOR))
+    inner.number(0, 5)
+    inner.text(1, client_realm)
+    inner.name(2, client)
+    let sum = inner.open(context(3))
+    inner.number(0, pass.key.enctype.checksum_number())
+    inner.bytes(1, OCTETS, pass.key.checksum(USE_TGS_BODY, body))
+    inner.close(sum)
+    inner.number(4, ns / 1_000 % 1_000_000)
+    inner.time(5, ns / 1_000_000)
+    inner.close(proof)
+    let w = Writer.new()
+    let login = w.open(application(AP_REQ))
+    w.number(0, 5)
+    w.number(1, AP_REQ.to_i64())
+    w.flags(2, [])
+    w.raw(3, pass.ticket.raw)
+    w.sealed(4, pass.key, .None, USE_TGS_AUTHENTICATOR, inner.finish()) catch { fault => fail crypto_error(fault) }
+    w.close(login)
+    let answer = r.ask(at, request(TGS_REQ, .Some((PA_TGS_REQ, w.finish())), body))?
+    if is_kdc_error(answer) {
+        let error = KdcError.read(answer) catch { fault => fail damaged(fault) }
+        if error.code == KRB_AP_ERR_SKEW { fail Error.Clock }
+        if error.code == KDC_ERR_S_PRINCIPAL_UNKNOWN { fail Error.Setup { why: "the KDC of $at does not know ${service.shown()}" } }
+        if error.code == KDC_ERR_ETYPE_NOSUPP { fail Error.Setup { why: "the KDC of $at has no AES key for ${service.shown()}" } }
+        fail Error.Refused { code: error.code }
+    }
+    let reply = KdcReply.read(answer, TGS_REP) catch { fault => fail damaged(fault) }
+    let part = q.open_reply(reply, pass.key, USE_TGS_REP, r.config.skew_ms)?
+    (move reply, move part)
+}
+
+/// Goes from the user's realm to the realm of our service, and gets a ticket for the service there.
+///
+/// A KDC that has no key for the other realm gives a ticket for one that is closer, as Active Directory
+/// does within a forest. Only realms on the way and realms that the settings allow are asked.
+priv fn Route.fetch(mut r: Route, move pass: Pass, settings: Settings, client: Name, realm: str, service: Name) -> Pass needs { graft.Supply, std.sys.Fs } fails { Error } {
+    let goal = settings.service_realm
+    let visited: Vec<str> = [realm.clone()]
+    loop (pass: Pass = move pass, at: str = realm.clone()) {
+        if at == goal {
+            let (reply, part) = r.ask_ticket(pass, client, realm, at, service, false)?
+            return into_pass(move reply, move part)?
+        }
+        let (reply, part) = r.ask_ticket(pass, client, realm, at, Name.krbtgt(goal), true)?
+        let parts = part.service.parts
+        if parts.len() != 2 || parts[0] != "krbtgt" { fail untrusted("the KDC gave a ticket for another service") }
+        let next = parts[1].clone()
+        if visited.contains(next) || visited.len() > MAX_HOPS { fail Error.Untrusted { why: "the KDC of $at sends us in a circle, to $next" } }
+        if !settings.allows(next) && !is_on_way(next, realm, goal) { fail Error.Untrusted { why: "the KDC of $at sends us to $next, which is not on the way to $goal" } }
+        visited.push(next.clone())
+        continue(into_pass(move reply, move part)?, next)
+    }
+}
+
+/// Splits a username into a name and a realm, as Keycloak does.
+priv fn read_username(settings: Settings, username: str) -> Result<(Name, str), Fault> {
+    let (plain, realm) = if username.contains("@") {
+        let parts = username.split("@")
+        if parts.len() != 2 || parts[1].is_empty() { return .Err(.BadName) }
+        let named = std.text.ascii_upper_str(parts[1])
+        if !settings.allows(named) { return .Err(.RealmNotAllowed { realm: named }) }
+        (parts[0].clone(), named)
+    } else { (username.clone(), settings.realm.clone()) }
+    let name = Name.parse(plain)
+    name.kind = NT_PRINCIPAL
+    if name.text().is_none() || (try clean_text(plain)).is_err() { return .Err(.BadName) }
+    .Ok((name, realm))
+}
+
+priv fn Route.open(options: Options) -> Route needs { graft.Supply, std.sys.Fs } fails { Error } {
+    Route { config: Krb5Config.load(options)?, resolver: options.resolver.clone(), deadline: lumen.deadline_in(options.limit_ms), posts: Map.new<str, Vec<Post>>() }
+}
+
+/// Checks a password. `username` is the user's `KERBEROS_PRINCIPAL`, or a name without a realm.
+///
+/// `graft.Busy` says that too many checks run already. No KDC was asked then.
+pub fn check_password(options: Options, settings: Settings, username: str, password: str) -> Verdict
+    needs { graft.Supply, graft.Clamp, std.sys.Fs } fails { Error, graft.Busy }
+{
+    if password.is_empty() { return .Mismatch { reason: .Wrong } }
+    let (client, realm) = match read_username(settings, username) { .Ok(good) => good, .Err(reason) => return .Mismatch { reason } }
+    // Without a key table nothing can be right, so nobody's password goes anywhere.
+    let ring = Ring.load(settings)?
+    let service = Name.parse(settings.service)
+    if service.text().is_none() || settings.service == "*" { fail Error.Setup { why: "a password check needs a serverPrincipal such as HTTP/www.example.org" } }
+    graft.Clamp.enter(realm)?
+    defer graft.Clamp.leave(realm)
+
+    let route = Route.open(options)?
+    let pass = match move route.log_in(client, realm, password)? { .Ok(good) => move good, .Err(reason) => return .Mismatch { reason } }
+    let own = route.fetch(move pass, settings, client, realm, service)?
+
+    let part = ring.open_ticket(own.ticket) catch { reason => fail Error.Untrusted { why: "the ticket for our service: $reason" } }
+    let at = Moment { now: wall_ms(), skew: route.config.skew_ms }
+    let principal = part.vouch(settings, at) catch { reason => fail Error.Untrusted { why: "the ticket for our service: $reason" } }
+    let session = (std.mem.replace(mut part.key, RawKey { etype: 0, bytes: [] })).into_key() catch { reason => fail Error.Untrusted { why: "$reason" } }
+    // An old ticket of the user could have been seen on the network. Its key could not, so the KDC would
+    // not be able to tell us the same one.
+    if !session.is_same(own.key) { fail untrusted("the KDC does not know the key in the ticket for our service") }
+    if part.auth_time < at.now - at.skew - std.num.min(options.limit_ms, 3_600_000).to_i64() { fail untrusted("the ticket for our service is from an earlier login") }
+    if !part.client.is_same(client) || !std.text.eq_ignore_ascii_case(part.realm, realm) { fail untrusted("the ticket for our service is for another user") }
+    .Match { principal }
+}
+
+/// Whether the KDC knows a user, as far as it tells. It shows nothing about a password, and the answer
+/// has no proof. Keycloak asks this before it creates a user of the provider `kerberos`.
+pub fn is_known(options: Options, settings: Settings, username: str) -> bool needs { graft.Supply, graft.Clamp, std.sys.Fs } fails { Error, graft.Busy } {
+    let .Ok((client, realm)) = read_username(settings, username) else { return false }
+    graft.Clamp.enter(realm)?
+    defer graft.Clamp.leave(realm)
+    let route = Route.open(options)?
+    let answer = route.ask(realm, request(AS_REQ, .None, request_body(.Some(client.clone()), realm, Name.krbtgt(realm), new_nonce()?, [])))?
+    if !is_kdc_error(answer) { return true }
+    let error = KdcError.read(answer) catch { fault => fail damaged(fault) }
+    !(error.code == KDC_ERR_C_PRINCIPAL_UNKNOWN || error.code == KDC_ERR_WRONG_REALM)
+}

@@ -18,6 +18,7 @@ Nobody has audited this package. Do not protect anything real with it until an i
 | `ScarPolicy` | How new passwords are hashed |
 | `Beat` | The settings of an HOTP or TOTP code |
 | `Drip` | HMAC_DRBG, the internal random generator |
+| `EnctypeKey` | A key of Kerberos: of a user, a service or a session |
 | `Ring` | Internal arithmetic modulo an odd number |
 
 `Curve`, `Certificate`, `Jwk`, `Jws`, `Jwe`, `Oaep`, `Wrapping` and `Cipher` keep their usual names.
@@ -35,6 +36,7 @@ Nobody has audited this package. Do not protect anything real with it until an i
 - Certificate chains for the attestations of security keys, by the rules of RFC 5280 that Java follows. `verify_rsa_sha1` and `verify_der` are for them too.
 - Password hashes in Keycloak's `credentialData` and `secretData` JSON: `argon2` in versions 1.3 and 1.0, `pbkdf2-sha256`, `pbkdf2-sha512` and `pbkdf2`. `ScarPolicy.check` refuses settings that cost too much, and `Scar.decoy` costs as much as a real password and matches none. `antigen` decides how many hashes run at once.
 - HOTP, TOTP, recovery codes and random identifiers.
+- The encryption of Kerberos 5 with AES: types 17 and 18 (RFC 3962) and 19 and 20 (RFC 8009), with their checksums and the keys of passwords. The most iterations for a password are 131,072.
 
 ## What is ours and what is official
 
@@ -46,6 +48,7 @@ Nobody has audited this package. Do not protect anything real with it until an i
 | P-521 | Ours |
 | Ed25519, X25519, HMAC, SHA-2, PBKDF2, Argon2, AES-GCM with 128 and 256-bit keys | `std` |
 | Ed448 and ML-DSA | Ours, on SHAKE from `std` |
+| Kerberos encryption, and PBKDF2 with SHA-384 | Ours, on our own AES and HMAC from `std` |
 | AES-CBC, AES key wrap and AES-192, on our own AES | Ours |
 | DER writing, PEM, key files, certificates, JOSE | Ours. Some DER readers are from `tls` |
 

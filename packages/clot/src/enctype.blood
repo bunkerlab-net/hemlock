@@ -1,0 +1,295 @@
+/// The encryption types of Kerberos 5 that use AES: with SHA-1 (RFC 3962, on the profile of RFC 3961)
+/// and with SHA-2 (RFC 8009).
+///
+/// Every message has a usage number. It goes into the derived keys, so a ciphertext of one kind of
+/// message never opens as another.
+namespace clot
+
+@derive(Copy, Eq, Show)
+pub enum Enctype { Aes128Sha1, Aes256Sha1, Aes128Sha256, Aes256Sha384 }
+
+/// The number that Kerberos messages and key tables use.
+pub fn Enctype.number(e: Enctype) -> i64 {
+    match e { .Aes128Sha1 => 17, .Aes256Sha1 => 18, .Aes128Sha256 => 19, .Aes256Sha384 => 20 }
+}
+
+pub fn Enctype.from_number(number: i64) -> Option<Enctype> {
+    match number { 17 => .Some(.Aes128Sha1), 18 => .Some(.Aes256Sha1), 19 => .Some(.Aes128Sha256), 20 => .Some(.Aes256Sha384), _ => .None }
+}
+
+/// The number of the checksum that belongs to this encryption.
+pub fn Enctype.checksum_number(e: Enctype) -> i64 {
+    match e { .Aes128Sha1 => 15, .Aes256Sha1 => 16, .Aes128Sha256 => 19, .Aes256Sha384 => 20 }
+}
+
+pub fn Enctype.key_len(e: Enctype) -> u64 { if e is .Aes128Sha1 | .Aes128Sha256 { 16 } else { 32 } }
+
+/// The length of a checksum, and of the one at the end of each ciphertext.
+priv fn Enctype.mac_len(e: Enctype) -> u64 {
+    match e { .Aes128Sha1 | .Aes256Sha1 => 12, .Aes128Sha256 => 16, .Aes256Sha384 => 24 }
+}
+
+/// How often a password is hashed when the server does not say.
+pub fn Enctype.default_iterations(e: Enctype) -> u32 { if e is .Aes128Sha1 | .Aes256Sha1 { 4_096 } else { 32_768 } }
+
+/// The most iterations that a password may cost. RFC 3962 asks for at least 50,000. The server
+/// chooses the number, so without a limit it could keep a worker busy for hours.
+pub const MAX_ITERATIONS: u32 = 131_072
+
+/// What a derived key is for, the last byte of its constant.
+@derive(Copy)
+priv enum Purpose { Checksum, Encryption, Integrity }
+
+priv fn Purpose.byte(p: Purpose) -> u8 { match p { .Checksum => 0x99, .Encryption => 0xaa, .Integrity => 0x55 } }
+
+/// A key of a user, a service or a session.
+pub struct EnctypeKey {
+    pub enctype: Enctype,
+    priv bytes: std.Redacted<Vec<u8>>,
+}
+
+pub fn EnctypeKey.new(enctype: Enctype, bytes: [u8]) -> EnctypeKey fails { Error } {
+    if bytes.len != enctype.key_len() { fail Error.BadKey { why: "a Kerberos key has the wrong length" } }
+    EnctypeKey { enctype, bytes: std.Redacted.new(std.slice.to_vec(bytes)) }
+}
+
+/// The key of a password (RFC 3962, section 4, and RFC 8009, section 4).
+pub fn EnctypeKey.from_password(enctype: Enctype, password: [u8], salt: [u8], iterations: u32) -> EnctypeKey fails { Error } {
+    if iterations == 0 || iterations > MAX_ITERATIONS { fail Error.Unsupported { what: "this number of iterations for a Kerberos password" } }
+    let len = enctype.key_len()
+    let seed: Vec<u8> = Vec.zeroed_u8(len)
+    let named: Vec<u8> = []
+    if enctype is .Aes128Sha256 | .Aes256Sha384 {
+        named.push_bytes(if enctype == .Aes128Sha256 { "aes128-cts-hmac-sha256-128" } else { "aes256-cts-hmac-sha384-192" })
+        named.push(0)
+    }
+    named.push_bytes(salt)
+    try {
+        match enctype {
+            .Aes128Sha1 | .Aes256Sha1 => std.crypto.pbkdf2_hmac_sha1_into(password, named, iterations, mut seed)?,
+            .Aes128Sha256 => std.crypto.pbkdf2_hmac_sha256_into(password, named, iterations, mut seed)?,
+            .Aes256Sha384 => pbkdf2_sha384(password, named, iterations, mut seed),
+        }
+    } catch { _ => fail Error.Unsupported { what: "this Kerberos password" } }
+    let bytes = derive_key(enctype, seed, "kerberos", len)
+    wipe_bytes(mut seed)
+    EnctypeKey { enctype, bytes: std.Redacted.new(bytes) }
+}
+
+/// The key itself, for a message that carries it. The caller must not log it.
+pub fn EnctypeKey.expose(k: EnctypeKey) -> [u8] from { k } { k.bytes.expose().view_of() }
+
+/// Whether both are the same key. The time does not tell where they differ.
+pub fn EnctypeKey.is_same(k: EnctypeKey, other: EnctypeKey) -> bool {
+    k.enctype == other.enctype && std.crypto.ct_eq(k.expose(), other.expose())
+}
+
+/// PBKDF2 with HMAC-SHA-384, for at most one block of output. `std` has it for the other hashes.
+priv fn pbkdf2_sha384(password: [u8], salt: [u8], iterations: u32, mut out: [u8]) requires out.len <= 48 {
+    let keyed = std.crypto.HmacSha384.new(password)
+    let first = keyed.fork()
+    first.update(salt)
+    first.update([0, 0, 0, 1])
+    let turn = first.finish()
+    let sum = turn
+    for _ in 1..iterations {
+        let next = keyed.fork()
+        next.update(turn)
+        turn = next.finish()
+        for i: u64 in 0..48 { sum[i] = sum[i] ^ turn[i] }
+    }
+    for i in 0..out.len { out[i] = sum[i] }
+    keyed.wipe()
+    std.mem.volatile_zero(mut turn)
+    std.mem.volatile_zero(mut sum)
+}
+
+/// Stretches or folds `data` to 16 bytes (RFC 3961, section 5.1): copies of it, each turned 13 bits
+/// further to the right, are added with an end-around carry.
+fn n_fold_16(data: [u8]) -> [u8; 16] requires data.len > 0 && data.len <= 64 {
+    let bits = 8 * data.len
+    let out: [u8; 16] = [0; 16]
+    // The least common multiple of both lengths. Doubling is enough, because 16 is a power of two.
+    let total = data.len
+    while total % 16 != 0 { total = 2 * total }
+    let carry: u64 = 0
+    // Every byte of the long text, from the last to the first.
+    for back in 0..total {
+        let at = total - 1 - back
+        let copy = at / data.len
+        // Where this byte starts in the original text, before the turns to the right.
+        let start = (8 * (at % data.len) + bits * 13 - (13 * copy) % bits) % bits
+        let high = data[start / 8].to_u64()
+        let low = data[(start / 8 + 1) % data.len].to_u64()
+        let byte = (((high << 8) | low) >> (8 - start % 8)) & 0xff
+        let sum = out[at % 16].to_u64() + byte + carry
+        out[at % 16] = (sum & 0xff).to_u8()
+        carry = sum >> 8
+    }
+    while carry > 0 {
+        for back: u64 in 0..16 {
+            let sum = out[15 - back].to_u64() + carry
+            out[15 - back] = (sum & 0xff).to_u8()
+            carry = sum >> 8
+        }
+    }
+    out
+}
+
+/// A key of `len` bytes for one purpose: `DK` of RFC 3961, or `KDF-HMAC-SHA2` of RFC 8009.
+priv fn derive_key(enctype: Enctype, base: [u8], label: [u8], len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(48)
+    match enctype {
+        .Aes128Sha1 | .Aes256Sha1 => {
+            let cipher = Aes.new(base)
+            let block: Vec<u8> = std.slice.to_vec(n_fold_16(label))
+            while out.len() < len {
+                cipher.encrypt(mut block, 0)
+                out.push_bytes(block)
+            }
+            wipe_bytes(mut block)
+            cipher.wipe()
+        }
+        .Aes128Sha256 | .Aes256Sha384 => {
+            let input: Vec<u8> = [0, 0, 0, 1]
+            input.push_bytes(label)
+            input.push(0)
+            input.push_u32_be((8 * len).to_u32())
+            if enctype == .Aes128Sha256 { out.push_bytes(std.crypto.hmac_sha256(base, input)) } else { out.push_bytes(std.crypto.hmac_sha384(base, input)) }
+        }
+    }
+    out.truncate_zeroize(len)
+    out
+}
+
+fn EnctypeKey.derived(k: EnctypeKey, usage: u32, purpose: Purpose) -> Vec<u8> {
+    let label: Vec<u8> = []
+    label.push_u32_be(usage)
+    label.push(purpose.byte())
+    let len = match k.enctype {
+        .Aes256Sha384 if !(purpose is .Encryption) => 24,
+        _ => k.enctype.key_len(),
+    }
+    derive_key(k.enctype, k.expose(), label, len)
+}
+
+/// The shortened HMAC of `data`.
+priv fn short_mac(enctype: Enctype, key: [u8], data: [u8]) -> Vec<u8> {
+    let out = match enctype {
+        .Aes128Sha1 | .Aes256Sha1 => std.slice.to_vec(std.crypto.hmac_sha1(key, data)),
+        .Aes128Sha256 => std.slice.to_vec(std.crypto.hmac_sha256(key, data)),
+        .Aes256Sha384 => std.slice.to_vec(std.crypto.hmac_sha384(key, data)),
+    }
+    out.truncate(enctype.mac_len())
+    out
+}
+
+/// The checksum of `data`.
+pub fn EnctypeKey.checksum(k: EnctypeKey, usage: u32, data: [u8]) -> Vec<u8> {
+    let key = k.derived(usage, .Checksum)
+    let sum = short_mac(k.enctype, key, data)
+    wipe_bytes(mut key)
+    sum
+}
+
+/// What the HMAC of a ciphertext covers: the plain text with SHA-1, and with SHA-2 the initial vector,
+/// which is always zero, and the output of AES.
+priv fn seal_mac(k: EnctypeKey, usage: u32, plain: [u8], body: [u8]) -> Vec<u8> {
+    let key = k.derived(usage, .Integrity)
+    let tag = if k.enctype is .Aes128Sha1 | .Aes256Sha1 { short_mac(k.enctype, key, plain) } else {
+        let covered: Vec<u8> = Vec.zeroed_u8(16)
+        covered.push_bytes(body)
+        short_mac(k.enctype, key, covered)
+    }
+    wipe_bytes(mut key)
+    tag
+}
+
+pub fn EnctypeKey.encrypt(k: EnctypeKey, usage: u32, plain: [u8]) -> Vec<u8> needs { std.sys.Random } fails { Error } {
+    k.encrypt_after(usage, entropy(16)?, plain)
+}
+
+/// Encrypts with a given confounder, the 16 random bytes that go first.
+fn EnctypeKey.encrypt_after(k: EnctypeKey, usage: u32, confounder: [u8], plain: [u8]) -> Vec<u8> requires confounder.len == 16 {
+    let text: Vec<u8> = Vec.with_capacity<u8>(16 + plain.len)
+    text.push_bytes(confounder)
+    text.push_bytes(plain)
+    let key = k.derived(usage, .Encryption)
+    let cipher = Aes.new(key)
+    let out = cipher.encrypt_cts(text)
+    cipher.wipe()
+    wipe_bytes(mut key)
+    let tag = seal_mac(k, usage, text, out)
+    out.push_bytes(tag)
+    wipe_bytes(mut text)
+    out
+}
+
+pub fn EnctypeKey.decrypt(k: EnctypeKey, usage: u32, sealed: [u8]) -> Vec<u8> fails { Error } {
+    let tag_len = k.enctype.mac_len()
+    if sealed.len < 16 + tag_len { fail Error.Undecryptable }
+    let body: [u8] = sealed[0..sealed.len - tag_len]
+    let tag: [u8] = sealed[sealed.len - tag_len..sealed.len]
+    let covers_plain = k.enctype is .Aes128Sha1 | .Aes256Sha1
+    if !covers_plain && !std.crypto.ct_eq(seal_mac(k, usage, [], body), tag) { fail Error.Undecryptable }
+    let key = k.derived(usage, .Encryption)
+    let cipher = Aes.new(key)
+    let text = cipher.decrypt_cts(body)
+    cipher.wipe()
+    wipe_bytes(mut key)
+    if covers_plain && !std.crypto.ct_eq(seal_mac(k, usage, text, body), tag) {
+        wipe_bytes(mut text)
+        fail Error.Undecryptable
+    }
+    let plain = std.slice.to_vec(text[16..text.len()])
+    wipe_bytes(mut text)
+    plain
+}
+
+/// CBC with ciphertext stealing and an initial vector of zero (RFC 3962, section 5). The last two
+/// blocks are always swapped, so that the result is as long as the text.
+fn Aes.encrypt_cts(c: Aes, plain: [u8]) -> Vec<u8> requires plain.len >= 16 {
+    let out = std.slice.to_vec(plain)
+    while out.len() % 16 != 0 { out.push(0) }
+    let last = std.simd.u8x16.splat(0)
+    let blocks = out.len() / 16
+    for i in 0..blocks {
+        std.simd.u8x16.store_slice(std.simd.u8x16.load_slice(out, 16 * i) ^ last, mut out, 16 * i)
+        c.encrypt(mut out, 16 * i)
+        last = std.simd.u8x16.load_slice(out, 16 * i)
+    }
+    if blocks == 1 { return out }
+    let before = std.simd.u8x16.load_slice(out, 16 * (blocks - 2))
+    std.simd.u8x16.store_slice(last, mut out, 16 * (blocks - 2))
+    std.simd.u8x16.store_slice(before, mut out, 16 * (blocks - 1))
+    out.truncate(plain.len)
+    out
+}
+
+fn Aes.decrypt_cts(c: Aes, sealed: [u8]) -> Vec<u8> requires sealed.len >= 16 {
+    let out = std.slice.to_vec(sealed)
+    if sealed.len == 16 {
+        c.decrypt(mut out, 0)
+        return out
+    }
+    while out.len() % 16 != 0 { out.push(0) }
+    let blocks = out.len() / 16
+    let short = sealed.len - 16 * (blocks - 1)
+    // The block before the last one is the encryption of the last block of text, which was filled up
+    // with zeros. So the rest of it shows the bytes of the other block that were left out.
+    c.decrypt(mut out, 16 * (blocks - 2))
+    for i in short..16 { out[16 * (blocks - 1) + i] = out[16 * (blocks - 2) + i] }
+    let before = std.simd.u8x16.load_slice(out, 16 * (blocks - 1))
+    let end = std.simd.u8x16.load_slice(out, 16 * (blocks - 2)) ^ before
+    std.simd.u8x16.store_slice(before, mut out, 16 * (blocks - 2))
+    std.simd.u8x16.store_slice(end, mut out, 16 * (blocks - 1))
+    // Now everything but the last block is plain CBC, and `sealed` still has its ciphertext.
+    let last = std.simd.u8x16.splat(0)
+    for i in 0..blocks - 1 {
+        c.decrypt(mut out, 16 * i)
+        std.simd.u8x16.store_slice(std.simd.u8x16.load_slice(out, 16 * i) ^ last, mut out, 16 * i)
+        last = std.simd.u8x16.load_slice(sealed, 16 * i)
+    }
+    out.truncate_zeroize(sealed.len)
+    out
+}

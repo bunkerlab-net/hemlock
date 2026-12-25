@@ -1,0 +1,222 @@
+/// The ticket that a user passes on, in the form in which applications of Keycloak expect it.
+///
+/// Keycloak puts a Java object into the session note `gss_delegation_credential`: a
+/// `javax.security.auth.kerberos.KerberosTicket` in Java's serialization format, as base64. Java
+/// applications read it with `KerberosSerializationUtils` of `keycloak-common` and then log in to other
+/// services as the user. The bytes depend only on the ticket, so we can write them without Java.
+namespace valve
+
+/// The first two numbers of the format, and what follows a class that has no more to say.
+priv const JAVA_MAGIC: [u8; 4] = [0xac, 0xed, 0x00, 0x05]
+priv const NULL: u8 = 0x70
+priv const REFERENCE: u8 = 0x71
+priv const CLASS: u8 = 0x72
+priv const OBJECT: u8 = 0x73
+priv const STRING: u8 = 0x74
+priv const ARRAY: u8 = 0x75
+priv const BLOCK: u8 = 0x77
+priv const END: u8 = 0x78
+
+/// Java numbers classes, strings and objects in the order in which they appear, and refers to them by
+/// this number later. The order before `authTime` never changes, and so neither do these numbers.
+priv const REF_BYTES_NAME: u32 = 0x7e_0001
+priv const REF_DATE_NAME: u32 = 0x7e_0002
+priv const REF_PRINCIPAL_NAME: u32 = 0x7e_0003
+priv const REF_BYTES: u32 = 0x7e_0009
+/// The number of `authTime`, if the ticket has one.
+priv const REF_AUTH_TIME: u32 = 0x7e_000c
+
+/// A ticket for the KDC, with all that it takes to use it.
+struct Delegated {
+    ticket: Vec<u8>,
+    key: clot.EnctypeKey,
+    client: Name,
+    client_realm: str,
+    service: Name,
+    service_realm: str,
+    flags: Vec<u8>,
+    /// Clients may leave it out.
+    auth_time: Option<i64>,
+    starts_at: Option<i64>,
+    ends_at: i64,
+    renew_until: Option<i64>,
+}
+
+/// Reads the KRB-CRED of a login. A ticket of somebody else is not taken, and neither is one that we
+/// cannot read, which does not harm the login itself.
+fn Admission.delegated(a: Admission) -> Option<Delegated> {
+    let .Some(message) = a.passed_on else { return .None }
+    let .Ok((ticket, sealed)) = try read_cred(message) else { return .None }
+    // Without encryption, the authenticator around it still hides it.
+    let plain: Vec<u8> = if sealed.etype == 0 { sealed.cipher.clone() } else { a.session.decrypt(USE_CRED, sealed.cipher) ?? [] }
+    if plain.is_empty() && a.subkey is .Some(subkey) { plain = subkey.decrypt(USE_CRED, sealed.cipher) ?? [] }
+    let read = try read_cred_part(plain)
+    std.crypto.Wipe.wipe_in_place(mut plain)
+    let .Ok(info) = move read else { return .None }
+    let CredInfo { key: raw, realm, client, flags, auth_time, starts_at, ends_at, renew_until, service_realm, service } = move info
+    let .Ok(key) = try raw.into_key() else { return .None }
+    let .Some(ends_at) = ends_at else { return .None }
+    // One that is over is a secret without a use.
+    if ends_at <= a.time { return .None }
+    let .Some(client) = client else { return .None }
+    let client_realm = realm ?? ticket.realm.clone()
+    if Principal.of(client, client_realm) != .Some(a.principal.clone()) { return .None }
+    .Some(Delegated {
+        ticket: ticket.raw.clone(), key, client, client_realm,
+        service: service ?? ticket.service.clone(), service_realm: service_realm ?? ticket.realm.clone(),
+        flags, auth_time, starts_at, ends_at, renew_until,
+    })
+}
+
+priv fn push_text(mut out: Vec<u8>, text: str) {
+    out.push_u16_be(text.len().to_u16())
+    out.push_bytes(text)
+}
+
+/// Describes a class: its name, version, kind and number of fields.
+priv fn push_class(mut out: Vec<u8>, name: str, version: u64, kind: u8, fields: u16) {
+    out.push(CLASS)
+    push_text(mut out, name)
+    out.push_u64_be(version)
+    out.push(kind)
+    out.push_u16_be(fields)
+}
+
+/// Ends the description of a class that extends no other.
+priv fn end_class(mut out: Vec<u8>) { out.push_bytes([END, NULL]) }
+
+priv fn push_reference(mut out: Vec<u8>, to: u32) {
+    out.push(REFERENCE)
+    out.push_u32_be(to)
+}
+
+/// A field whose type is described here for the first time.
+priv fn push_field(mut out: Vec<u8>, kind: u8, name: str, type_name: str) {
+    out.push(kind)
+    push_text(mut out, name)
+    out.push(STRING)
+    push_text(mut out, type_name)
+}
+
+priv fn push_known_field(mut out: Vec<u8>, kind: u8, name: str, type_name: u32) {
+    out.push(kind)
+    push_text(mut out, name)
+    push_reference(mut out, type_name)
+}
+
+priv fn push_bytes_object(mut out: Vec<u8>, bytes: [u8]) {
+    out.push(ARRAY)
+    push_reference(mut out, REF_BYTES)
+    out.push_u32_be(bytes.len.to_u32())
+    out.push_bytes(bytes)
+}
+
+priv fn push_millis(mut out: Vec<u8>, ms: i64) {
+    out.push_bytes([BLOCK, 8])
+    out.push_u64_be(ms.to_u64())
+    out.push(END)
+}
+
+/// A date after the first one. `class` is the number of its class.
+priv fn push_date(mut out: Vec<u8>, class: u32, ms: i64) {
+    out.push(OBJECT)
+    push_reference(mut out, class)
+    push_millis(mut out, ms)
+}
+
+/// The first date, which also describes the class.
+priv fn push_first_date(mut out: Vec<u8>, ms: i64) {
+    out.push(OBJECT)
+    push_class(mut out, "java.util.Date", 0x686a_8101_4b59_7419, 3, 0)
+    end_class(mut out)
+    push_millis(mut out, ms)
+}
+
+/// Java keeps the type of a name of its own choice.
+priv fn name_element(name: Name, kind: i64) -> Vec<u8> {
+    let w = Writer.new()
+    w.name(0, Name { kind, parts: name.parts.clone() })
+    let field = w.finish()
+    // Without the tag of the field.
+    (body_of(field, context(0)) ?? []).to_vec()
+}
+
+priv fn push_principal(mut out: Vec<u8>, name: Name, kind: i64, realm: str) {
+    push_bytes_object(mut out, name_element(name, kind))
+    let w = graft.BerWriter.new()
+    w.octets(TEXT, realm)
+    push_bytes_object(mut out, w.finish())
+    out.push(END)
+}
+
+/// The value of the session note.
+///
+/// The addresses that a ticket may name are left out, because the reader in `keycloak-common` refuses a
+/// ticket that has them here. They are still in the ticket itself.
+fn Delegated.to_note(d: Delegated) -> str {
+    let out: Vec<u8> = std.slice.to_vec(JAVA_MAGIC)
+    out.push(OBJECT)
+    push_class(mut out, "javax.security.auth.kerberos.KerberosTicket", 0x66a1_816d_7077_c3bb, 2, 11)
+    push_field(mut out, '[', "asn1Encoding", "[B")
+    push_field(mut out, 'L', "authTime", "Ljava/util/Date;")
+    push_field(mut out, 'L', "client", "Ljavax/security/auth/kerberos/KerberosPrincipal;")
+    push_field(mut out, '[', "clientAddresses", "[Ljava/net/InetAddress;")
+    push_known_field(mut out, 'L', "endTime", REF_DATE_NAME)
+    push_field(mut out, '[', "flags", "[Z")
+    push_field(mut out, 'L', "proxy", "Ljavax/security/auth/kerberos/KerberosTicket;")
+    push_known_field(mut out, 'L', "renewTill", REF_DATE_NAME)
+    push_known_field(mut out, 'L', "server", REF_PRINCIPAL_NAME)
+    push_field(mut out, 'L', "sessionKey", "Ljavax/security/auth/kerberos/KeyImpl;")
+    push_known_field(mut out, 'L', "startTime", REF_DATE_NAME)
+    end_class(mut out)
+
+    // `asn1Encoding`
+    out.push(ARRAY)
+    push_class(mut out, "[B", 0xacf3_17f8_0608_54e0, 2, 0)
+    end_class(mut out)
+    out.push_u32_be(d.ticket.len().to_u32())
+    out.push_bytes(d.ticket)
+    // `authTime`. Without it, `endTime` is the first date, and the classes of dates and principals get
+    // other numbers.
+    let (date, principal): (u32, u32) = if d.auth_time.is_some() { (0x7e_000b, 0x7e_000d) } else { (0x7e_000f, 0x7e_000b) }
+    if d.auth_time is .Some(at) { push_first_date(mut out, at) } else { out.push(NULL) }
+    // `client`
+    out.push(OBJECT)
+    push_class(mut out, "javax.security.auth.kerberos.KerberosPrincipal", 0x99a7_7d5d_0f1e_3329, 3, 0)
+    end_class(mut out)
+    push_principal(mut out, d.client, NT_PRINCIPAL, d.client_realm)
+    // `clientAddresses`
+    out.push(NULL)
+    if d.auth_time.is_some() { push_date(mut out, date, d.ends_at) } else { push_first_date(mut out, d.ends_at) }
+    // `flags`
+    out.push(ARRAY)
+    push_class(mut out, "[Z", 0x578f_2039_14b8_5de2, 2, 0)
+    end_class(mut out)
+    out.push_u32_be(32)
+    for n: u64 in 0..32 { out.push(if has_flag(d.flags, n) { 1 } else { 0 }) }
+    // `proxy`
+    out.push(NULL)
+    if d.renew_until is .Some(until) && has_flag(d.flags, FLAG_RENEWABLE) { push_date(mut out, date, until) } else { out.push(NULL) }
+    // `server`
+    out.push(OBJECT)
+    push_reference(mut out, principal)
+    push_principal(mut out, d.service, NT_SERVICE, d.service_realm)
+    // `sessionKey`
+    out.push(OBJECT)
+    push_class(mut out, "javax.security.auth.kerberos.KeyImpl", 0x9283_86e8_3caf_4bd7, 3, 0)
+    end_class(mut out)
+    let w = Writer.new()
+    let key = w.open_item()
+    w.number(0, d.key.enctype.number())
+    w.bytes(1, OCTETS, d.key.expose())
+    w.close_item(key)
+    let raw_key = w.finish()
+    push_bytes_object(mut out, raw_key)
+    std.crypto.Wipe.wipe_in_place(mut raw_key)
+    out.push(END)
+    // `startTime` is the same object as `authTime` when the ticket has none.
+    if d.starts_at is .Some(at) { push_date(mut out, date, at) } else if d.auth_time.is_some() { push_reference(mut out, REF_AUTH_TIME) } else { out.push(NULL) }
+    let note = std.enc.base64_str(out, .Standard)
+    std.crypto.Wipe.wipe_in_place(mut out)
+    note
+}

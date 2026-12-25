@@ -171,10 +171,10 @@ Two ways to use users from elsewhere. An identity provider sends the user to ano
 
 | ID | Feature | Settings | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
-| FED-KRB-01 | SPNEGO login | `Negotiate` header, service ticket checked with a key table | `federation/kerberos/src/main/java/org/keycloak/federation/kerberos/impl/SPNEGOAuthenticator.java` | default | graft | missing |
-| FED-KRB-02 | Realm settings | `kerberosRealm`, `allowedKerberosRealms`, `serverPrincipal`, `keyTab`, `krbPrincipalAttribute`, `debug` | `common/src/main/java/org/keycloak/common/constants/KerberosConstants.java` | default | graft | missing |
-| FED-KRB-03 | Password login | `allowPasswordAuthentication`, `useKerberosForPasswordAuthentication` | `federation/kerberos/src/main/java/org/keycloak/federation/kerberos/impl/KerberosUsernamePasswordAuthenticator.java` | default | graft | missing |
-| FED-KRB-04 | Credential delegation | The ticket goes into the session note `gss_delegation_credential` for a protocol mapper | `federation/kerberos/src/main/java/org/keycloak/federation/kerberos/KerberosFederationProvider.java` | default | graft | missing |
+| FED-KRB-01 | SPNEGO login | `Negotiate` header, service ticket checked with a key table | `federation/kerberos/src/main/java/org/keycloak/federation/kerberos/impl/SPNEGOAuthenticator.java` | default | valve | done |
+| FED-KRB-02 | Realm settings | `kerberosRealm`, `allowedKerberosRealms`, `serverPrincipal`, `keyTab`, `krbPrincipalAttribute`, `debug` | `common/src/main/java/org/keycloak/common/constants/KerberosConstants.java` | default | valve | done |
+| FED-KRB-03 | Password login | `allowPasswordAuthentication`, `useKerberosForPasswordAuthentication` | `federation/kerberos/src/main/java/org/keycloak/federation/kerberos/impl/KerberosUsernamePasswordAuthenticator.java` | default | valve | done |
+| FED-KRB-04 | Credential delegation | The ticket goes into the session note `gss_delegation_credential` for a protocol mapper. `valve` makes the value, and nothing stores it yet | `federation/kerberos/src/main/java/org/keycloak/federation/kerberos/KerberosFederationProvider.java` | default | valve | missing |
 | FED-KRB-05 | Profile at first login | `updateProfileFirstLogin` | `federation/kerberos/src/main/java/org/keycloak/federation/kerberos/KerberosFederationProviderFactory.java` | default | graft | missing |
 
 ## Count

@@ -1,0 +1,223 @@
+namespace valve
+
+priv fn at_now() -> Moment { Moment { now: NOW, skew: 300_000 } }
+
+/// What our service says to a login.
+priv fn ask(recipe: Recipe) -> Result<Admission, Refusal> needs { std.sys.Random } fails { clot.Error, Error } {
+    let request = recipe.request()?
+    let ring = our_ring()?
+    try ring.admit(request, at_now())
+}
+
+priv fn refused(recipe: Recipe) -> Refusal needs { std.sys.Random } fails { clot.Error, Error, std.NotFound } {
+    match ask(recipe)? { .Err(reason) => reason, .Ok(_) => fail std.NotFound {} }
+}
+
+test "a right ticket counts, with every encryption" {
+    provide { std.sys.Random.Live } {
+        for enctype in [clot.Enctype.Aes128Sha1, .Aes256Sha1, .Aes128Sha256, .Aes256Sha384] {
+            let admission = (ask(Recipe { enctype, now: NOW })?)?
+            assert admission.principal == Principal { name: "john", realm: "EXAMPLE.ORG" }
+            assert admission.wants_proof && admission.passed_on.is_none()
+        }
+        // The old key still opens tickets, whatever version the ticket names.
+        assert ask(Recipe { lock: 9, version: .Some(2), now: NOW })?.is_ok()
+        assert ask(Recipe { version: .None, now: NOW })?.is_ok()
+        assert ask(Recipe { version: .Some(0x0001_0003), now: NOW })?.is_ok()
+        // Names of services have no case. A browser may add channel bindings.
+        assert ask(Recipe { service: "http/WWW.example.org", now: NOW })?.is_ok()
+        assert ask(Recipe { bindings: 7, now: NOW })?.is_ok()
+        assert !(ask(Recipe { gss_flags: 0, now: NOW })?)?.wants_proof
+        // A realm in small letters means the same to Keycloak.
+        assert (ask(Recipe { realm: "example.org", client: ["john", "admin"], now: NOW })?)?.principal.to_text() == "john/admin@EXAMPLE.ORG"
+    }
+}
+
+test "tickets for others are refused" {
+    provide { std.sys.Random.Live } {
+        assert refused(Recipe { lock: 50, now: NOW })? is .Undecryptable
+        // The same key, as all services of an account in Active Directory have it.
+        assert refused(Recipe { service: "cifs/www.example.org", now: NOW })? is .ForeignService { .. }
+        assert refused(Recipe { service: "HTTP/other.example.org", now: NOW })? is .ForeignService { .. }
+        assert refused(Recipe { service_realm: "OTHER.ORG", now: NOW })? is .ForeignService { .. }
+        assert refused(Recipe { options: [OPTION_USER_TO_USER], now: NOW })? is .Mismatch { .. }
+    }
+}
+
+test "an administrator allows another name with the key table" {
+    provide { std.sys.Random.Live } {
+        let ring = our_ring()?
+        let key = some_key(.Aes256Sha1, 1)?
+        ring.entries.push(KeyEntry { service: "HTTP/sso", realm: HERE.clone(), version: 3, key: key.clone() })
+        ring.entries.push(KeyEntry { service: "cifs/www.example.org", realm: HERE.clone(), version: 3, key })
+        assert (try ring.admit((Recipe { service: "HTTP/sso", now: NOW }).request()?, at_now())).is_ok()
+        // Another kind of service has its own logins.
+        assert (try ring.admit((Recipe { service: "cifs/www.example.org", now: NOW }).request()?, at_now())) is .Err(.ForeignService { .. })
+        ring.settings.service = "*"
+        assert (try ring.admit((Recipe { service: "cifs/www.example.org", now: NOW }).request()?, at_now())).is_ok()
+        assert (try ring.admit((Recipe { service: "HTTP/unknown", now: NOW }).request()?, at_now())) is .Err(.ForeignService { .. })
+    }
+}
+
+test "times count, with five minutes on both sides" {
+    provide { std.sys.Random.Live } {
+        assert refused(Recipe { from: -7_200_000, until: -301_000, now: NOW })? is .Expired
+        assert ask(Recipe { from: -7_200_000, until: -299_000, now: NOW })?.is_ok()
+        assert refused(Recipe { from: 302_000, now: NOW })? is .NotYetValid
+        assert refused(Recipe { flags: [FLAG_INVALID], now: NOW })? is .NotYetValid
+        assert ask(Recipe { drift: 299_000, now: NOW })?.is_ok()
+        assert ask(Recipe { drift: -300_000, now: NOW })?.is_ok()
+        assert refused(Recipe { drift: 301_000, now: NOW })? is .Clock { difference_ms } && difference_ms > 300_000
+        assert refused(Recipe { drift: -302_000, now: NOW })? is .Clock { .. }
+    }
+}
+
+test "the parts of a login have to belong together" {
+    provide { std.sys.Random.Live } {
+        assert refused(Recipe { claims: .Some("root"), now: NOW })? is .Mismatch { .. }
+        assert refused(Recipe { checksum_kind: 16, now: NOW })? is .Mismatch { .. }
+        // A ticket from the network without its key.
+        let r = Recipe { now: NOW }
+        let w = Writer.new()
+        let message = w.open(application(AP_REQ))
+        w.number(0, 5)
+        w.number(1, 14)
+        w.flags(2, [])
+        w.raw(3, r.ticket()?)
+        w.sealed(4, some_key(.Aes256Sha1, 78)?, .None, USE_AUTHENTICATOR, r.authenticator()?)?
+        w.close(message)
+        assert (try our_ring()?.admit(w.finish(), at_now())) is .Err(.Mismatch { .. })
+    }
+}
+
+test "a ticket whose restrictions we do not know is refused" {
+    provide { std.sys.Random.Live } {
+        // Type 1 holds what a service may ignore. Active Directory puts the groups of the user there.
+        assert ask(Recipe { limits: [1, 1], own_limits: [1], now: NOW })?.is_ok()
+        let unknown: Vec<Vec<i64>> = [[4], [1, 77]]
+        for kinds in unknown {
+            assert refused(Recipe { limits: kinds.clone(), now: NOW })? is .Restricted
+            assert refused(Recipe { own_limits: kinds.clone(), now: NOW })? is .Restricted
+        }
+    }
+}
+
+test "somebody without a usable name is nobody" {
+    provide { std.sys.Random.Live } {
+        assert refused(Recipe { client: ["WELLKNOWN", "ANONYMOUS"], now: NOW })? is .Anonymous
+        assert refused(Recipe { realm: "WELLKNOWN:ANONYMOUS", now: NOW })? is .Anonymous
+        assert refused(Recipe { client: [], now: NOW })? is .Anonymous
+        for name in ["", "john/admin", "john@OTHER.ORG", "john\\", "jo\nhn"] { assert refused(Recipe { client: [name.clone()], now: NOW })? is .Garbled { .. } }
+        for realm in ["", "A@B", "A/B"] { assert refused(Recipe { realm: realm.clone(), now: NOW })? is .Garbled { .. } }
+    }
+}
+
+test "only known realms may be on the way of a ticket" {
+    provide { std.sys.Random.Live } {
+        let far = Recipe { realm: "SALES.CORP.ORG", now: NOW }
+        // The KDC has checked it.
+        assert ask(Recipe { transit: "EVIL.NET", flags: [FLAG_TRANSIT_CHECKED], ..far.clone() })?.is_ok()
+        assert ask(Recipe { transit: "CORP.ORG", ..far.clone() })?.is_ok()
+        for transit in ["EVIL.NET", "CORP.ORG,EVIL.NET", ".ORG,", "LAB.CORP.ORG"] { assert refused(Recipe { transit: transit.clone(), ..far.clone() })? is .Detour { .. } }
+        let ring = our_ring()?
+        ring.settings.allowed_realms = ["PARTNER.NET"]
+        assert (try ring.admit((Recipe { transit: "PARTNER.NET", ..far.clone() }).request()?, at_now())).is_ok()
+    }
+}
+
+test "the way between two realms goes over the closest one above both" {
+    for realm in ["A.CORP.ORG", "CORP.ORG", "B.CORP.ORG"] { assert is_on_way(realm, "A.CORP.ORG", "B.CORP.ORG") }
+    for realm in ["ORG", "C.CORP.ORG", "XCORP.ORG", "", "EVIL"] { assert !is_on_way(realm, "A.CORP.ORG", "B.CORP.ORG") }
+    assert is_on_way("B.A.ORG", "C.B.A.ORG", "A.ORG") && !is_on_way("ORG", "C.B.A.ORG", "A.ORG")
+}
+
+test "old encryptions are refused by name" {
+    provide { std.sys.Random.Live } {
+        // An RC4 ticket, as an account of Active Directory without AES gets it.
+        let w = Writer.new()
+        let ticket = w.open(application(TICKET))
+        w.number(0, 5)
+        w.text(1, HERE)
+        w.name(2, Name.parse(WEB))
+        let sealed = w.open(context(3))
+        w.number(0, 23)
+        w.bytes(2, OCTETS, Vec.zeroed_u8(100))
+        w.close(sealed)
+        w.close(ticket)
+        let bytes = w.finish()
+        let r = graft.BerReader.new(bytes)
+        let old = read_ticket(mut r)?
+        assert (try our_ring()?.open_ticket(old)) is .Err(.OldEncryption { etype: 23 })
+        // A key table without this encryption.
+        let ring = our_ring()?
+        ring.entries = [KeyEntry { service: WEB.clone(), realm: HERE.clone(), version: 3, key: some_key(.Aes128Sha1, 1)? }]
+        assert (try ring.admit((Recipe { now: NOW }).request()?, at_now())) is .Err(.NoKey { etype: 18, .. })
+    }
+}
+
+test "the proof for the browser has its own time" {
+    provide { std.sys.Random.Live } {
+        let r = Recipe { now: NOW }
+        let admission = (ask(r)?)?
+        let proof = admission.proof()?
+        let fields = open_message(proof, AP_REP)?
+        assert read_number(mut fields, 0)? == 5 && read_number(mut fields, 1)? == 15
+        let sealed = read_sealed(mut fields, 2)?
+        let plain = r.session()?.decrypt(USE_AP_REP, sealed.cipher)?
+        let part = open_message(plain, AP_REP_PART)?
+        assert read_time(mut part, 0)? == NOW && read_number(mut part, 1)? == 123_456
+    }
+}
+
+test "a key table has every key with AES, whoever wrote it" {
+    let small = some_key(.Aes128Sha1, 5)?
+    let large = some_key(.Aes256Sha384, 6)?
+    // A hole of 7 bytes, and a key for RC4.
+    let hole: Vec<u8> = [0xff, 0xff, 0xff, 0xf9, 1, 2, 3, 4, 5, 6, 7]
+    let old = table_entry(WEB, HERE, 1, small, true)
+    // The type of the key is 23 bytes before the end: 2 for it, 2 for the length, 16 and the version.
+    let kind = old.len() - 24
+    old[kind + 1] = 23
+    let entries = read_key_table(table([table_entry(WEB, HERE, 300, small, true), hole, old, table_entry("HTTP/x", "OTHER.ORG", 255, large, false), [0, 0, 0, 0, 9]]))?
+    assert entries.len() == 2
+    assert entries[0].version == 300 && entries[0].service == WEB && entries[0].realm == HERE && entries[0].key.is_same(small)
+    assert entries[1].version == 255 && entries[1].realm == "OTHER.ORG" && entries[1].key.is_same(large)
+    for bad in ["", "0501", "0503", "0502000000ff00", "050200000002ffff", "0502ffffff00"] { assert (try read_key_table(unhex(bad))) is .Err(.Setup { .. }) }
+}
+
+test "settings are read as Keycloak stores them" {
+    let config: std.BTreeMap<str, Vec<str>> = std.BTreeMap.new()
+    assert (try Settings.from_config(config)) is .Err(.Setup { .. })
+    config.insert("kerberosRealm", [" EXAMPLE.ORG "])
+    config.insert("keyTab", ["/etc/krb5.keytab"])
+    config.insert("serverPrincipal", ["HTTP/www.example.org@OTHER.ORG "])
+    config.insert("allowedKerberosRealms", ["", " partner.net "])
+    let settings = Settings.from_config(config)?
+    assert settings.realm == "EXAMPLE.ORG" && settings.service == WEB && settings.service_realm == "OTHER.ORG"
+    assert settings.allows("example.org") && settings.allows("PARTNER.NET") && !settings.allows("OTHER.ORG") && !settings.allows("")
+    config.insert("serverPrincipal", ["HTTP/www.example.org"])
+    assert Settings.from_config(config)?.service_realm == "EXAMPLE.ORG"
+    assert Uses.of_ldap(config) == Uses { tickets: false, passwords: false }
+    config.insert("useKerberosForPasswordAuthentication", ["true"])
+    assert !Uses.of_ldap(config).passwords
+    config.insert("allowKerberosAuthentication", ["true"])
+    assert Uses.of_ldap(config) == Uses { tickets: true, passwords: true }
+    assert Uses.of_kerberos(config) == Uses { tickets: true, passwords: false }
+    config.insert("allowPasswordAuthentication", ["TRUE"])
+    assert Uses.of_kerberos(config).passwords
+}
+
+test "the directory tells whose ticket it is" {
+    let settings = our_settings("")
+    let john = Principal { name: "john", realm: HERE.clone() }
+    let stranger = Principal { name: "john", realm: "OTHER.ORG" }
+    let entry = graft.Entry { dn: "uid=john", attributes: [graft.Attribute.of_text("userPrincipalName", "John@example.org")] }
+    // Without the attribute, a name of another realm is nobody's, also if passwords of that realm count.
+    settings.allowed_realms = ["OTHER.ORG"]
+    assert settings.user_filter(john, "uid").map({ move f => f.to_str() }) == .Some("(uid=john)") && settings.user_filter(stranger, "uid").is_none()
+    assert settings.is_entry_of(entry, john) && !settings.is_entry_of(entry, stranger)
+    settings.principal_attribute = .Some("userPrincipalName")
+    assert settings.user_filter(stranger, "uid").map({ move f => f.to_str() }) == .Some("(userPrincipalName=john@OTHER.ORG)")
+    assert settings.is_entry_of(entry, john) && !settings.is_entry_of(entry, stranger)
+    assert !settings.is_entry_of(graft.Entry { dn: "uid=john", attributes: [] }, john)
+}

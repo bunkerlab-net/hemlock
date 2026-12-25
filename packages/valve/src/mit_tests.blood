@@ -1,0 +1,179 @@
+/// Everything against a real MIT Kerberos server and its clients, which `scripts/test-valve.sh` starts.
+/// Without it, these tests only say that they did nothing.
+namespace valve
+
+/// The folder of `scripts/krb5.sh`.
+priv fn live_folder() -> Option<str> needs { std.sys.Env } { std.sys.Env.var("HEMLOCK_TEST_KRB5") }
+
+test "MIT Kerberos is either tested or reported as not tested" {
+    provide { std.sys.SystemStdio, std.sys.SystemEnv } {
+        std.sys.Stdio.eprintln(if live_folder().is_some() { "valve is tested on MIT Kerberos" } else { "MIT Kerberos WAS NOT TESTED: run scripts/test-valve.sh" })
+    }
+}
+
+priv fn live_settings(folder: str, host: str) -> Settings {
+    let settings = our_settings("$folder/keytab")
+    settings.service = "HTTP/$host"
+    settings.allowed_realms = ["SALES.EXAMPLE.ORG"]
+    settings
+}
+
+priv fn live_options(folder: str) -> Options { Options { config: .Some("$folder/krb5.conf") } }
+
+priv bundle Field = { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio }
+
+priv fn let_in(name: str, realm: str) -> Verdict { .Match { principal: Principal { name: name.clone(), realm: realm.clone() } } }
+
+test "MIT Kerberos checks passwords" {
+    provide { Field, graft.Clamp.Live(std.sync.Semaphore.new(1), 1) } {
+        let .Some(folder) = live_folder() else { return }
+        let options = live_options(folder)
+        // Every service has a key with another encryption, and so have some of the users.
+        for host in ["www", "small", "modern", "largest"] {
+            assert check_password(options, live_settings(folder, "$host.example.org"), "john", "secret")? == let_in("john", HERE)
+        }
+        let settings = live_settings(folder, "www.example.org")
+        for name in ["lax", "salty", "small", "modern", "largest", "john/admin"] {
+            assert check_password(options, settings, name, "secret")? == let_in(name, HERE)
+            assert check_password(options, settings, name, "Secret")? == .Mismatch { reason: .Wrong }
+        }
+        assert check_password(options, settings, "umlaut@example.org", "pässwörd 😀")? == let_in("umlaut", HERE)
+        assert check_password(options, settings, "mary@SALES.EXAMPLE.ORG", "secret")? == let_in("mary", "SALES.EXAMPLE.ORG")
+        assert check_password(options, settings, "mary@SALES.EXAMPLE.ORG", "wrong")? == .Mismatch { reason: .Wrong }
+
+        let cases: [(str, Fault); 5] = [
+            ("nobody", .UnknownUser), ("stale", .PasswordExpired), ("fresh", .PasswordExpired), ("former", .AccountExpired), ("disabled", .Locked),
+        ]
+        for row in cases {
+            assert check_password(options, settings, row.0, "secret")? == .Mismatch { reason: row.1.clone() }
+            assert is_known(options, settings, row.0)? == (row.0 != "nobody")
+        }
+        // The server locks this user after two wrong passwords. Then the right one is of no use.
+        for _ in 0..2 { assert check_password(options, settings, "clumsy", "wrong")? == .Mismatch { reason: .Wrong } }
+        assert check_password(options, settings, "clumsy", "secret")? == .Mismatch { reason: .Locked }
+    }
+}
+
+test "MIT Kerberos lets nobody in without our key" {
+    provide { Field, graft.Clamp.Live(std.sync.Semaphore.new(1), 1) } {
+        let .Some(folder) = live_folder() else { return }
+        let options = live_options(folder)
+        // The server knows this service, but our key table does not.
+        let settings = live_settings(folder, "unknown.example.org")
+        assert doubt(try { .Ok(check_password(options, settings, "john", "secret")?) } catch { graft.Busy { .. } => .Err(.Clock), fault => .Err(fault) }).contains("NoKey")
+        settings.service = "HTTP/nowhere.example.org"
+        let why = try { let _ = check_password(options, settings, "john", "secret")?; "" } catch { Error.Setup { why } => why, _ => "other" }
+        assert why.contains("does not know HTTP/nowhere.example.org")
+    }
+}
+
+/// How the clients of MIT Kerberos frame their tokens: a byte with flags, and the length.
+priv const CONTEXT_TOKEN: u8 = 2
+
+/// Reads until `ready` says how many bytes belong together.
+priv fn read_until(mut line: lumen.Lumen, mut rx: std.bytes.Bytes, ready: |[u8]| -> Option<u64> from { ready }) -> Vec<u8> needs { graft.Supply } fails { lumen.Fault } {
+    let until = lumen.deadline_in(5_000)
+    loop {
+        if ready(rx) is .Some(n) {
+            let bytes = rx.view_range(0, n).to_vec()
+            rx.consume(n)
+            return bytes
+        }
+        if !line.read(mut rx, until)? { fail lumen.Fault.Dropped { why: "the client left" } }
+    }
+}
+
+priv fn whole_head(rx: [u8]) -> Option<u64> {
+    let end = std.bytes.find(rx, 0, rx.len, "\r\n\r\n")
+    if end < rx.len { .Some(end + 4) } else { .None }
+}
+
+priv fn whole_token(rx: [u8]) -> Option<u64> {
+    if rx.len < 5 { return .None }
+    let end = 5 + std.bytes.load_u32_be(rx, 1).to_u64()
+    if rx.len >= end { .Some(end) } else { .None }
+}
+
+priv fn header_value(head: str, name: str) -> str {
+    for line in head.lines() {
+        if (try std.text.split_once(line, ":")) is .Ok(pair) && std.text.eq_ignore_ascii_case(pair.before, name) { return std.text.trim(pair.after) }
+    }
+    ""
+}
+
+/// Greets a browser that speaks HTTP. Returns whether the test is over.
+priv fn open_door(mut line: lumen.Lumen, mut rx: std.bytes.Bytes, folder: str) -> bool needs { graft.Supply, std.sys.Fs, sql.Db }
+    fails { lumen.Fault, Error, sql.Error, std.sys.IoError }
+{
+    let head = std.text.from_utf8_lossy(read_until(mut line, mut rx, |bytes: [u8]| -> Option<u64> { whole_head(bytes) })?)
+    if head.starts_with("GET /quit") { return true }
+    let host = header_value(head, "host").split(":")[0].clone()
+    let sent = header_value(head, "authorization")
+    let (status, challenge, body): (str, Option<str>, str) = if sent.is_empty() { ("401 Unauthorized", .Some(CHALLENGE.clone()), "who are you") } else {
+        match move greet(live_options(folder), live_settings(folder, host), sent, .None, true)? {
+            .Welcome { principal, header: answer, delegated } => {
+                if delegated is .Some(note) { std.sys.Fs.write("$folder/note", std.bytes.of_str(note.expose()))? }
+                ("200 OK", answer, "welcome ${principal.to_text()}${if delegated.is_some() { " with a ticket" } else { "" }}")
+            }
+            .Again { header: question, .. } => ("401 Unauthorized", .Some(question), "go on"),
+            .Refused { reason } => ("403 Forbidden", .None, "refused $reason"),
+        }
+    }
+    let shown = if challenge is .Some(value) { "WWW-Authenticate: $value\r\n" } else { "" }
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 $status\r\n${shown}Content-Length: ${body.len() + 1}\r\nConnection: close\r\n\r\n$body\n")
+    line.write(out, lumen.deadline_in(5_000))?
+    false
+}
+
+/// Greets `gss-client`, which checks our proof and our signature with the code of MIT Kerberos.
+priv fn greet_client(mut line: lumen.Lumen, mut rx: std.bytes.Bytes, folder: str) needs { graft.Supply, std.sys.Fs, sql.Db }
+    fails { lumen.Fault, Error, sql.Error }
+{
+    // The first message has no content.
+    let _ = read_until(mut line, mut rx, |bytes: [u8]| -> Option<u64> { whole_token(bytes) })?
+    let memory: Option<str> = .None
+    for _ in 0u64..3 {
+        let token = read_until(mut line, mut rx, |bytes: [u8]| -> Option<u64> { whole_token(bytes) })?
+        let (answer, is_done) = match move greet(live_options(folder), live_settings(folder, "www.example.org"), header(token[5..]), memory, false)? {
+            .Welcome { header: value, .. } => (value ?? "", true),
+            .Again { header: value, memory: kept } => { memory = .Some(kept); (value, false) }
+            .Refused { .. } => return,
+        }
+        if answer.is_empty() { return }
+        let bytes = graft.base64_mime(answer.replace("$CHALLENGE ", "")) ?? []
+        let out = std.bytes.Bytes.new()
+        out.push_byte(CONTEXT_TOKEN)
+        out.push_u32_be(bytes.len().to_u32())
+        out.push_bytes(bytes)
+        line.write(out, lumen.deadline_in(5_000))?
+        if is_done { return }
+    }
+}
+
+test "real clients come through the door of scripts/test-valve.sh" {
+    provide { Field } {
+        let .Some(folder) = live_folder() else { return }
+        let .Some(door) = std.sys.Env.var("HEMLOCK_TEST_KRB5_DOOR") else { return }
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(std.num.parse_u64(door)?.to_u16()), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let database = vial.sqlite(marrow.migrations())?
+        let end = lumen.deadline_in(60_000)
+        let is_over = false
+        while !is_over && lumen.now_ns() < end {
+            let accepted: Option<std.os.Fd> = accept_soon(listener)
+            let .Some(fd) = move accepted else { continue }
+            let line = lumen.Lumen.from_fd(move fd)?
+            let rx = std.bytes.Bytes.new()
+            let served: Option<bool> = try {
+                provide { sql.sqlite.Open(database, trusted: true) } {
+                    let _ = line.read(mut rx, lumen.deadline_in(5_000))?
+                    if graft.byte_at(rx, 0) == .Some('G') { open_door(mut line, mut rx, folder)? } else { greet_client(mut line, mut rx, folder)?; false }
+                }
+            }
+            is_over = served ?? false
+            line.close()
+        }
+        assert is_over
+    }
+}

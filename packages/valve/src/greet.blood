@@ -1,0 +1,238 @@
+/// Login with the ticket of a browser: the `Negotiate` scheme (RFC 4559) with SPNEGO (RFC 4178), or
+/// with a Kerberos token as it is (RFC 4121).
+namespace valve
+
+/// The object identifiers, encoded: SPNEGO, Kerberos, the number that old versions of Windows use for
+/// Kerberos, and NTLM.
+priv const OID_SPNEGO: [u8; 6] = [0x2b, 0x06, 0x01, 0x05, 0x05, 0x02]
+priv const OID_KERBEROS: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x12, 0x01, 0x02, 0x02]
+priv const OID_KERBEROS_WINDOWS: [u8; 9] = [0x2a, 0x86, 0x48, 0x82, 0xf7, 0x12, 0x01, 0x02, 0x02]
+priv const OID_NTLM: [u8; 10] = [0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x02, 0x0a]
+priv const OID: u8 = 0x06
+priv const ENUMERATED: u8 = 0x0a
+
+/// How SPNEGO says how it goes on.
+priv const ACCEPT_COMPLETED: i64 = 0
+priv const ACCEPT_INCOMPLETE: i64 = 1
+priv const REQUEST_MIC: i64 = 3
+
+/// The largest token. Active Directory makes tickets of up to 64 KB.
+priv const MAX_TOKEN: u64 = 262_144
+
+/// The longest list of ways to log in that we keep for the next step. A real one has less than 100 bytes.
+priv const MAX_OFFERS: u64 = 1_024
+
+/// All logins share one list of used tokens, whatever realm of ours they are for, because several
+/// realms can have the same key.
+const USED_TOKENS: str = "kerberos"
+
+/// The value of `WWW-Authenticate` that asks a browser for a ticket.
+pub const CHALLENGE: str = "Negotiate"
+
+/// How a login with a ticket went.
+pub enum Greeting {
+    /// The user is in. Send `header` as `WWW-Authenticate` with the answer. `delegated` is the value of the
+    /// session note `gss_delegation_credential`, if the caller wants it and the browser passed the user's
+    /// ticket on. It is as good as a password.
+    Welcome { principal: Principal, header: Option<str>, delegated: Option<std.Redacted<str>> },
+    /// The browser has to send another token. Answer with status 401 and `header` as
+    /// `WWW-Authenticate`, and give `memory` back with the next token.
+    Again { header: str, memory: str },
+    Refused { reason: Refusal },
+}
+
+/// How the token came, and so how the answer has to look.
+priv struct Envelope {
+    /// The number for Kerberos that the browser used. Without SPNEGO there is none.
+    mechanism: Option<Vec<u8>>,
+    /// The list of ways to log in, as the browser sent it.
+    offers: Vec<u8>,
+    /// The browser's signature of the list.
+    signature: Option<Vec<u8>>,
+    /// Whether the browser wants our signature of the list.
+    wants_signature: bool,
+}
+
+priv enum Step {
+    Check { request: Vec<u8>, envelope: Envelope },
+    Ask { reply: Vec<u8>, offers: Vec<u8> },
+}
+
+/// Checks the value of an `Authorization` header. `memory` is what the last answer of this login gave,
+/// if it was `Again`. `takes_ticket` says whether the realm uses a ticket that the browser passes on.
+///
+/// It is [`.Welcome`] at most once for each token, on all replicas together. It fails if something is
+/// wrong with our settings, and then nobody can log in this way.
+pub fn greet(options: Options, settings: Settings, authorization: str, memory: Option<str>, takes_ticket: bool) -> Greeting
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random, sql.Db } fails { Error, sql.Error }
+{
+    let step = try read_header(authorization, memory)
+    let (request, envelope) = match move step {
+        .Err(reason) => return .Refused { reason },
+        .Ok(.Ask { reply, offers }) => return .Again { header: header_of(reply), memory: std.enc.base64_str(offers, .Standard) },
+        .Ok(.Check { request, envelope }) => (request, envelope),
+    }
+    let at = Moment { now: std.sys.Clock.wall().ns / 1_000_000, skew: Krb5Config.load(options)?.skew_ms }
+    let admission = match move try Ring.load(settings)?.admit(request, at) { .Ok(good) => move good, .Err(reason) => return .Refused { reason } }
+    if envelope.signature is .Some(signature) && !is_signature(admission.signing_key(), false, envelope.offers, signature) {
+        return .Refused { reason: .Mismatch { why: "the signature of the list of mechanisms is wrong" } }
+    }
+    // The last step, so that a token that is refused for another reason leaves nothing behind.
+    if !is_first_use(admission.print, at.skew)? { return .Refused { reason: .Replayed } }
+    let reply = envelope.answer(admission) catch { fault => fail crypto_error(fault) }
+    .Welcome {
+        principal: admission.principal.clone(),
+        header: if reply.is_empty() { .None } else { .Some(header_of(reply)) },
+        delegated: if takes_ticket { admission.delegated().map({ move ticket => std.Redacted.new(ticket.to_note()) }) } else { .None },
+    }
+}
+
+priv fn header_of(token: [u8]) -> str { "$CHALLENGE ${std.enc.base64_str(token, .Standard)}" }
+
+/// Remembers a login until no replica accepts its time any more. The database's clock counts. The clocks
+/// of two replicas may differ by `skew` too.
+fn is_first_use(print: str, skew: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    // A minute more, in case somebody sets a clock.
+    let expires_at = marrow.database_time()? + 3 * skew + 60_000
+    marrow.once.put(USED_TOKENS, plasma.SingleUseObject { key: print.clone(), expires_at })?
+}
+
+priv fn read_header(authorization: str, memory: Option<str>) -> Step fails { Refusal } {
+    let words = std.text.split_whitespace(authorization)
+    if words.is_empty() || !std.text.eq_ignore_ascii_case(words[0], CHALLENGE) { fail Refusal.NotNegotiate }
+    if words.len() != 2 { fail Refusal.Garbled { why: "the header has no token" } }
+    if words[1].len() > MAX_TOKEN / 3 * 4 { fail Refusal.Garbled { why: "the token is too long" } }
+    let token = graft.base64_mime(words[1]) catch { std.Malformed { .. } => fail Refusal.Garbled { why: "the token is not base64" } }
+    read_token(token, memory)?
+}
+
+priv fn read_token(token: [u8], memory: Option<str>) -> Step fails { Refusal } {
+    if std.bytes.starts_with(token, "NTLMSSP\0") { fail Refusal.Ntlm }
+    let outer = graft.BerReader.new(token)
+    if outer.sees(context(1)) { return read_second(token, memory) catch { graft.BerError { at, fault } => fail garbled(graft.BerError { at, fault }), other => fail other } }
+    let (oid, rest) = open_gss(token) catch { fault => fail garbled(fault) }
+    if std.bytes.eq(oid, OID_KERBEROS) {
+        return .Check { request: ap_request(rest)?, envelope: Envelope { mechanism: .None, offers: [], signature: .None, wants_signature: false } }
+    }
+    if !std.bytes.eq(oid, OID_SPNEGO) { fail Refusal.NoKerberos }
+    // A browser that starts again after we answered would do so without end.
+    if memory.is_some() { fail Refusal.Mismatch { why: "the browser started again instead of going on" } }
+    read_first(rest) catch { graft.BerError { at, fault } => fail garbled(graft.BerError { at, fault }), other => fail other }
+}
+
+/// Takes the frame of a GSS token apart (RFC 2743, section 3.1): the mechanism, and the rest.
+priv fn open_gss(token: [u8]) -> (Vec<u8>, [u8]) from { token } fails { graft.BerError } {
+    let inside = body_of(token, application(0))?
+    let r = graft.BerReader.new(inside)
+    let oid = r.value(OID)?.to_vec()
+    (oid, inside[inside.len - r.remaining()..])
+}
+
+/// The AP-REQ in a Kerberos token, after the two bytes that name its kind.
+priv fn ap_request(rest: [u8]) -> Vec<u8> fails { Refusal } {
+    if !std.bytes.starts_with(rest, [1, 0]) { fail Refusal.Garbled { why: "the token has no request" } }
+    rest[2..].to_vec()
+}
+
+/// The first number for Kerberos in a list, and whether it is what the browser likes best.
+priv fn choose(offers: [u8]) -> (Vec<u8>, bool) fails { Refusal, graft.BerError } {
+    let outer = graft.BerReader.new(offers)
+    let list = outer.enter(SEQUENCE)?
+    let is_best = true
+    let has_ntlm = false
+    while !list.is_empty() {
+        let oid = list.value(OID)?
+        if std.bytes.eq(oid, OID_KERBEROS) || std.bytes.eq(oid, OID_KERBEROS_WINDOWS) { return (oid.to_vec(), is_best) }
+        if std.bytes.eq(oid, OID_NTLM) { has_ntlm = true }
+        is_best = false
+    }
+    if has_ntlm { fail Refusal.Ntlm }
+    fail Refusal.NoKerberos
+}
+
+/// The token that a list of ways to log in begins with.
+priv fn read_first(rest: [u8]) -> Step fails { Refusal, graft.BerError } {
+    let r = graft.BerReader.new(body_of(body_of(rest, context(0))?, SEQUENCE)?)
+    let offers = r.value(context(0))?.to_vec()
+    if offers.len() > MAX_OFFERS { fail Refusal.Garbled { why: "the list of mechanisms is too long" } }
+    let (mechanism, is_best) = choose(offers)?
+    if sees(r, 1) { let _ = r.next()? }
+    let token: Option<Vec<u8>> = if sees(r, 2) { .Some(read_bytes(mut r, 2, OCTETS)?) } else { .None }
+    let signature: Option<Vec<u8>> = if sees(r, 3) { .Some(read_bytes(mut r, 3, OCTETS)?) } else { .None }
+    if token is .Some(own) && is_best {
+        let wants_signature = signature.is_some()
+        return .Check { request: kerberos_request(own)?, envelope: Envelope { mechanism: .Some(mechanism), offers, signature, wants_signature } }
+    }
+    // The token is for something that we do not have. The browser has to make one for Kerberos.
+    .Ask { reply: spnego_reply(if is_best { ACCEPT_INCOMPLETE } else { REQUEST_MIC }, mechanism, [], []), offers }
+}
+
+/// The token after an answer of ours.
+priv fn read_second(token: [u8], memory: Option<str>) -> Step fails { Refusal, graft.BerError } {
+    let .Some(text) = memory else { fail Refusal.Mismatch { why: "the browser goes on with a login that did not start here" } }
+    let offers = std.enc.base64_decode_vec(text, .Standard) catch { std.Malformed { .. } => fail Refusal.Mismatch { why: "the memory of the login is damaged" } }
+    let (mechanism, is_best) = choose(offers)?
+    let r = graft.BerReader.new(body_of(body_of(token, context(1))?, SEQUENCE)?)
+    if sees(r, 0) { let _ = r.next()? }
+    if sees(r, 1) { let _ = r.next()? }
+    if !sees(r, 2) { fail Refusal.Garbled { why: "the token has no request" } }
+    let own = read_bytes(mut r, 2, OCTETS)?
+    let signature: Option<Vec<u8>> = if sees(r, 3) { .Some(read_bytes(mut r, 3, OCTETS)?) } else { .None }
+    let wants_signature = !is_best || signature.is_some()
+    .Check { request: kerberos_request(own)?, envelope: Envelope { mechanism: .Some(mechanism), offers, signature, wants_signature } }
+}
+
+/// The AP-REQ in a Kerberos token with its frame.
+priv fn kerberos_request(token: [u8]) -> Vec<u8> fails { Refusal, graft.BerError } {
+    let (oid, rest) = open_gss(token)?
+    if !std.bytes.eq(oid, OID_KERBEROS) { fail Refusal.NoKerberos }
+    ap_request(rest)?
+}
+
+/// Our answer to a login that is right. Without SPNEGO it is empty, unless the browser wants a proof.
+priv fn Envelope.answer(e: Envelope, a: Admission) -> Vec<u8> needs { std.sys.Random } fails { clot.Error } {
+    let proof: Vec<u8> = []
+    if a.wants_proof {
+        let w = graft.BerWriter.new()
+        let frame = w.open(application(0))
+        w.octets(OID, OID_KERBEROS)
+        w.raw([2, 0])
+        w.raw(a.proof()?)
+        w.close(frame)
+        proof = w.finish().into_vec()
+    }
+    let .Some(mechanism) = e.mechanism else { return proof }
+    let signature: Vec<u8> = if e.wants_signature { sign(a.signing_key(), true, e.offers) } else { [] }
+    spnego_reply(ACCEPT_COMPLETED, mechanism, proof, signature)
+}
+
+priv fn spnego_reply(state: i64, mechanism: [u8], token: [u8], signature: [u8]) -> Vec<u8> {
+    let w = Writer.new()
+    let marks = w.open(context(1))
+    w.bytes(0, ENUMERATED, [state.to_u8()])
+    w.bytes(1, OID, mechanism)
+    if token.len > 0 { w.bytes(2, OCTETS, token) }
+    if signature.len > 0 { w.bytes(3, OCTETS, signature) }
+    w.close(marks)
+    w.finish()
+}
+
+/// A signature of `data` (RFC 4121, section 4.2.6.1). It is always our first one, with number 0.
+fn sign(k: clot.EnctypeKey, by_us: bool, data: [u8]) -> Vec<u8> {
+    let token: Vec<u8> = [4, 4, if by_us { 1 } else { 0 }, 0xff, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0]
+    let sum = signature_sum(k, by_us, data, token)
+    token.push_bytes(sum)
+    token
+}
+
+priv fn signature_sum(k: clot.EnctypeKey, by_us: bool, data: [u8], head: [u8]) -> Vec<u8> {
+    let covered = data.to_vec()
+    covered.push_bytes(head)
+    k.checksum(if by_us { USE_ACCEPTOR_MIC } else { USE_INITIATOR_MIC }, covered)
+}
+
+/// Whether a token is the signature of `data`, whatever number it has.
+fn is_signature(k: clot.EnctypeKey, by_us: bool, data: [u8], token: [u8]) -> bool {
+    if token.len < 16 || !std.bytes.starts_with(token, [4, 4, if by_us { 1 } else { 0 }]) { return false }
+    std.crypto.ct_eq(signature_sum(k, by_us, data, token[..16]), token[16..])
+}

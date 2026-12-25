@@ -1,0 +1,166 @@
+namespace valve
+
+priv fn parsed(text: str) -> Krb5Config fails { Error } {
+    let lines = [std.text.trim(line) for line in text.lines() if !std.text.trim_view(line).is_empty()]
+    Krb5Config.parse(lines)?
+}
+
+priv fn kdcs(c: Krb5Config, realm: str) -> Vec<str> { c.realms.get_cloned(realm) ?? [] }
+
+test "krb5.conf names the KDCs of each realm" {
+    let config = parsed(r#"
+        [logging]
+        default = FILE:/var/log/krb5.log
+        [libdefaults]
+        default_realm = EXAMPLE.ORG
+        clockskew = 120
+        dns_lookup_kdc = no
+        [realms]
+        EXAMPLE.ORG = {
+            kdc = kdc1.example.org
+            kdc = "kdc2.example.org:750"
+            admin_server = kdc1.example.org
+            v4_instance_convert = {
+                kdc = not.this.one
+            }
+        }
+        OTHER.ORG = { }
+        EXAMPLE.ORG = {
+            kdc = kdc3.example.org
+        }
+        [domain_realm]
+        .example.org = EXAMPLE.ORG
+        [realms]
+        THIRD.ORG = {
+            kdc = kdc.third.org
+        }
+    "#)?
+    assert config.skew_ms == 120_000 && !config.asks_dns
+    // Several files may add to one realm.
+    assert kdcs(config, "EXAMPLE.ORG") == ["kdc1.example.org", "kdc2.example.org:750", "kdc3.example.org"]
+    assert kdcs(config, "THIRD.ORG") == ["kdc.third.org"]
+    assert kdcs(config, "OTHER.ORG").is_empty() && kdcs(config, "example.org").is_empty()
+}
+
+test "krb5.conf is read in every way that MIT Kerberos writes it" {
+    // A mark for the last word on something, and a brace on a line of its own.
+    let config = parsed("[libdefaults]*\nclockskew = 7\n[realms]*\nA.ORG =\n{\nkdc = a\n}*\nB.ORG = {\nauth_to_local =\nkdc = b\n}")?
+    assert config.skew_ms == 7_000 && kdcs(config, "A.ORG") == ["a"] && kdcs(config, "B.ORG") == ["b"]
+}
+
+test "defaults are those of Java" {
+    let config = parsed("")?
+    assert config.skew_ms == 300_000 && config.asks_dns
+    assert !parsed("[libdefaults]\ndns_fallback = false")?.asks_dns
+    // The more exact setting counts, wherever it is.
+    assert parsed("[libdefaults]\ndns_lookup_kdc = true\ndns_fallback = false")?.asks_dns
+    assert parsed("[libdefaults]\ndns_fallback = false\ndns_lookup_kdc = true")?.asks_dns
+}
+
+test "a damaged krb5.conf is an error and not an empty one" {
+    for bad in ["[realms]\nA = {\nkdc = x", "[realms]\n}", "[realms]\nA = {\n[libdefaults]", "[libdefaults]\nclockskew = 5m", "[libdefaults]\nclockskew = 999999", "[realms]\nnonsense", "[realms]\n{", "[realms]\nA = b\n{\n}"] {
+        assert (try parsed(bad)) is .Err(.Setup { .. })
+    }
+    // The path may be that of a file with secrets, so the message does not quote it.
+    assert (try parsed("the password is swordfish")) is .Err(.Setup { why }) && !why.contains("swordfish")
+}
+
+test "krb5.conf may include other files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let folder = "${std.sys.temp_dir()}/krb5-${std.enc.hex_str(std.sys.Random.bytes(8)?)}.d"
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.write("$folder/b", std.bytes.of_str("[realms]\nB.ORG = {\nkdc = b\n}\n"))?
+        std.sys.Fs.write("$folder/a.conf", std.bytes.of_str("# first\n[libdefaults]\nclockskew = 60\n"))?
+        std.sys.Fs.write("$folder/b.conf~", std.bytes.of_str("damaged"))?
+        std.sys.Fs.write("$folder/.hidden.conf", std.bytes.of_str("damaged"))?
+        let main = own_file("krb5", "module /usr/lib/krb5/plugins/config.so:rest\nincludedir\t$folder\n[realms]\nC.ORG = {\nkdc = c\n}\n")?
+        let config = Krb5Config.load(Options { config: .Some(main) })?
+        assert config.skew_ms == 60_000 && kdcs(config, "B.ORG") == ["b"] && kdcs(config, "C.ORG") == ["c"]
+        // One that includes itself.
+        std.sys.Fs.write("$folder/b", std.bytes.of_str("include $folder/b\n"))?
+        assert (try Krb5Config.load(Options { config: .Some("$folder/b") })) is .Err(.Setup { .. })
+        // Whoever names a file wants it to be read.
+        assert (try Krb5Config.load(Options { config: .Some("$folder/none") })) is .Err(.Setup { .. })
+    }
+}
+
+test "a KDC is a host, and may have a port" {
+    assert Post.parse("kdc.example.org") == .Some(Post { host: "kdc.example.org", port: 88 })
+    assert Post.parse("10.0.0.1:8888") == .Some(Post { host: "10.0.0.1", port: 8888 })
+    for bad in ["", "https://kdc/KdcProxy", "tcp/kdc", "kdc:0", "kdc:x", "kdc:70000", ":88", "[::1]:88"] { assert Post.parse(bad).is_none() }
+}
+
+/// An answer to the question with number 7. Its names point to the one in the question.
+priv fn dns_answer(code: u8, services: [(u16, u16, u16, str)]) -> Vec<u8> {
+    let out = srv_query("_kerberos._tcp.EXAMPLE.ORG", 7) ?? []
+    out[2] = 0x81
+    out[3] = 0x80 | code
+    out[7] = services.len.to_u8()
+    for s in services {
+        // Name, SRV, internet, one minute.
+        out.push_bytes([0xc0, 12, 0, 33, 0, 1, 0, 0, 0, 60])
+        let data: Vec<u8> = []
+        data.push_u16_be(s.0)
+        data.push_u16_be(s.1)
+        data.push_u16_be(s.2)
+        if !s.3.is_empty() {
+            data.push(s.3.len().to_u8())
+            data.push_bytes(s.3)
+            // `EXAMPLE.ORG` in the question.
+            data.push_bytes([0xc0, 27])
+        } else { data.push(0) }
+        out.push_u16_be(data.len().to_u16())
+        out.push_bytes(data)
+    }
+    out
+}
+
+test "SRV records tell the KDCs, best first" {
+    let answer = dns_answer(0, [(20, 0, 88, "last"), (10, 1, 88, "second"), (10, 60, 750, "first"), (0, 0, 0, "")])
+    assert read_services(answer, 7)? == [
+        Post { host: "first.EXAMPLE.ORG", port: 750 }, Post { host: "second.EXAMPLE.ORG", port: 88 }, Post { host: "last.EXAMPLE.ORG", port: 88 },
+    ]
+    assert read_services(dns_answer(3, []), 7)?.is_empty()
+    assert (try read_services(answer, 8)) is .Err(.Garbled { .. })
+    assert (try read_services(dns_answer(2, []), 7)) is .Err(.Garbled { .. })
+    for len in 0..answer.len() { assert (try read_services(answer[..len], 7)).is_err() }
+    // A name that points to itself.
+    let circle = answer.clone()
+    circle[12] = 0xc0
+    circle[13] = 12
+    assert (try read_services(circle, 7)).is_err()
+    for name in ["", "a..b", "a b", "ü.org", std.text.repeat("a", 64), std.text.repeat("a.", 200)] { assert srv_query(name, 1).is_none() }
+}
+
+test "a realm without a kdc in krb5.conf is looked up in DNS" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let resolver = own_file("resolv", "# ours\nsearch example.org\nnameserver 127.0.0.1:$port\n")?
+        scope {
+            // It answers one question.
+            let server = fork { serve_dns(listener) }
+            defer { std.tasks.Task.join_ok(move server) }
+            assert parsed("")?.posts(HERE, resolver, lumen.deadline_in(3_000))? == [Post { host: "kdc.EXAMPLE.ORG", port: 88 }]
+        }
+        assert (try parsed("[libdefaults]\ndns_lookup_kdc = false")?.posts(HERE, resolver, lumen.deadline_in(3_000))) is .Err(.Setup { .. })
+    }
+}
+
+priv fn serve_dns(listener: std.os.Fd) needs { graft.Supply } {
+    let _done: Option<()> = try {
+        let line = lumen.Lumen.from_fd(std.sys.Net.accept(listener)?)?
+        defer line.close()
+        let until = lumen.deadline_in(2_000)
+        let rx = std.bytes.Bytes.new()
+        while rx.len() < 4 { if !line.read(mut rx, until)? { fail std.NotFound {} } }
+        let answer = dns_answer(0, [(0, 0, 88, "kdc")])
+        let out = std.bytes.Bytes.new()
+        out.push_u16_be(answer.len().to_u16())
+        // The number of the question.
+        out.push_bytes(rx.view_range(2, 4))
+        out.push_bytes(answer[2..])
+        line.write(out, until)?
+    }
+}

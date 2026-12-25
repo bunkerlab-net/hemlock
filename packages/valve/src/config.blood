@@ -1,0 +1,162 @@
+/// The part of `krb5.conf` that we use: `clockskew` and `dns_lookup_kdc` in `[libdefaults]`, and `kdc` in
+/// `[realms]`, with `include` and `includedir`. Everything else is skipped.
+namespace valve
+
+priv const DEFAULT_CONFIG: str = "/etc/krb5.conf"
+priv const MAX_CONFIG: u64 = 1_048_576
+priv const MAX_INCLUDES: u64 = 100
+
+/// What Java and MIT Kerberos use.
+priv const DEFAULT_SKEW_MS: i64 = 300_000
+
+struct Krb5Config {
+    skew_ms: i64,
+    /// Whether DNS may tell the KDCs of a realm that the file does not have.
+    asks_dns: bool,
+    /// The values of `kdc` for each realm, in their order.
+    realms: Map<str, Vec<str>>,
+}
+
+priv fn bad_config(why: str) -> Error { Error.Setup { why: "krb5.conf: $why" } }
+
+fn Krb5Config.load(options: Options) -> Krb5Config needs { std.sys.Fs } fails { Error } {
+    let path = options.config ?? DEFAULT_CONFIG.clone()
+    if options.config.is_none() && !(std.sys.Fs.exists(path) ?? false) { return Krb5Config.parse([])? }
+    let lines: Vec<str> = []
+    let count: u64 = 0
+    gather(path, mut lines, mut count)?
+    Krb5Config.parse(lines)?
+}
+
+/// What follows `word` at the start of a line, if a space or a tab stands between them.
+priv fn after_word(line: str, word: str) -> Option<str> {
+    let rest = line.strip_prefix(word) catch { _ => return .None }
+    if rest.starts_with(" ") || rest.starts_with("\t") { .Some(std.text.trim(rest)) } else { .None }
+}
+
+/// Reads the lines of a file and of the files that it includes, without comments.
+priv fn gather(path: str, mut lines: Vec<str>, mut count: u64) needs { std.sys.Fs } fails { Error } {
+    count += 1
+    // A file that includes itself would never end.
+    if count > MAX_INCLUDES { fail bad_config("it includes too many files") }
+    let bytes = std.sys.Fs.read_regular_bounded(path, MAX_CONFIG) catch { fault => fail bad_config("$fault") }
+    let text = bytes.to_str() catch { std.Malformed { .. } => fail bad_config("$path is not UTF-8") }
+    for whole in text.lines() {
+        let line = std.text.trim(whole)
+        if line.is_empty() || line.starts_with("#") || line.starts_with(";") { continue }
+        if after_word(line, "include") is .Some(other) { gather(other, mut lines, mut count)? }
+        else if after_word(line, "includedir") is .Some(folder) { gather_folder(folder, mut lines, mut count)? }
+        // This names a plugin of MIT Kerberos.
+        else if after_word(line, "module").is_none() { lines.push(line) }
+    }
+}
+
+/// Reads the files of a folder in the order of their names. Editors leave others there, so only names of
+/// letters, digits, `-` and `_` count, and those that end with `.conf`.
+priv fn gather_folder(folder: str, mut lines: Vec<str>, mut count: u64) needs { std.sys.Fs } fails { Error } {
+    let names: Vec<str> = []
+    for entry in std.sys.Fs.list(folder) catch { fault => fail bad_config("$fault") } {
+        let plain = true
+        let bytes: [u8] = entry.name
+        for byte in bytes { if !std.text.is_ascii_alnum(byte) && byte != '-' && byte != '_' { plain = false } }
+        if plain || (entry.name.ends_with(".conf") && !entry.name.starts_with(".")) { names.push(entry.name.clone()) }
+    }
+    names.sort()
+    for name in names { gather(std.path.join(folder, name), mut lines, mut count)? }
+}
+
+priv fn unquoted(text: str) -> str {
+    let plain = std.text.trim(text)
+    let inner = (plain.strip_prefix("\"") ?? plain).strip_suffix("\"") ?? plain
+    std.text.trim(inner)
+}
+
+/// Reads lines without comments. Like MIT Kerberos, it joins sections of one name, at the top and inside of
+/// `[realms]`. A `*` after a section says that no other file may add to it, which we do not enforce.
+///
+/// Errors do not quote the file, because the path may be wrong and name one with secrets.
+fn Krb5Config.parse(lines: [str]) -> Krb5Config fails { Error } {
+    let config = Krb5Config { skew_ms: DEFAULT_SKEW_MS, asks_dns: true, realms: Map.new<str, Vec<str>>() }
+    let section = ""
+    let has_dns = false
+    // The names of the open braces.
+    let open: Vec<str> = []
+    // The name on the line before, if nothing followed it. Its brace may come now.
+    let waiting = ""
+    for line in lines {
+        let last = std.mem.take(mut waiting)
+        if line.starts_with("[") {
+            if !open.is_empty() { fail bad_config("a brace is not closed before the next section") }
+            section = std.text.ascii_lower_str(std.text.trim(std.text.trim_matches(line, "[]*")))
+            continue
+        }
+        if line.starts_with("}") {
+            let _ = open.pop() catch { std.NotFound { .. } => fail bad_config("a brace is closed twice") }
+            continue
+        }
+        if line == "{" {
+            if last.is_empty() { fail bad_config("a brace has no name") }
+            open.push(last)
+            continue
+        }
+        let pair = std.text.split_once(line, "=") catch { std.NotFound { .. } => fail bad_config("a line is no setting") }
+        let name = std.text.trim(pair.before)
+        let value = std.text.trim(pair.after)
+        if value.starts_with("{") {
+            // A group on one line is a plain value for MIT Kerberos too.
+            if !value.ends_with("}") { open.push(name) }
+            continue
+        }
+        if value.is_empty() { waiting = name; continue }
+        value = unquoted(value)
+        if section == "libdefaults" && open.is_empty() {
+            if name == "clockskew" {
+                let seconds = std.num.parse_u64(value) catch { _ => fail bad_config("clockskew is not a number of seconds") }
+                if seconds > 86_400 { fail bad_config("clockskew is more than a day") }
+                config.skew_ms = 1_000 * seconds.to_i64()
+            } else if name == "dns_lookup_kdc" {
+                config.asks_dns = is_yes(value)
+                has_dns = true
+            } else if name == "dns_fallback" && !has_dns {
+                config.asks_dns = is_yes(value)
+            }
+        } else if section == "realms" && open.len() == 1 && name == "kdc" {
+            let hosts = config.realms.get_cloned(open[0]) ?? []
+            hosts.push(value)
+            config.realms.insert(open[0].clone(), hosts)
+        }
+    }
+    if !open.is_empty() { fail bad_config("a brace is not closed at the end") }
+    config
+}
+
+priv fn is_yes(value: str) -> bool {
+    let lower = std.text.ascii_lower_str(value)
+    lower == "true" || lower == "yes" || lower == "y" || lower == "t" || lower == "on" || lower == "1"
+}
+
+/// Where one KDC listens.
+@derive(Eq, Show)
+struct Post { host: str, port: u16 }
+
+/// Reads a value of `kdc`, such as `kdc.example.org` or `kdc.example.org:88`. One with a protocol, such as
+/// `https://`, is not supported.
+fn Post.parse(text: str) -> Option<Post> {
+    if text.is_empty() || text.contains("/") || text.contains("[") || text.contains(" ") { return .None }
+    let pair = std.text.split_once(text, ":") catch { std.NotFound { .. } => return .Some(Post { host: text.clone(), port: 88 }) }
+    let port = std.num.parse_u64(pair.after) ?? 0
+    if pair.before.is_empty() || port == 0 || port > 65_535 { return .None }
+    .Some(Post { host: pair.before.clone(), port: port.to_u16() })
+}
+
+/// The KDCs of a realm, best first.
+fn Krb5Config.posts(c: Krb5Config, realm: str, resolver: str, deadline: u64) -> Vec<Post> needs { graft.Supply, std.sys.Fs } fails { Error } {
+    if c.realms.get_view(realm) is .Some(hosts) && !hosts.is_empty() {
+        let posts: Vec<Post> = []
+        for host in hosts.view_of() { if Post.parse(host) is .Some(post) { posts.push(post) } }
+        if posts.is_empty() { fail bad_config("no kdc of $realm can be used") }
+        return posts
+    }
+    if !c.asks_dns { fail bad_config("it has no kdc for $realm, and dns_lookup_kdc is off") }
+    locate(realm, resolver, deadline)?
+}
