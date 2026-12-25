@@ -175,6 +175,8 @@ def address: . as $all | (index("#") // length) as $hash | .[:$hash] as $start |
       + (if $hash < ($all | length) then {fragment: ($all[$hash + 1:] | pairs)} else {} end);
 def page: gsub("\\s+"; " ") | (index("<body") // 0) as $body | .[$body:] as $all | {
     id: ($all | attribute("data-page-id")),
+    # The address that a script gives to a page behind a form.
+    place: ([scan("replaceState\\(\\{\\}, \"some title\", \"([^\"]*)\"\\)")] | .[0][0]? // "" | if . == "" then null else address end),
     heading: ([$all | scan("<h1[^>]*>(.*?)</h1>")] | .[0][0]? // "" | plain),
     texts: [$all | scan("<(span|p)[^>]*class=\"[^\"]*(kc-feedback-text|instruction)[^\"]*\"[^>]*>(.*?)</(span|p)>") | .[2] | plain | select(. != "")],
     problems: [$all | scan("id=\"(input-error-(?!container)[^\"]*)\"") | .[0]],

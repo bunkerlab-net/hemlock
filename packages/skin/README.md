@@ -164,6 +164,11 @@ console.
 
 ## For the script
 
+A page that answers a form has `place` in its frame: the address that shows the page again. The script gives it to the
+browser with `history.replaceState`, so that a step back and a reload load the page, and the browser does not ask whether to
+send the form again. `Stay.page_at` in `hilum` does this. Pages that answer a link have no `place` and no script. Without
+scripts the browser asks.
+
 `relay_page` holds one form with the attribute `data-relay`. The script sends it as soon as the page is there. Without scripts
 the user presses the button "Continue".
 
