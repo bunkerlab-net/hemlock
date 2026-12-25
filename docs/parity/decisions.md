@@ -97,6 +97,8 @@ The tests take 31 recorded walks through a login of Keycloak 26.8.4, with its re
 | A link of a user to an identity provider | The realm must have the provider. |
 | A registration access token | The token names no `exp`, because it has no end. |
 | `logout-all` | The sessions end together with their admin event, and then the clients hear of it. So the answer names the clients that took the order, and the event does not. |
+| Deleting a flow that a login uses, and an unknown requirement of a step | Answer 400 with the reason. |
+| Flows that run each other | The list of their steps and a copy answer 400, and no login runs them. |
 | Key stores of Java for the key of a client | Answer 501. A certificate, a public key or a JSON Web Key Set does the same. |
 | Lists in a new realm, and authorization services of a client | Answer 501 and name the field, until the units that read them. |
 

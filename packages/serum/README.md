@@ -62,6 +62,8 @@ The tests in `gate_tests.blood` walk through all doors. They check that none ope
 | `fail wrong(text)` | 400 with `errorMessage` |
 | `fail thrown(status, text)` | A status with `error` |
 
+`src/providers.blood` describes the steps of flows and the required actions. `scripts/record-providers.sh` writes it.
+
 ## What is not there yet
 
 - A new realm takes settings only. If the body has users, clients or other objects, the answer is 501 and names the field.
@@ -71,6 +73,6 @@ The tests in `gate_tests.blood` walk through all doors. They check that none ope
 - Clients: Java key stores under `certificates`, the client description converter, initial access tokens, example SAML responses, and installation files for SAML and Docker.
 - `serverinfo` and `sub-component-types` do not describe the settings of component types and mappers, and there is no list of the policies for clients that register themselves.
 - Groups and roles of organizations.
-- keycloak-config-cli and `hemlock apply` also ask for the identity providers of a realm, its authentication flows, a partial export, and authorization settings of clients. They stop at the first of these that is not there.
+- keycloak-config-cli and `hemlock apply` also ask for the identity providers of a realm, a partial export, and authorization settings of clients. They stop at the first of these that is not there.
 - A sector identifier URI of a pairwise mapper is checked for its form. Nobody reads the document behind it.
 - A new name of a role does not reach the mappers of identity providers.
