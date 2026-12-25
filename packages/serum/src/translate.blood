@@ -1,0 +1,284 @@
+/// `client-description-converter`: makes a client of what its application says about itself. That is Keycloak's own
+/// JSON, the metadata of OpenID Connect's client registration, or the metadata of a SAML service provider.
+namespace serum
+
+fn convert_client(t: Turn) -> aorta.Reply fails { Refusal } {
+    let text = t.raw()?.trim().clone()
+    if text.starts_with("{") && text.ends_with("}") {
+        if text.contains("\"clientId\"") { return show(read_json<plasma.Client>(text, "ClientRepresentation")?) }
+        if text.contains("\"redirect_uris\"") { return show(client_of_metadata(text)?) }
+    }
+    if text.starts_with("<") && text.ends_with(">") && text.contains("EntityDescriptor") { return show(client_of_entity(text)?) }
+    fail thrown(400, "Unsupported format")
+}
+
+// OpenID Connect
+
+/// The members that mean the same as an attribute of a client.
+priv const SAME: [(str, str); 21] = [
+    ("userinfo_signed_response_alg", "user.info.response.signature.alg"), ("userinfo_encrypted_response_alg", "user.info.encrypted.response.alg"),
+    ("userinfo_encrypted_response_enc", "user.info.encrypted.response.enc"), ("request_object_signing_alg", "request.object.signature.alg"),
+    ("id_token_signed_response_alg", "id.token.signed.response.alg"), ("id_token_encrypted_response_alg", "id.token.encrypted.response.alg"),
+    ("id_token_encrypted_response_enc", "id.token.encrypted.response.enc"), ("authorization_signed_response_alg", "authorization.signed.response.alg"),
+    ("authorization_encrypted_response_alg", "authorization.encrypted.response.alg"), ("authorization_encrypted_response_enc", "authorization.encrypted.response.enc"),
+    ("token_endpoint_auth_signing_alg", "token.endpoint.auth.signing.alg"), ("backchannel_logout_uri", "backchannel.logout.url"), ("logo_uri", "logoUri"),
+    ("policy_uri", "policyUri"), ("tos_uri", "tosUri"), ("sector_identifier_uri", "sectorIdentifierUri"), ("frontchannel_logout_uri", "frontchannel.logout.url"),
+    ("backchannel_token_delivery_mode", "ciba.backchannel.token.delivery.mode"), ("backchannel_client_notification_endpoint", "ciba.backchannel.client.notification.endpoint"),
+    ("backchannel_authentication_request_signing_alg", "ciba.backchannel.auth.request.signing.alg"), ("tls_client_auth_subject_dn", "x509.subjectdn"),
+]
+
+/// The same for lists. An attribute has `##` between the values.
+priv const SAME_LISTS: [(str, str); 3] = [("request_uris", "request.uris"), ("post_logout_redirect_uris", "post.logout.redirect.uris"), ("default_acr_values", "default.acr.values")]
+
+/// The same for flags, with what counts when the member is missing. An empty text is no attribute.
+priv const SAME_FLAGS: [(str, str, str); 6] = [
+    ("tls_client_certificate_bound_access_tokens", "tls.client.certificate.bound.access.tokens", ""), ("dpop_bound_access_tokens", "dpop.bound.access.tokens", ""),
+    ("require_pushed_authorization_requests", "require.pushed.authorization.requests", ""),
+    ("backchannel_logout_session_required", "backchannel.logout.session.required", "true"),
+    ("backchannel_logout_revoke_offline_tokens", "backchannel.logout.revoke.offline.tokens", "false"),
+    ("frontchannel_logout_session_required", "frontchannel.logout.session.required", "false"),
+]
+
+/// The grants that are an attribute of a client.
+priv const GRANTS: [(str, str); 5] = [
+    ("urn:openid:params:grant-type:ciba", "oidc.ciba.grant.enabled"), ("urn:ietf:params:oauth:grant-type:device_code", "oauth2.device.authorization.grant.enabled"),
+    ("urn:ietf:params:oauth:grant-type:token-exchange", "standard.token.exchange.enabled"), ("urn:ietf:params:oauth:grant-type:jwt-bearer", "oauth2.jwt.authorization.grant.enabled"),
+    ("refresh_token", "use.refresh.tokens"),
+]
+
+/// What applications also say, and a client has no place for.
+priv const UNUSED: [str; 21] = [
+    "client_id", "client_secret", "client_name", "client_uri", "scope", "application_type", "contacts", "subject_type", "request_object_encryption_alg",
+    "request_object_encryption_enc", "default_max_age", "require_auth_time", "initiate_login_uri", "software_id", "software_version", "client_id_issued_at",
+    "client_secret_expires_at", "registration_client_uri", "registration_access_token", "redirect_uris", "grant_types",
+]
+
+priv fn is_known_member(name: str) -> bool {
+    is_one_of(UNUSED, name) || is_one_of(["response_types", "token_endpoint_auth_method", "jwks", "jwks_uri"], name) || SAME.any({ own => own.0 == name })
+        || SAME_LISTS.any({ own => own.0 == name }) || SAME_FLAGS.any({ own => own.0 == name })
+}
+
+/// A list of texts, or `.None` without the member.
+priv fn list_of(sheet: Sheet, name: str) -> Option<Vec<str>> {
+    let .Some(value) = sheet.values.get_cloned(name) else { return .None }
+    if !value.is_array() { return .None }
+    let out: Vec<str> = []
+    for i in 0..value.len() { if value.at_view(i) is .Some(own) { if own.as_str() is .Some(text) { out.push(text) } } }
+    .Some(move out)
+}
+
+/// The authenticator for a `token_endpoint_auth_method`.
+priv fn authenticator_of(method: str) -> str fails { Refusal } {
+    match method {
+        "client_secret_basic" | "client_secret_post" => "client-secret",
+        "client_secret_jwt" => "client-secret-jwt",
+        "private_key_jwt" => "client-jwt",
+        "tls_client_auth" => "client-x509",
+        _ => fail thrown(400, "Not found clientAuthenticator for requested token_endpoint_auth_method"),
+    }
+}
+
+/// Whether the response types let the browser get a code, and whether they let it get tokens.
+priv fn answers_of(sheet: Sheet, grants: Option<Vec<str>>) -> (bool, bool) fails { Refusal } {
+    let types = list_of(sheet, "response_types") ?? []
+    if types.is_empty() {
+        let own = grants.clone() ?? []
+        if own.is_empty() { return (true, false) }
+        return (own.contains("authorization_code"), own.contains("implicit"))
+    }
+    let (code, token) = (false, false)
+    for type in types {
+        let parts = [part.clone() for part in type.trim().split(" ")]
+        for part in parts {
+            match part { "code" | "none" => { code = true }, "token" | "id_token" => { token = true }, _ => fail thrown(400, "Unsupported response_type") }
+        }
+        if parts.contains("none") && parts.len() > 1 { fail thrown(400, "'None' not allowed with some other response_type") }
+    }
+    (code, token)
+}
+
+priv fn client_of_metadata(text: str) -> plasma.Client fails { Refusal } {
+    let sheet = read_json<Sheet>(text, "OIDCClientRepresentation")?
+    for name in sheet.values.keys_cloned() { if !is_known_member(name) { fail thrown(400, "Unrecognized field \"$name\"") } }
+    let grants = list_of(sheet, "grant_types")
+    let own = grants.clone() ?? []
+    let (code, implicit) = answers_of(sheet, grants)?
+    let method = text_of(sheet, "token_endpoint_auth_method")
+    let is_public = method == .Some("none")
+    let attributes = std.BTreeMap.new<str, Option<str>>()
+    let client = plasma.Client {
+        client_id: text_of(sheet, "client_id"), name: text_of(sheet, "client_name"), base_url: text_of(sheet, "client_uri"), redirect_uris: list_of(sheet, "redirect_uris"),
+        protocol: .Some("openid-connect"), standard_flow_enabled: .Some(code), implicit_flow_enabled: .Some(implicit), direct_access_grants_enabled: .Some(own.contains("password")),
+        public_client: .Some(is_public), client_authenticator_type: .Some(if is_public { "none" } else { authenticator_of(method.clone() ?? "client_secret_basic")? }),
+        frontchannel_logout: .Some(!is_blank(text_of(sheet, "frontchannel_logout_uri"))),
+    }
+    if text_of(sheet, "scope") is .Some(scopes) { client.optional_client_scopes = .Some([name.clone() for name in scopes.split(" ") if !name.is_empty()]) }
+    if is_public && own.contains(GRANTS[2].0) { fail thrown(400, "Token Exchange cannot be enabled in a public client") }
+    if is_public && own.contains(GRANTS[3].0) { fail thrown(400, "JWT authorization grant cannot be enabled in a public client") }
+    if grants.is_some() {
+        client.service_accounts_enabled = .Some(own.contains("client_credentials"))
+        client.authorization_services_enabled = .Some(own.contains("urn:ietf:params:oauth:grant-type:uma-ticket"))
+        for pair in GRANTS { attributes.insert(pair.1.clone(), .Some("${own.contains(pair.0)}")) }
+    }
+    if method is .Some(name) && name.starts_with("client_secret_") && name != "client_secret_jwt" { attributes.insert("client.secret.authentication.allowed.method", .Some(name.clone())) }
+
+    for pair in SAME { if text_of(sheet, pair.0) is .Some(value) { attributes.insert(pair.1.clone(), .Some(value)) } }
+    if attributes.contains("x509.subjectdn") { attributes.insert("x509.allow.regex.pattern.comparison", .Some("false")) }
+    for pair in SAME_LISTS { if list_of(sheet, pair.0) is .Some(values) && !values.is_empty() { attributes.insert(pair.1.clone(), .Some(std.text.join(values, "##"))) } }
+    for row in SAME_FLAGS {
+        let sent: Option<bool> = if sheet.values.get_cloned(row.0) is .Some(value) { value.as_bool() } else { .None }
+        let flag = if sent is .Some(on) { "$on" } else { row.2.clone() }
+        if !flag.is_empty() { attributes.insert(row.1.clone(), .Some(flag)) }
+    }
+    let has_key = put_keys(sheet, mut attributes)?
+    if method == .Some("private_key_jwt") && !has_key { fail thrown(400, "Didn't find key of supported keyType for use sig") }
+    client.attributes = .Some(move attributes)
+    client
+}
+
+/// Takes the keys of an application, or the address where they are. Returns whether there is one for signatures.
+priv fn put_keys(sheet: Sheet, mut attributes: std.BTreeMap<str, Option<str>>) -> bool fails { Refusal } {
+    let address = text_of(sheet, "jwks_uri")
+    if sheet.values.get_cloned("jwks") is .Some(set) && !set.is_null() {
+        if address.is_some() { fail thrown(400, "Illegal to use both jwks_uri and jwks") }
+        let (public, found) = strip_key_set(set)
+        attributes.insert("jwks.string", .Some(public))
+        attributes.insert("use.jwks.string", .Some("true"))
+        attributes.insert("use.jwks.url", .Some("false"))
+        let .Some(own) = found else { return false }
+        attributes.insert("jwt.credential.public.key", own.public_key.clone())
+        if own.kid is .Some(kid) { attributes.insert("jwt.credential.kid", .Some(kid.clone())) }
+        return true
+    }
+    if address is .Some(url) {
+        attributes.insert("use.jwks.url", .Some("true"))
+        attributes.insert("jwks.url", .Some(url))
+        attributes.insert("use.jwks.string", .Some("false"))
+        return true
+    }
+    false
+}
+
+// SAML
+
+priv const METADATA: str = "urn:oasis:names:tc:SAML:2.0:metadata"
+priv const SHOWN: str = "urn:oasis:names:tc:SAML:metadata:ui"
+priv const SIGNATURES: str = "http://www.w3.org/2000/09/xmldsig#"
+priv const BINDINGS: str = "urn:oasis:names:tc:SAML:2.0:bindings:"
+
+priv fn below(element: artery.Element, uri: str, name: str) -> Vec<artery.Element> {
+    let out: Vec<artery.Element> = []
+    for node in element.children { if node is .Element(own) { if own.named(uri, name) { out.push(own.clone()) } } }
+    out
+}
+
+priv fn said(element: artery.Element, name: str) -> Option<str> { if element.attribute(name) is .Some(text) { .Some(text.to_owned()) } else { .None } }
+
+/// The address of the first service of this kind with a binding.
+priv fn service_at(provider: artery.Element, name: str, binding: str) -> Option<str> {
+    for own in below(provider, METADATA, name) { if said(own, "Binding") == .Some("$BINDINGS$binding") { return said(own, "Location") } }
+    .None
+}
+
+/// The default address for artifacts, or that with the lowest index.
+priv fn artifacts_at(provider: artery.Element) -> Option<str> {
+    let best: Option<(i64, str)> = .None
+    for own in below(provider, METADATA, "ArtifactResolutionService") {
+        let address = said(own, "Location") ?? ""
+        if said(own, "isDefault") is .Some(flag) && (flag == "true" || flag == "1") { return .Some(address) }
+        let index = std.num.parse_i64(said(own, "index") ?? "0") ?? 0
+        if best is .Some(old) && old.0 <= index { continue }
+        best = .Some((index, address))
+    }
+    if best is .Some(own) { .Some(own.1.clone()) } else { .None }
+}
+
+priv fn client_of_entity(text: str) -> plasma.Client fails { Refusal } {
+    let document = artery.parse(std.bytes.of_str(text), artery.Limits {}) catch { artery.Lesion { .. } => fail thrown(400, "The document is no XML that Hemlock takes") }
+    let root: artery.Element = document.unverified().to_owned()
+    let entities: Vec<artery.Element> = if root.named(METADATA, "EntitiesDescriptor") { below(root, METADATA, "EntityDescriptor") } else { [root.clone()] }
+    if entities.len() != 1 || !entities[0].named(METADATA, "EntityDescriptor") { fail thrown(400, "Expected one entity descriptor") }
+    let found = below(entities[0], METADATA, "SPSSODescriptor")
+    if found.is_empty() { fail thrown(400, "No SPSSODescriptorType defined in the entity descriptor file") }
+    let provider = found[0].clone()
+
+    let attributes = std.BTreeMap.new<str, Option<str>>()
+    for pair in [("saml.server.signature", "true"), ("saml.server.signature.keyinfo.ext", "false"), ("saml.signature.algorithm", "RSA_SHA256"), ("saml.authnstatement", "true")] {
+        attributes.insert(pair.0.clone(), .Some(pair.1.clone()))
+    }
+    if said(provider, "WantAssertionsSigned") is .Some(flag) && (flag == "true" || flag == "1") { attributes.insert("saml.assertion.signature", .Some("true")) }
+    for pair in [("HTTP-POST", "saml_single_logout_service_url_post"), ("HTTP-Redirect", "saml_single_logout_service_url_redirect"), ("SOAP", "saml_single_logout_service_url_soap")] {
+        if service_at(provider, "SingleLogoutService", pair.0) is .Some(url) { attributes.insert(pair.1.clone(), .Some(url)) }
+    }
+    let redirects: Vec<str> = []
+    for pair in [
+        ("HTTP-POST", "saml_assertion_consumer_url_post"), ("HTTP-Redirect", "saml_assertion_consumer_url_redirect"), ("SOAP", ""), ("PAOS", ""),
+        ("HTTP-Artifact", "saml_artifact_binding_url"),
+    ] {
+        if service_at(provider, "AssertionConsumerService", pair.0) is .Some(url) {
+            if !pair.1.is_empty() { attributes.insert(pair.1.clone(), .Some(url.clone())) }
+            redirects.push(url)
+        }
+    }
+    if artifacts_at(provider) is .Some(url) { attributes.insert("saml_artifact_resolution_service_url", .Some(url)) }
+    for own in below(provider, METADATA, "NameIDFormat") {
+        let format = match own.text().trim() {
+            "urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress" => "email",
+            "urn:oasis:names:tc:SAML:2.0:nameid-format:persistent" => "persistent",
+            "urn:oasis:names:tc:SAML:2.0:nameid-format:transient" => "transient",
+            "urn:oasis:names:tc:SAML:1.1:nameid-format:unspecified" => "username",
+            _ => continue,
+        }
+        attributes.insert("saml_name_id_format", .Some(format))
+        break
+    }
+    for extension in below(provider, METADATA, "Extensions") { for info in below(extension, SHOWN, "UIInfo") {
+        let logos = below(info, SHOWN, "Logo")
+        if !logos.is_empty() { attributes.insert("logoUri", .Some(logos[0].text().trim().clone())) }
+        let policies = below(info, SHOWN, "PrivacyStatementURL")
+        if !policies.is_empty() {
+            let english = policies.find_index({ own => own.attributes.any({ one => one.name == "lang" && one.value == "en" }) }) ?? 0
+            attributes.insert("policyUri", .Some(policies[english].text().trim().clone()))
+        }
+    } }
+    for own in below(provider, METADATA, "KeyDescriptor") { put_certificate(own, mut attributes)? }
+    plasma.Client {
+        client_id: said(entities[0], "entityID"), protocol: .Some("saml"), full_scope_allowed: .Some(true), redirect_uris: .Some(move redirects), attributes: .Some(move attributes),
+        protocol_mappers: .Some(mappers_of(provider)),
+    }
+}
+
+priv fn put_certificate(descriptor: artery.Element, mut attributes: std.BTreeMap<str, Option<str>>) fails { Refusal } {
+    let text = ""
+    for info in below(descriptor, SIGNATURES, "KeyInfo") { for data in below(info, SIGNATURES, "X509Data") { for own in below(data, SIGNATURES, "X509Certificate") {
+        if text.is_empty() { for part in own.text().split("\n") { text.push(part.trim()) } }
+    } } }
+    let certificate = clot.Certificate.from_pem("-----BEGIN CERTIFICATE-----\n$text\n-----END CERTIFICATE-----\n") catch { _ => fail thrown(400, "A certificate in the document cannot be read") }
+    let (flag, place) = match said(descriptor, "use") ?? "" {
+        "signing" => ("saml.client.signature", "saml.signing.certificate"),
+        "encryption" => ("saml.encrypt", "saml.encryption.certificate"),
+        _ => return,
+    }
+    attributes.insert(flag.clone(), .Some("true"))
+    attributes.insert(place.clone(), .Some(certificate.to_base64()))
+}
+
+/// One mapper for each attribute that the provider asks for.
+priv fn mappers_of(provider: artery.Element) -> Vec<plasma.ProtocolMapper> {
+    let out: Vec<plasma.ProtocolMapper> = []
+    for service in below(provider, METADATA, "AttributeConsumingService") { for wish in below(service, METADATA, "RequestedAttribute") {
+        let name = said(wish, "Name")
+        let config = std.BTreeMap.new<str, Option<str>>()
+        config.insert("attribute.name", name.clone())
+        if said(wish, "FriendlyName") is .Some(friendly) { config.insert("friendly.name", .Some(friendly)) }
+        let format = match said(wish, "NameFormat") ?? "" {
+            "urn:oasis:names:tc:SAML:2.0:attrname-format:uri" => "URI Reference",
+            "urn:oasis:names:tc:SAML:2.0:attrname-format:basic" => "Basic",
+            "urn:oasis:names:tc:SAML:2.0:attrname-format:unspecified" => "Unspecified",
+            _ => "",
+        }
+        if !format.is_empty() { config.insert("attribute.nameformat", .Some(format)) }
+        out.push(plasma.ProtocolMapper { name, protocol: .Some("saml"), protocol_mapper: .Some("saml-user-attribute-mapper"), config: .Some(move config) })
+    } }
+    out
+}

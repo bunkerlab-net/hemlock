@@ -36,6 +36,8 @@ also has `bootstrap-admin-expiration`, but 26.8.4 reads it and does nothing with
 - `stem.sprout(id, settings, features, creator)` makes a realm, and `stem.transplant` makes one with keys that exist already. Either all of it is there or nothing.
 - `stem.seed` describes a new realm in the form of an export, without touching a database. Change a
   default there.
+- `stem.adopt` makes a realm of a whole export, and gives back a `Directory` with the ids of what it made. Users and organizations come after it, from `serum`.
+- `stem.harvest` reads a realm back in the form of an export. `Yield` says what to leave out, such as private keys.
 - `stem.add_admin` and `stem.add_admin_client` add an administrator to a server that already runs.
 - `stem.Features` holds the feature switches that change a new realm, with Keycloak's defaults.
 

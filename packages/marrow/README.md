@@ -67,6 +67,7 @@ sql.tx_write(|mut tx: sql.Tx| -> () {
 | Give a user a username or an email address | `user.claim`, which also finds who has it. `user.namesakes` only looks |
 | Do a job on one replica | `lease.acquire`, then `lease.guard` in each transaction of the job |
 | Send a mail later | `mailbox.put` in the transaction of what it is about. `mailbox.take` gives it to one replica at a time |
+| Store or read all users of a realm | `census.settle` and `census.page`, as many at a time as you like. `stand_still` keeps an export at one moment |
 
 `once.consume` belongs in a transaction of its own. Inside a larger one, a rollback would make the
 value usable again.

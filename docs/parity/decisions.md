@@ -106,6 +106,7 @@ The tests take 31 recorded walks through a login of Keycloak 26.8.4, with its re
 | `partialImport` | Whoever may not give an admin role cannot bring it with a file: 403. An overwritten default role changes in place, so nobody loses it. |
 | Dates of consents in an import | They stay as in the file. |
 | Exports into a folder | The files can be read by their owner only. Files with users from an earlier export of the same realm go away. |
+| A client description with a mistake | The converter answers 400 with the reason. |
 
 ## Open
 

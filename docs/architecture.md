@@ -86,7 +86,8 @@ Every endpoint below `/admin` is a line in a table of `serum`: its path, the rig
 - `lymph.ward` decides what an administrator may do, also with fine-grained permissions. `serum` never looks at roles itself, except where Keycloak asks for a certain one.
 - A change and its admin events are one transaction. What takes long runs before it: password hashes and new keys. Clients hear of ended sessions through `vein.farewell`, after the transaction.
 - Two administrators can change the same object at once, on any two replicas. The row of the realm is locked while a change reads and writes, so none of the changes is lost.
-- Whoever locks several rows of a login takes the browser first (`root_authentication_session`), then its sessions by id and online before offline, and the client last. Two requests that keep this order never wait for each other.
+- A realm comes in as a file through the API, `hemlock import` or `--import-realm`, always by the same way in `serum`. `stem` plants it, and `marrow.census` stores its users 1,000 at a time, in one transaction for the whole realm. An export reads one moment of the database, however long it takes.
+- Whoever locks several rows of a login takes the browser first (`root_authentication_session`), then its sessions by id and online before offline, and the client last. Two requests that keep this order never wait for each other. A new login passes the row of its client before it takes a browser, so that a deletion of the client can stop it there.
 
 ## Features
 
