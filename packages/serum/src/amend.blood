@@ -1,0 +1,286 @@
+/// `PUT /admin/realms/{realm}`: which settings a request changes. What it does not mention stays, with
+/// Keycloak's exceptions (`DefaultExportImportManager.updateRealm`).
+namespace serum
+
+/// The answer to settings that Keycloak trips over.
+priv fn failed() -> Refusal { told(500, "Failed to update realm") }
+
+/// The characters that Keycloak's `ReservedCharValidator` refuses.
+const RESERVED: str = ":/?#@!$$&()*+,;=[]\\"
+
+/// Refuses languages and headers that Keycloak's `ReservedCharValidator` refuses.
+fn check_texts(sent: plasma.Realm) fails { stem.Refused } {
+    for locale in sent.supported_locales ?? [] {
+        for c in locale.chars() {
+            let shown = ""
+            shown.push_scalar(c)
+            if "$RESERVED{}%".contains(shown) { fail stem.Refused { message: "Character '$shown' not allowed." } }
+        }
+    }
+    let .Some(headers) = sent.browser_security_headers else { return }
+    for name in headers.keys_cloned() {
+        let text = "$name${setting(sent.browser_security_headers, name)}"
+        if text.contains("\n") || text.contains("\r") { fail stem.Refused { message: "Newline not allowed." } }
+    }
+}
+
+/// Refuses numbers below zero and a password policy that cannot work.
+fn check_settings(sent: plasma.Realm) needs { sql.Db } fails { Refusal, sql.Error } {
+    let numbers: Vec<(Option<i32>, str)> = [
+        (sent.max_temporary_lockouts, "Maximum temporary lockouts"), (sent.max_failure_wait_seconds, "Maximum failure wait seconds"),
+        (sent.minimum_quick_login_wait_seconds, "Minimum quick login wait seconds"), (sent.wait_increment_seconds, "Wait increment seconds"),
+        (sent.max_delta_time_seconds, "Maximum delta time seconds"), (sent.failure_factor, "Failure factor"),
+        (sent.max_secondary_auth_failures, "Maximum secondary authentication failures"),
+    ]
+    for own in numbers { if (own.0 ?? 0) < 0 { fail wrong("${own.1} may not be a negative value") } }
+    if (sent.quick_login_check_milli_seconds ?? 0) < 0 { fail wrong("Quick login check milliseconds may not be a negative value") }
+    if sent.password_policy is .Some(text) {
+        let policy = antigen.policy.parse(text) catch { antigen.policy.Rejected { message } => fail wrong(message) }
+        policy.check_lists() catch { antigen.policy.Rejected { message } => fail wrong(message), e => fail e }
+    }
+}
+
+/// Checks the old way to upload a key. The key itself is not used, as in Keycloak.
+priv fn check_key(sent: plasma.Realm) fails { Refusal } {
+    if sent.public_key == .Some("GENERATE") { return }
+    if sent.private_key is .Some(private) && sent.public_key is .Some(public) {
+        let pair = clot.Thrombin.from_pem(private) catch { _ => fail wrong("Failed to decode private key") }
+        defer pair.wipe()
+        let half = clot.Platelet.from_pem(public) catch { _ => fail wrong("Failed to decode public key") }
+        if !half.equals(pair.public()) { fail wrong("Keys don't match") }
+    }
+    if sent.certificate is .Some(text) { let _ = clot.Certificate.from_pem(text) catch { _ => fail wrong("Failed to decode certificate") } }
+}
+
+/// The attributes that Keycloak shows as fields. Nobody can set them as attributes here.
+priv const FIELDS: str = " displayName displayNameHtml defaultSignatureAlgorithm bruteForceProtected permanentLockout maxTemporaryLockouts bruteForceStrategy maxFailureWaitSeconds waitIncrementSeconds quickLoginCheckMilliSeconds minimumQuickLoginWaitSeconds maxDeltaTimeSeconds failureFactor maxSecondaryAuthFailures actionTokenGeneratedByAdminLifespan actionTokenGeneratedByUserLifespan offlineSessionMaxLifespanEnabled offlineSessionMaxLifespan client-policies.profiles client-policies.policies firstBrokerLoginFlowId organizationsEnabled verifiableCredentialsEnabled adminPermissionsEnabled adminPermissionsClientId scimEnabled "
+
+priv fn whole(text: str) -> i32 fails { Refusal } { phenotype.number.parse_int(text) ?? fail failed() }
+
+/// A setting that Keycloak keeps as an attribute and also shows as a field. The field wins.
+priv fn twin(mut attributes: std.BTreeMap<str, Option<str>>, name: str, mut field: Option<i32>) fails { Refusal } {
+    if field is .Some(n) { attributes.insert(name.clone(), .Some("$n")); return }
+    // Without the attribute it is back to 0, as after a request that leaves it out of its attributes.
+    field = .Some(if (attributes.get_cloned(name) ?? .None) is .Some(text) { whole(text)? } else { 0 })
+}
+
+/// The attributes after the change. The settings of CIBA, PAR and the device flow go back to the defaults when
+/// the request does not have them.
+priv fn amend_attributes(stored: plasma.Realm, sent: plasma.Realm, mut patch: plasma.Realm) fails { Refusal } {
+    let attributes = stored.attributes.clone() ?? std.BTreeMap.new()
+    if sent.attributes is .Some(given) {
+        attributes = std.BTreeMap.new()
+        given.for_each { name, value => if value.is_some() && !FIELDS.contains(" $name ") && !name.starts_with("_browser_header") { attributes.insert(name.clone(), value.clone()) } }
+    }
+    patch.oauth2_device_code_lifespan = .Some(sent.oauth2_device_code_lifespan ?? 600)
+    patch.oauth2_device_polling_interval = .Some(sent.oauth2_device_polling_interval ?? 5)
+    twin(mut attributes, "oauth2DeviceCodeLifespan", mut patch.oauth2_device_code_lifespan)?
+    twin(mut attributes, "oauth2DevicePollingInterval", mut patch.oauth2_device_polling_interval)?
+    twin(mut attributes, "clientSessionIdleTimeout", mut patch.client_session_idle_timeout)?
+    twin(mut attributes, "clientSessionMaxLifespan", mut patch.client_session_max_lifespan)?
+    twin(mut attributes, "clientOfflineSessionIdleTimeout", mut patch.client_offline_session_idle_timeout)?
+    twin(mut attributes, "clientOfflineSessionMaxLifespan", mut patch.client_offline_session_max_lifespan)?
+    for (name, usual) in [("cibaBackchannelTokenDeliveryMode", "poll"), ("cibaAuthRequestedUserHint", "login_hint")] {
+        let own = setting(sent.attributes, name)
+        attributes.insert(name.clone(), .Some(if is_blank(.Some(own.clone())) { usual.clone() } else { own }))
+    }
+    let numbers: Vec<(str, i32)> = [("cibaExpiresIn", 120), ("cibaInterval", 5), ("parRequestUriLifespan", 60)]
+    for (name, usual) in numbers {
+        let own = setting(sent.attributes, name)
+        let n = if own.is_empty() { usual } else { whole(own)? }
+        attributes.insert(name.clone(), .Some("$n"))
+    }
+    if patch.otp_policy_type.is_some() { attributes.insert("realmReusableOtpCode", .Some("${patch.otp_policy_code_reusable ?? false}")) }
+    else { patch.otp_policy_code_reusable = .Some(setting(.Some(attributes.clone()), "realmReusableOtpCode") == "true") }
+    patch.attributes = .Some(move attributes)
+}
+
+/// The policy for one-time codes changes only as a whole, and only when the request names its type.
+priv fn amend_otp(full: plasma.Realm, mut patch: plasma.Realm) {
+    let own = if patch.otp_policy_type.is_some() { full.clone() } else { plasma.Realm {} }
+    patch.otp_policy_algorithm = own.otp_policy_algorithm.clone()
+    patch.otp_policy_initial_counter = own.otp_policy_initial_counter
+    patch.otp_policy_digits = own.otp_policy_digits
+    patch.otp_policy_look_ahead_window = own.otp_policy_look_ahead_window
+    patch.otp_policy_period = own.otp_policy_period
+    patch.otp_policy_code_reusable = own.otp_policy_code_reusable
+}
+
+/// The two policies for security keys change only as a whole, and only when the request names the relying party.
+priv fn amend_web_authn(sent: plasma.Realm, full: plasma.Realm, mut patch: plasma.Realm) {
+    let two = if is_blank(sent.web_authn_policy_rp_entity_name) { plasma.Realm {} } else { full.clone() }
+    patch.web_authn_policy_rp_entity_name = two.web_authn_policy_rp_entity_name.clone()
+    patch.web_authn_policy_signature_algorithms = two.web_authn_policy_signature_algorithms.clone()
+    patch.web_authn_policy_rp_id = two.web_authn_policy_rp_id.clone()
+    patch.web_authn_policy_attestation_conveyance_preference = two.web_authn_policy_attestation_conveyance_preference.clone()
+    patch.web_authn_policy_authenticator_attachment = two.web_authn_policy_authenticator_attachment.clone()
+    patch.web_authn_policy_require_resident_key = two.web_authn_policy_require_resident_key.clone()
+    patch.web_authn_policy_resident_key = two.web_authn_policy_resident_key.clone()
+    patch.web_authn_policy_user_verification_requirement = two.web_authn_policy_user_verification_requirement.clone()
+    patch.web_authn_policy_create_timeout = two.web_authn_policy_create_timeout
+    patch.web_authn_policy_avoid_same_authenticator_register = two.web_authn_policy_avoid_same_authenticator_register
+    patch.web_authn_policy_acceptable_aaguids = two.web_authn_policy_acceptable_aaguids.clone()
+    patch.web_authn_policy_extra_origins = two.web_authn_policy_extra_origins.clone()
+    let one = if is_blank(sent.web_authn_policy_passwordless_rp_entity_name) { plasma.Realm {} } else { full.clone() }
+    patch.web_authn_policy_passwordless_rp_entity_name = one.web_authn_policy_passwordless_rp_entity_name.clone()
+    patch.web_authn_policy_passwordless_signature_algorithms = one.web_authn_policy_passwordless_signature_algorithms.clone()
+    patch.web_authn_policy_passwordless_rp_id = one.web_authn_policy_passwordless_rp_id.clone()
+    patch.web_authn_policy_passwordless_attestation_conveyance_preference = one.web_authn_policy_passwordless_attestation_conveyance_preference.clone()
+    patch.web_authn_policy_passwordless_authenticator_attachment = one.web_authn_policy_passwordless_authenticator_attachment.clone()
+    patch.web_authn_policy_passwordless_require_resident_key = one.web_authn_policy_passwordless_require_resident_key.clone()
+    patch.web_authn_policy_passwordless_resident_key = one.web_authn_policy_passwordless_resident_key.clone()
+    patch.web_authn_policy_passwordless_user_verification_requirement = one.web_authn_policy_passwordless_user_verification_requirement.clone()
+    patch.web_authn_policy_passwordless_create_timeout = one.web_authn_policy_passwordless_create_timeout
+    patch.web_authn_policy_passwordless_avoid_same_authenticator_register = one.web_authn_policy_passwordless_avoid_same_authenticator_register
+    patch.web_authn_policy_passwordless_acceptable_aaguids = one.web_authn_policy_passwordless_acceptable_aaguids.clone()
+    patch.web_authn_policy_passwordless_extra_origins = one.web_authn_policy_passwordless_extra_origins.clone()
+    patch.web_authn_policy_passwordless_passkeys_enabled = one.web_authn_policy_passwordless_passkeys_enabled
+    patch.web_authn_policy_passwordless_mediation = one.web_authn_policy_passwordless_mediation.clone()
+}
+
+/// The sessions of clients may not outlive those of users.
+priv fn check_timeouts(stored: plasma.Realm, patch: plasma.Realm) fails { Refusal } {
+    let idle = patch.sso_session_idle_timeout ?? stored.sso_session_idle_timeout ?? 0
+    let max = patch.sso_session_max_lifespan ?? stored.sso_session_max_lifespan ?? 0
+    let client_idle = patch.client_session_idle_timeout ?? 0
+    let client_max = patch.client_session_max_lifespan ?? 0
+    if patch.remember_me ?? stored.remember_me ?? false {
+        if client_idle > std.num.max(idle, patch.sso_session_idle_timeout_remember_me ?? stored.sso_session_idle_timeout_remember_me ?? 0) {
+            fail wrong("Client session idle timeout cannot exceed realm SSO session idle timeout and RememberMe idle timeout.")
+        }
+        if client_max > std.num.max(max, patch.sso_session_max_lifespan_remember_me ?? stored.sso_session_max_lifespan_remember_me ?? 0) {
+            fail wrong("Client session max lifespan cannot exceed realm SSO session max lifespan and RememberMe Max span.")
+        }
+        return
+    }
+    if client_idle > idle { fail wrong("Client Session Idle Timeout cannot be greater than Realm SSO Idle Timeout.") }
+    if client_max > max { fail wrong("Client session max lifespan cannot exceed realm SSO session max lifespan.") }
+}
+
+/// Puts a list in the order of a Java `HashSet`, as Keycloak answers it.
+fn as_set(mut list: Option<Vec<str>>) { if list is .Some(own) { list = .Some(plasma.java.set_order(own)) } }
+
+/// What the database gets for a request.
+fn amended(stored: plasma.Realm, sent: plasma.Realm) -> plasma.Realm fails { Refusal } {
+    let patch = sent.clone()
+    let full = sent.clone()
+    full.fill_defaults()
+    amend_otp(full, mut patch)
+    amend_web_authn(sent, full, mut patch)
+    amend_attributes(stored, sent, mut patch)?
+    check_timeouts(stored, patch)?
+    if sent.ssl_required is .Some(text) {
+        let lower = std.text.ascii_lower_str(text)
+        if lower != "all" && lower != "external" && lower != "none" { fail failed() }
+        patch.ssl_required = .Some(lower)
+    }
+    if sent.smtp_server is .Some(server) {
+        let given = std.BTreeMap.new<str, Option<str>>()
+        server.for_each { name, value => if value.is_some() { given.insert(name.clone(), value.clone()) } }
+        patch.smtp_server = .Some(syringe.stored_settings(given, stored.smtp_server ?? std.BTreeMap.new()))
+    }
+    if sent.browser_security_headers is .Some(given) {
+        let headers = stored.browser_security_headers.clone() ?? std.BTreeMap.new()
+        given.for_each { name, value => if value.is_some() { headers.insert(name.clone(), value.clone()) } else { let _ = headers.remove(name) } }
+        patch.browser_security_headers = .Some(headers)
+    }
+    as_set(mut patch.events_listeners)
+    as_set(mut patch.enabled_event_types)
+    as_set(mut patch.supported_locales)
+    as_set(mut patch.required_credentials)
+    // These have doors of their own.
+    patch.localization_texts = .None
+    patch.id = .None
+    patch
+}
+
+/// Puts the new name of a realm into the addresses of its own clients.
+priv fn rename_clients(realm_id: str, old: str, new: str) needs { sql.Db } fails { Refusal, sql.Error } {
+    for (client_id, root) in [("security-admin-console", "/admin/"), ("account", "/realms/"), ("account-console", "/realms/")] {
+        let .Some(client) = marrow.client.find_by_client_id(realm_id, client_id)? else { continue }
+        let (from, to) = ("$root$old/", "$root$new/")
+        store_client(realm_id, client.id ?? "", plasma.Client {
+            base_url: if client.base_url is .Some(url) { .Some(url.replace(from, to)) } else { .None },
+            redirect_uris: .Some([uri.replace(from, to) for uri in client.redirect_uris ?? []]),
+        })?
+    }
+}
+
+/// `marrow.client.update` for a client without authorization settings.
+fn store_client(realm_id: str, id: str, move patch: plasma.Client) needs { sql.Db } fails { Refusal, sql.Error } {
+    marrow.client.update(realm_id, id, move patch) catch { marrow.client.Unsupported { .. } => fail broken(), e => fail e }
+}
+
+/// Gives the realm a new name, and with it its client in the master realm.
+priv fn rename(realm_id: str, old: str, new: str) needs { sql.Db } fails { Refusal, sql.Error } {
+    let master = marrow.realm.mark(stem.MASTER)? ?? fail broken()
+    if marrow.client.glance(master.id, stem.admin_client(old))? is .Some(client) {
+        store_client(master.id, client.id ?? "", plasma.Client { client_id: .Some(stem.admin_client(new)) })?
+    }
+    rename_clients(realm_id, old, new)?
+}
+
+fn update_realm(mut t: Turn) -> aorta.Reply needs { Tools } fails { Refusal, sql.Error, lymph.Undecided, std.os.Errno } {
+    let sent = t.body<plasma.Realm>("RealmRepresentation")?
+    let (id, name) = (t.stay.estate.id.clone(), t.stay.estate.name.clone())
+    if name == stem.MASTER && (sent.realm ?? name) != name { fail wrong("Can't rename master realm") }
+    if sent.realm is .Some(new) { stem.check_name(new) catch { stem.Refused { message } => fail wrong(message) } }
+    check_texts(sent) catch { stem.Refused { message } => fail wrong(message) }
+    if sent.smtp_server is .Some(server) { syringe.check(server) catch { fault => fail wrong(fault.reason()) } }
+    check_key(sent)?
+    if sent.access_code_lifespan_login is .Some(login) && sent.access_code_lifespan_user_action is .Some(action) && (login < 1 || action < 1) {
+        fail wrong("AccessCodeLifespanLogin or AccessCodeLifespanUserAction cannot be 0")
+    }
+    let is_renamed = (sent.realm ?? name) != name
+    if is_renamed && is_blank(sent.realm) { fail wrong("Realm name cannot be empty") }
+    // The master realm comes first wherever both change, so that two requests cannot wait for each other.
+    if is_renamed { marrow.realm.touch((marrow.realm.mark(stem.MASTER)? ?? fail broken()).id)? }
+    marrow.realm.touch(id) catch { sql.Error.NotFound => fail not_found("Realm not found."), e => fail e }
+    // Under the lock, so that two administrators do not undo each other's work.
+    let stored = marrow.realm.find(id)? ?? fail not_found("Realm not found.")
+    check_settings(sent)?
+    let patch = amended(stored, sent)?
+    if sent.client_profiles is .Some(own) { patch.client_profiles = .Some(sound_profiles(own) catch { _ => fail failed() }) }
+    if sent.client_policies is .Some(own) { patch.client_policies = .Some(sound_policies(patch.client_profiles ?? stored.client_profiles ?? .Null, own) catch { _ => fail failed() }) }
+    marrow.realm.update(id, patch.clone()) catch { sql.Error.UniqueViolation => fail taken("Realm with same name exists"), e => fail e }
+    if is_renamed {
+        rename(id, stored.realm ?? "", sent.realm ?? "") catch { sql.Error.UniqueViolation => fail taken("Realm with same name exists"), e => fail e }
+    }
+    if sent.default_groups is .Some(paths) { set_default_groups(mut t, paths)? }
+    bind_flows(id, sent)?
+    if sent.admin_permissions_enabled == .Some(true) { let _ = lymph.schema.enable(id)? }
+    let report = t.report_at(.Update, .Realm, "")
+    report.representation(sent)
+    t.record(move report)
+    done()
+}
+
+priv fn set_default_groups(mut t: Turn, paths: Vec<str>) needs { sql.Db } fails { Refusal, sql.Error, lymph.Undecided } {
+    let realm_id = t.realm_id()
+    let wanted: Vec<str> = []
+    for path in paths { wanted.push((marrow.group.find_by_path(realm_id, path)? ?? fail failed()).id.clone() ?? "") }
+    let old = [group.id.clone() ?? "" for group in marrow.realm.default_groups(realm_id)?]
+    let added = [id.clone() for id in wanted if !old.contains(id)]
+    if !added.is_empty() && !t.ward.may_make_default(added)? { fail forbidden() }
+    for id in old { if !wanted.contains(id) { marrow.realm.remove_default_group(realm_id, id)? } }
+    for id in added { marrow.realm.add_default_group(realm_id, id)? }
+}
+
+priv fn bind_flows(realm_id: str, sent: plasma.Realm) needs { sql.Db } fails { Refusal, sql.Error } {
+    let wanted: Vec<(marrow.realm.Binding, Option<str>)> = [
+        (.Browser, sent.browser_flow.clone()), (.Registration, sent.registration_flow.clone()), (.DirectGrant, sent.direct_grant_flow.clone()),
+        (.ResetCredentials, sent.reset_credentials_flow.clone()), (.ClientAuthentication, sent.client_authentication_flow.clone()),
+        (.Docker, sent.docker_authentication_flow.clone()), (.FirstBrokerLogin, sent.first_broker_login_flow.clone()),
+    ]
+    if !wanted.any({ own => own.1.is_some() }) { return }
+    let flows = marrow.flow.list(realm_id)?
+    let bindings: Vec<(marrow.realm.Binding, str)> = []
+    for own in wanted {
+        let .Some(alias) = own.1 else { continue }
+        let id = ""
+        for flow in flows { if flow.alias == .Some(alias.clone()) { id = flow.id.clone() ?? "" } }
+        if id.is_empty() { fail failed() }
+        bindings.push((own.0, id))
+    }
+    marrow.realm.bind_flows(realm_id, bindings)?
+}

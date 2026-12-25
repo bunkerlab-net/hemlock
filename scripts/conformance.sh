@@ -58,10 +58,9 @@ await_keycloak() {
 }
 
 start_hemlock() {
-    # Hemlock has no admin API yet that could make the realms for the endpoints without a login.
-    target/assay-seed "$work/hemlock.db"
     # The port is not known yet, so the server takes its URL from the request, as Keycloak does here.
     HEMLOCK_DB_URL="sqlite:$work/hemlock.db" HEMLOCK_HOSTNAME_STRICT=false HEMLOCK_HTTP_PORT=0 HEMLOCK_HTTP_MANAGEMENT_PORT=0 HEMLOCK_HOSTNAME_DEBUG=true \
+        HEMLOCK_BOOTSTRAP_ADMIN_USERNAME=$ASSAY_ADMIN_USER HEMLOCK_BOOTSTRAP_ADMIN_PASSWORD=$ASSAY_ADMIN_PASSWORD \
         env -u HEMLOCK_KEYCLOAK_SRC -u HEMLOCK_TEST_PG_URL target/hemlock start 2>"$work/hemlock.log" &
     server=$!
     for _ in $(seq 100); do
@@ -82,7 +81,6 @@ mkdir -p target
 blood build assay.main -o target/assay >&2
 if [ "$candidate" = hemlock ]; then
     blood build hemlock.main -o target/hemlock >&2
-    blood build assay.seed.main -o target/assay-seed >&2
 fi
 
 start_keycloak
@@ -94,6 +92,8 @@ case $candidate in
 esac
 
 status=0
+# Hemlock has no login with a password at its token endpoint yet, so the tool makes the tokens with the keys in the database.
+if [ -n "$server" ]; then set -- --mint "$work/hemlock.db" "$@"; fi
 target/assay --reference "$reference" --candidate "$candidate" --json target/assay-report.json "$@" || status=$?
 if [ -n "$server" ] && ! kill -0 "$server" 2>/dev/null; then
     echo "Hemlock stopped during the run:" >&2

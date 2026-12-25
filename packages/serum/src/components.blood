@@ -1,0 +1,176 @@
+/// Keys, and the components of a realm: key providers and the policies for clients that register themselves.
+namespace serum
+
+const COMPONENT_DOORS: [Door; 7] = [
+    Door { act: .GetKeys, method: .Get, path: "/realms/{realm}/keys", need: .ViewRealm, deed: .Look, summary: "The keys of the realm, without their private halves", gives: .One("KeysMetadata") },
+    Door { act: .ListComponents, method: .Get, path: "/realms/{realm}/components", need: .ViewRealm, deed: .Look, summary: "The components of the realm. Secrets are masked", query: "parent type name providerId", gives: .Many("Component") },
+    Door { act: .CreateComponent, method: .Post, path: "/realms/{realm}/components", need: .ManageRealm, deed: .Change, summary: "Adds a component", takes: .One("Component"), gives: .Place },
+    Door { act: .GetComponent, method: .Get, path: "/realms/{realm}/components/{component-id}", need: .ViewRealm, deed: .Look, summary: "One component. Secrets are masked", gives: .One("Component") },
+    Door { act: .UpdateComponent, method: .Put, path: "/realms/{realm}/components/{component-id}", need: .ManageRealm, deed: .Change, summary: "Changes a component. A masked secret stays", takes: .One("Component") },
+    Door { act: .DeleteComponent, method: .Delete, path: "/realms/{realm}/components/{component-id}", need: .ManageRealm, deed: .Change, summary: "Deletes a component" },
+    Door { act: .ListSubcomponentTypes, method: .Get, path: "/realms/{realm}/components/{component-id}/sub-component-types", need: .ViewRealm, deed: .Look, summary: "What a component can contain", query: "type", gives: .Many("") },
+]
+
+fn get_keys(t: Turn) -> aorta.Reply needs { Tools } fails { aorta.Fault } {
+    let ring = t.stay.ring()?
+    defer ring.release()
+    let now = wall_ms()
+    show(ring.with { keys => keys.metadata(now) })
+}
+
+priv const REGISTRATION_POLICY: str = "org.keycloak.services.clientregistration.policy.ClientRegistrationPolicy"
+priv const USER_PROFILE: str = "org.keycloak.userprofile.UserProfileProvider"
+
+/// The policies for clients that register themselves, with the names of their settings.
+priv const POLICIES: [(str, str); 8] = [
+    ("allowed-client-templates", "allowed-client-scopes allow-default-scopes"), ("allowed-protocol-mappers", "allowed-protocol-mapper-types"), ("client-disabled", ""),
+    ("consent-required", ""), ("max-clients", "max-clients"), ("registration-web-origins", "web-origins"), ("scope", ""),
+    ("trusted-hosts", "trusted-hosts host-sending-registration-request-must-match client-uris-must-match"),
+]
+
+/// Whether an administrator chooses this setting. Keycloak shows and changes no others.
+priv fn is_choice(component: plasma.Component, name: str) -> bool {
+    let id = component.provider_id ?? ""
+    if component.provider_type == .Some(marrow.component.KEY_PROVIDER) { return stem.key.is_setting(id, name) }
+    if component.provider_type == .Some(USER_PROFILE) { return name == "kc.user.profile.config" }
+    if component.provider_type != .Some(REGISTRATION_POLICY) { return false }
+    for own in POLICIES { if own.0 == id { return " ${own.1} ".contains(" $name ") } }
+    false
+}
+
+/// A component as the admin API shows it (`StripSecretsUtils`).
+priv fn shown_component(component: plasma.Component) -> plasma.Component {
+    let out = component.clone()
+    let config = std.BTreeMap.new<str, Vec<str>>()
+    (component.config ?? std.BTreeMap.new()).for_each { name, values => if is_choice(component, name) { config.insert(name.clone(), values.clone()) } }
+    // The database keeps the private half of a key apart from its settings.
+    if component.provider_type == .Some(marrow.component.KEY_PROVIDER) && is_choice(component, "privateKey") { config.insert("privateKey", [plasma.MASK.clone()]) }
+    out.config = .Some(move config)
+    out
+}
+
+fn list_components(t: Turn) -> aorta.Reply needs { Tools } fails { sql.Error } {
+    let realm_id = t.stay.estate.id
+    let (parent, type, provider) = (t.text("parent"), t.text("type"), t.text("providerId"))
+    // A type alone asks for the components of the realm itself.
+    if type.is_some() && parent.is_none() { parent = .Some(realm_id.clone()) }
+    let found = marrow.component.list(realm_id, parent, type, t.text("name"))?
+    show([shown_component(own) for own in found if provider.is_none() || own.provider_id == provider])
+}
+
+priv fn find_component(t: Turn) -> plasma.Component needs { sql.Db } fails { Refusal, sql.Error } { marrow.component.find(t.stay.estate.id, t.slot("component-id"))? ?? fail not_found("Could not find component") }
+
+fn get_component(t: Turn) -> aorta.Reply needs { Tools } fails { Refusal, sql.Error } { show(shown_component(find_component(t)?)) }
+
+/// The first value of a setting.
+priv fn first(component: plasma.Component, name: str) -> Option<str> { ((component.config ?? std.BTreeMap.new()).get_cloned(name) ?? []).get_cloned(0) }
+
+priv fn check_choice(component: plasma.Component, name: str) fails { Refusal } {
+    let .Some(text) = first(component, name) else { fail wrong("'$name' is required") }
+    if text != "true" && text != "false" { fail wrong("'$name' should be 'true' or 'false'") }
+}
+
+/// Refuses a policy that Keycloak refuses.
+priv fn check_policy(component: plasma.Component) fails { Refusal } {
+    let id = component.provider_id ?? ""
+    if !POLICIES.any({ own => own.0 == id }) { fail thrown(400, "Invalid provider type or no such provider") }
+    match id {
+        "trusted-hosts" => {
+            for name in ["host-sending-registration-request-must-match", "client-uris-must-match"] { check_choice(component, name)? }
+            if first(component, "host-sending-registration-request-must-match") != .Some("true") && first(component, "client-uris-must-match") != .Some("true") {
+                fail wrong("At least one of hosts verification or client URIs validation must be enabled")
+            }
+        }
+        "allowed-client-templates" => check_choice(component, "allow-default-scopes")?,
+        "max-clients" => {
+            let count = phenotype.number.parse_int(first(component, "max-clients") ?? "") ?? fail wrong("'Max Clients Per Realm' should be a number")
+            if count < 0 { fail wrong("'Max Clients Per Realm' should be a number") }
+        }
+        _ => {}
+    }
+}
+
+/// Reads the component that the request brings. A new key is made here, because that takes long.
+fn prepare_component(mut t: Turn) needs { Tools } fails { Refusal, sql.Error, stem.Refused, clot.Error } {
+    let sent = t.body<plasma.Component>("ComponentRepresentation")?
+    if t.door.act == .CreateComponent && sent.provider_type == .Some(marrow.component.KEY_PROVIDER) {
+        stem.key.make_ready(t.stay.estate.name, mut sent) catch { stem.Refused { message } => {
+            // Keycloak looks for the provider before anything else.
+            fail if message == "Invalid provider type or no such provider" { thrown(400, message) } else { wrong(message) }
+        }, e => fail e }
+    }
+    t.prepared = .Component(sent)
+}
+
+fn create_component(mut t: Turn) -> aorta.Reply needs { Tools } fails { Refusal, sql.Error, std.os.Errno } {
+    let .Component(ready) = std.mem.replace(mut t.prepared, .Nothing) else { fail broken() }
+    let realm_id = t.stay.estate.id.clone()
+    let id = if is_blank(ready.id) { plasma.new_id()? } else { ready.id.clone() ?? "" }
+    if marrow.component.find(realm_id, id)?.is_some() { fail .Thrown(aorta.Fault.conflict("Duplicate resource error")) }
+    if ready.parent_id is .Some(parent) && parent != realm_id && marrow.component.find(realm_id, parent)?.is_none() { fail not_found("Could not find parent component") }
+    if ready.provider_type == .Some(marrow.component.KEY_PROVIDER) { stem.key.store(realm_id, id, ready.clone())? } else {
+        if ready.provider_type != .Some(REGISTRATION_POLICY) { fail thrown(400, "Invalid provider type or no such provider") }
+        let config = std.BTreeMap.new<str, Vec<str>>()
+        (ready.config ?? std.BTreeMap.new()).for_each { name, values =>
+            let kept = [value.clone() for value in values if !is_blank(.Some(value.clone()))]
+            if !kept.is_empty() { config.insert(name.clone(), move kept) }
+        }
+        ready.config = .Some(move config)
+        check_policy(ready)?
+        ready.parent_id = .Some(realm_id.clone())
+        marrow.component.create(realm_id, id, ready)?
+    }
+    let report = t.report_new(.Component, id)
+    ready.id = .Some(id.clone())
+    report.representation(t.body<plasma.Component>("ComponentRepresentation")?)
+    t.record(move report)
+    t.made(id)
+}
+
+/// Refuses a document about users that nobody could be stored or shown with.
+priv fn check_profile(realm_id: str, component: plasma.Component) needs { Tools } fails { Refusal, sql.Error, std.os.Errno } {
+    let text = first(component, "kc.user.profile.config") ?? return
+    let document = phenotype.document.parse(std.bytes.of_str(text)) catch { plasma.Rejected { path, reason } => fail wrong("$path: $reason") }
+    let _ = phenotype.document.save(realm_id, .Some(document)) catch { phenotype.document.Rejected { message } => fail wrong(message), e => fail e }
+}
+
+fn update_component(mut t: Turn) -> aorta.Reply needs { Tools } fails { Refusal, sql.Error, stem.Refused, clot.Error, std.os.Errno } {
+    let .Component(sent) = std.mem.replace(mut t.prepared, .Nothing) else { fail broken() }
+    let (realm_id, id) = (t.stay.estate.id.clone(), t.slot("component-id"))
+    marrow.realm.touch(realm_id)?
+    let stored = find_component(t)?
+    if (sent.provider_type.is_some() && sent.provider_type != stored.provider_type) || (sent.provider_id.is_some() && sent.provider_id != stored.provider_id) {
+        fail wrong("The provider of a component cannot change")
+    }
+    if stored.provider_type == .Some(marrow.component.KEY_PROVIDER) {
+        stem.key.update(realm_id, id, sent) catch { stem.Refused { message } => fail wrong(message), e => fail e }
+    } else {
+        let config = stored.config.clone() ?? std.BTreeMap.new()
+        (sent.config ?? std.BTreeMap.new()).for_each { name, values =>
+            if !is_choice(stored, name) { return }
+            let kept = [value.clone() for value in values if !is_blank(.Some(value.clone())) && value != plasma.MASK]
+            if is_blank(values.get_cloned(0)) { let _ = config.remove(name) } else if !kept.is_empty() { config.insert(name.clone(), move kept) }
+        }
+        let next = plasma.Component { name: sent.name.clone(), sub_type: sent.sub_type.clone(), config: .Some(config), provider_id: stored.provider_id.clone(), provider_type: stored.provider_type.clone() }
+        if stored.provider_type == .Some(REGISTRATION_POLICY) { check_policy(next)? }
+        if stored.provider_type == .Some(USER_PROFILE) { check_profile(realm_id, next)? }
+        marrow.component.update(realm_id, id, next)?
+    }
+    let report = t.report(.Update, .Component)
+    report.representation(sent)
+    t.record(move report)
+    done()
+}
+
+fn delete_component(mut t: Turn) -> aorta.Reply needs { Tools } fails { Refusal, sql.Error } {
+    if !marrow.component.delete(t.stay.estate.id, t.slot("component-id"))? { fail not_found("Could not find component") }
+    t.record(t.report(.Delete, .Component))
+    done()
+}
+
+/// Only stores of users contain other components, and there are none yet.
+fn list_subcomponent_types(t: Turn) -> aorta.Reply needs { Tools } fails { Refusal, sql.Error } {
+    if marrow.component.find(t.stay.estate.id, t.slot("component-id"))?.is_none() { fail not_found("Could not find parent component") }
+    if t.text("type").is_none() { fail thrown(400, "must specify a subtype") }
+    fail not_found("Provider subtype not registered or found")
+}

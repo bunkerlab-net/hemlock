@@ -1,0 +1,129 @@
+/// Client scopes, and which clients have them.
+namespace serum
+
+const SCOPE_DOORS: [Door; 5] = [
+    Door { act: .ListScopes, method: .Get, path: "/realms/{realm}/client-scopes", need: .ListClients, deed: .Look, summary: "Lists the client scopes", gives: .Many("ClientScope") },
+    Door { act: .CreateScope, method: .Post, path: "/realms/{realm}/client-scopes", need: .ManageScopes, deed: .Change, summary: "Creates a client scope", takes: .One("ClientScope"), gives: .Place },
+    Door { act: .GetScope, method: .Get, path: "/realms/{realm}/client-scopes/{client-scope-id}", need: .ViewScopes, deed: .Look, summary: "Shows a client scope", gives: .One("ClientScope") },
+    Door { act: .UpdateScope, method: .Put, path: "/realms/{realm}/client-scopes/{client-scope-id}", need: .ManageScopes, deed: .Change, summary: "Changes a client scope. Its protocol mappers have doors of their own", takes: .One("ClientScope") },
+    Door { act: .DeleteScope, method: .Delete, path: "/realms/{realm}/client-scopes/{client-scope-id}", need: .ManageScopes, deed: .Change, summary: "Deletes a client scope" },
+]
+
+/// The protocols that clients can speak.
+const PROTOCOLS: [str; 2] = ["openid-connect", "saml"]
+
+/// A scope the way Keycloak shows it: with its attributes, and with its mappers if there are any.
+priv fn shown_scope(move scope: plasma.ClientScope) -> plasma.ClientScope {
+    if scope.attributes.is_none() { scope.attributes = .Some(std.BTreeMap.new()) }
+    if (scope.protocol_mappers ?? []).is_empty() { scope.protocol_mappers = .None }
+    scope
+}
+
+fn list_scopes(mut t: Turn) -> aorta.Reply needs { Tools } fails { sql.Error, lymph.Undecided } {
+    let scopes = if t.ward.client(.None)?.view { marrow.scope.list(t.realm_id())? } else { [] }
+    show([shown_scope(scope.clone()) for scope in scopes])
+}
+
+fn get_scope(t: Turn) -> aorta.Reply fails { Refusal } { show(shown_scope(found(t.scope)?)) }
+
+/// A name goes into the parameter `scope`, so only the characters of RFC 6749 are allowed.
+priv fn check_scope_name(name: str) fails { Refusal } {
+    let bytes: [u8] = name
+    let is_right = !bytes.is_empty()
+    for b in bytes { if b < 0x21 || b > 0x7E || b == '"' || b == '\\' { is_right = false } }
+    if !is_right { fail told(400, "Unexpected name \"$name\" for ClientScope") }
+}
+
+/// What a parameterized scope needs. Keycloak checks this although the feature behind it is off.
+priv fn check_parameter(scope: plasma.ClientScope) fails { Refusal } {
+    if !is_parameterized(scope) { return }
+    let (type, pattern) = (setting(scope.attributes, "parameterized.scope.type"), setting(scope.attributes, "parameterized.scope.regexp"))
+    if type.is_empty() { fail told(400, "Parameterized scope must have a parameter type") }
+    if !is_one_of(["string", "integer", "boolean", "username", "custom"], type) { fail told(400, "Invalid parameter type '$type'") }
+    if type == "custom" && pattern.is_empty() { fail told(400, "Custom parameterized scope type requires a regex pattern") }
+    if pattern.contains("(") || pattern.contains(")") { fail told(400, "Invalid regex for the Parameterized Scope regexp $pattern") }
+}
+
+fn create_scope(mut t: Turn) -> aorta.Reply needs { Tools } fails { Refusal, sql.Error, std.os.Errno } {
+    let sent = t.body<plasma.ClientScope>("ClientScopeRepresentation")?
+    check_mapper_types(t, [mapper.protocol_mapper.clone() ?? "" for mapper in sent.protocol_mappers ?? []])?
+    let name = sent.name.clone() ?? ""
+    check_scope_name(name)?
+    if !is_one_of(PROTOCOLS, sent.protocol ?? "") { fail told(400, "Unexpected protocol") }
+    check_parameter(sent)?
+    let id = plasma.new_id()?
+    let scope = sent.clone()
+    scope.id = .Some(id.clone())
+    if scope.attributes.is_none() { scope.attributes = .Some(std.BTreeMap.new()) }
+    scope.protocol_mappers = .Some(ready_mappers(scope.protocol_mappers.take() ?? [])?)
+    if !(scope.protocol_mappers ?? []).all({ mapper => is_sound(mapper, .None) }) { fail bad_mapper() }
+    marrow.scope.create(t.realm_id(), id, scope) catch { sql.Error.UniqueViolation => fail taken("Client Scope $name already exists"), problem => fail problem }
+    let report = t.report_new(.ClientScope, id)
+    report.representation(sent)
+    t.record(move report)
+    t.made(id)
+}
+
+fn update_scope(mut t: Turn) -> aorta.Reply needs { Tools } fails { Refusal, sql.Error } {
+    let sent = t.body<plasma.ClientScope>("ClientScopeRepresentation")?
+    let (realm_id, id) = (t.realm_id(), t.slot("client-scope-id"))
+    let stored = found(marrow.scope.find(realm_id, id)?)?
+    if sent.protocol_mappers is .Some(mappers) { check_mapper_types(t, changed_types(stored.protocol_mappers ?? [], mappers))? }
+    sent.id = .Some(id.clone())
+    if sent.protocol.is_none() { sent.protocol = stored.protocol.clone() }
+    let name = sent.name.clone() ?? stored.name.clone() ?? ""
+    check_scope_name(name)?
+    if is_parameterized(sent) && !is_parameterized(stored) {
+        if marrow.client.list(realm_id, marrow.Page.all())?.any({ client => (client.default_client_scopes ?? []).contains(stored.name ?? "") }) {
+            fail told(400, "This Client Scope can't be made parameterized as it's assigned to a Client as a Default Scope")
+        }
+        if marrow.realm.default_scopes(realm_id, true)?.any({ scope => scope.id == .Some(id.clone()) }) {
+            fail told(400, "This Client Scope can't be made parameterized as it's assigned as a Realm Default Scope")
+        }
+    }
+    check_parameter(sent)?
+    marrow.scope.update(realm_id, id, sent.clone()) catch { sql.Error.UniqueViolation => fail taken("Client Scope $name already exists"), problem => fail problem }
+    let report = t.report(.Update, .ClientScope)
+    report.representation(sent)
+    t.record(move report)
+    done()
+}
+
+fn delete_scope(mut t: Turn) -> aorta.Reply needs { Tools } fails { Refusal, sql.Error } {
+    let realm_id = t.realm_id()
+    if marrow.scope.list(realm_id)?.len() < 2 { fail told(403, "You are not allowed to delete all the client scopes.") }
+    if !marrow.scope.delete(realm_id, t.slot("client-scope-id"))? { fail not_found("Could not find client scope") }
+    t.record(t.report(.Delete, .ClientScope))
+    done()
+}
+
+// The scopes of a client
+
+/// What the pages of a client show of a scope.
+priv fn brief_scope(scope: plasma.ClientScope) -> plasma.ClientScope {
+    plasma.ClientScope {
+        id: scope.id.clone(), name: scope.name.clone(), description: scope.description.clone(), protocol: scope.protocol.clone(),
+        attributes: .Some(single("is.parameterized.scope", Option.Some("${is_parameterized(scope)}"))),
+    }
+}
+
+fn list_scopes_of_client(t: Turn, is_default: bool) -> aorta.Reply needs { Tools } fails { sql.Error } {
+    show([brief_scope(scope) for scope in marrow.client.scopes(t.realm_id(), t.slot("client-uuid"), is_default)?])
+}
+
+fn list_available_scopes_of_client(t: Turn) -> aorta.Reply needs { Tools } fails { sql.Error } { show([brief_scope(scope) for scope in marrow.scope.list(t.realm_id())?]) }
+
+fn change_scope_of_client(mut t: Turn, is_added: bool, is_default: bool) -> aorta.Reply needs { Tools } fails { Refusal, sql.Error } {
+    let (realm_id, client, id) = (t.realm_id(), found(t.client)?, t.slot("client-scope-id"))
+    let client_id = client.id.clone() ?? ""
+    let .Some(scope) = marrow.scope.find(realm_id, id)? else { fail not_found("Client scope not found") }
+    if !is_added { marrow.client.remove_scope(realm_id, client_id, id)? } else {
+        if is_default && is_parameterized(scope) { fail bad_query("Can't assign a Parameterized Scope to a Client as a Default Scope") }
+        let name = scope.name.clone() ?? ""
+        let is_there = (client.default_client_scopes ?? []).contains(name) || (client.optional_client_scopes ?? []).contains(name)
+        // A scope that the client has stays what it is, and one of another protocol does not apply to it.
+        if !is_there && (scope.protocol ?? "openid-connect") == (client.protocol ?? "openid-connect") { marrow.client.add_scope(realm_id, client_id, id, is_default)? }
+    }
+    t.record(t.report(if is_added { .Create } else { .Delete }, .ClientScopeClientMapping))
+    done()
+}

@@ -58,6 +58,22 @@ The tests take 13 recorded walks through a login of Keycloak 26.8.4 and compare 
 | `form_post` | A page in our own look with a button. The form has the attribute `data-relay`, and the script file sends such a form at once. |
 | A required action that has no page yet | The login stops and the page names the action. |
 
+## Admin API
+
+`scripts/conformance.sh --only admin` sends about 2,000 requests to Keycloak and to Hemlock and compares every answer, as 19 administrators with different roles. `packages/assay/src/accepted.blood` lists where Hemlock differs on purpose:
+
+| What | Hemlock |
+|---|---|
+| A mistake of the caller that Keycloak answers with 500 | Answers 400 with the reason. |
+| An unknown id of a group | Answers 403 to an administrator who may not look for groups, as for a known one. This also holds where a user joins or leaves a group, and where a group moves. |
+| A default group | Takes the right to give away the roles that the group and the groups above it bring along. |
+| A masked secret in a request about a client | Leaves the stored secret alone. A new client gets a secret of its own. |
+| The character U+0000 in a body | Answers 400, because PostgreSQL cannot store it. |
+| A link of a user to an identity provider | The realm must have the provider. |
+| A registration access token | The token names no `exp`, because it has no end. |
+| Key stores of Java for the key of a client | Answer 501. A certificate, a public key or a JSON Web Key Set does the same. |
+| Lists in a new realm, and authorization services of a client | Answer 501 and name the field, until the units that read them. |
+
 ## Open
 
 CONF-06, CONF-07, CONF-13, CONF-14, CONF-17 and CONF-24 are not decided. Decide each one in the unit that needs it, and record it here.

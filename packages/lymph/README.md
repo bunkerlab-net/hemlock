@@ -135,6 +135,7 @@ That is quick enough without a cache. Give permissions for groups where there ar
 - **A request** names at most 2,000 resources and scopes.
 - **Texts** have at most 255 characters, as in Keycloak's database.
 - **A circle of policies** is refused at any length.
+- **A default group** takes the right to give away the roles that it brings along: `Ward.may_make_default`.
 - **Patterns** have the limits of [`phenotype.pattern`](../phenotype/README.md#differences-from-keycloak).
 - **When the last resource of a permission is deleted**, a permission for scopes goes too. One for the resource stays and says
   nothing.

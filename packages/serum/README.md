@@ -1,0 +1,76 @@
+# serum
+
+The admin REST API below `/admin`. You test it and inject it, and it changes everything in the body.
+
+```blood
+connect(mut all, "serum", serum.routes())   // the routes, for the server
+serum.answer(visit)?                        // answers one of them, or one of `serum.strays()`
+serum.describe(mut atlas)                   // the JSON types, for the OpenAPI document
+```
+
+It needs what [`Tools`](src/serum.blood) lists. The server provides that in `packages/heart/src/start.blood`.
+
+## Doors
+
+Every endpoint is a `Door` in a table:
+
+```blood
+Door { act: .DeleteGroup, method: .Delete, path: "/realms/{realm}/groups/{group-id}", need: .ManageGroup, deed: .Change, summary: "Deletes a group with everything below it" },
+```
+
+| Field | Meaning |
+|---|---|
+| `act` | The function behind the door. Its name is also the operation id in the OpenAPI document. |
+| `method`, `path` | The path below `/admin`. |
+| `need` | The right that opens the door. |
+| `deed` | `Look` changes nothing, `Change` changes something and records it, `Silent` changes something that Keycloak does not record either. |
+| `summary` | One sentence for the OpenAPI document. |
+| `query`, `takes`, `gives` | The query parameters, the body and the answer, for the same document. |
+
+The first five have no default, so a door without a right or without a deed does not compile.
+
+## A request
+
+`gate.blood` takes every request through the same steps, in Keycloak's order:
+
+1. The token has to count in the realm that made it, with the audience and the scope of the admin API. Otherwise the answer is 401.
+2. The origin of a browser has to be one of the token.
+3. The realm in the path has to exist, and the administrator has to come from that realm or from `master`.
+4. The right of the door has to be there. For a door about one user, group, client, scope or role, the gate finds it by the path, always inside the realm, and hands it to the function. Whoever may not look for such objects gets 403, whether it exists or not. A group that a body or a second parameter names follows the same rule with `closed_group`.
+5. A door that changes something first runs `prepare`, for what takes long, such as a password hash or a new key. Then `change` runs in one transaction, together with the admin events. If somebody else deleted the object since the gate found it, the answer is 404.
+
+A door with `need: .Later` decides itself, because its right depends on the body. It has to call `turn.allow(...)`. If it does not, nothing is committed and the answer is 500. The same happens to a `Change` that records no event, unless it says with `turn.leave()` that nothing changed.
+
+## Adding a door
+
+1. Add a line to the table of its file, and a name to `Act` in `act.blood`.
+2. Write its function, and add it to `look` or `change` in `act.blood`. A test finds a door without one.
+3. Record what it changes: `t.record(t.report(.Update, .Group))`. `report_new` is for a new object, and `representation` adds the body without its secrets.
+4. Add a new JSON type to `sketch_types`. It derives `plasma.Transfuse`, and the OpenAPI document has the field names and the comments from there.
+
+The tests in `gate_tests.blood` walk through all doors. They check that none opens without a token, without a right, or for an administrator of another realm, and that no path finds an object of another realm. An id that a body or a query takes needs a line in `check_foreign_bodies`.
+
+| In a function | |
+|---|---|
+| `t.slot("group-id")` | A path parameter |
+| `t.text`, `t.flag`, `t.number`, `t.page` | Query parameters |
+| `t.body<T>("GroupRepresentation")` | The JSON body, with Keycloak's message for a field that it does not know |
+| `t.ward` | What the administrator may do, from [`lymph`](../lymph/README.md) |
+| `t.user`, `t.group`, `t.client`, `t.scope`, `t.role` | What the gate found |
+| `show(value)`, `done()`, `t.made(id)` | 200 with JSON, 204, and 201 with `Location` |
+| `fail wrong(text)` | 400 with `errorMessage` |
+| `fail thrown(status, text)` | A status with `error` |
+
+## What is not there yet
+
+- A new realm takes settings only. If the body has users, clients or other objects, the answer is 501 and names the field.
+- A client cannot turn authorization services on. The answer is 501.
+- Nothing enforces client policies. They are checked, stored and shown. No policy rotates secrets, so a change of a client removes an older secret.
+- `logout-all`, `push-revocation` and `test-nodes-available` answer with empty lists, because no client is called. The clients of a session that an administrator ends do not hear of it either.
+- Users: links to a user store, emails with actions, and impersonation.
+- Clients: Java key stores under `certificates`, the client description converter, initial access tokens, example SAML responses, and installation files for SAML and Docker.
+- `serverinfo` and `sub-component-types` do not describe the settings of component types and mappers, and there is no list of the policies for clients that register themselves.
+- Groups and roles of organizations.
+- keycloak-config-cli and `hemlock apply` also ask for the identity providers of a realm, its authentication flows, a partial export, and authorization settings of clients. They stop at the first of these that is not there.
+- A sector identifier URI of a pairwise mapper is checked for its form. Nobody reads the document behind it.
+- A new name of a role does not reach the mappers of identity providers.

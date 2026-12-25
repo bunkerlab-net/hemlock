@@ -1,0 +1,347 @@
+/// The gate of the admin API: who knocks, whether the door opens for him, and what goes back.
+///
+/// The order is Keycloak's, and it matters: the token first, then the origin, the realm, the right, and only
+/// then anything about the object. Every refusal before that tells the same to everybody.
+namespace serum
+
+/// The roles that make somebody an administrator of a realm (`AdminRoles.ALL_REALM_ROLES`).
+const ANY_ROLE: [str; 20] = [
+    "create-client", "view-realm", "view-users", "view-clients", "view-events", "view-identity-providers", "view-authorization", "view-organizations",
+    "manage-realm", "manage-users", "manage-clients", "manage-events", "manage-identity-providers", "manage-authorization", "manage-organizations",
+    "query-users", "query-clients", "query-realms", "query-groups", "query-organizations",
+]
+
+/// What a token that was checked says.
+struct Guest {
+    claims: std.json.Value,
+    login: vein.mapper.Login,
+    /// The client in `azp`: its internal id, and whether its scope is full.
+    client: plasma.Client,
+    cors: aorta.Cors,
+}
+
+priv fn unauthorized() -> aorta.Fault { aorta.Fault.of_status(401) }
+
+/// The token in the header `Authorization`.
+priv fn token_in(visit: aorta.Visit) -> Option<str> {
+    let header = visit.header("Authorization") ?? return .None
+    let words = [word.clone() for word in header.trim().split(" ") if !word.is_empty()]
+    if words.len() == 2 && words[0].eq_ignore_ascii_case("Bearer") { .Some(words[1].clone()) } else { .None }
+}
+
+/// The realm that a token claims to come from. Nothing about it is checked yet.
+priv fn realm_in(token: str) -> Option<str> {
+    let read = clot.Jws.parse(token) catch { _ => return .None }
+    let claims = vein.claim.Claims.parse(read.unverified_payload()) catch { _ => return .None }
+    let issuer = claims.issuer ?? return .None
+    let name = ""
+    std.url.decode_segment(issuer[(issuer.rfind("/") ?? return .None) + 1..], mut name) ?? return .None
+    .Some(name)
+}
+
+/// Who the token is about, his client in short, and the origins that it may be used from. `.None` when it
+/// does not count.
+priv fn examine(address: vein.Address, plan: vein.plan.Plan, claims: vein.claim.Claims, now: i64, is_for_api: bool) -> Option<(vein.mapper.Login, plasma.Client, Vec<str>)>
+    needs { sql.Db, std.sys.Random } fails { sql.Error }
+{
+    let login = try { if is_for_api { vein.check.accept_admin(address, plan, claims, now)? } else { vein.check.accept(address, plan, claims, now)? } } catch {
+        vein.Refusal { .. } | clot.Error.NoEntropy | clot.Error.Fault | clot.Error.BadKey { .. } | clot.Error.BadSignature | clot.Error.BadToken { .. } | clot.Error.Undecryptable
+            | clot.Error.Unsupported { .. } | clot.Error.BadCredential { .. } => return .None,
+        problem => fail problem,
+    }
+    let origins = if claims.origins.is_empty() { vein.redirect.origins(address, plan.client) } else { claims.origins.clone() }
+    .Some((login, plasma.Client { id: plan.client.id.clone(), full_scope_allowed: plan.client.full_scope_allowed }, origins))
+}
+
+/// Checks the token of a request in the realm that made it. `.None` when it does not count.
+fn recognize(home: hilum.Stay, token: str, is_for_api: bool) -> Option<Guest>
+    needs { sql.Db, hilum.Memory, vein.Shelf, std.sys.Clock, std.sys.Random }
+    fails { sql.Error, clot.Error }
+{
+    let niche = hilum.Memory.niche()
+    defer niche.close()
+    let address = vein.realm.address_of(home)
+    let .Some(claims) = vein.check.read(niche, address, home.estate.id, home.estate.version, token)? else { return .None }
+    let .Some(plan) = move vein.borrow_plan(home, claims.client_id ?? "")? else { return .None }
+    defer std.sync.Shared.release(move plan)
+    let now = wall_ms()
+    let .Some(checked) = std.sync.Shared.with(plan, { own => try examine(address, own, claims, now, is_for_api) })? else { return .None }
+    let body = std.json.Value.parse_bytes(clot.Jws.parse(token)?.unverified_payload()) ?? return .None
+    .Some(Guest {
+        claims: body, login: checked.0.clone(), client: checked.1.clone(),
+        cors: aorta.Cors { origins: checked.2.clone(), credentials: true, exposed: ["Location"] },
+    })
+}
+
+/// Answers a route of [[routes]] or [[strays]].
+pub fn answer(visit: aorta.Visit) -> aorta.Reply needs { Tools } fails { aorta.Fault } {
+    if visit.route == PREFLIGHT { return visit.preflight(aorta.Cors { credentials: true, methods: ["DELETE", "POST", "GET", "PUT"] }) }
+    let door = door_at(visit.route)
+    if door is .Some(own) && own.act == .WhoAmI { return hilum.within(visit, { home => try who_am_i(home) })? }
+    let token = token_in(visit) ?? fail unauthorized()
+    let name = realm_in(token) ?? fail unauthorized()
+    hilum.within_named(visit, name, { home => try knock(home, token, door) }) catch { fault =>
+        fail if fault.error == "Realm does not exist" { unauthorized() } else { fault }
+    }
+}
+
+/// [[recognize]], with its failures as answers.
+fn greet(home: hilum.Stay, token: str, is_for_api: bool) -> Guest needs { Tools } fails { aorta.Fault } {
+    let guest = recognize(home, token, is_for_api) catch {
+        clot.Error.NoEntropy | clot.Error.Fault => fail aorta.Fault.internal(),
+        clot.Error.BadKey { .. } | clot.Error.BadSignature | clot.Error.BadToken { .. } | clot.Error.Undecryptable | clot.Error.Unsupported { .. }
+            | clot.Error.BadCredential { .. } => fail unauthorized(),
+        problem => fail hilum.trouble(home.visit, problem),
+    }
+    guest ?? fail unauthorized()
+}
+
+priv fn knock(home: hilum.Stay, token: str, door: Option<Door>) -> aorta.Reply needs { Tools } fails { aorta.Fault } {
+    let visit = home.visit
+    let guest = greet(home, token, true)?
+    pulse.Chart.note(.UserId, guest.login.bearer.user.id.clone())
+    visit.check_origin(guest.cors)?
+    let is_about_realm = visit.path_below().starts_with("admin/realms/")
+    let reply = if !is_about_realm || visit.param(0) == .Some(home.estate.name.clone()) { enter(home, home, guest, door) } else {
+        hilum.within(visit, { stay => .Ok(enter(stay, home, guest, door)) }) catch { fault =>
+            hilum.explain(visit, if fault.error == "Realm does not exist" { aorta.Fault { status: 404, error: "Realm not found." } } else { fault })
+        }
+    }
+    visit.with_cors(move reply, guest.cors)
+}
+
+/// The answer in the realm `stay` to an administrator from `home`.
+priv fn enter(stay: hilum.Stay, home: hilum.Stay, guest: Guest, door: Option<Door>) -> aorta.Reply needs { Tools } {
+    stay.guarded(serve(stay, home, guest, door) catch { refusal => refuse(stay, refusal) })
+}
+
+fn refuse(stay: hilum.Stay, refusal: Refusal) -> aorta.Reply {
+    match refusal {
+        .Thrown(fault) => stay.explained(fault),
+        .Told { status, body } => {
+            let reply = aorta.Reply.text(status, body.clone())
+            reply.media = "application/json"
+            reply
+        }
+    }
+}
+
+priv fn serve(stay: hilum.Stay, home: hilum.Stay, guest: Guest, door: Option<Door>) -> aorta.Reply needs { Tools } fails { Refusal } {
+    if stay.estate.id != home.estate.id && home.estate.name != stem.MASTER { fail forbidden() }
+    let .Some(own) = door else { fail .Thrown(aorta.Fault.of_status(if stay.visit.route == WRONG_METHOD { 405 } else { 404 })) }
+    try {
+        let who = lymph.ward.Administrator {
+            realm_id: home.estate.id.clone(), realm_name: home.estate.name.clone(), user_id: guest.login.bearer.user.id.clone() ?? "", claims: guest.claims.clone(),
+            request: lymph.Request { realm: stay.estate.name.clone(), address: stay.visit.caller.address.clone(), user_agent: stay.visit.header("User-Agent"), now: wall_ms() },
+            roles: .Some(guest.login.bearer.roles.clone()), client: .Some(guest.client.clone()),
+        }
+        let turn = Turn {
+            stay, home, door: own.clone(), ward: lymph.ward.open(stay.realm(), who.clone())?, who, login: guest.login.clone(), client_key: guest.client.id.clone() ?? "",
+            query: stay.visit.query(),
+        }
+        let may = is_open(mut turn)?
+        if own.need != .Later && !may { fail forbidden() }
+        let reply = if own.deed == .Look {
+            let shown = look(mut turn)?
+            check_allowed(turn)?
+            move shown
+        } else {
+            prepare(mut turn)?
+            enact(stay, home, mut turn)?
+        }
+        if own.is_fresh() { reply.with_header("Cache-Control", "no-cache") } else { move reply }
+    } catch {
+        Refusal.Thrown(fault) => fail .Thrown(fault.clone()),
+        Refusal.Told { status, body } => fail .Told { status, body: body.clone() },
+        aorta.Fault { status, error, description } => fail .Thrown(aorta.Fault { status, error, description }),
+        lymph.Refused { status, error, error_description, error_message } => fail of_lymph(lymph.Refused { status, error, error_description, error_message }),
+        lymph.Undecided { reason } => {
+            std.Log.error("could not decide about a permission", [.Str("error.type", reason), .Str("http.request.id", stay.visit.request_id)])
+            fail broken()
+        }
+        stem.Refused { message } => fail wrong(message),
+        std.os.Errno { .. } | clot.Error.NoEntropy | clot.Error.Fault | clot.Error.BadKey { .. } | clot.Error.BadSignature | clot.Error.BadToken { .. }
+            | clot.Error.Undecryptable | clot.Error.Unsupported { .. } | clot.Error.BadCredential { .. } => {
+            std.Log.error("a request failed in the cryptography", [.Str("http.request.id", stay.visit.request_id)])
+            fail broken()
+        }
+        problem => fail .Thrown(hilum.trouble(stay.visit, problem)),
+    }
+}
+
+priv fn of_lymph(refused: lymph.Refused) -> Refusal {
+    if refused.error_message is .Some(text) { return told(refused.status, text) }
+    .Thrown(aorta.Fault { status: refused.status, error: refused.error.clone() ?? "unknown_error", description: refused.error_description.clone() })
+}
+
+/// A door that has to check the right itself, and did not, answers nothing.
+priv fn check_allowed(t: Turn) needs { std.Log } fails { Refusal } {
+    if t.door.need != .Later || t.is_allowed { return }
+    std.Log.error("the door ${t.door.act.id()} did not check a right", [.Str("http.request.id", t.stay.visit.request_id)])
+    fail broken()
+}
+
+/// Runs a door that changes something, in one transaction with its events.
+priv fn enact(stay: hilum.Stay, home: hilum.Stay, mut t: Turn) -> aorta.Reply
+    needs { Tools } fails { aorta.Fault, Refusal, sql.Error, lymph.Refused, lymph.Undecided, stem.Refused, clot.Error, std.os.Errno }
+{
+    stay.transact({ mut diary =>
+        // What the gate found can be gone by now.
+        let reply = provide { sql.InTx(diary.tx()) } { change(mut t) catch { sql.Error.NotFound => fail .Thrown(aorta.Fault.of_status(404)), problem => fail problem } }
+        check_allowed(t)?
+        // An event that nobody wrote would be missed by whoever watches the realm.
+        if t.door.deed == .Change && t.notes.is_empty() && !t.is_unchanged {
+            std.Log.error("the door ${t.door.act.id()} did not record its change", [.Str("http.request.id", stay.visit.request_id)])
+            fail broken()
+        }
+        for note in t.notes { write_down(mut diary, stay, home, note) }
+        move reply
+    })?
+}
+
+priv fn write_down(mut diary: hilum.Diary, stay: hilum.Stay, home: hilum.Stay, note: Note) needs { hilum.Trail } {
+    match note.place {
+        .Here => diary.record_admin(stay, note.report),
+        .Home => diary.record_admin(home, note.report),
+        .After(realm) => {
+            let old = stay.estate
+            let estate = hilum.Estate { id: old.id.clone(), version: old.version, name: old.name.clone(), realm: realm.clone(), shield: old.shield.clone(), stylesheet: old.stylesheet.clone() }
+            diary.record_admin(hilum.Stay { visit: stay.visit, estate }, note.report)
+        }
+    }
+}
+
+/// Why a group cannot be used. Only whoever may look for groups hears `why`. Everybody else hears what he hears
+/// about a group that he may not touch.
+fn closed_group(mut t: Turn, move why: Refusal) -> Refusal needs { sql.Db } fails { sql.Error, lymph.Undecided } { if t.ward.may_list(.Groups)? { why } else { forbidden() } }
+
+/// Whether the right of the door is there. It also finds the object that the path names.
+priv fn is_open(mut t: Turn) -> bool needs { sql.Db } fails { Refusal, sql.Error, lymph.Undecided } {
+    match t.door.need {
+        .AnyRole => t.ward.has_role(ANY_ROLE),
+        .AnyRealm => is_any_administrator(t)?,
+        .CreateRealm => may_create_realms(t)?,
+        .ViewRealm => t.ward.has_role(["view-realm", "manage-realm"]),
+        .ManageRealm => t.ward.has_role(["manage-realm"]),
+        .ViewEvents => t.ward.has_role(["view-events", "manage-events"]),
+        .ManageEvents => t.ward.has_role(["manage-events"]),
+        .ViewProviders => t.ward.has_role(["view-identity-providers", "manage-identity-providers"]),
+        .ManageProviders => t.ward.has_role(["manage-identity-providers"]),
+        .ListUsers => t.ward.may_list(.Users)?,
+        .ViewUsers => t.ward.users_in_general()?.view,
+        .ManageUsers => t.ward.users_in_general()?.manage,
+        .ViewUser | .ManageUser | .MapUserRoles | .ResetPassword => {
+            let rights = find_user(mut t)?
+            match t.door.need { .ViewUser => rights.view, .ManageUser => rights.manage, .MapUserRoles => rights.map_roles, _ => rights.reset_password }
+        }
+        .ListGroups => t.ward.may_list(.Groups)?,
+        .ViewGroup | .ManageGroup | .ViewMembers => {
+            let id = t.slot("group-id")
+            t.group = marrow.group.find(t.stay.estate.id, id)?
+            if t.group.is_none() { fail closed_group(mut t, not_found("Could not find group by id"))? }
+            if marrow.group.is_of_organization(t.stay.estate.id, id)? { fail closed_group(mut t, wrong("Cannot manage organization related group via non Organization API."))? }
+            let rights = t.ward.group(.Some(id))?
+            match t.door.need { .ViewGroup => rights.view, .ManageGroup => rights.manage, _ => rights.view_members }
+        }
+        .ListClients => t.ward.may_list(.Clients)?,
+        .ViewClients | .ViewScopes => {
+            let may = t.ward.client(.None)?.view
+            if may { find_scope(mut t)? }
+            may
+        }
+        .ManageClients | .ManageScopes => {
+            let may = t.ward.client(.None)?.manage
+            if may { find_scope(mut t)? }
+            may
+        }
+        .ViewClient | .ConfigureClient | .ManageClient => {
+            let id = t.slot("client-uuid")
+            t.client = marrow.client.find(t.stay.estate.id, id)?
+            if t.client.is_none() { fail if t.ward.may_list(.Clients)? { not_found("Could not find client") } else { forbidden() } }
+            let rights = t.ward.client(.Some(id.clone()))?
+            let may = match t.door.need { .ViewClient => rights.view, .ConfigureClient => rights.configure, _ => rights.manage }
+            if may { find_role(mut t, .Some(id))? }
+            may
+        }
+        .ListRoles => t.ward.may_list(.Roles)?,
+        .ViewRoles => {
+            let may = t.ward.has_role(["view-realm", "manage-realm"])
+            if may { find_role(mut t, .None)? }
+            may
+        }
+        .ManageRoles => {
+            if !t.ward.has_role(["manage-realm"]) { return false }
+            find_role(mut t, .None)?
+            if t.role.clone() is .Some(role) { t.ward.may_manage_role(role)? } else { true }
+        }
+        .ViewAnyRole | .ManageAnyRole => {
+            t.role = marrow.role.find(t.stay.estate.id, t.slot("role-id"))?
+            let .Some(role) = t.role.clone() else { fail if t.ward.may_list(.Roles)? { not_found("Could not find role with id") } else { forbidden() } }
+            if t.door.need == .ManageAnyRole { return t.ward.may_manage_role(role)? }
+            if role.client_role == .Some(true) { t.ward.client(role.container_id.clone())?.view } else { t.ward.has_role(["view-realm", "manage-realm"]) }
+        }
+        .Later => false,
+        .Absent => fail switched_off(),
+    }
+}
+
+/// Finds the user of the path, and what the administrator may do with him.
+fn find_user(mut t: Turn) -> lymph.ward.UserRights needs { sql.Db } fails { Refusal, sql.Error, lymph.Undecided } {
+    let id = t.slot("user-id")
+    t.user = marrow.user.find(t.stay.estate.id, id)?
+    if t.user.is_none() { fail if t.ward.may_list(.Users)? { not_found("User not found") } else { forbidden() } }
+    t.ward.users([id])?[0]
+}
+
+/// Finds the client scope of the path, if that names one.
+priv fn find_scope(mut t: Turn) needs { sql.Db } fails { Refusal, sql.Error } {
+    if !t.door.path.contains("{client-scope-id}") { return }
+    t.scope = marrow.scope.find(t.stay.estate.id, t.slot("client-scope-id"))?
+    if t.scope.is_none() { fail not_found("Could not find client scope") }
+}
+
+/// Finds the role of the path, if that names one. `client` is the internal id of its client.
+fn find_role(mut t: Turn, client: Option<str>) needs { sql.Db } fails { Refusal, sql.Error } {
+    if !t.door.path.contains("{role-name}") { return }
+    t.role = marrow.role.find_by_name(t.stay.estate.id, client, t.slot("role-name"))?
+    if t.role.is_none() { fail not_found("Could not find role") }
+}
+
+/// `RealmsPermissionEvaluator.isAdmin`: any admin role anywhere.
+fn is_any_administrator(t: Turn) -> bool needs { sql.Db } fails { sql.Error } {
+    if t.ward.has_role(ANY_ROLE) { return true }
+    if t.home.estate.name != stem.MASTER { return false }
+    has_master_role(t, ["admin", "create-realm"])? || !administered_realms(t)?.is_empty()
+}
+
+/// Whether the administrator is one of the master realm, and has one of these roles of the realm itself.
+fn has_master_role(t: Turn, names: [str]) -> bool needs { sql.Db } fails { sql.Error } {
+    if t.home.estate.name != stem.MASTER { return false }
+    for role in counted_roles(t)? { if role.client_role != .Some(true) && names.any({ name => role.name == .Some(name.clone()) }) { return true } }
+    false
+}
+
+fn may_create_realms(t: Turn) -> bool needs { sql.Db } fails { sql.Error } { has_master_role(t, ["create-realm"])? }
+
+/// The roles of the administrator that the client he uses may use too.
+priv fn counted_roles(t: Turn) -> Vec<plasma.Role> needs { sql.Db } fails { sql.Error } {
+    let home_id = t.home.estate.id
+    let roles = marrow.role.effective(home_id, t.who.user_id)?
+    t.ward.counting(roles)
+}
+
+/// The admin roles that the administrator has in each realm, by the name of the realm.
+fn administered_realms(t: Turn) -> std.BTreeMap<str, Vec<str>> needs { sql.Db } fails { sql.Error } {
+    let found = std.BTreeMap.new<str, Vec<str>>()
+    let roles = [role.clone() for role in counted_roles(t)? if role.client_role == .Some(true) && ANY_ROLE.any({ name => role.name == .Some(name.clone()) })]
+    let clients = marrow.authorization.directory(t.home.estate.id, [], [], [role.container_id.clone() ?? "" for role in roles], [], [])?.clients
+    for role in roles {
+        let client = clients.get_cloned(role.container_id ?? "") ?? ""
+        let realm = if t.home.estate.name == stem.MASTER { client.strip_suffix("-realm") ?? continue }
+            else if client == "realm-management" { t.home.estate.name.clone() } else { continue }
+        let own = found.remove(realm) ?? []
+        own.push(role.name.clone() ?? "")
+        found.insert(realm, own)
+    }
+    found
+}

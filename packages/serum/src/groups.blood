@@ -1,0 +1,240 @@
+/// Groups, their children and their members.
+namespace serum
+
+const GROUP_DOORS: [Door; 11] = [
+    Door { act: .ListGroups, method: .Get, path: "/realms/{realm}/groups", need: .ListGroups, deed: .Look, summary: "The groups at the top. A search answers with the groups above each one that it finds", query: "search q exact first max briefRepresentation populateHierarchy subGroupsCount", gives: .Many("Group") },
+    Door { act: .CreateGroup, method: .Post, path: "/realms/{realm}/groups", need: .Later, deed: .Change, summary: "Adds a group at the top. With an `id` it moves that group there", takes: .One("Group"), gives: .Place },
+    Door { act: .CountGroups, method: .Get, path: "/realms/{realm}/groups/count", need: .ListGroups, deed: .Look, summary: "How many groups there are", query: "search top", gives: .Any },
+    Door { act: .GetGroup, method: .Get, path: "/realms/{realm}/groups/{group-id}", need: .ViewGroup, deed: .Look, summary: "One group with its attributes and roles", gives: .One("Group") },
+    Door { act: .UpdateGroup, method: .Put, path: "/realms/{realm}/groups/{group-id}", need: .ManageGroup, deed: .Change, summary: "Changes the name, the description and the attributes", takes: .One("Group") },
+    Door { act: .DeleteGroup, method: .Delete, path: "/realms/{realm}/groups/{group-id}", need: .ManageGroup, deed: .Change, summary: "Deletes a group with everything below it" },
+    Door { act: .ListSubgroups, method: .Get, path: "/realms/{realm}/groups/{group-id}/children", need: .ViewGroup, deed: .Look, summary: "The groups directly inside a group", query: "search exact first max briefRepresentation subGroupsCount", gives: .Many("Group") },
+    Door { act: .AddSubgroup, method: .Post, path: "/realms/{realm}/groups/{group-id}/children", need: .ManageGroup, deed: .Change, summary: "Adds a group inside a group. With an `id` it moves that group there", takes: .One("Group"), gives: .Made("Group") },
+    Door { act: .ListMembers, method: .Get, path: "/realms/{realm}/groups/{group-id}/members", need: .ViewMembers, deed: .Look, summary: "The users directly in a group", query: "first max briefRepresentation", gives: .Many("User") },
+    Door { act: .GetGroupPermissions, method: .Get, path: "/realms/{realm}/groups/{group-id}/management/permissions", need: .Absent, deed: .Look, summary: "The state of the first version of fine-grained permissions for a group, which Hemlock does not have", gives: .Any },
+    Door { act: .SetGroupPermissions, method: .Put, path: "/realms/{realm}/groups/{group-id}/management/permissions", need: .Absent, deed: .Look, summary: "Turns on the first version of fine-grained permissions for a group, which Hemlock does not have", takes: .One(""), gives: .Any },
+]
+
+/// A group without its roles and attributes (`groupToBriefRepresentation`).
+fn brief_group(group: plasma.Group) -> plasma.Group {
+    plasma.Group { id: group.id.clone(), name: group.name.clone(), description: group.description.clone(), path: group.path.clone(), parent_id: group.parent_id.clone() }
+}
+
+priv fn access_of(rights: lymph.ward.GroupRights) -> std.BTreeMap<str, bool> {
+    let access = std.BTreeMap.new<str, bool>()
+    access.insert("view", rights.view)
+    access.insert("manage", rights.manage)
+    access.insert("manageMembership", rights.manage_membership)
+    access.insert("viewMembers", rights.view_members)
+    access.insert("manageMembers", rights.manage_members)
+    access
+}
+
+/// Adds the roles that the groups have directly, as far as the administrator may see them.
+fn add_roles(mut t: Turn, mut groups: Vec<plasma.Group>) needs { sql.Db } fails { sql.Error, lymph.Undecided } {
+    let realm_id = t.realm_id()
+    let held = marrow.group.roles_of(realm_id, [group.id.clone() ?? "" for group in groups])?
+    let all: Vec<plasma.Role> = []
+    held.for_each { _group, own => for role in own { all.push(role.clone()) } }
+    let visible = std.BTreeSet.new<str>()
+    for role in seen_roles(mut t, all)? { let _ = visible.insert(role.id.clone() ?? "") }
+    let clients = marrow.authorization.directory(realm_id, [], [], [role.container_id.clone() ?? "" for role in all if role.client_role == .Some(true)], [], [])?.clients
+    for i in 0..groups.len() {
+        let of_realm: Vec<str> = []
+        let of_clients = std.BTreeMap.new<str, Vec<str>>()
+        for role in held.get_cloned(groups[i].id ?? "") ?? [] {
+            if !visible.contains(role.id ?? "") { continue }
+            let name = role.name.clone() ?? ""
+            if role.client_role != .Some(true) { of_realm.push(name); continue }
+            let client = clients.get_cloned(role.container_id ?? "") ?? continue
+            let own = of_clients.remove(client) ?? []
+            own.push(name)
+            of_clients.insert(client, own)
+        }
+        groups[i].realm_roles = .Some(move of_realm)
+        groups[i].client_roles = .Some(move of_clients)
+    }
+}
+
+/// How a request wants its groups.
+priv struct Manner { brief: bool, counts: bool }
+
+priv fn manner_of(t: Turn, usually_brief: bool) -> Manner { Manner { brief: t.maybe("briefRepresentation") ?? usually_brief, counts: t.maybe("subGroupsCount") ?? true } }
+
+/// The groups as the answer to a list has them, each with what the administrator may do with it.
+priv fn dress(mut t: Turn, groups: Vec<plasma.Group>, manner: Manner) -> Vec<plasma.Group> needs { sql.Db } fails { sql.Error, lymph.Undecided } {
+    let out: Vec<plasma.Group> = Vec.with_capacity(groups.len())
+    for group in groups {
+        let own = if manner.brief { brief_group(group) } else { group.clone() }
+        own.sub_group_count = if manner.counts { group.sub_group_count } else { .None }
+        own.access = .Some(access_of(t.ward.group(group.id.clone())?))
+        out.push(move own)
+    }
+    if !manner.brief { add_roles(mut t, mut out)? }
+    out
+}
+
+/// Everything in a tree, from the top down.
+priv fn flatten(tree: Vec<plasma.Group>, mut out: Vec<plasma.Group>) {
+    for group in tree {
+        out.push(plasma.Group { sub_groups: [], ..group.clone() })
+        flatten(group.sub_groups, mut out)
+    }
+}
+
+/// Puts dressed groups back into the form of a tree. A group above that the administrator may not see is
+/// there with its name only, and counts the groups that it shows.
+priv fn rebuild(tree: Vec<plasma.Group>, dressed: std.BTreeMap<str, plasma.Group>, counts: bool) -> Vec<plasma.Group> {
+    let out: Vec<plasma.Group> = Vec.with_capacity(tree.len())
+    for group in tree {
+        let inner = rebuild(group.sub_groups, dressed, counts)
+        let own = dressed.get_cloned(group.id ?? "") ?? plasma.Group { sub_group_count: if counts && !inner.is_empty() { .Some(inner.len().to_i64()) } else { .None }, ..brief_group(group) }
+        own.sub_groups = move inner
+        out.push(move own)
+    }
+    out
+}
+
+fn list_groups(mut t: Turn) -> aorta.Reply needs { Tools } fails { Refusal, sql.Error, lymph.Undecided, lymph.Refused } {
+    let page = t.page(.None)?
+    let manner = manner_of(t, true)
+    let groups = if t.text("q") is .Some(q) {
+        let attributes = phenotype.search.read_attributes(q) catch {
+            phenotype.search.Malformed.Parameter { message } | phenotype.search.Malformed.Attributes { message } => fail bad_query(message),
+        }
+        t.ward.search_groups_by_attributes(attributes, page)?
+    } else if t.text("search") is .Some(search) {
+        t.ward.search_groups(search.trim(), t.flag("exact"), page)?
+    } else { t.ward.list_groups(.None, "", false, page)? }
+    if !(t.maybe("populateHierarchy") ?? true) { return show(dress(mut t, groups, manner)?) }
+    let tree = marrow.group.tree(t.realm_id(), groups)?
+    let all: Vec<plasma.Group> = []
+    flatten(tree, mut all)
+    let dressed = std.BTreeMap.new<str, plasma.Group>()
+    for group in dress(mut t, all, manner)? { if (group.access ?? std.BTreeMap.new()).get_cloned("view") == .Some(true) { dressed.insert(group.id.clone() ?? "", group.clone()) } }
+    show(rebuild(tree, dressed, manner.counts))
+}
+
+fn count_groups(mut t: Turn) -> aorta.Reply needs { Tools } fails { Refusal, sql.Error, lymph.Undecided, lymph.Refused } {
+    let search = t.text("search") ?? ""
+    show_count(t.ward.count_groups(search, t.flag("top") && t.text("search").is_none())?)
+}
+
+fn get_group(mut t: Turn) -> aorta.Reply needs { Tools } fails { Refusal, sql.Error, lymph.Undecided } { show(dress(mut t, [found(t.group)?], Manner { brief: false, counts: true })?[0]) }
+
+fn list_subgroups(mut t: Turn) -> aorta.Reply needs { Tools } fails { Refusal, sql.Error, lymph.Undecided, lymph.Refused } {
+    if !t.ward.may_list(.Groups)? { fail forbidden() }
+    let page = marrow.Page { first: t.number("first")?, max: .Some(t.number("max")? ?? 10) }
+    let groups = t.ward.list_groups(.Some(t.slot("group-id")), t.text("search") ?? "", t.flag("exact"), page)?
+    show(dress(mut t, groups, manner_of(t, false))?)
+}
+
+fn list_members(mut t: Turn) -> aorta.Reply needs { Tools } fails { Refusal, sql.Error, lymph.Undecided, lymph.Refused } {
+    let users = t.ward.members_of_group(t.slot("group-id"), t.page(.Some(100))?)?
+    let brief = t.flag("briefRepresentation")
+    let rules = rules_of(t)?
+    defer std.sync.Shared.release(move rules)
+    std.sync.Shared.with(rules, { own => show([phenotype.person.show(own.profile, as_admin(), user, if brief { .Brief } else { .Full }) for user in users]) })
+}
+
+/// Refuses a body without a name.
+priv fn named_group(t: Turn) -> plasma.Group fails { Refusal } {
+    let sent = t.body<plasma.Group>("GroupRepresentation")?
+    if is_blank(sent.name) { fail wrong("Group name is missing") }
+    sent
+}
+
+/// Moves a group to the top or into another one.
+priv fn move_group(mut t: Turn, id: str, parent: Option<str>) needs { Tools } fails { Refusal, sql.Error, lymph.Undecided } {
+    let realm_id = t.realm_id()
+    let .Some(group) = marrow.group.find(realm_id, id)? else { fail closed_group(mut t, not_found("Could not find child by id"))? }
+    if marrow.group.is_of_organization(realm_id, id)? { fail closed_group(mut t, wrong("Cannot manage organization related group via non Organization API."))? }
+    if !t.ward.may_move_group(id, parent)? { fail forbidden() }
+    if group.parent_id == parent || parent == .Some(id.clone()) { return }
+    marrow.group.move_to(realm_id, id, parent) catch {
+        sql.Error.Usage => fail wrong("A group cannot move into itself or below itself"),
+        problem => fail problem,
+    }
+}
+
+fn create_group(mut t: Turn) -> aorta.Reply needs { Tools } fails { Refusal, sql.Error, lymph.Undecided, std.os.Errno } {
+    t.allow(t.ward.group(.None)?.manage)?
+    let sent = named_group(t)?
+    let name = sent.name.clone() ?? ""
+    if sent.id.clone() is .Some(id) {
+        move_group(mut t, id, .None) catch { sql.Error.UniqueViolation => fail taken("Top level group named '$name' already exists."), problem => fail problem }
+        let report = t.report(.Update, .Group)
+        report.representation(sent)
+        t.record(move report)
+        return done()
+    }
+    let id = plasma.new_id()?
+    marrow.group.create(t.realm_id(), .None, id, sent) catch { sql.Error.UniqueViolation => fail taken("Top level group named '$name' already exists."), problem => fail problem }
+    sent.id = .Some(id.clone())
+    let report = t.report_new(.Group, id)
+    report.representation(sent)
+    t.record(move report)
+    t.made(id)
+}
+
+fn add_subgroup(mut t: Turn) -> aorta.Reply needs { Tools } fails { Refusal, sql.Error, lymph.Undecided, std.os.Errno } {
+    let sent = named_group(t)?
+    let (realm_id, parent, name) = (t.realm_id(), t.slot("group-id"), sent.name.clone() ?? "")
+    let is_new = sent.id.is_none()
+    let id = sent.id.clone() ?? plasma.new_id()?
+    if is_new {
+        marrow.group.create(realm_id, .Some(parent.clone()), id, sent) catch { sql.Error.UniqueViolation => fail taken("Sibling group named '$name' already exists."), problem => fail problem }
+        sent.id = .Some(id.clone())
+    } else {
+        move_group(mut t, id, .Some(parent.clone())) catch { sql.Error.UniqueViolation => fail taken("Sibling group named '$name' already exists."), problem => fail problem }
+    }
+    let report = t.report(if is_new { .Create } else { .Update }, .Group)
+    report.representation(sent)
+    t.record(move report)
+    if !is_new {
+        let reply = done()
+        reply.media = "application/json"
+        return reply
+    }
+    let .Some(made) = marrow.group.find(realm_id, id)? else { fail broken() }
+    let reply = show(dress(mut t, [made.clone()], Manner { brief: false, counts: false })?[0])
+    reply.status = 201
+    reply.media = "application/json"
+    reply.with_header("Location", t.place("groups/$id"))
+}
+
+fn update_group(mut t: Turn) -> aorta.Reply needs { Tools } fails { Refusal, sql.Error } {
+    let sent = named_group(t)?
+    let id = t.slot("group-id")
+    if sent.id is .Some(own) && own != id { fail wrong("Invalid group id") }
+    marrow.group.update(t.realm_id(), id, sent) catch { sql.Error.UniqueViolation => fail taken("Sibling group named '${sent.name ?? ""}' already exists."), problem => fail problem }
+    let report = t.report(.Update, .Group)
+    report.representation(sent)
+    t.record(move report)
+    done()
+}
+
+fn delete_group(mut t: Turn) -> aorta.Reply needs { Tools } fails { Refusal, sql.Error, lymph.Undecided } {
+    let group = found(t.group)?
+    if !t.ward.may_delete_group(group.id ?? "")? { fail forbidden() }
+    if !marrow.group.delete(t.realm_id(), group.id ?? "")? { fail not_found("Could not find group by id") }
+    let report = t.report(.Delete, .Group)
+    report.representation(plasma.Group { id: group.id.clone(), name: group.name.clone() })
+    t.record(move report)
+    done()
+}
+
+/// `GET /admin/realms/{realm}/group-by-path/...`
+fn get_group_by_path(mut t: Turn) -> aorta.Reply needs { Tools } fails { Refusal, sql.Error, lymph.Undecided } {
+    let path = t.slot("path")
+    let found = marrow.group.find_by_path(t.realm_id(), if path.starts_with("/") { path } else { "/$path" })?
+    let .Some(group) = found else {
+        // Whoever may not list groups does not learn which ones there are.
+        t.allow(t.ward.may_list(.Groups)?)?
+        fail not_found("Group path does not exist")
+    }
+    t.allow(t.ward.group(group.id.clone())?.view)?
+    let own: Vec<plasma.Group> = [group.clone()]
+    add_roles(mut t, mut own)?
+    show(own[0])
+}

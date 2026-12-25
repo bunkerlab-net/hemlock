@@ -20,7 +20,7 @@ How Keycloak decides what is on:
 | FEAT-04 | `account:v3` | `ACCOUNT_V3` | Account Console version 3. | DEFAULT | 3 | on | `account-api` | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | default | skin | missing |
 | FEAT-05 | `admin-fine-grained-authz:v1` | `ADMIN_FINE_GRAINED_AUTHZ` | Fine-Grained Admin Permissions. | DEPRECATED | 1 | off |  | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | deprecated | lymph | missing |
 | FEAT-06 | `admin-fine-grained-authz:v2` | `ADMIN_FINE_GRAINED_AUTHZ_V2` | Fine-Grained Admin Permissions version 2. | DEFAULT | 2 | on | `authorization` | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | default | lymph | missing |
-| FEAT-07 | `admin-api:v1` | `ADMIN_API` | Admin API. | DEFAULT | 1 | on |  | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | default | serum | missing |
+| FEAT-07 | `admin-api:v1` | `ADMIN_API` | Admin API. | DEFAULT | 1 | on |  | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | default | serum | done |
 | FEAT-08 | `client-admin-api:v2` | `CLIENT_ADMIN_API_V2` | Client Admin API v2. | PREVIEW | 2 | off; on with `features=preview` | `admin-api` | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | preview | serum | missing |
 | FEAT-09 | `admin:v2` | `ADMIN_V2` | New Admin Console. | DEFAULT | 2 | on | `admin-api` | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | default | skin | missing |
 | FEAT-10 | `login:v2` | `LOGIN_V2` | New Login Theme. | DEFAULT | 2 | on |  | rolling, but not between versions | `common/src/main/java/org/keycloak/common/Profile.java` | default | skin | missing |

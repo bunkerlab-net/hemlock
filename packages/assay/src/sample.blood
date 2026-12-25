@@ -13,7 +13,7 @@ namespace assay
 
 pub const REALM: str = "assay"
 /// The master realm's admin tokens live for 60 seconds.
-priv const ADMIN_TOKEN_NS: u64 = 40_000_000_000
+priv const TOKEN_NS: u64 = 40_000_000_000
 priv const REDIRECT_LIMIT: u64 = 10
 /// Keycloak has endpoints that answer browsers and other clients differently.
 priv const BROWSER_ACCEPT: str = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
@@ -24,7 +24,12 @@ pub struct Donor {
     pub base: str,
     pub admin_user: str,
     pub admin_password: str,
+    /// Whether the tool has to make the tokens for this server: see [[LOGIN_HEADER]].
+    pub mints: bool = false,
 }
+
+/// Who sends a request. An empty username is the administrator in [[Donor]].
+struct Login { realm: str, username: str, password: str }
 
 /// A request in the making.
 pub struct Ask {
@@ -35,12 +40,12 @@ pub struct Ask {
     priv headers: Vec<(str, str)>,
     priv kind: str,
     priv body: str,
-    priv admin: bool,
+    priv who: Option<Login>,
     priv generated: Vec<str>,
 }
 
 pub fn ask(method: http.Method, target: str) -> Ask {
-    Ask { method, target: target.clone(), query: "", headers: [], kind: "", body: "", admin: false, generated: [] }
+    Ask { method, target: target.clone(), query: "", headers: [], kind: "", body: "", who: .None, generated: [] }
 }
 pub fn get(target: str) -> Ask { ask(.Get, target) }
 pub fn post(target: str) -> Ask { ask(.Post, target) }
@@ -86,8 +91,11 @@ pub fn Ask.with_basic(move a: Ask, id: str, secret: str) -> Ask {
 }
 
 /// Sends the request as the server's administrator.
-pub fn Ask.as_admin(move a: Ask) -> Ask {
-    a.admin = true
+pub fn Ask.as_admin(move a: Ask) -> Ask { a.as_user("master", "", "") }
+
+/// Sends the request with a token of `admin-cli` for a user of a realm.
+pub fn Ask.as_user(move a: Ask, realm: str, username: str, password: str) -> Ask {
+    a.who = .Some(Login { realm: realm.clone(), username: username.clone(), password: password.clone() })
     a
 }
 
@@ -157,42 +165,33 @@ pub struct Sample {
     pub stain: Stain,
     priv donor: Donor,
     priv cookies: http.CookieJar,
-    priv admin_token: str,
-    priv admin_token_at: u64,
+    /// By realm and username: a header, when it was made, and its value.
+    priv tokens: Map<str, (str, u64, str)>,
+}
+
+priv fn Sample.new(donor: Donor) -> Sample {
+    Sample {
+        stain: Stain.new(donor.base, KeyRing.from_jwks(.Null, [])), donor: donor.clone(),
+        cookies: http.CookieJar.with_key(std.crypto.SipKey.from_bytes([7u8; 16])), tokens: Map.new(),
+    }
 }
 
 /// Makes a fresh test realm on the server and starts a run in it.
 pub fn Sample.open(donor: Donor) -> Sample needs { http.Client, std.sys.Clock } {
-    let s = Sample {
-        stain: Stain.new(donor.base, KeyRing.from_jwks(.Null, [])),
-        donor: donor.clone(),
-        cookies: http.CookieJar.with_key(std.crypto.SipKey.from_bytes([7u8; 16])),
-        admin_token: "",
-        admin_token_at: 0,
-    }
+    let s = Sample.new(donor)
     let _ = s.exchange(delete("/admin/realms/$REALM").as_admin())
+    let fault = s.grow(REALM_JSON)
     s.stain.begin("create the test realm")
-    match s.exchange(post("/admin/realms").as_admin().with_json(REALM_JSON)) {
-        .Ok(reply) => if reply.status == 201 { s.stain.exact("status", "201") } else {
-            // Two servers without the realm would agree about everything that follows.
-            s.stain.put("status", .Fault("${reply.status}, so there is no test realm"))
-        },
-        .Err(why) => s.stain.put("status", .Fault(why)),
-    }
+    // Two servers without the realm would agree about everything that follows.
+    if fault.is_empty() { s.stain.exact("status", "complete") } else { s.stain.put("status", .Fault(fault)) }
     s.read_keys()
     s
 }
 
-/// Starts a run in the realms of [[OPEN_REALMS]], which stay. It makes them if the server has an admin API.
+/// Starts a run in the realms of [[OPEN_REALMS]], which stay. The first run makes them.
 pub fn Sample.open_public(donor: Donor) -> Sample needs { http.Client, std.sys.Clock } {
-    let s = Sample {
-        stain: Stain.new(donor.base, KeyRing.from_jwks(.Null, [])),
-        donor: donor.clone(),
-        cookies: http.CookieJar.with_key(std.crypto.SipKey.from_bytes([7u8; 16])),
-        admin_token: "",
-        admin_token_at: 0,
-    }
-    for realm in OPEN_REALMS { let _ = s.exchange(post("/admin/realms").as_admin().with_json(realm)) }
+    let s = Sample.new(donor)
+    for realm in OPEN_REALMS { let _ = s.grow(realm) }
     s
 }
 
@@ -296,37 +295,45 @@ pub fn Sample.absolute(s: Sample, path: str) -> str { "${s.donor.base}$path" }
 
 priv fn Sample.epoch(_s: Sample) -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
 
-/// A token of the server's administrator, or why there is none.
-priv fn Sample.admin_bearer(mut s: Sample) -> Result<str, str> needs { http.Client, std.sys.Clock } {
+/// The header that makes a request one of this user, or why there is none.
+priv fn Sample.credential(mut s: Sample, who: Login) -> Result<(str, str), str> needs { http.Client, std.sys.Clock } {
+    let is_admin = who.username.is_empty()
+    let (username, password) = if is_admin { (s.donor.admin_user.clone(), s.donor.admin_password.clone()) } else { (who.username.clone(), who.password.clone()) }
     let now = std.sys.Clock.now()
-    if s.admin_token != "" && now.saturating_sub(s.admin_token_at) < ADMIN_TOKEN_NS { return .Ok(s.admin_token.clone()) }
-    let login = post("/realms/master/protocol/openid-connect/token")
-        .with_form("grant_type", "password").with_form("client_id", "admin-cli")
-        .with_form("username", s.donor.admin_user).with_form("password", s.donor.admin_password)
-    match s.transmit(move login, "") {
+    let key = "${who.realm}/$username"
+    let known = s.tokens.lookup(key)
+    if known is .Some(own) { if now.saturating_sub(own.1) < TOKEN_NS { return .Ok((own.0.clone(), own.2.clone())) } }
+    if s.donor.mints {
+        s.tokens.insert(key.clone(), (LOGIN_HEADER, now, "$key/$now"))
+        return .Ok((LOGIN_HEADER, "$key/$now"))
+    }
+    let login = post("/realms/${who.realm}/protocol/openid-connect/token")
+        .with_form("grant_type", "password").with_form("client_id", "admin-cli").with_form("username", username).with_form("password", password)
+    login.who = .Some(Login { realm: "", username: "", password: "" })
+    match s.transmit(move login, ("", "")) {
         .Ok(reply) => {
-            s.admin_token = reply.member("access_token")
-            s.admin_token_at = now
-            .Ok(s.admin_token.clone())
+            let bearer = "Bearer ${reply.member("access_token")}"
+            s.tokens.insert(key, ("Authorization", now, bearer.clone()))
+            .Ok(("Authorization", bearer))
         }
         .Err(why) => .Err(move why),
     }
 }
 
 /// Sends a request without recording it. An administrator who gets no token sends the request
-/// without one, so the refusal shows in the readings.
+/// with an empty one, so the refusal shows in the readings.
 pub fn Sample.exchange(mut s: Sample, move a: Ask) -> Result<Reply, str> needs { http.Client, std.sys.Clock } {
-    let bearer: str = ""
-    if a.admin {
-        match s.admin_bearer() {
-            .Ok(token) => bearer = token,
+    let credential = ("", "")
+    if a.who.clone() is .Some(who) {
+        match s.credential(who) {
+            .Ok(own) => credential = own,
             .Err(why) => return .Err(why),
         }
     }
-    s.transmit(move a, bearer)
+    s.transmit(move a, credential)
 }
 
-priv fn Sample.transmit(mut s: Sample, move a: Ask, bearer: str) -> Result<Reply, str> needs { http.Client, std.sys.Clock } {
+priv fn Sample.transmit(mut s: Sample, move a: Ask, credential: (str, str)) -> Result<Reply, str> needs { http.Client, std.sys.Clock } {
     let url = if a.target.starts_with("/") { s.absolute(a.target) } else { a.target.clone() }
     if a.query != "" {
         url.push(if url.contains("?") { "&" } else { "?" })
@@ -335,13 +342,13 @@ priv fn Sample.transmit(mut s: Sample, move a: Ask, bearer: str) -> Result<Reply
     let parsed = std.url.parse(url) catch { _ => return .Err("cannot request '$url'") }
     // Browsers treat a loopback address as secure, and Keycloak sends `Secure` cookies to it.
     let secure = parsed.scheme == "https" || parsed.host == "127.0.0.1" || parsed.host == "localhost"
-    // The administrator is not the user in the browser.
-    let browser = !a.admin && !a.target.starts_with("/realms/master/")
+    // An administrator is not the user in the browser.
+    let browser = a.who.is_none() && !a.target.starts_with("/realms/master/")
     let request = http.ClientRequest.new(a.method, url).with_timeout(http.ClientTimeout { total_ms: 60_000 })
     let request = try {
         if a.kind != "" { request = (move request).with_bytes_body(std.bytes.of_str(a.body)).with_header("Content-Type", a.kind)? }
         for (name, value) in a.headers { request = (move request).with_added_header(name, value)? }
-        if bearer != "" { request = (move request).with_bearer(bearer)? }
+        if credential.1 != "" { request = (move request).with_header(credential.0, credential.1)? }
         if browser && s.cookies.cookie_header(parsed.host, parsed.path, secure, s.epoch()) is .Some(cookie) {
             request = (move request).with_header("Cookie", cookie)?
         }
