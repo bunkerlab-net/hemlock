@@ -11,6 +11,7 @@ The customer's answers to [conflicts.md](conflicts.md), given on 2026-12-24.
 | Sign-in pages | Login, registration, password reset, one-time codes and consent are real HTML forms from the server, styled to match the consoles. In a browser, `ui` has no password field, turns off autocomplete and has no HTML form, so existing scripts and password managers would fail. |
 | Design | All pages share one blood-themed design. Use the frontend design skill when you build them. |
 | Features | Every feature that Keycloak 26.8.4 has on by default is on by default in Hemlock too. The unit that finishes one turns it on in `packages/aorta/src/genome.blood`. The first release waits until the start log names no missing feature. |
+| CONF-10 | There is one theme, ours. A realm changes its main colour with the attribute `hemlock.accent`, shows a logo with `hemlock.logo`, turns dark pages off with `darkMode`, and replaces any text with its localization texts. The theme fields of an import are kept and change nothing. A customer theme cannot be moved. |
 | CONF-11 | Write Kerberos in Blood, for AES only: login with a browser's ticket (SPNEGO), and the check of a typed password against the Kerberos server (KDC). A password counts only after the KDC also gave a ticket for Hemlock that opens with our own key table, so a false KDC cannot let anyone in. |
 | CONF-20 | Hemlock has its own schema. Realms move by export and import, and a tool also copies a Keycloak PostgreSQL database directly. |
 | CONF-26 | Only `HEMLOCK_*` setting names. |
@@ -32,7 +33,6 @@ The customer's answers to [conflicts.md](conflicts.md), given on 2026-12-24.
 
 | Conflict | Decision |
 |---|---|
-| CONF-10 | There is one theme, ours. A realm changes its main colour with the attribute `hemlock.accent`, shows a logo with `hemlock.logo`, turns dark pages off with `darkMode`, and replaces any text with its localization texts. The theme fields of an import are kept and change nothing. A customer theme cannot be moved. |
 | CONF-22, password lists only | The lists are in the database as Bloom filters in parts of 4 KB, and all realms and replicas share them. A check reads only the parts that it needs. `antigen.denylist` reads Keycloak's text files and `.bloom` files. The way for administrators to load a file comes with `CFG-SPI-34`. |
 | CONF-25 | `phenotype.pattern` reads Java's syntax, writes the pattern anew for `pkg/regex`, and refuses what it cannot run when the setting is saved. The engine without backtracking runs it where possible, and else the PCRE engine with its work limit. A text that is too hard for a pattern does not match. [The package's page](../../packages/phenotype/README.md#differences-from-keycloak) lists what is refused. Use it for every pattern that an administrator can set. |
 
