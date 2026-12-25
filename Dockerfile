@@ -26,7 +26,10 @@ RUN --mount=type=cache,target=/root/.cache/blood,sharing=locked \
 FROM docker.io/alpine:3@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 RUN addgroup -g 65532 hemlock && adduser -D -u 65532 -G hemlock hemlock && chmod 700 /home/hemlock
 COPY --from=build /hemlock /usr/local/bin/hemlock
-COPY LICENSE packages/skin/NOTICE /usr/share/licenses/hemlock/
+COPY LICENSE /usr/share/licenses/hemlock/
+COPY packages/skin/NOTICE /usr/share/licenses/hemlock/NOTICE-skin
+COPY packages/antigen/NOTICE /usr/share/licenses/hemlock/NOTICE-antigen
+COPY packages/suture/NOTICE /usr/share/licenses/hemlock/NOTICE-suture
 # This is the user hemlock. Kubernetes can only verify that a user is not root by its number.
 USER 65532:65532
 WORKDIR /home/hemlock

@@ -187,4 +187,4 @@ The realms in `own-realms.yaml` are written for this repository and cover what t
 
 Then the same file is imported twice more, with and without the checksum, and must change nothing. A few steps have a `once` entry instead of the import without the checksum, with the reason. `state-exchange.yaml` alternates between this tool and the original image on one realm.
 
-The baselines in `src/healthy_*.blood` come from the original (Apache-2.0). `scripts/healthy-tissue.sh` writes them.
+The baselines in `src/healthy_*.blood` come from the original (Apache-2.0), as `NOTICE` says. `packages/suture/scripts/healthy-tissue.sh` writes them.

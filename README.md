@@ -106,4 +106,4 @@ Read [AGENTS.md](AGENTS.md) for the working rules and [docs/architecture.md](doc
 
 ## License
 
-Hemlock has the [Apache License 2.0](LICENSE). The message texts and their translations come from Keycloak, as [packages/skin/NOTICE](packages/skin/NOTICE) says. [packages/antigen/NOTICE](packages/antigen/NOTICE) credits Keycloak's list of authenticator names, and [packages/epitope/NOTICE](packages/epitope/NOTICE) credits the test data for security keys.
+Hemlock has the [Apache License 2.0](LICENSE). The message texts and their translations come from Keycloak, as [packages/skin/NOTICE](packages/skin/NOTICE) says. [packages/antigen/NOTICE](packages/antigen/NOTICE) credits Keycloak's list of authenticator names, [packages/suture/NOTICE](packages/suture/NOTICE) credits the realm baselines of keycloak-config-cli, and [packages/epitope/NOTICE](packages/epitope/NOTICE) credits the test data for security keys.

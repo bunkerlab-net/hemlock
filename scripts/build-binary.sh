@@ -67,5 +67,7 @@ echo "The binary starts, serves and stops"
 mkdir -p target/dist
 name=hemlock-$version-$triple.zip
 rm -f "target/dist/$name"
-zip -q -j "target/dist/$name" "$work/hemlock" LICENSE packages/skin/NOTICE
+# The archive has no folders, so each notice gets the name of its package.
+for package in skin antigen suture; do cp "packages/$package/NOTICE" "$work/NOTICE-$package"; done
+zip -q -j "target/dist/$name" "$work/hemlock" LICENSE "$work"/NOTICE-*
 echo "target/dist/$name"

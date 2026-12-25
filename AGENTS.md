@@ -2,6 +2,7 @@
 
 Hemlock is Keycloak 26.8.4 reimplemented in Blood. Read `docs/architecture.md` before you change code: its rules are requirements.
 
+- In a new checkout or worktree, run `mise install` and `blood pkg fetch` first.
 - This is a Blood workspace (`workspace.blood`, with packages in `packages/*`). Run `blood guide` for syntax, `blood guide std` for the standard library, and `blood guide list` for all topics.
 - After edits, run `blood check` and `scripts/test-changed.sh FILE...`, which runs the tests of the packages that those files belong to. The commit hook does the same. CI runs all tests, and so does `blood test`.
 - Tests must be fast, because everybody waits for them. A test takes less than a second on an idle machine, and `blood test PACKAGE --slowest 10` shows which ones don't. Blood runs a package's tests at the same time, so one slow test holds up all. A test build is not optimized, so one new RSA key costs 2 seconds, a signature with it 10 ms, and a password hash with real iterations half a second. Use a stored key, ES256, few iterations, `vial.sqlite` and `vial.SteadyPrimes`, and measure large data in a script outside of the tests. If a check really needs more, give its test `@tag("slow")`: the commit hook skips it, and CI runs it.

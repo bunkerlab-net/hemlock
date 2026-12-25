@@ -37,11 +37,14 @@ Stop Tilt and the port forward, then run `scripts/cluster-down.sh`. To test roll
 SQLite needs no other server, but it supports one replica only. Hemlock creates the file if it doesn't exist. Keep it on a volume:
 
 ```sh
-docker run --rm -it -p 8080:8080 -v hemlock:/home/hemlock \
+docker run --rm -it -p 127.0.0.1:8080:8080 -v hemlock:/home/hemlock \
   -e HEMLOCK_DB_URL=sqlite:hemlock.sqlite -e HEMLOCK_LOG_FORMAT=pretty \
   -e HEMLOCK_HOSTNAME=http://localhost:8080 \
+  -e HEMLOCK_BOOTSTRAP_ADMIN_USERNAME=admin -e HEMLOCK_BOOTSTRAP_ADMIN_PASSWORD=change-me \
   ghcr.io/bunkerlab-net/hemlock:latest
 ```
+
+The two `HEMLOCK_BOOTSTRAP_ADMIN_*` settings [create the first administrator](#create-the-first-administrator) and count only at the first start, when the volume has no database yet.
 
 The server runs as the user `hemlock`, number 65532, and never as root. `/home/hemlock` is its home and working directory. Everything else in the image belongs to root, so a file directly in `/` can't be created. `sqlite:hemlock.sqlite` is relative to the working directory, and `sqlite:/home/hemlock/hemlock.sqlite` and `sqlite:///home/hemlock/hemlock.sqlite` are absolute. Stop the server before you replace the file, because it stays open.
 
@@ -62,7 +65,7 @@ helm --kube-context kind-hemlock install hemlock deploy/helm/hemlock \
   --namespace hemlock --values deploy/kind/values.yaml --wait
 ```
 
-For other clusters, set `image.digest` and `gateway.host`. If users reach the gateway under another URL, for example with another port, set `hostname` to it. Use the digest of a release, because the registry deletes older images of single commits. The chart defaults to `ecs` logs.
+For other clusters, set `image.digest` and `gateway.host`, and [name the first administrator](#create-the-first-administrator) before you install the chart. If users reach the gateway under another URL, for example with another port, set `hostname` to it. Use the digest of a release, because the registry deletes older images of single commits. The chart defaults to `ecs` logs.
 
 Choose where the database runs. SQLite isn't supported by the chart:
 
