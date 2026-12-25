@@ -158,29 +158,29 @@ A profile is a list of executors. A policy applies profiles to clients that meet
 
 | ID | Policy type | Grants if | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
-| ADM-POL-01 | `role` | The user has the roles; each can be required; optional fetch of roles | `authz/policy/common/src/main/java/org/keycloak/authorization/policy/provider/role/RolePolicyProviderFactory.java` | default | lymph | missing |
-| ADM-POL-02 | `user` | The user is listed | `authz/policy/common/src/main/java/org/keycloak/authorization/policy/provider/user/UserPolicyProviderFactory.java` | default | lymph | missing |
-| ADM-POL-03 | `group` | The user is in the group, optionally in its children; from a claim or the realm | `authz/policy/common/src/main/java/org/keycloak/authorization/policy/provider/group/GroupPolicyProviderFactory.java` | default | lymph | missing |
-| ADM-POL-04 | `client` | The client is listed | `authz/policy/common/src/main/java/org/keycloak/authorization/policy/provider/client/ClientPolicyProviderFactory.java` | default | lymph | missing |
-| ADM-POL-05 | `client-scope` | The token has the scopes | `authz/policy/common/src/main/java/org/keycloak/authorization/policy/provider/clientscope/ClientScopePolicyProviderFactory.java` | default | lymph | missing |
-| ADM-POL-06 | `time` | The time is in a range, with repeating day, month, year, hour and minute | `authz/policy/common/src/main/java/org/keycloak/authorization/policy/provider/time/TimePolicyProviderFactory.java` | default | lymph | missing |
-| ADM-POL-07 | `regex` | A claim matches a regular expression | `authz/policy/common/src/main/java/org/keycloak/authorization/policy/provider/regex/RegexPolicyProviderFactory.java` | default | lymph | missing |
-| ADM-POL-08 | `aggregate` | Other policies agree | `authz/policy/common/src/main/java/org/keycloak/authorization/policy/provider/aggregated/AggregatePolicyProviderFactory.java` | default | lymph | missing |
-| ADM-POL-09 | `js` | A script from a JAR file says so; see [conflicts.md](conflicts.md) | `authz/policy/common/src/main/java/org/keycloak/authorization/policy/provider/js/JSPolicyProviderFactory.java` | preview | lymph | missing |
+| ADM-POL-01 | `role` | The user has the roles; each can be required; optional fetch of roles | `authz/policy/common/src/main/java/org/keycloak/authorization/policy/provider/role/RolePolicyProviderFactory.java` | default | lymph | done |
+| ADM-POL-02 | `user` | The user is listed | `authz/policy/common/src/main/java/org/keycloak/authorization/policy/provider/user/UserPolicyProviderFactory.java` | default | lymph | done |
+| ADM-POL-03 | `group` | The user is in the group, optionally in its children; from a claim or the realm | `authz/policy/common/src/main/java/org/keycloak/authorization/policy/provider/group/GroupPolicyProviderFactory.java` | default | lymph | done |
+| ADM-POL-04 | `client` | The client is listed | `authz/policy/common/src/main/java/org/keycloak/authorization/policy/provider/client/ClientPolicyProviderFactory.java` | default | lymph | done |
+| ADM-POL-05 | `client-scope` | The token has the scopes | `authz/policy/common/src/main/java/org/keycloak/authorization/policy/provider/clientscope/ClientScopePolicyProviderFactory.java` | default | lymph | done |
+| ADM-POL-06 | `time` | The time is in a range, with repeating day, month, year, hour and minute | `authz/policy/common/src/main/java/org/keycloak/authorization/policy/provider/time/TimePolicyProviderFactory.java` | default | lymph | done |
+| ADM-POL-07 | `regex` | A claim matches a regular expression | `authz/policy/common/src/main/java/org/keycloak/authorization/policy/provider/regex/RegexPolicyProviderFactory.java` | default | lymph | done |
+| ADM-POL-08 | `aggregate` | Other policies agree | `authz/policy/common/src/main/java/org/keycloak/authorization/policy/provider/aggregated/AggregatePolicyProviderFactory.java` | default | lymph | done |
+| ADM-POL-09 | `js` | A script from a JAR file says so. Hemlock refuses it by name; see [decisions.md](decisions.md) | `authz/policy/common/src/main/java/org/keycloak/authorization/policy/provider/js/JSPolicyProviderFactory.java` | preview | lymph | done |
 | ADM-POL-10 | `uma` | The owner granted access | `authz/policy/common/src/main/java/org/keycloak/authorization/policy/provider/permission/UMAPolicyProviderFactory.java` | default | lymph | missing |
-| ADM-POL-11 | `resource` | Permission on resources or a resource type | `authz/policy/common/src/main/java/org/keycloak/authorization/policy/provider/permission/ResourcePolicyProviderFactory.java` | default | lymph | missing |
-| ADM-POL-12 | `scope` | Permission on scopes | `authz/policy/common/src/main/java/org/keycloak/authorization/policy/provider/permission/ScopePolicyProviderFactory.java` | default | lymph | missing |
+| ADM-POL-11 | `resource` | Permission on resources or a resource type | `authz/policy/common/src/main/java/org/keycloak/authorization/policy/provider/permission/ResourcePolicyProviderFactory.java` | default | lymph | done |
+| ADM-POL-12 | `scope` | Permission on scopes | `authz/policy/common/src/main/java/org/keycloak/authorization/policy/provider/permission/ScopePolicyProviderFactory.java` | default | lymph | done |
 
 | ID | Feature | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
-| ADM-AUTHZ-01 | Resource server | `policyEnforcementMode` `ENFORCING`, `PERMISSIVE`, `DISABLED`; `decisionStrategy`; `allowRemoteResourceManagement` | `core/src/main/java/org/keycloak/representations/idm/authorization/ResourceServerRepresentation.java` | default | lymph | missing |
-| ADM-AUTHZ-02 | Resources | Name, type, URIs, scopes, owner, attributes, `ownerManagedAccess` | `core/src/main/java/org/keycloak/representations/idm/authorization/ResourceRepresentation.java` | default | lymph | missing |
-| ADM-AUTHZ-03 | Decision strategies | `UNANIMOUS`, `AFFIRMATIVE`, `CONSENSUS`; `logic` `POSITIVE` or `NEGATIVE` | `core/src/main/java/org/keycloak/representations/idm/authorization/DecisionStrategy.java` | default | lymph | missing |
+| ADM-AUTHZ-01 | Resource server | `policyEnforcementMode` `ENFORCING`, `PERMISSIVE`, `DISABLED`; `decisionStrategy`; `allowRemoteResourceManagement` | `core/src/main/java/org/keycloak/representations/idm/authorization/ResourceServerRepresentation.java` | default | lymph | done |
+| ADM-AUTHZ-02 | Resources | Name, type, URIs, scopes, owner, attributes, `ownerManagedAccess` | `core/src/main/java/org/keycloak/representations/idm/authorization/ResourceRepresentation.java` | default | lymph | done |
+| ADM-AUTHZ-03 | Decision strategies | `UNANIMOUS`, `AFFIRMATIVE`, `CONSENSUS`; `logic` `POSITIVE` or `NEGATIVE` | `core/src/main/java/org/keycloak/representations/idm/authorization/DecisionStrategy.java` | default | lymph | done |
 | ADM-AUTHZ-04 | Entitlement request | UMA grant without a ticket: `permission`, `audience`, `response_include_resource_name`, `response_permissions_limit`, `claim_token`, `permission_resource_format`, `permission_resource_matching_uri` | `services/src/main/java/org/keycloak/protocol/oidc/grants/PermissionGrantType.java` | default | lymph | missing |
 | ADM-AUTHZ-05 | UMA tickets | Permission tickets, `submit_request`, approval by the owner in the account API | `services/src/main/java/org/keycloak/authorization/protection/permission/PermissionTicketService.java` | default | lymph | missing |
 | ADM-AUTHZ-06 | Requesting party token | Upgrade with an existing `rpt`; `authorization.permissions` claim | `services/src/main/java/org/keycloak/authorization/authorization/AuthorizationTokenService.java` | default | lymph | missing |
-| ADM-AUTHZ-07 | Policy evaluation tool | Explains the result for a chosen identity | `services/src/main/java/org/keycloak/authorization/admin/PolicyEvaluationService.java` | default | lymph | missing |
-| ADM-AUTHZ-08 | Import and export | The whole resource server as JSON | `services/src/main/java/org/keycloak/authorization/admin/ResourceServerService.java` | default | lymph | missing |
+| ADM-AUTHZ-07 | Policy evaluation tool | Explains the result for a chosen identity | `services/src/main/java/org/keycloak/authorization/admin/PolicyEvaluationService.java` | default | lymph | done |
+| ADM-AUTHZ-08 | Import and export | The whole resource server as JSON | `services/src/main/java/org/keycloak/authorization/admin/ResourceServerService.java` | default | lymph | done |
 
 ## Fine-grained admin permissions
 
@@ -188,11 +188,11 @@ Version 2 is on per realm with `adminPermissionsEnabled`. It uses the internal c
 
 | ID | Resource type | Scopes | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
-| ADM-FGAP-01 | `Clients` | `view`, `manage`, `map-roles`, `map-roles-client-scope`, `map-roles-composite` | `server-spi-private/src/main/java/org/keycloak/authorization/fgap/AdminPermissionsSchema.java` | default | lymph | missing |
-| ADM-FGAP-02 | `Groups` | `view`, `manage`, `manage-membership`, `manage-membership-of-members`, `manage-members`, `view-members`, `impersonate-members`, `delegate-members` | `server-spi-private/src/main/java/org/keycloak/authorization/fgap/AdminPermissionsSchema.java` | default | lymph | missing |
-| ADM-FGAP-03 | `Roles` | `map-role`, `map-role-client-scope`, `map-role-composite` | `server-spi-private/src/main/java/org/keycloak/authorization/fgap/AdminPermissionsSchema.java` | default | lymph | missing |
-| ADM-FGAP-04 | `Users` | `view`, `manage`, `impersonate`, `delegate`, `map-roles`, `manage-group-membership`, `reset-password` | `server-spi-private/src/main/java/org/keycloak/authorization/fgap/AdminPermissionsSchema.java` | default | lymph | missing |
-| ADM-FGAP-05 | `Organizations` | `view`, `manage` | `server-spi-private/src/main/java/org/keycloak/authorization/fgap/AdminPermissionsSchema.java` | default | lymph | missing |
+| ADM-FGAP-01 | `Clients` | `view`, `manage`, `map-roles`, `map-roles-client-scope`, `map-roles-composite` | `server-spi-private/src/main/java/org/keycloak/authorization/fgap/AdminPermissionsSchema.java` | default | lymph | done |
+| ADM-FGAP-02 | `Groups` | `view`, `manage`, `manage-membership`, `manage-membership-of-members`, `manage-members`, `view-members`, `impersonate-members`, `delegate-members` | `server-spi-private/src/main/java/org/keycloak/authorization/fgap/AdminPermissionsSchema.java` | default | lymph | done |
+| ADM-FGAP-03 | `Roles` | `map-role`, `map-role-client-scope`, `map-role-composite` | `server-spi-private/src/main/java/org/keycloak/authorization/fgap/AdminPermissionsSchema.java` | default | lymph | done |
+| ADM-FGAP-04 | `Users` | `view`, `manage`, `impersonate`, `delegate`, `map-roles`, `manage-group-membership`, `reset-password` | `server-spi-private/src/main/java/org/keycloak/authorization/fgap/AdminPermissionsSchema.java` | default | lymph | done |
+| ADM-FGAP-05 | `Organizations` | `view`, `manage` | `server-spi-private/src/main/java/org/keycloak/authorization/fgap/AdminPermissionsSchema.java` | default | lymph | done |
 | ADM-FGAP-06 | Version 1 | Permissions for single clients, groups, roles, users and identity providers, stored in `realm-management` | `services/src/main/java/org/keycloak/services/resources/admin/fgap/MgmtPermissions.java` | deprecated | lymph | missing |
 
 ## Events

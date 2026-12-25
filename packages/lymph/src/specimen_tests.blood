@@ -1,0 +1,108 @@
+/// What the tests share. The recorded answers in `testdata` are from `scripts/record-lymph.sh`.
+namespace lymph
+
+fn postgres_url() -> Option<str> needs { std.sys.Env } { std.sys.Env.var("HEMLOCK_TEST_PG_URL") }
+
+/// An empty schema of its own for one test, as in `marrow`.
+fn postgres_specimen(url: str) -> sql.pg.Pool
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { sql.Error, pg.Error, std.os.Errno }
+{
+    let schema = "t_${plasma.new_id()?.replace("-", "")}"
+    let maker = sql.pg.Pool.open_url(url)?
+    defer maker.close()
+    provide { sql.pg.Pooled(maker) } { sql.exec_script("CREATE SCHEMA $schema")? }
+    let config = pg.Config.from_url(url)?
+    config.options = "-c search_path=$schema"
+    sql.pg.Pool.open(sql.pg.PoolConfig { pg: config, max_size: 8 })?
+}
+
+test "PostgreSQL is either tested or reported as not tested" {
+    provide { std.sys.SystemStdio, std.sys.SystemEnv } {
+        if postgres_url().is_none() { std.sys.Stdio.eprintln("PostgreSQL WAS NOT TESTED: run scripts/test-marrow.sh, or set HEMLOCK_TEST_PG_URL") }
+    }
+}
+
+fn recorded(name: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    std.json.Value.parse(std.sys.Fs.read_text("packages/lymph/testdata/$name.json")?)?
+}
+
+fn expect_none(wrong: Vec<str>) needs { std.test.Asserts } {
+    if wrong.is_empty() { return }
+    let shown = [wrong[i].clone() for i in 0..std.num.min(wrong.len(), 200)]
+    std.test.fail_msg("${wrong.len()} differences\n${std.text.join(shown, "\n")}")
+}
+
+/// An item of a list, or a field of an object. What is not there is `null`.
+fn item(value: std.json.Value, i: u64) -> std.json.Value { (value.at_view(i) ?? std.json.Value.Null).to_owned() }
+fn part(value: std.json.Value, name: str) -> std.json.Value { (value.get_view(name) ?? std.json.Value.Null).to_owned() }
+fn items(value: std.json.Value) -> Vec<std.json.Value> { [item(value, i) for i in 0..if value.is_array() { value.len() } else { 0 }] }
+fn strings(value: std.json.Value) -> Vec<str> { [own.as_str() ?? "" for own in items(value)] }
+
+/// The id of a client scope or of a role that the realm did not choose.
+fn scope_id(name: str) -> str { "scope-$name" }
+
+/// Stores a realm of `testdata`, with the client scopes and the admin roles that every realm has.
+fn plant(realm: plasma.Realm) needs { sql.Db, std.sys.Random } fails { sql.Error, marrow.client.Unsupported, std.os.Errno } {
+    let _ = marrow.migrate()?
+    let id = realm.id ?? ""
+    let bare = realm.clone()
+    bare.users = .None
+    marrow.realm.create(id, bare)?
+    for name in ["email", "profile", "address", "phone", "kc-admin-api"] { marrow.scope.create(id, scope_id(name), plasma.ClientScope { name: .Some(name.clone()), protocol: .Some("openid-connect") })? }
+    marrow.client.create(id, "client-management", plasma.Client { client_id: .Some("realm-management") })?
+    for client in realm.clients ?? [] {
+        let own = client.clone()
+        own.authorization_settings = .None
+        marrow.client.create(id, client.id ?? "", own)?
+    }
+    let own_roles = realm.roles ?? plasma.Roles {}
+    let of_clients = own_roles.client.clone() ?? std.BTreeMap.new()
+    let seeded = stem.seed(realm.realm ?? "", plasma.Realm {}, stem.Features {})
+    if (seeded.roles ?? plasma.Roles {}).client is .Some(all) { of_clients.insert("realm-management", all.get_cloned("realm-management") ?? []) }
+    let ids = std.BTreeMap.new<str, str>()
+    let composites: Vec<(str, plasma.Composites)> = []
+    for role in own_roles.realm ?? [] {
+        let role_id = role.id.clone() ?? "role-${role.name ?? ""}"
+        marrow.role.create(id, .None, role_id, role)?
+        ids.insert(role.name.clone() ?? "", role_id.clone())
+        if role.composites is .Some(inside) { composites.push((role_id, inside.clone())) }
+    }
+    for client in of_clients.keys_cloned() {
+        let owner = if client == "realm-management" { "client-management" } else { client_id(realm, client) }
+        for role in of_clients.get_cloned(client) ?? [] {
+            let role_id = role.id.clone() ?? "role-management-${role.name ?? ""}"
+            marrow.role.create(id, .Some(owner.clone()), role_id, role)?
+            ids.insert("$client/${role.name ?? ""}", role_id.clone())
+            if role.composites is .Some(inside) { composites.push((role_id, inside.clone())) }
+        }
+    }
+    for (parent, inside) in composites {
+        for name in inside.realm ?? [] { marrow.role.add_child(id, parent, ids.get_cloned(name) ?? "")? }
+        if inside.client is .Some(all) { for client in all.keys_cloned() { for name in all.get_cloned(client) ?? [] { marrow.role.add_child(id, parent, ids.get_cloned("$client/$name") ?? "")? } } }
+    }
+    let paths = std.BTreeMap.new<str, str>()
+    for group in realm.groups ?? [] { plant_group(id, group, .None, "", ids, mut paths)? }
+    for user in realm.users ?? [] {
+        let user_id = user.id ?? ""
+        marrow.user.create(id, user_id, user, 1)?
+        for name in user.realm_roles ?? [] { marrow.user.add_role(id, user_id, ids.get_cloned(name) ?? "")? }
+        if user.client_roles is .Some(all) { for client in all.keys_cloned() { for name in all.get_cloned(client) ?? [] { marrow.user.add_role(id, user_id, ids.get_cloned("$client/$name") ?? "")? } } }
+        for path in user.groups ?? [] { marrow.user.join_group(id, user_id, paths.get_cloned(path) ?? "", .Unmanaged)? }
+    }
+    for organization in realm.organizations ?? [] { marrow.organization.create(id, organization.id ?? "", "group-of-${organization.id ?? ""}", organization)? }
+}
+
+fn client_id(realm: plasma.Realm, name: str) -> str {
+    for client in realm.clients ?? [] { if client.client_id == .Some(name.clone()) { return client.id.clone() ?? "" } }
+    ""
+}
+
+priv fn plant_group(realm_id: str, group: plasma.Group, parent: Option<str>, above: str, roles: std.BTreeMap<str, str>, mut paths: std.BTreeMap<str, str>) needs { sql.Db } fails { sql.Error } {
+    let id = group.id ?? ""
+    let path = "$above/${group.name ?? ""}"
+    marrow.group.create(realm_id, parent, id, group)?
+    if group.client_roles is .Some(all) { for client in all.keys_cloned() { for name in all.get_cloned(client) ?? [] { marrow.group.add_role(realm_id, id, roles.get_cloned("$client/$name") ?? "")? } } }
+    paths.insert(path.clone(), id.clone())
+    for child in group.sub_groups { plant_group(realm_id, child, .Some(id.clone()), path, roles, mut paths)? }
+}

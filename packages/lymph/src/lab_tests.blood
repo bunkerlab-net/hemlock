@@ -1,0 +1,237 @@
+/// Asks the questions that `scripts/record-lymph.sh` asked Keycloak about servers with all kinds of
+/// policies and permissions, and compares the answers.
+namespace lymph
+
+/// The policies that the script put behind the resource `bare`, one after the other.
+priv const PROBED: str = "una people buyer buyer-keeper seller staff staff-tree teams door mail address from office day riga red rooms mail-text from-context both deep"
+
+const LAB: str = "lab"
+
+/// Everything of an answer in a fixed order.
+priv fn grants_text(grants: std.json.Value) -> str {
+    let lines = ["${text_of(part(grant, "rsid"))} ${text_of(part(grant, "rsname"))} [${std.text.join(sorted_texts(part(grant, "scopes")), " ")}] ${part(grant, "claims").encode()}" for grant in items(grants)]
+    lines.sort()
+    std.text.join(lines, "; ")
+}
+
+fn sorted_texts(value: std.json.Value) -> Vec<str> {
+    let texts = [if own.is_object() { text_of(part(own, "name")) } else { text_of(own) } for own in items(value)]
+    texts.sort()
+    texts
+}
+
+/// `name with scopes [b, a]` with its scopes in order.
+fn ordered(name: str) -> str {
+    let .Some(open) = lymph.path.place_of(name, "[") else { return name.clone() }
+    if !name.ends_with("]") { return name.clone() }
+    let inside = name[open + 1..name.len() - 1].clone()
+    let scopes = [own.clone() for own in inside.split(", ")]
+    scopes.sort()
+    "${name[..open]}[${std.text.join(scopes, ", ")}]"
+}
+
+/// The evaluation page as text: `policy` is where the name of a policy is in this shape.
+priv fn page_text(page: std.json.Value, is_ours: bool) -> str {
+    let lines: Vec<str> = []
+    for result in items(part(page, "results")) {
+        let voices: Vec<str> = []
+        for voice in items(part(result, "policies")) {
+            let parts = [voice_name(own, is_ours) for own in items(part(voice, if is_ours { "associatedPolicies" } else { "within" }))]
+            parts.sort()
+            voices.push("${voice_name(voice, is_ours)}[${std.text.join(sorted_texts(part(voice, "scopes")), " ")}]{${std.text.join(parts, " ")}}")
+        }
+        voices.sort()
+        let name = text_of(if is_ours { part(part(result, "resource"), "name") } else { part(result, "resource") })
+        let allowed = std.text.join(sorted_texts(part(result, if is_ours { "allowedScopes" } else { "allowed" })), " ")
+        lines.push("${ordered(name)} ${text_of(part(result, "status"))} [${std.text.join(sorted_texts(part(result, "scopes")), " ")}] allowed [$allowed] ${std.text.join(voices, ", ")}")
+    }
+    lines.sort()
+    let permissions = if is_ours { part(part(part(page, "rpt"), "authorization"), "permissions") } else { part(page, "permissions") }
+    let grants = ["${text_of(part(grant, "rsname"))}[${std.text.join(sorted_texts(part(grant, "scopes")), " ")}]" for grant in items(permissions)]
+    grants.sort()
+    "${text_of(part(page, "status"))}\n    ${std.text.join(lines, "\n    ")}\n    grants ${std.text.join(grants, " ")}"
+}
+
+fn voice_name(voice: std.json.Value, is_ours: bool) -> str { "${text_of(if is_ours { part(part(voice, "policy"), "name") } else { part(voice, "name") })}=${text_of(part(voice, "status"))}" }
+
+priv struct Person { identity: std.json.Value, id: str, now: i64 }
+
+priv fn context_of(person: Person, claims: std.BTreeMap<str, Vec<str>>) -> std.BTreeMap<str, Vec<str>> {
+    Request { realm: LAB, address: "127.0.0.1", now: person.now }.attributes(Identity.of_claims(person.id, person.identity), claims)
+}
+
+/// Asks as the script's `demand` does. Returns the status and the body.
+priv fn demand(server: str, person: Person, words: str) -> (u16, std.json.Value) needs { sql.Db } fails { sql.Error, std.json.Bad } {
+    let texts: Vec<str> = []
+    let claims = std.BTreeMap.new<str, Vec<str>>()
+    let is_uri = false
+    let is_matching = false
+    for word in words.split(" ") {
+        if word == "claims" {
+            claims.insert("colour", ["green"])
+        } else if word.starts_with("uri:") || word.starts_with("like:") {
+            is_uri = true
+            is_matching = word.starts_with("like:")
+            texts.push(word[if is_matching { 5u64 } else { 4u64 }..].clone())
+        } else if !word.is_empty() {
+            texts.push(word.clone())
+        }
+    }
+    let who = Identity.of_claims(person.id, person.identity)
+    let context = context_of(person, claims)
+    let grants = try {
+        if texts.is_empty() {
+            decide_all(LAB, server, who, context, .None)?
+        } else {
+            decide(LAB, server, who, context, if is_uri { wishes_by_uri(LAB, server, texts, is_matching, .None)? } else { wishes(texts)? }, [], .None)?
+        }
+    } catch {
+        Refused { status, error, error_description, error_message } => return (status, std.json.Value.parse(Refused { status, error, error_description, error_message }.json() ?? "null")?),
+        Undecided { .. } => return (500, std.json.Value.parse(SERVER_ERROR)?),
+        _ => ?,
+    }
+    if grants.is_empty() { return (403, std.json.Value.parse(refusal().json() ?? "null")?) }
+    (200, std.json.Value.parse("[${std.text.join([grant.json(claims, true) for grant in grants], ",")}]")?)
+}
+
+priv fn probe(server: str, name: str) needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, Refused } {
+    try { lymph.server.delete_policy(LAB, server, "permission-probe")? } catch {
+        Refused { .. } => {},
+        _ => ?,
+    }
+    if name.is_empty() { return }
+    let form = plasma.PolicyForm { id: .Some("permission-probe"), name: .Some("probe $name"), resources: .Some(["bare"]), policies: .Some([name.clone()]) }
+    let _ = lymph.server.add_policy(LAB, server, "resource", form)?
+}
+
+/// Policies and their settings as text, where the order of lists does not count.
+fn settings_text(settings: std.json.Value) -> Vec<str> fails { std.json.Bad } {
+    let lines: Vec<str> = []
+    for name in ["allowRemoteResourceManagement", "policyEnforcementMode", "decisionStrategy"] { lines.push("$name ${text_of(part(settings, name))}") }
+    for kind in ["scopes", "resources", "policies"] { for own in items(part(settings, kind)) { lines.push("$kind ${loose(own)?}") } }
+    lines.sort()
+    lines
+}
+
+/// JSON with sorted keys and lists. Texts that hold JSON themselves are treated the same.
+fn loose(value: std.json.Value) -> str fails { std.json.Bad } {
+    match value {
+        .Object { keys, values } => {
+            let fields: Vec<str> = []
+            for i in 0..keys.len() { fields.push("${keys.get(i)}:${loose(values.get(i))?}") }
+            fields.sort()
+            "{${std.text.join(fields, ",")}}"
+        },
+        .List { items } => {
+            let texts: Vec<str> = []
+            for i in 0..items.len() { texts.push(loose(items.get(i))?) }
+            texts.sort()
+            "[${std.text.join(texts, ",")}]"
+        },
+        .Str { value: text } => if text.starts_with("[") { loose(std.json.Value.parse(text)?)? } else { "'$text'" },
+        .Null | .Bool { .. } | .Number { .. } => value.encode(),
+    }
+}
+
+fn compare_lists(name: str, ours: Vec<str>, theirs: Vec<str>) -> Vec<str> {
+    let wrong: Vec<str> = []
+    for line in ours { if !holds(theirs, line) { wrong.push("$name only ours: $line") } }
+    for line in theirs { if !holds(ours, line) { wrong.push("$name only theirs: $line") } }
+    wrong
+}
+
+/// Asks about as many servers as `most` says. PostgreSQL gets a few, because the queries are the same.
+priv fn ask_all(most: u64) -> Vec<str> needs { sql.Db, std.sys.Fs, std.sys.Random } fails { sql.Error, std.os.Errno, std.sys.IoError, std.Malformed, std.json.Bad, plasma.Rejected, Refused, marrow.client.Unsupported } {
+    let realm: plasma.Realm = plasma.decode(std.sys.Fs.read_text("packages/lymph/testdata/lab.json")?)?
+    plant(realm)?
+    let wrong: Vec<str> = []
+    let people = std.BTreeMap.new<str, Person>()
+    let count: u64 = 0
+    let scenarios = items(recorded("lab-answers")?)
+    for place in 0..std.num.min(most, scenarios.len()) {
+        let scenario = scenarios[place]
+        let name = text_of(part(scenario, "name"))
+        let server = "client-$name"
+        if client_id(realm, name).is_empty() { marrow.client.create(LAB, server, plasma.Client { client_id: .Some(name.clone()) })? }
+        let settings = part(scenario, "settings")
+        restore_text(server, if settings.is_null() { "{}" } else { settings.encode() })?
+        let asked = items(part(scenario, "asked"))
+        for row in asked {
+            if text_of(item(row, 1)) != "reveal" { continue }
+            let who = text_of(item(row, 0))
+            let claims = item(row, 3)
+            let id = if who == "itself" { server.clone() } else { "user-$who" }
+            people.insert(who, Person { id, now: (part(claims, "iat").as_i64() ?? 0) * 1000, identity: claims })
+        }
+        let probed = PROBED.split(" ")
+        let is_probing = false
+        let probes: u64 = 0
+        for row in asked {
+            let who = text_of(item(row, 0))
+            let what = text_of(item(row, 1))
+            if what == "reveal" {
+                is_probing = name == "bench" && who == "itself"
+                continue
+            }
+            if is_probing && who == "una" && what == "bare" {
+                probe(server, probed[probes])?
+                probes += 1
+            }
+            if is_probing && what == "evaluate -" {
+                probe(server, "")?
+                is_probing = false
+            }
+            let person = people.get_cloned(who) ?? Person { identity: .Null, id: "", now: 0 }
+            count += 1
+            if what.starts_with("evaluate ") {
+                let given = std.BTreeMap.new<str, str>()
+                if item(row, 4) is .Object { keys, values } { for i in 0..keys.len() { given.insert(keys.get(i).clone(), text_of(values.get(i))) } }
+                let context = context_of(person, std.BTreeMap.new())
+                override(mut context, given)
+                let about = what[9..].clone()
+                let words = about.split("#")
+                let resources: Vec<plasma.Resource> = []
+                if words[0] != "-" { resources.push(plasma.Resource { name: .Some(words[0].clone()), scopes: [plasma.AuthorizationScope { name: .Some(words[i].clone()) } for i in 1..words.len()] }) }
+                let identity = Identity.of_claims(person.id, person.identity).with_roles(strings(item(row, 5)))
+                let report = lymph.report.examine(LAB, server, identity, context, resources) catch {
+                    Undecided { reason } => {
+                        wrong.push("$name $who $what: $reason")
+                        continue
+                    },
+                    _ => ?,
+                }
+                let ours = page_text(std.json.Value.parse(report.json(.Some(person.identity.clone())))?, true)
+                let theirs = page_text(item(row, 3), false)
+                if ours != theirs { wrong.push("$name $who $what ${item(row, 4).encode()} ${if is_probing { probed[probes - 1].clone() } else { "" }}\n  ours   $ours\n  theirs $theirs") }
+                continue
+            }
+            // The door is a public client, and those cannot push claims. That is for the endpoint to say.
+            if what.starts_with("claims") && who != "itself" { continue }
+            let (status, body) = demand(server, person, what)?
+            let ours = if status == 200 { grants_text(body) } else { body.encode() }
+            let theirs = if item(row, 2).as_i64() == .Some(200) { grants_text(item(row, 3)) } else { item(row, 3).encode() }
+            if ours != theirs { wrong.push("$name $who '$what'\n  ours   $status $ours\n  theirs ${item(row, 2).encode()} $theirs") }
+        }
+        if part(scenario, "export").is_null() { continue }
+        let .Some(exported) = lymph.server.export(LAB, server)? else { continue }
+        for line in compare_lists("$name export", settings_text(std.json.Value.parse(plasma.encode(exported))?)?, settings_text(part(scenario, "export"))?) { wrong.push(line.clone()) }
+    }
+    assert count > 400
+    wrong
+}
+
+priv fn restore_text(server: str, text: str) needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, plasma.Rejected, Refused } {
+    let settings: plasma.ResourceServer = plasma.decode(text)?
+    lymph.server.restore(LAB, server, settings)?
+}
+
+test "servers with all kinds of permissions answer as in Keycloak" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } { expect_none(ask_all(u64.MAX)?) }
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { expect_none(ask_all(5)?) }
+        }
+    }
+}

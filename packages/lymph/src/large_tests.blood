@@ -1,0 +1,123 @@
+/// A server with 10,000 resources and 1,000 policies.
+namespace lymph
+
+priv fn json_names(from: u64, count: u64, before: str) -> str { plasma.encode(["$before${from + i}" for i in 0..count]) }
+
+/// Policies `p0` to `p299` by role, by user, or either of both, and 700 permissions for a type, for ten
+/// resources, or for a scope of ten resources.
+priv fn large_settings() -> plasma.ResourceServer {
+    let policies: Vec<plasma.Policy> = []
+    for i in 0..300u64 {
+        policies.push(match i % 3 {
+            0 => plasma.Policy { name: .Some("p$i"), type: .Some("role"), config: config_of("roles", "[{\"id\":\"role${i % 50}\",\"required\":false}]") },
+            1 => plasma.Policy { name: .Some("p$i"), type: .Some("user"), config: config_of("users", if i % 2 == 0 { "[\"una\"]" } else { "[\"rex\"]" }) },
+            _ => plasma.Policy { name: .Some("p$i"), type: .Some("aggregate"), config: config_of("applyPolicies", "[\"p${i - 1}\",\"p${i - 2}\"]"), decision_strategy: .Some(.Affirmative) },
+        })
+    }
+    for i in 0..700u64 {
+        let config = config_of("applyPolicies", "[\"p${i % 300}\"]") ?? std.BTreeMap.new()
+        let kind = i % 10
+        if kind == 0 { config.insert("defaultResourceType", .Some("t${i / 10 % 50}")) } else { config.insert("resources", .Some(json_names(i * 10, 10, "r"))) }
+        if kind > 5 { config.insert("scopes", .Some("[\"s${i * 10 % 20}\"]")) }
+        policies.push(plasma.Policy { name: .Some("m$i"), type: .Some(if kind > 5 { "scope" } else { "resource" }), config: .Some(config) })
+    }
+    let resources = [plasma.Resource {
+        name: .Some("r$i"),
+        type: .Some("t${i % 50}"),
+        uris: .Some(["/api/$i/*"]),
+        scopes: [plasma.AuthorizationScope { name: .Some("s${i % 20}") }, plasma.AuthorizationScope { name: .Some("s${(i + 1) % 20}") }],
+    } for i in 0..10_000u64]
+    plasma.ResourceServer { scopes: .Some([plasma.AuthorizationScope { name: .Some("s$i") } for i in 0..20u64]), resources: .Some(resources), policies: .Some(policies) }
+}
+
+priv fn check_large() needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, Refused, Undecided, marrow.client.Unsupported } {
+    raise_hall()?
+    for i in 0..50u64 { marrow.role.create(HALL, .None, "role$i", plasma.Role { name: .Some("role$i") })? }
+    lymph.server.restore(HALL, "server", large_settings())?
+    let who = Identity { id: "una", user_id: "una" }.with_roles(["role3", "role7"])
+    // All permissions at once are the same as those of single requests, which read a part of the server.
+    let all = std.BTreeMap.new<str, str>()
+    for grant in move decide_all(HALL, "server", who.clone(), std.BTreeMap.new(), .None)? { all.insert(grant.name ?? "", std.text.join(grant.scopes, ",")) }
+    assert all.keys_cloned().len() > 1000 && all.keys_cloned().len() < 9000
+    let granted: u64 = 0
+    for i in 0..40u64 {
+        let name = "r${i * 171}"
+        let own = decide(HALL, "server", who.clone(), std.BTreeMap.new(), wishes([name.clone()]), [], .None)?
+        if own.is_empty() { assert !all.contains(name) } else {
+            assert all.get_cloned(name) == .Some(std.text.join(own[0].scopes, ","))
+            granted += 1
+        }
+    }
+    assert granted > 4 && granted < 36
+    assert decide_all(HALL, "server", who.clone(), std.BTreeMap.new(), .Some(50))?.len() <= 50
+    assert locate(HALL, "server", "/api/777/x", true, .None)?.len() == 1
+    // Many resources in one request, and too many.
+    let many = wishes(["r${i * 9}#s1,s2" for i in 0..600u64])?
+    for grant in decide(HALL, "server", who.clone(), std.BTreeMap.new(), many, [], .None)? { assert all.contains(grant.name ?? "") }
+    for texts in [["r$i" for i in 0..2001u64], ["r1#${std.text.join(["s$i" for i in 0..2001u64], ",")}"]] {
+        assert (try wishes(texts)) is .Err(Refused { status: 400, .. })
+    }
+    let .Some(exported) = lymph.server.export(HALL, "server")? else { fail sql.Error.NotFound }
+    assert (exported.resources ?? []).len() == 10_000 && (exported.policies ?? []).len() == 1000 && (exported.scopes ?? []).len() == 20
+}
+
+test "a large server answers for one resource and for all" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } { check_large()? }
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { check_large()? }
+        }
+    }
+}
+
+/// Fifteen hundred users in ten groups, and an administrator who may see one group and two users.
+priv fn check_long_lists() needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, Refused, Undecided, marrow.client.Unsupported } {
+    raise_hall()?
+    let guard = lymph.schema.enable(HALL)?
+    for i in 0..10u64 { marrow.group.create(HALL, .None, "g$i", plasma.Group { name: .Some("g$i") })? }
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            for i in 0..1500u64 {
+                marrow.user.create(HALL, "u$i", plasma.User { username: .Some("u${10_000 + i}") }, 0)?
+                if i % 3 > 0 { marrow.user.join_group(HALL, "u$i", "g${i % 10}", .Unmanaged)? }
+            }
+        }
+    })?
+    let _ = lymph.server.add_policy(HALL, guard, "user", plasma.PolicyForm { name: .Some("una"), users: .Some(["una"]) })?
+    for (name, type, scope, resources) in [("group", "Groups", "view-members", "g4"), ("users", "Users", "view", "u0,u33")] {
+        let _ = lymph.server.add_policy(HALL, guard, "scope", plasma.PolicyForm {
+            name: .Some(name.clone()),
+            resource_type: .Some(type.clone()),
+            scopes: .Some([scope.clone()]),
+            resources: .Some([part.clone() for part in resources.split(",")]),
+            policies: .Some(["una"]),
+        })?
+    }
+    let realm = plasma.Realm { id: .Some(HALL), realm: .Some(HALL), admin_permissions_enabled: .Some(true) }
+    let ward = lymph.ward.open(realm, lymph.ward.Administrator { realm_id: HALL, realm_name: HALL, user_id: "una", claims: .Null, request: Request { realm: HALL, address: "127.0.0.1", now: 0 } })?
+    let _ = ward.roles.insert("query-users")
+    let expected = ["u${10_000 + i}" for i in 0..1500u64 if i == 0 || i == 33 || (i % 10 == 4 && i % 3 > 0)]
+    assert ward.count_users(marrow.user.Filter {})? == expected.len().to_i64()
+    // Every page is full, and together they are the whole list.
+    let seen: Vec<str> = []
+    while seen.len() < expected.len() {
+        let page = ward.find_users(marrow.user.Filter {}, true, marrow.Page { first: .Some(seen.len().to_i32()), max: .Some(20) })?
+        assert page.len() == std.num.min(20, expected.len() - seen.len())
+        for rights in ward.users([user.id.clone() ?? "" for user in page])? { assert rights.view }
+        for user in page { seen.push(user.username.clone() ?? "") }
+    }
+    assert seen == expected
+}
+
+test "pages of a filtered list are full and complete" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } { check_long_lists()? }
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { check_long_lists()? }
+        }
+    }
+}

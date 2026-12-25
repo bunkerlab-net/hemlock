@@ -1,0 +1,211 @@
+/// How policies and permissions add up.
+namespace lymph
+
+const HALL: str = "hall"
+
+/// A realm with `una` and `rex`, and a server without anything in it.
+fn raise_hall() needs { sql.Db } fails { sql.Error, marrow.client.Unsupported } {
+    let _ = marrow.migrate()?
+    marrow.realm.create(HALL, plasma.Realm { id: .Some(HALL), realm: .Some(HALL) })?
+    marrow.client.create(HALL, "server", plasma.Client { client_id: .Some("server") })?
+    for name in ["una", "rex"] { marrow.user.create(HALL, name, plasma.User { username: .Some(name.clone()) }, 0)? }
+    marrow.authorization.create_server(HALL, "server", plasma.ResourceServer {})?
+}
+
+fn add_rule(type: str, move form: plasma.PolicyForm) needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, Refused } { let _ = lymph.server.add_policy(HALL, "server", type, form)? }
+
+/// What `una` gets of a resource, with the scopes: `yes a,b`, or `no`.
+fn una_gets(resource: str) -> str needs { sql.Db } fails { sql.Error, Refused, Undecided } {
+    let who = Identity { id: "una", user_id: "una" }
+    let grants = decide(HALL, "server", who.clone(), Request { realm: HALL, address: "127.0.0.1", now: 0 }.attributes(who, std.BTreeMap.new()), wishes([resource.clone()]), [], .None)?
+    if grants.is_empty() { "no" } else { std.text.trim("yes ${std.text.join(grants[0].scopes, ",")}") }
+}
+
+/// The strategies, and for each combination of votes whether it is enough.
+priv const VOTES: str = "y n yy yn ny nn yyy yyn yny ynn nyn nnn yynn yyyn ynnn"
+priv const TRUTH: [(plasma.DecisionStrategy, str); 3] = [
+    (.Unanimous, "1 0 1 0 0 0 1 0 0 0 0 0 0 0 0"),
+    (.Affirmative, "1 0 1 1 1 0 1 1 1 1 1 0 1 1 1"),
+    (.Consensus, "1 0 1 0 0 0 1 1 1 0 0 0 0 1 0"),
+]
+
+/// Policies with every logic that say yes or no to `una`: `y0` and `y1` say yes, one because of whom it
+/// names and one because of whom it does not.
+priv fn add_voters() needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, Refused } {
+    for i in 0..8u64 {
+        let is_yes = i % 2 == 0
+        let is_negative = i / 2 % 2 == 1
+        add_rule("user", plasma.PolicyForm {
+            name: .Some("${if is_yes { "y" } else { "n" }}${i / 2}"),
+            users: .Some([if is_yes != is_negative { "una" } else { "rex" }]),
+            logic: .Some(if is_negative { .Negative } else { .Positive }),
+        })?
+    }
+}
+
+/// The policies for some votes, such as `y0`, `n1` and `y2` for `yny`.
+priv fn voters(votes: str) -> Vec<str> { ["${votes[i..i + 1]}$i" for i in 0..votes.len()] }
+
+priv fn check_strategies() -> Vec<str> needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, Refused, Undecided, marrow.client.Unsupported } {
+    raise_hall()?
+    add_voters()?
+    let wrong: Vec<str> = []
+    let votes = VOTES.split(" ")
+    for (strategy, truth) in TRUTH {
+        let expected = truth.split(" ")
+        for i in 0..votes.len() {
+            let name = "$strategy ${votes[i]}"
+            let _ = lymph.server.add_resource(HALL, "server", plasma.Resource { name: .Some("of $name"), scopes: [] })?
+            // The policies of a permission.
+            add_rule("resource", plasma.PolicyForm { name: .Some("permission $name"), resources: .Some(["of $name"]), policies: .Some(voters(votes[i])), decision_strategy: .Some(strategy) })?
+            if una_gets("of $name")? != (if expected[i] == "1" { "yes" } else { "no" }) { wrong.push("permission $name") }
+            for logic in [plasma.Logic.Positive, .Negative] {
+                // Policies in a policy, with every logic of its own.
+                let own = "$name $logic"
+                let _ = lymph.server.add_resource(HALL, "server", plasma.Resource { name: .Some("in $own") })?
+                add_rule("aggregate", plasma.PolicyForm { name: .Some(own.clone()), policies: .Some(voters(votes[i])), decision_strategy: .Some(strategy), logic: .Some(logic) })?
+                add_rule("resource", plasma.PolicyForm { name: .Some("for $own"), resources: .Some(["in $own"]), policies: .Some([own.clone()]) })?
+                if una_gets("in $own")? != (if (expected[i] == "1") == (logic == .Positive) { "yes" } else { "no" }) { wrong.push("policy $own") }
+            }
+        }
+    }
+    wrong
+}
+
+test "every strategy counts every combination of votes with every logic" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } { expect_none(check_strategies()?) }
+    }
+}
+
+/// What a server says with its own strategy and mode, when permissions for a resource, its type and
+/// its scopes agree or not. Each row is: granted by, refused by, and the answers for `UNANIMOUS` and
+/// `AFFIRMATIVE`.
+priv const MEETINGS: [(str, str, str, str); 9] = [
+    ("resource", "", "yes read,write", "yes read,write"),
+    ("", "resource", "no", "no"),
+    ("scope", "", "yes read", "yes read"),
+    ("", "scope", "no", "no"),
+    ("resource", "scope", "yes write", "yes read,write"),
+    ("scope", "resource", "no", "yes read"),
+    ("type", "", "yes read,write", "yes read,write"),
+    ("type", "resource", "no", "yes read,write"),
+    ("type", "scope", "yes write", "yes read,write"),
+]
+
+priv fn check_modes() -> Vec<str> needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, Refused, Undecided, marrow.client.Unsupported } {
+    raise_hall()?
+    add_voters()?
+    let wrong: Vec<str> = []
+    for own in ["read", "write"] { let _ = lymph.server.add_scope(HALL, "server", plasma.AuthorizationScope { name: .Some(own.clone()) })? }
+    for i in 0..MEETINGS.len {
+        let name = "r$i"
+        let _ = lymph.server.add_resource(HALL, "server", plasma.Resource { name: .Some(name.clone()), type: .Some("t$i"), scopes: [plasma.AuthorizationScope { name: .Some("read") }, plasma.AuthorizationScope { name: .Some("write") }] })?
+        for (what, voter) in [(MEETINGS[i].0, "y0"), (MEETINGS[i].1, "n0")] {
+            let form = plasma.PolicyForm { name: .Some("$name $voter"), policies: .Some([voter.clone()]) }
+            match what {
+                "" => {},
+                "type" => {
+                    form.resource_type = .Some("t$i")
+                    add_rule("resource", form)?
+                },
+                "scope" => {
+                    form.resources = .Some([name.clone()])
+                    form.scopes = .Some(["read"])
+                    add_rule("scope", form)?
+                },
+                _ => {
+                    form.resources = .Some([name.clone()])
+                    add_rule("resource", form)?
+                },
+            }
+        }
+    }
+    let _ = lymph.server.add_resource(HALL, "server", plasma.Resource { name: .Some("bare") })?
+    for strategy in [plasma.DecisionStrategy.Unanimous, .Affirmative] {
+        for mode in [plasma.PolicyEnforcementMode.Enforcing, .Permissive, .Disabled] {
+            lymph.server.change(HALL, "server", plasma.ResourceServer { policy_enforcement_mode: .Some(mode), decision_strategy: .Some(strategy) })?
+            for i in 0..MEETINGS.len {
+                let ours = una_gets("r$i")?
+                let expected = if mode == .Disabled { "yes read,write" } else if strategy == .Unanimous { MEETINGS[i].2.clone() } else { MEETINGS[i].3.clone() }
+                if ours != expected { wrong.push("$mode $strategy granted by '${MEETINGS[i].0}', refused by '${MEETINGS[i].1}': $ours, expected $expected") }
+            }
+            if una_gets("bare")? != (if mode == .Enforcing { "no" } else { "yes" }) { wrong.push("$mode $strategy without a permission") }
+        }
+    }
+    wrong
+}
+
+test "permissions for a resource, its type and its scopes meet as the server says" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } { expect_none(check_modes()?) }
+    }
+}
+
+/// Policies in policies as deep as somebody likes, and circles.
+priv fn check_depth() needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, Refused, Undecided, marrow.client.Unsupported } {
+    raise_hall()?
+    let depth: u64 = 3000
+    let policies: Vec<plasma.Policy> = [plasma.Policy { name: .Some("p0"), type: .Some("user"), config: config_of("users", "[\"una\"]") }]
+    for i in 1..depth { policies.push(plasma.Policy { name: .Some("p$i"), type: .Some("aggregate"), config: config_of("applyPolicies", "[\"p${i - 1}\"]"), logic: .Some(if i % 1000 == 0 { .Negative } else { .Positive }) }) }
+    let last = depth - 1
+    let gate = config_of("applyPolicies", "[\"p$last\"]") ?? std.BTreeMap.new()
+    gate.insert("resources", .Some("[\"vault\"]"))
+    policies.push(plasma.Policy { name: .Some("gate"), type: .Some("resource"), config: .Some(gate) })
+    lymph.server.restore(HALL, "server", plasma.ResourceServer { resources: .Some([plasma.Resource { name: .Some("vault") }]), policies: .Some(policies) })?
+    assert una_gets("vault")? == "yes"
+    // A circle is refused, however long it is, and nothing of the change stays.
+    let ids = [policy.id.clone() ?? "" for policy in marrow.authorization.policies(HALL, "server", marrow.authorization.PolicyFilter { names: .Some(["p1"]) }, marrow.Page.all())?]
+    let before = marrow.authorization.version(HALL, "server")?
+    let status = status_of(ids[0], plasma.PolicyForm { name: .Some("p1"), type: .Some("aggregate"), policies: .Some(["p$last"]) })?
+    assert status == 400
+    assert marrow.authorization.version(HALL, "server")? == before && una_gets("vault")? == "yes"
+    // One that is in the database nevertheless decides nothing.
+    let top = [policy.id.clone() ?? "" for policy in marrow.authorization.policies(HALL, "server", marrow.authorization.PolicyFilter { names: .Some(["p$last"]) }, marrow.Page.all())?]
+    let _ = sql"UPDATE policy_child SET child_id = ${top[0]} WHERE parent_id = ${ids[0]}".exec()?
+    let answer = una_gets("vault") catch { Undecided { .. } => "undecided", _ => ? }
+    assert answer == "undecided"
+}
+
+/// What a change of a policy is answered with.
+priv fn status_of(id: str, move form: plasma.PolicyForm) -> u16 needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, Refused } {
+    lymph.server.change_policy(HALL, "server", id, form) catch { Refused { status, .. } => return status, _ => ? }
+    201
+}
+
+fn config_of(name: str, value: str) -> Option<std.BTreeMap<str, Option<str>>> {
+    let config = std.BTreeMap.new<str, Option<str>>()
+    config.insert(name.clone(), .Some(value.clone()))
+    .Some(config)
+}
+
+test "policies can be nested deeply, and circles are refused" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } { check_depth()? }
+    }
+}
+
+/// A change by another replica counts for the next decision, because nothing is kept in memory.
+priv fn check_freshness() needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, Refused, Undecided, marrow.client.Unsupported } {
+    raise_hall()?
+    add_voters()?
+    let _ = lymph.server.add_resource(HALL, "server", plasma.Resource { name: .Some("vault") })?
+    add_rule("resource", plasma.PolicyForm { name: .Some("gate"), resources: .Some(["vault"]), policies: .Some(["y0"]) })?
+    let who = marrow.authorization.policies(HALL, "server", marrow.authorization.PolicyFilter { names: .Some(["y0"]) }, marrow.Page.all())?[0].id.clone() ?? ""
+    for i in 0..4u64 {
+        let is_in = i % 2 == 1
+        lymph.server.change_policy(HALL, "server", who, plasma.PolicyForm { name: .Some("y0"), type: .Some("user"), users: .Some([if is_in { "una" } else { "rex" }]) })?
+        assert una_gets("vault")? == (if is_in { "yes" } else { "no" })
+    }
+}
+
+test "a changed policy counts at once" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } { check_freshness()? }
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { check_freshness()? }
+        }
+    }
+}

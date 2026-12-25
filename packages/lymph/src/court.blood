@@ -1,0 +1,343 @@
+/// Weighs policies and permissions. Everything here is computed from a chart of the server, without
+/// the database, and no policy is asked twice.
+namespace lymph.court
+
+/// Something that somebody wants: a resource with scopes, or scopes alone.
+pub struct Ask {
+    /// The place of the resource in the chart.
+    pub holding: Option<u64>,
+    /// The names of the scopes.
+    pub scopes: Vec<str>,
+}
+
+/// A permission that somebody gets, as the token and the answer carry it.
+@derive(Eq, Show)
+pub struct Grant {
+    pub id: Option<str>,
+    pub name: Option<str>,
+    /// Sorted by name.
+    pub scopes: Vec<str>,
+}
+
+/// The JSON of a permission. `claims` are the ones that the application pushed.
+pub fn Grant.json(g: Grant, claims: std.BTreeMap<str, Vec<str>>, has_name: bool) -> str {
+    let fields: Vec<str> = []
+    if !g.scopes.is_empty() { fields.push("\"scopes\":${plasma.encode(g.scopes)}") }
+    if !claims.is_empty() { fields.push("\"claims\":${plasma.encode(claims)}") }
+    if g.id is .Some(id) { fields.push("\"rsid\":${lymph.quoted(id)}") }
+    if has_name { if g.name is .Some(name) { fields.push("\"rsname\":${lymph.quoted(name)}") } }
+    "{${std.text.join(fields, ",")}}"
+}
+
+/// What a permission said, and every policy that it uses.
+@derive(Eq, Show)
+pub struct Said { pub rule: u64, pub is_granted: bool, pub parts: Vec<(u64, bool)> }
+
+/// How an [[Ask]] was decided.
+pub struct Finding {
+    pub ask: Ask,
+    pub grant: Option<Grant>,
+    pub said: Vec<Said> = [],
+    /// Whether nothing at all had a say. The evaluation page leaves such a resource out.
+    pub is_silent: bool = false,
+}
+
+/// A chart that is ready to judge, for one person.
+pub struct Court {
+    pub chart: marrow.authorization.Chart,
+    pub server: str,
+    /// The scopes of each resource, by its place in the chart.
+    pub scopes: Vec<Vec<str>>,
+    /// The scopes that each permission is about.
+    pub rule_scopes: Vec<Vec<str>>,
+    pub rule_holdings: Vec<std.BTreeSet<str>>,
+    pub children: Vec<Vec<u64>>,
+    pub holdings: std.BTreeMap<str, u64>,
+    priv by_holding: std.BTreeMap<str, Vec<u64>>,
+    priv by_type: std.BTreeMap<str, Vec<u64>>,
+    /// Permissions for scopes of any resource.
+    priv by_scope: std.BTreeMap<str, Vec<u64>>,
+    /// The resources that the server has of a type.
+    priv typed: std.BTreeMap<str, Vec<u64>>,
+    priv rules: Vec<lymph.policy.Rule>,
+    priv facts: lymph.policy.Facts,
+    /// What each policy says, once it is known.
+    priv known: Vec<Option<bool>>,
+    /// Reused while policies are weighed.
+    priv open: std.BTreeSet<u64>,
+    /// Whom [[Court.granting]] asks about at the moment.
+    priv person: Option<lymph.policy.Person>,
+}
+
+/// Prepares a chart for somebody.
+pub fn open(realm_id: str, server: str, move chart: marrow.authorization.Chart, move who: lymph.Identity, move context: std.BTreeMap<str, Vec<str>>) -> Court needs { sql.Db } fails { sql.Error } {
+    let rules = [lymph.policy.read(rule.type, rule.name, rule.config) for rule in chart.rules]
+    let facts = lymph.policy.learn(realm_id, who, context, rules)?
+    arrange(server, chart, rules, facts)
+}
+
+/// Puts everything where it is found quickly.
+fn arrange(server: str, move chart: marrow.authorization.Chart, move rules: Vec<lymph.policy.Rule>, move facts: lymph.policy.Facts) -> Court {
+    let count = chart.rules.len()
+    let holdings = std.BTreeMap.new<str, u64>()
+    let typed = std.BTreeMap.new<str, Vec<u64>>()
+    for i in 0..chart.holdings.len() {
+        let own = chart.holdings[i]
+        holdings.insert(own.id.clone(), i)
+        if own.owner_id == server { if own.type is .Some(type) { note(mut typed, type, i) } }
+    }
+    let scopes: Vec<Vec<str>> = [[] for _i in 0..chart.holdings.len()]
+    for link in chart.holding_scopes { if holdings.get_cloned(link.source) is .Some(i) { scopes[i].push(link.target.clone()) } }
+    let places = std.BTreeMap.new<str, u64>()
+    for i in 0..count { places.insert(chart.rules[i].id.clone(), i) }
+    let rule_scopes: Vec<Vec<str>> = [[] for _i in 0..count]
+    let rule_holdings: Vec<std.BTreeSet<str>> = [std.BTreeSet.new() for _i in 0..count]
+    let children: Vec<Vec<u64>> = [[] for _i in 0..count]
+    for link in chart.rule_scopes { if places.get_cloned(link.source) is .Some(i) { rule_scopes[i].push(link.target.clone()) } }
+    for link in chart.rule_children { if places.get_cloned(link.source) is .Some(i) { if places.get_cloned(link.target) is .Some(child) { children[i].push(child) } } }
+    let by_holding = std.BTreeMap.new<str, Vec<u64>>()
+    for link in chart.rule_holdings {
+        if places.get_cloned(link.source) is .Some(i) {
+            let _ = rule_holdings[i].insert(link.target.clone())
+            note(mut by_holding, link.target, i)
+        }
+    }
+    let by_type = std.BTreeMap.new<str, Vec<u64>>()
+    let by_scope = std.BTreeMap.new<str, Vec<u64>>()
+    for i in 0..count {
+        let rule = chart.rules[i]
+        if rule.owner_id.is_none() { if rule.resource_type is .Some(type) { note(mut by_type, type, i) } }
+        if rule.type == "scope" && !rule.is_bound && rule.resource_type.is_none() { for scope in rule_scopes[i] { note(mut by_scope, scope, i) } }
+    }
+    let known: Vec<Option<bool>> = [Option<bool>.None for _i in 0..count]
+    Court { chart, server: server.clone(), scopes, rule_scopes, rule_holdings, children, holdings, by_holding, by_type, by_scope, typed, rules, facts, known, open: std.BTreeSet.new(), person: .None }
+}
+
+fn note(mut places: std.BTreeMap<str, Vec<u64>>, name: str, i: u64) {
+    let own = places.remove(name) ?? []
+    own.push(i)
+    places.insert(name.clone(), own)
+}
+
+/// The permissions that are bound to a resource.
+fn Court.about(c: Court, holding: u64) -> Vec<u64> { c.by_holding.get_cloned(c.chart.holdings[holding].id) ?? [] }
+
+fn Court.rule(c: Court, i: u64) -> lymph.policy.Rule { c.rules[i].clone() }
+
+/// Those of the permissions that would grant a person something. Policies that ask for anything else,
+/// such as the client or the time, count as granted, because he can choose these himself.
+fn Court.granting(mut c: Court, move person: lymph.policy.Person, rules: [u64]) -> Vec<u64> fails { lymph.Undecided } {
+    let known = c.known.clone()
+    c.known = [Option<bool>.None for _i in 0..c.rules.len()]
+    c.person = .Some(person)
+    defer {
+        c.known = move known
+        c.person = .None
+    }
+    let found: Vec<u64> = []
+    for rule in rules { if c.hear(rule)? is .Some(said) { if said.is_granted { found.push(rule) } } }
+    found
+}
+
+/// Every policy that a permission uses at any depth, with whether it has to fail for the permission to
+/// grant something.
+fn Court.beneath(c: Court, rule: u64) -> Vec<(u64, bool)> {
+    let found: Vec<(u64, bool)> = []
+    let seen = std.BTreeSet.new<(u64, bool)>()
+    let next: Vec<(u64, bool)> = [(child, false) for child in c.children[rule]]
+    while !next.is_empty() {
+        let (at, is_turned) = next.pop() ?? (0, false)
+        let own = (at, is_turned != c.chart.rules[at].is_negative())
+        if !seen.insert(own) { continue }
+        found.push(own)
+        if c.rules[at] is .Aggregate { for child in c.children[at] { next.push((child, own.1)) } }
+    }
+    found
+}
+
+/// What a policy says, after its own logic. It goes down through policies in policies with a list of
+/// its own, so that depth costs no stack.
+pub fn Court.weigh(mut c: Court, rule: u64) -> bool fails { lymph.Undecided } {
+    if c.known[rule] is .Some(own) { return own }
+    let path: Vec<u64> = [rule]
+    // Those that wait for others, which are all on the way down to the current one.
+    c.open.clear()
+    while !path.is_empty() {
+        let at = path[path.len() - 1]
+        if c.known[at].is_none() && c.rules[at] is .Aggregate && c.open.insert(at) {
+            for child in c.children[at] {
+                // Saving refuses circles, so this only happens to a damaged database.
+                if c.open.contains(child) { fail lymph.Undecided { reason: "The policy [${c.chart.rules[at].name}] contains itself" } }
+                if c.known[child].is_none() { path.push(child) }
+            }
+            continue
+        }
+        let _ = path.pop() ?? 0
+        if c.known[at].is_some() { continue }
+        let _ = c.open.remove(at)
+        let is_negative = c.chart.rules[at].is_negative()
+        let fits = if c.rules[at] is .Aggregate {
+            !c.children[at].is_empty() && c.agree(at)
+        } else if c.person is .Some(person) {
+            lymph.policy.suits(c.rules[at], person, c.facts.directory)? ?? !is_negative
+        } else {
+            lymph.policy.fits(c.rules[at], c.facts)?
+        }
+        c.known[at] = .Some(fits != is_negative)
+    }
+    c.known[rule] ?? false
+}
+
+/// Whether the policies of a rule, which are all known, are enough for its strategy.
+priv fn Court.agree(c: Court, rule: u64) -> bool {
+    let yes: u64 = 0
+    for child in c.children[rule] { if c.known[child] == .Some(true) { yes += 1 } }
+    is_enough(c.chart.rules[rule].strategy(), yes, c.children[rule].len())
+}
+
+fn is_enough(strategy: plasma.DecisionStrategy, yes: u64, all: u64) -> bool {
+    match strategy { .Affirmative => yes > 0, .Consensus => yes > all - yes, .Unanimous => yes == all }
+}
+
+/// What a permission says. One without policies says nothing. Its own logic does not count.
+pub fn Court.hear(mut c: Court, rule: u64) -> Option<Said> fails { lymph.Undecided } {
+    if c.children[rule].is_empty() { return .None }
+    let parts: Vec<(u64, bool)> = Vec.with_capacity(c.children[rule].len())
+    for i in 0..c.children[rule].len() {
+        let child = c.children[rule][i]
+        parts.push((child, c.weigh(child)?))
+    }
+    .Some(Said { rule, is_granted: c.agree(rule), parts })
+}
+
+/// The scopes that a resource has. One of a user also has those of the server's resources of its type.
+pub fn Court.scopes_of(c: Court, holding: u64) -> Vec<str> {
+    let own = c.chart.holdings[holding]
+    let found = c.scopes[holding].clone()
+    if own.owner_id != c.server {
+        if own.type is .Some(type) { if c.typed.get_view(type) is .Some(others) { for i in 0..others.len() { for scope in c.scopes[others[i]] { if !lymph.holds(found, scope) { found.push(scope.clone()) } } } } }
+        found.sort()
+    }
+    found
+}
+
+/// The permissions that have a say about a request, in the order in which they are heard.
+priv fn Court.concerned(c: Court, ask: Ask) -> Vec<Vec<u64>> {
+    let seen = std.BTreeSet.new<u64>()
+    let groups: Vec<Vec<u64>> = []
+    if ask.holding is .Some(place) {
+        let own = c.chart.holdings[place]
+        groups.push(fresh(mut seen, c.by_holding, own.id))
+        if own.type is .Some(type) {
+            groups.push(fresh(mut seen, c.by_type, type))
+            if own.owner_id != c.server {
+                let near: Vec<u64> = []
+                if c.typed.get_view(type) is .Some(others) { for i in 0..others.len() { for rule in fresh(mut seen, c.by_holding, c.chart.holdings[others[i]].id) { near.push(rule) } } }
+                groups.push(near)
+            }
+        }
+    }
+    let loose: Vec<u64> = []
+    for scope in ask.scopes { for rule in fresh(mut seen, c.by_scope, scope) { loose.push(rule) } }
+    groups.push(loose)
+    groups
+}
+
+priv fn fresh(mut seen: std.BTreeSet<u64>, places: std.BTreeMap<str, Vec<u64>>, name: str) -> Vec<u64> {
+    let found: Vec<u64> = []
+    if places.get_view(name) is .Some(rules) { for i in 0..rules.len() { if seen.insert(rules[i]) { found.push(rules[i]) } } }
+    found
+}
+
+/// Decides one request.
+pub fn Court.judge(mut c: Court, move ask: Ask) -> Finding fails { lymph.Undecided } {
+    let groups: Vec<Vec<u64>> = if c.chart.mode == .Disabled { [] } else { c.concerned(ask) }
+    let is_concerned = false
+    let said: Vec<Said> = []
+    for group in groups {
+        // Those that agree go first, so that the order in the database makes no difference.
+        let against: Vec<Said> = []
+        for rule in group {
+            is_concerned = true
+            if c.chart.rules[rule].type == "uma" && c.is_his(ask) {
+                // What somebody owns is his, whomever he shares it with.
+                said.push(Said { rule, is_granted: true, parts: [] })
+                continue
+            }
+            if c.hear(rule)? is .Some(own) { if own.is_granted { said.push(move own) } else { against.push(move own) } }
+        }
+        std.Vec.append_move(mut said, against)
+    }
+    if !is_concerned {
+        let is_managed = if ask.holding is .Some(place) { c.chart.holdings[place].owner_managed } else { false }
+        if c.chart.mode == .Enforcing || (c.chart.mode == .Permissive && is_managed) { return Finding { ask, grant: .None, is_silent: true } }
+        let grant = if ask.scopes.is_empty() && has_scopes(c, ask) { Option<Grant>.None } else { c.grant_of(ask, ask.scopes.clone()) }
+        return Finding { ask, grant }
+    }
+    if said.is_empty() { return Finding { ask, grant: .None, is_silent: true } }
+    let granted = c.collect(ask, said)
+    Finding { grant: if granted is .Some(scopes) { c.grant_of(ask, scopes) } else { .None }, ask, said }
+}
+
+priv fn Court.is_his(c: Court, ask: Ask) -> bool { if ask.holding is .Some(place) { c.chart.holdings[place].owner_id == c.facts.who.id } else { false } }
+
+priv fn has_scopes(c: Court, ask: Ask) -> bool { if ask.holding is .Some(place) { !c.scopes[place].is_empty() } else { false } }
+
+/// The scopes that remain, or nothing if the request is refused.
+priv fn Court.collect(c: Court, ask: Ask, said: Vec<Said>) -> Option<Vec<str>> {
+    let granted = std.BTreeSet.new<str>()
+    let denied = std.BTreeSet.new<str>()
+    let shared = std.BTreeSet.new<str>()
+    let has_shared = false
+    let is_open = false
+    let has_denial = false
+    for own in said {
+        let rule = c.chart.rules[own.rule]
+        let is_about = if ask.holding is .Some(place) { c.rule_holdings[own.rule].contains(c.chart.holdings[place].id) } else { false }
+        if own.is_granted {
+            if rule.type == "scope" {
+                for scope in ask.scopes {
+                    if !lymph.holds(c.rule_scopes[own.rule], scope) { continue }
+                    let _ = granted.insert(scope.clone())
+                    // A scope that only comes with the type is opened again by whoever grants it.
+                    if ask.holding is .Some(place) { if !lymph.holds(c.scopes[place], scope) { let _ = denied.remove(scope) } }
+                }
+            } else if rule.type == "resource" {
+                for scope in ask.scopes { let _ = granted.insert(scope.clone()) }
+            } else if ask.holding is .Some(place) {
+                if c.chart.holdings[place].owner_managed {
+                    has_shared = true
+                    for scope in c.rule_scopes[own.rule] { if ask.scopes.is_empty() || lymph.holds(ask.scopes, scope) { let _ = shared.insert(scope.clone()) } }
+                }
+            }
+            let is_owned = if ask.holding is .Some(place) { c.chart.holdings[place].owner_id != c.server } else { false }
+            is_open = is_open || (is_about && (rule.type != "scope" || is_owned))
+        } else {
+            has_denial = true
+            if rule.type == "resource" {
+                if is_about || !is_open { for scope in ask.scopes { let _ = denied.insert(scope.clone()) } }
+            } else if is_about || !rule.is_bound {
+                // One about another resource of the type only withholds. The chart can be without that one.
+                for scope in c.rule_scopes[own.rule] { let _ = denied.insert(scope.clone()) }
+            }
+        }
+    }
+    let left: Vec<str> = []
+    for scope in move granted.to_vec_cloned() { if c.chart.strategy == .Affirmative || !denied.contains(scope) { left.push(scope) } }
+    if has_shared {
+        for scope in move shared.to_vec_cloned() { if !lymph.holds(left, scope) { left.push(scope) } }
+        left.sort()
+        if left.is_empty() && has_scopes(c, ask) { return .None }
+        return .Some(move left)
+    }
+    if left.is_empty() && (has_denial || (!is_open && !ask.scopes.is_empty())) { .None } else { .Some(move left) }
+}
+
+priv fn Court.grant_of(c: Court, ask: Ask, move scopes: Vec<str>) -> Option<Grant> {
+    scopes.sort()
+    if ask.holding is .Some(place) {
+        let own = c.chart.holdings[place]
+        return .Some(Grant { id: .Some(own.id.clone()), name: .Some(own.name.clone()), scopes })
+    }
+    if scopes.is_empty() { .None } else { .Some(Grant { id: .None, name: .None, scopes }) }
+}

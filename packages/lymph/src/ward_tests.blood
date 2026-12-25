@@ -1,0 +1,374 @@
+/// Gives limited administrators the permissions that `scripts/record-lymph.sh` gave them in Keycloak,
+/// asks the same questions, and compares the answers.
+namespace lymph
+
+priv const WARDS: str = "wards"
+priv const GUARD: str = "client-permissions"
+
+/// The clients and roles that Keycloak gives every realm, as far as the lists show them.
+priv const USUAL_CLIENTS: str = "account account-console admin-cli broker security-admin-console"
+priv const USUAL_ROLES: str = "default-roles-wards offline_access uma_authorization"
+
+priv fn build() -> plasma.Realm needs { sql.Db, std.sys.Fs, std.sys.Random } fails { sql.Error, std.os.Errno, std.sys.IoError, std.Malformed, std.json.Bad, plasma.Rejected, Refused, marrow.client.Unsupported } {
+    let realm: plasma.Realm = plasma.decode(std.sys.Fs.read_text("packages/lymph/testdata/wards.json")?)?
+    plant(realm)?
+    for name in USUAL_CLIENTS.split(" ") { marrow.client.create(WARDS, "client-$name", plasma.Client { client_id: .Some(name.clone()) })? }
+    for name in USUAL_ROLES.split(" ") { marrow.role.create(WARDS, .None, "role-$name", plasma.Role { name: .Some(name.clone()) })? }
+    marrow.client.add_role(WARDS, "client-gate", "role-management-query-users")?
+    marrow.user.create(WARDS, "user-of-lab", plasma.User { username: .Some("service-account-lab"), enabled: .Some(true) }, 1)?
+    marrow.user.link_service_account(WARDS, "user-of-lab", "client-lab")?
+    marrow.client.create(WARDS, GUARD, plasma.Client { client_id: .Some(lymph.schema.CLIENT) })?
+    lymph.schema.plant(WARDS, GUARD)?
+    marrow.realm.set_admin_client(WARDS, .Some(GUARD))?
+    for policy in items(recorded("wards-policies")?) { let _ = lymph.server.add_policy(WARDS, GUARD, text_of(part(policy, "type")), plasma.decode(policy.encode())?)? }
+    realm
+}
+
+/// Adds the permissions of a scenario, each a list of name, type, scopes, resources and policies.
+priv fn permit(own: std.json.Value) needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, Refused } {
+    let name = text_of(item(own, 0))
+    let resources = text_of(item(own, 3))
+    let _ = lymph.server.add_policy(WARDS, GUARD, "scope", plasma.PolicyForm {
+        id: .Some("permission-$name"),
+        name: .Some(name),
+        resource_type: .Some(text_of(item(own, 1))),
+        scopes: .Some([part.clone() for part in text_of(item(own, 2)).split(",")]),
+        resources: if resources == "-" { .None } else { .Some([part.clone() for part in resources.split(",")]) },
+        policies: .Some([part.clone() for part in text_of(item(own, 4)).split(",")]),
+    })?
+}
+
+/// Opens the realm for a person, or for a person with another client: `rex@gate`.
+priv fn enter(realm: plasma.Realm, who: str) -> lymph.ward.Ward needs { sql.Db } fails { sql.Error, std.json.Bad } {
+    let words = who.split("@")
+    let client = if words.len() > 1 { words[1].clone() } else { "door" }
+    let claims = std.json.Value.parse("{\"sub\":\"user-${words[0]}\",\"azp\":\"$client\",\"preferred_username\":\"${words[0]}\",\"scope\":\"kc-admin-api email profile\"}")?
+    lymph.ward.open(realm, lymph.ward.Administrator {
+        realm_id: WARDS,
+        realm_name: WARDS,
+        user_id: "user-${words[0]}",
+        claims,
+        request: Request { realm: WARDS, address: "127.0.0.1", now: 1_800_000_000_000 },
+    })?
+}
+
+/// A list as text, whatever its order was.
+priv fn names(texts: Vec<str>) -> str {
+    let own = texts.clone()
+    own.sort()
+    "200 ${std.text.join(own, " ")}"
+}
+
+priv fn usernames(users: Vec<plasma.User>) -> Vec<str> { [user.username.clone() ?? "" for user in users] }
+
+/// The roles of a realm or client that somebody may give.
+priv fn given(mut ward: lymph.ward.Ward, client: Option<str>, receiver: lymph.ward.Receiver) -> str needs { sql.Db } fails { sql.Error, Undecided } {
+    let roles = marrow.role.list(WARDS, client, "", marrow.Page.all())?
+    let may = ward.may_give(roles, receiver)?
+    names([roles[i].name.clone() ?? "" for i in 0..roles.len() if may[i]])
+}
+
+/// Answers a request of the admin API as its route will. The text is the status and what is in the
+/// body.
+priv fn answer(mut ward: lymph.ward.Ward, path: str) -> str needs { sql.Db } fails { sql.Error, Undecided, std.json.Bad } {
+    reply(mut ward, path) catch { Refused { status, .. } => "$status ", _ => ? }
+}
+
+priv fn reply(mut ward: lymph.ward.Ward, path: str) -> str needs { sql.Db } fails { sql.Error, Undecided, Refused, std.json.Bad } {
+    let refused = "403 "
+    let steps = [step.clone() for step in path.split("/")]
+    if path.starts_with("evaluate ") {
+        let words = path.split(" ")
+        let report = ward.examine(lymph.schema.kind_of(words[1]) ?? .Users, words[2], [])?
+        return "200 ${page_line(std.json.Value.parse(report.json(.None))?, true)}"
+    }
+    if path.starts_with("compose ") {
+        let .Some(role) = marrow.role.find(WARDS, path[8..])? else { return "404 " }
+        return if ward.may_assign([role], .Role { id: "role-nurse" })? { "204 " } else { refused }
+    }
+    if path.starts_with("/users?") || path == "/users/count" {
+        let filter = marrow.user.Filter {}
+        if path == "/users/count" { return "200 ${ward.count_users(filter)?}" }
+        if path == "/users?username=a" {
+            filter.username = .Some("a")
+            filter.service_accounts = true
+        }
+        let page = if path.contains("first=1") { marrow.Page { first: .Some(1), max: .Some(2) } } else { marrow.Page.all() }
+        return names(usernames(ward.find_users(filter, false, page)?))
+    }
+    if path.starts_with("/users/") && steps.len() == 3 {
+        let own = ward.users([steps[2].clone()])?[0]
+        if !own.view { return refused }
+        return "200 view ${own.view} manage ${own.manage} roles ${own.map_roles} groups ${own.manage_group_membership} impersonate ${own.impersonate} delegate ${own.delegate} password ${own.reset_password}"
+    }
+    if path.starts_with("/users/") {
+        if !ward.users([steps[2].clone()])?[0].view { return refused }
+        return given(mut ward, if steps[4] == "realm" { .None } else { .Some(steps[5].clone()) }, .User { id: steps[2].clone() })?
+    }
+    if path.starts_with("/groups?") || path == "/groups/count" {
+        if path == "/groups/count" { return "200 ${ward.count_groups("", false)?}" }
+        return names([group.name.clone() ?? "" for group in ward.list_groups(.None, "", false, marrow.Page.all())?])
+    }
+    if path.starts_with("/groups/") {
+        if path.ends_with("/members") { return names(usernames(ward.members_of_group(steps[2], marrow.Page.all())?)) }
+        if path.ends_with("/children") { return names([group.name.clone() ?? "" for group in ward.list_groups(.Some(steps[2].clone()), "", false, marrow.Page.all())?]) }
+        let own = ward.group(.Some(steps[2].clone()))?
+        if !own.view { return refused }
+        return "200 view ${own.view} manage ${own.manage} membership ${own.manage_membership} see ${own.view_members} members ${own.manage_members}"
+    }
+    if path.starts_with("/clients?") {
+        if path.contains("search=true") { return names([client.client_id.clone() ?? "" for client in ward.search_clients("o", marrow.Page { first: .Some(0), max: .Some(3) })?]) }
+        let found = [client.client_id.clone() ?? "" for client in ward.list_clients(marrow.Page.all())?]
+        return names([name.clone() for name in found if !" $USUAL_CLIENTS ".contains(" $name ")])
+    }
+    if path.starts_with("/clients/") {
+        let own = ward.client(.Some(steps[2].clone()))?
+        if !own.view { return refused }
+        if steps.len() > 3 { return given(mut ward, if steps[4] == "realm" { .None } else { .Some(steps[5].clone()) }, .ClientScope)? }
+        return "200 view ${own.view} configure ${own.configure} manage ${own.manage}"
+    }
+    if path.starts_with("/roles-by-id/") {
+        let .Some(role) = marrow.role.find(WARDS, steps[2])? else { return "404 " }
+        return if ward.may_see([role.clone()])?[0] { "200 ${role.name ?? ""}" } else { refused }
+    }
+    if path == "/organizations" || path == "/organizations/count" {
+        if path == "/organizations/count" { return "200 ${ward.count_organizations("", false)?}" }
+        return names([own.name.clone() ?? "" for own in ward.list_organizations("", false, false, marrow.Page.all())?])
+    }
+    if !ward.organization(.Some(steps[2].clone()))?.view { return refused }
+    "200 ${steps[2][4..]}"
+}
+
+priv fn listed_texts(value: std.json.Value) -> str { std.text.join(sorted_texts(value), " ") }
+
+/// The one result of the evaluation page for admin permissions.
+priv fn page_line(page: std.json.Value, is_ours: bool) -> str {
+    let result = item(part(page, "results"), 0)
+    if result.is_null() { return "${text_of(part(page, "status"))} nothing" }
+    let voices: Vec<str> = []
+    for voice in items(part(result, "policies")) {
+        let parts = [voice_name(own, is_ours) for own in items(part(voice, if is_ours { "associatedPolicies" } else { "within" }))]
+        parts.sort()
+        voices.push("${voice_name(voice, is_ours)}[${listed_texts(part(voice, "scopes"))}]{${std.text.join(parts, " ")}}")
+    }
+    voices.sort()
+    let name = text_of(if is_ours { part(part(result, "resource"), "name") } else { part(result, "resource") })
+    let allowed = part(result, if is_ours { "allowedScopes" } else { "allowed" })
+    let denied = part(result, if is_ours { "deniedScopes" } else { "denied" })
+    "${text_of(part(page, "status"))} ${ordered(name)} allowed ${listed_texts(allowed)} denied ${listed_texts(denied)} ${std.text.join(voices, ", ")}"
+}
+
+/// What Keycloak answered, in the same words as [[answer]].
+priv fn theirs(path: str, row: std.json.Value) -> str {
+    let status = item(row, 2).encode()
+    let body = item(row, 3)
+    if path.starts_with("evaluate ") { return "200 ${page_line(body, false)}" }
+    if body.is_null() { return "$status " }
+    if body.is_array() { return "$status ${listed_texts(body)}" }
+    if !body.is_object() { return "$status ${text_of(body)}" }
+    if path.starts_with("/users/") { return "$status view ${text_of(part(body, "view"))} manage ${text_of(part(body, "manage"))} roles ${text_of(part(body, "mapRoles"))} groups ${text_of(part(body, "manageGroupMembership"))} impersonate ${text_of(part(body, "impersonate"))} delegate ${text_of(part(body, "delegate"))} password ${text_of(part(body, "resetPassword"))}" }
+    if path.starts_with("/groups/") { return "$status view ${text_of(part(body, "view"))} manage ${text_of(part(body, "manage"))} membership ${text_of(part(body, "manageMembership"))} see ${text_of(part(body, "viewMembers"))} members ${text_of(part(body, "manageMembers"))}" }
+    "$status view ${text_of(part(body, "view"))} configure ${text_of(part(body, "configure"))} manage ${text_of(part(body, "manage"))}"
+}
+
+/// Plays every scenario, or with a bigger step only some of them. The queries are the same for all, so
+/// PostgreSQL gets a part.
+priv fn replay_wards(name: str, step: u64) -> Vec<str> needs { sql.Db, std.sys.Fs, std.sys.Random } fails { sql.Error, std.os.Errno, std.sys.IoError, std.Malformed, std.json.Bad, plasma.Rejected, Refused, Undecided, marrow.client.Unsupported } {
+    let realm = build()?
+    let wrong: Vec<str> = []
+    let count: u64 = 0
+    let scenarios = items(recorded(name)?)
+    for place in 0..scenarios.len() {
+        if place % step != 0 { continue }
+        let scenario = scenarios[place]
+        let title = text_of(part(scenario, "name"))
+        let own_realm = realm.clone()
+        own_realm.admin_permissions_enabled = .Some(title != "switched-off")
+        for own in items(part(scenario, "permissions")) { permit(own)? }
+        let current = "una"
+        let ward = enter(own_realm, current)?
+        for row in items(part(scenario, "asked")) {
+            let who = text_of(item(row, 0))
+            let path = text_of(item(row, 1))
+            if who != current {
+                ward = enter(own_realm, who)?
+                current = who.clone()
+            }
+            let ours = answer(mut ward, path)?
+            let expected = theirs(path, row)
+            count += 1
+            // Only the view was recorded in the matrix, because nothing else can differ.
+            if name == "matrix-answers" && ours.starts_with("200") { ours = "200 true" }
+            if ours != expected { wrong.push("$title $who $path\n  ours   $ours\n  theirs $expected\n  permissions ${part(scenario, "permissions").encode()}") }
+        }
+        for own in items(part(scenario, "permissions")) { lymph.server.delete_policy(WARDS, GUARD, "permission-${text_of(item(own, 0))}")? }
+    }
+    assert count * step > 1000
+    wrong
+}
+
+/// Opens a realm for somebody of the `master` realm, or for somebody of another realm.
+priv fn enter_from(realm: plasma.Realm, home: str, home_name: str, who: str) -> lymph.ward.Ward needs { sql.Db } fails { sql.Error, std.json.Bad } {
+    let claims = std.json.Value.parse("{\"sub\":\"$who\",\"azp\":\"door\"}")?
+    lymph.ward.open(realm, lymph.ward.Administrator { realm_id: home.clone(), realm_name: home_name.clone(), user_id: who.clone(), claims, request: Request { realm: home_name.clone(), address: "127.0.0.1", now: 0 } })?
+}
+
+priv fn counted(mut ward: lymph.ward.Ward) -> str needs { sql.Db } fails { sql.Error, Undecided } {
+    "${ward.count_users(marrow.user.Filter {}) catch { Refused { status, .. } => return "$status", _ => ? }}"
+}
+
+/// Nobody gets more rights by what he does to himself, or from where he comes.
+priv fn check_climbing() needs { sql.Db, std.sys.Fs, std.sys.Random } fails { sql.Error, std.os.Errno, std.sys.IoError, std.Malformed, std.json.Bad, plasma.Rejected, Refused, Undecided, marrow.client.Unsupported } {
+    let realm = build()?
+    realm.admin_permissions_enabled = .Some(true)
+    for own in [
+        r#"["all-users","Users","view,manage,impersonate,map-roles,manage-group-membership","-","una"]"#, r#"["all-groups","Groups","view,manage,manage-membership,view-members","-","una"]"#,
+        r#"["all-roles","Roles","map-role,map-role-composite,map-role-client-scope","-","una"]"#, r#"["all-clients","Clients","view,manage,map-roles,map-roles-composite","-","una"]"#,
+    ] { permit(std.json.Value.parse(own)?)? }
+    let una = enter(realm, "una")?
+    assert una.users(["user-una"])?[0].manage && !una.is_realm_admin()
+    // Admin roles, one by one and through a group.
+    let of_management = marrow.role.list(WARDS, .Some("client-management"), "", marrow.Page.all())?
+    assert of_management.len() > 10
+    for may in una.may_give(of_management, .User { id: "user-una" })? { assert !may }
+    for may in una.may_give(of_management, .Role { id: "role-nurse" })? { assert !may }
+    assert !una.may_assign([of_management[0].clone()], .Group { id: "group-a" })? && una.may_assign(marrow.role.named(WARDS, ["nurse"])?, .Group { id: "group-a" })?
+    assert !una.may_add_member("user-una", "group-bosses")? && !una.may_add_member("user-ann", "group-bosses")? && !una.may_add_user(["group-a", "group-bosses"])? && una.may_add_user(["group-a"])?
+    // Roles and groups that the policies for administrators ask for. Others may have them from her.
+    let warden = marrow.role.named(WARDS, ["warden"])?
+    assert !una.may_give(warden, .User { id: "user-una" })?[0] && una.may_give(warden, .User { id: "user-ann" })?[0]
+    assert !una.may_add_member("user-una", "group-night")? && una.may_add_member("user-ann", "group-night")? && una.may_add_member("user-una", "group-b")?
+    // A group can bring such a role along, also inside another role.
+    marrow.group.add_role(WARDS, "group-child", "role-matron")?
+    assert !una.may_add_member("user-una", "group-deep")? && !una.may_remove_member("user-una", "group-deep")? && una.may_add_member("user-ann", "group-deep")?
+    marrow.user.join_group(WARDS, "user-una", "group-b", .Unmanaged)?
+    let member = enter(realm, "una")?
+    assert !member.may_move_group("group-b", .Some("group-wardens"))? && member.may_move_group("group-a", .Some("group-wardens"))? && !member.may_give(warden, .Group { id: "group-b" })?[0]
+    assert !member.may_move_group("group-b", .Some("group-child"))? && member.may_move_group("group-b", .Some("group-a"))? && !member.may_move_group("group-a", .Some("group-bosses"))?
+    // The secret of a client opens its service account. This one has an admin role that she does not have.
+    assert una.client(.Some("client-lab"))?.manage
+    marrow.user.add_role(WARDS, "user-of-lab", "role-management-manage-realm")?
+    assert !una.client(.Some("client-lab"))?.manage && una.client(.Some("client-lab"))?.view && !una.users(["user-of-lab"])?[0].manage
+    // The permissions themselves, and the client that holds the admin roles.
+    assert !una.authorization(GUARD)?.manage && !una.client(.Some(GUARD))?.manage && !una.client(.Some("client-management"))?.manage && una.client(.Some("client-shop"))?.manage
+    // Somebody with every right may do all of it.
+    let top = enter(realm, "top")?
+    assert top.authorization(GUARD)?.manage && top.may_give(warden, .User { id: "user-top" })?[0] && top.may_add_member("user-top", "group-bosses")? && top.client(.Some("client-lab"))?.manage
+
+    // Another realm: `master` manages through roles of its client for this realm, others not at all.
+    for (home, name) in [("m", "master"), ("o", "other")] {
+        marrow.realm.create(home, plasma.Realm { id: .Some(home.clone()), realm: .Some(name.clone()) })?
+        marrow.client.create(home, "$home-door", plasma.Client { client_id: .Some("door") })?
+        marrow.client.create(home, "$home-wards", plasma.Client { client_id: .Some("wards-realm") })?
+        marrow.role.create(home, .Some("$home-wards"), "$home-users", plasma.Role { name: .Some("manage-users") })?
+        marrow.role.create(home, .None, "$home-admin", plasma.Role { name: .Some("admin") })?
+        for who in ["clerk", "chief"] { marrow.user.create(home, "$home-$who", plasma.User { username: .Some(who.clone()) }, 0)? }
+        marrow.user.add_role(home, "$home-clerk", "$home-users")?
+        marrow.user.add_role(home, "$home-chief", "$home-admin")?
+    }
+    let clerk = enter_from(realm, "m", "master", "m-clerk")?
+    assert clerk.users(["user-ann"])?[0].manage && !clerk.is_realm_admin() && !clerk.client(.Some("client-shop"))?.view && clerk.count_users(marrow.user.Filter {})? == 15
+    // Where a realm has fine-grained permissions, nobody else gives admin roles, also not from `master`.
+    let nurse = marrow.role.named(WARDS, ["nurse"])?
+    assert clerk.may_give(nurse, .User { id: "user-ann" })?[0] && !clerk.may_give([plasma.Role { id: .Some("role-management-query-users"), name: .Some("query-users"), client_role: .Some(true), container_id: .Some("client-management") }], .User { id: "user-ann" })?[0]
+    let plain = realm.clone()
+    plain.admin_permissions_enabled = .None
+    let plain_clerk = enter_from(plain, "m", "master", "m-clerk")?
+    assert plain_clerk.may_give([plasma.Role { id: .Some("role-management-query-users"), name: .Some("query-users"), client_role: .Some(true), container_id: .Some("client-management") }], .User { id: "user-ann" })?[0]
+    // In `master`, a role of an application is no admin role because of its name.
+    marrow.client.create("m", "m-app", plasma.Client { client_id: .Some("app") })?
+    marrow.role.create("m", .Some("m-app"), "m-app-admin", plasma.Role { name: .Some("admin") })?
+    marrow.role.create("m", .None, "m-create", plasma.Role { name: .Some("create-realm") })?
+    marrow.client.create("m", "m-master", plasma.Client { client_id: .Some("master-realm") })?
+    marrow.role.create("m", .Some("m-master"), "m-imitate", plasma.Role { name: .Some("impersonation") })?
+    for (who, role) in [("m-user", "m-app-admin"), ("m-maker", "m-create"), ("m-actor", "m-imitate"), ("m-other", "m-users")] {
+        marrow.user.create("m", who, plasma.User { username: .Some(who.clone()) }, 0)?
+        marrow.user.add_role("m", who, role)?
+    }
+    let actor = enter_from(plasma.Realm { id: .Some("m"), realm: .Some("master") }, "m", "master", "m-actor")?
+    assert [own.impersonate for own in actor.users(["m-user", "m-maker", "m-other", "m-chief"])?] == [true, false, false, false]
+    assert enter_from(realm, "m", "master", "m-chief")?.is_realm_admin()
+    for who in ["o-clerk", "o-chief"] {
+        let stranger = enter_from(realm, "o", "other", who)?
+        assert !stranger.users(["user-ann"])?[0].view && !stranger.is_realm_admin() && !stranger.may_list(.Users)? && counted(mut stranger)? == "403"
+    }
+}
+
+/// Rights can come from permissions alone. Whoever sets a password, or gives a role or a group away, could
+/// use them, so this takes the same rights.
+priv fn check_takeover() needs { sql.Db, std.sys.Fs, std.sys.Random } fails { sql.Error, std.os.Errno, std.sys.IoError, std.Malformed, std.json.Bad, plasma.Rejected, Refused, Undecided, marrow.client.Unsupported } {
+    let realm = build()?
+    realm.admin_permissions_enabled = .Some(true)
+    for own in [
+        r#"["1","Users","view,manage,impersonate,delegate,map-roles,manage-group-membership,reset-password","-","una"]"#,
+        r#"["2","Groups","view,manage,manage-membership","-","una"]"#, r#"["3","Roles","map-role","-","una"]"#, r#"["4","Clients","manage","client-lab,client-shop","una"]"#,
+        // What others have, and she does not.
+        r#"["5","Clients","view","-","rex"]"#, r#"["6","Clients","map-roles","-","warden"]"#, r#"["7","Clients","map-roles-composite","-","wardens-tree"]"#,
+        // What both have, and what everybody but her has.
+        r#"["8","Organizations","view","-","pair"]"#, r#"["9","Organizations","manage","-","not-una"]"#, r#"["10","Organizations","manage","org-red","always"]"#,
+    ] { permit(std.json.Value.parse(own)?)? }
+    let una = enter(realm, "una")?
+    let ids = ["user-ann", "user-una", "user-rex", "user-gil"]
+    let rights = una.users(ids)?
+    for i in 0..ids.len {
+        let is_open = i < 2
+        assert rights[i].view && rights[i].manage == is_open && rights[i].reset_password == is_open && rights[i].impersonate == is_open && rights[i].delegate == is_open
+    }
+    // With a role she would not need the permissions.
+    let max = enter(realm, "max")?
+    assert max.users(["user-rex"])?[0].manage
+    // The roles and groups that would give an account such rights.
+    let warden = marrow.role.named(WARDS, ["warden"])?
+    assert !una.may_assign(warden, .User { id: "user-ann" })? && !una.may_give(warden, .Group { id: "group-a" })?[0] && una.may_assign(marrow.role.named(WARDS, ["nurse"])?, .User { id: "user-ann" })?
+    assert !una.may_add_member("user-ann", "group-night")? && !una.may_add_user(["group-night"])? && una.may_add_member("user-ann", "group-b")?
+    assert !una.may_move_group("group-a", .Some("group-wardens"))? && una.may_move_group("group-a", .Some("group-b"))?
+    // Roles that only let somebody ask for lists are worth nothing here.
+    marrow.user.add_role(WARDS, "user-dan", "role-management-query-realms")?
+    let dan = una.users(["user-dan"])?[0]
+    assert dan.manage && dan.reset_password && !dan.impersonate
+    // Without what a policy names, it would say something else.
+    assert !una.may_delete_group("group-wardens")? && una.may_delete_group("group-b")? && !una.may_delete_client("client-shop")? && una.may_delete_client("client-lab")?
+    let .Some(buyer) = marrow.role.find(WARDS, "role-buyer")? else { fail sql.Error.NotFound }
+    assert una.may_delete_role(buyer)? && !una.may_delete_role(warden[0])?
+    let top = enter(realm, "top")?
+    assert top.may_delete_group("group-wardens")? && top.may_delete_client("client-shop")? && top.may_assign(warden, .User { id: "user-ann" })? && top.users(["user-rex"])?[0].impersonate
+}
+
+test "nobody takes over an account with more rights" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } { check_takeover()? }
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { check_takeover()? }
+        }
+    }
+}
+
+test "no administrator raises himself" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } { check_climbing()? }
+    }
+}
+
+test "limited administrators see and do what they do in Keycloak" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } { expect_none(replay_wards("wards-answers", 1)?) }
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { expect_none(replay_wards("wards-answers", 9)?) }
+        }
+    }
+}
+
+test "permissions for a user, his group, all groups and all users meet as in Keycloak" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } { expect_none(replay_wards("matrix-answers", 1)?) }
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { expect_none(replay_wards("matrix-answers", 9)?) }
+        }
+    }
+}

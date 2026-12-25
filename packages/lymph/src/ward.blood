@@ -1,0 +1,520 @@
+/// What an administrator may do and see in a realm. Admin roles come first. Fine-grained permissions
+/// add to them for administrators of the realm itself.
+namespace lymph.ward
+
+/// The admin roles of a realm. Whoever has one can give himself more, so they need more to be given.
+priv const ADMIN_ROLES: str = "admin create-realm create-client view-realm view-users view-clients view-events view-identity-providers view-authorization view-organizations manage-realm manage-users manage-clients manage-events manage-identity-providers manage-authorization manage-organizations query-users query-clients query-realms query-groups query-organizations impersonation realm-admin"
+
+priv const MASTER: str = "master"
+
+fn is_admin_role(name: str) -> bool { " $ADMIN_ROLES ".contains(" $name ") }
+
+/// What somebody may do with a user. The API shows these as `access`.
+@derive(Copy, Eq, Show)
+pub struct UserRights {
+    pub view: bool = false,
+    pub manage: bool = false,
+    pub map_roles: bool = false,
+    pub manage_group_membership: bool = false,
+    pub impersonate: bool = false,
+    /// Act for the user in a token exchange.
+    pub delegate: bool = false,
+    pub reset_password: bool = false,
+}
+
+@derive(Copy, Eq, Show)
+pub struct GroupRights { pub view: bool = false, pub manage: bool = false, pub manage_membership: bool = false, pub view_members: bool = false, pub manage_members: bool = false }
+
+@derive(Copy, Eq, Show)
+pub struct ClientRights {
+    pub view: bool = false,
+    pub manage: bool = false,
+    pub configure: bool = false,
+    pub map_roles: bool = false,
+    pub map_roles_composite: bool = false,
+    pub map_roles_client_scope: bool = false,
+}
+
+@derive(Copy, Eq, Show)
+pub struct OrganizationRights { pub view: bool = false, pub manage: bool = false }
+
+/// Somebody who calls the admin API, with a token that has been checked.
+pub struct Administrator {
+    /// The id and the name of his own realm.
+    pub realm_id: str,
+    pub realm_name: str,
+    pub user_id: str,
+    /// The claims of the access token.
+    pub claims: std.json.Value,
+    pub request: lymph.Request,
+}
+
+/// An administrator in front of a realm. It holds what was read from the database, so make a new one
+/// for each request.
+pub struct Ward {
+    /// The realm that is managed.
+    realm_id: str,
+    is_master: bool,
+    /// His names of admin roles for this realm.
+    roles: std.BTreeSet<str>,
+    /// The ids of all roles that count for him.
+    counted: std.BTreeSet<str>,
+    /// The same without a look at the client that he uses.
+    held: std.BTreeSet<str>,
+    /// Whether he has every right in the realm.
+    is_realm_admin: bool,
+    /// The client whose roles are the admin roles of this realm, in this realm.
+    management_id: str,
+    /// Whether the realm has fine-grained permissions, and whether they can give him anything. They
+    /// only do that for administrators of the realm itself.
+    is_guarded: bool,
+    is_fine_grained: bool,
+    who: lymph.Identity,
+    context: std.BTreeMap<str, Vec<str>>,
+    guard_id: str = "",
+    guard: Option<lymph.court.Court> = .None,
+    is_loaded: bool = false,
+    /// The groups that he is directly in, and those with all groups above them.
+    direct: std.BTreeSet<str> = std.BTreeSet.new(),
+    above: std.BTreeSet<str> = std.BTreeSet.new(),
+    lack: Option<Lack> = .None,
+    /// The resources of the guard by the id of their object, or by the name of the type.
+    places: std.BTreeMap<str, u64> = std.BTreeMap.new(),
+}
+
+/// Reads who the administrator is. An administrator of another realm than `master` has no rights
+/// outside of his own.
+pub fn open(realm: plasma.Realm, admin: Administrator) -> Ward needs { sql.Db } fails { sql.Error } {
+    let realm_id = realm.id ?? ""
+    let is_same = realm_id == admin.realm_id
+    let is_of_master = admin.realm_name == MASTER
+    let is_master = realm.realm == .Some(MASTER)
+    let effective = marrow.role.effective(admin.realm_id, admin.user_id)?
+    let held = std.BTreeSet.new<str>()
+    for role in effective { let _ = held.insert(role.id.clone() ?? "") }
+    let requester = marrow.client.find_by_client_id(admin.realm_id, claim(admin.claims, "azp"))?
+    let counted = counted_roles(admin, effective, requester)?
+    // Roles for other realms are roles of clients in the master realm.
+    let own_management = if is_master { "$MASTER-realm" } else { "realm-management" }
+    let his_management = if is_of_master && !is_same { "${realm.realm ?? ""}-realm" } else { own_management }
+    let clients: Vec<str> = []
+    for role in effective { if role.client_role == .Some(true) { clients.push(role.container_id.clone() ?? "") } }
+    let directory = marrow.authorization.directory(admin.realm_id, [], [], clients, [], [])?
+    let roles = std.BTreeSet.new<str>()
+    let is_realm_admin = false
+    let realm_roles: Vec<str> = []
+    let of_clients = std.BTreeMap.new<str, Vec<str>>()
+    for role in effective {
+        let name = role.name.clone() ?? ""
+        let counts = counted.contains(role.id ?? "")
+        if role.client_role != .Some(true) {
+            is_realm_admin = is_realm_admin || (is_of_master && name == "admin")
+            if counts { realm_roles.push(name) }
+            continue
+        }
+        let client = directory.clients.get_cloned(role.container_id ?? "") ?? ""
+        if is_same || is_of_master {
+            if client == his_management && counts { let _ = roles.insert(name.clone()) }
+            is_realm_admin = is_realm_admin || (is_same && !is_master && client == "realm-management" && name == "realm-admin")
+        }
+        if counts {
+            let own = of_clients.remove(client) ?? []
+            own.push(name)
+            of_clients.insert(client, own)
+        }
+    }
+    let who = lymph.Identity.of_claims(admin.user_id, admin.claims)
+    who.user_id = admin.user_id.clone()
+    // Stored roles count here, not the ones that the token was made with.
+    for key in who.attributes.keys_cloned() { if key == "kc.realm.roles" || (key.starts_with("kc.client.") && key.ends_with(".roles")) { let _ = who.attributes.remove(key) } }
+    who.attributes.insert("kc.realm.roles", realm_roles)
+    of_clients.for_each { client, own => who.attributes.insert("kc.client.$client.roles", own.clone()) }
+    let management = marrow.client.find_by_client_id(realm_id, own_management)?
+    Ward {
+        realm_id: realm_id.clone(),
+        is_master,
+        roles,
+        counted,
+        held,
+        is_realm_admin,
+        management_id: (management ?? plasma.Client {}).id ?? "",
+        is_guarded: realm.admin_permissions_enabled == .Some(true),
+        is_fine_grained: is_same && realm.admin_permissions_enabled == .Some(true),
+        who,
+        context: admin.request.attributes(who, std.BTreeMap.new()),
+    }
+}
+
+priv fn claim(claims: std.json.Value, name: str) -> str { if claims.get_view(name) is .Some(value) { lymph.text_of(value) } else { "" } }
+
+/// The ids of the roles that count: what the client may put into tokens, and what the token has
+/// anyway.
+priv fn counted_roles(admin: Administrator, effective: Vec<plasma.Role>, client: Option<plasma.Client>) -> std.BTreeSet<str> needs { sql.Db } fails { sql.Error } {
+    let counted = std.BTreeSet.new<str>()
+    let is_full = if client is .Some(own) { own.full_scope_allowed ?? true } else { true }
+    if is_full {
+        for role in effective { let _ = counted.insert(role.id.clone() ?? "") }
+        return counted
+    }
+    let client_id = (client ?? plasma.Client {}).id ?? ""
+    let ids = [role.id.clone() ?? "" for role in marrow.client.roles(admin.realm_id, client_id)?]
+    for role in marrow.role.list(admin.realm_id, .Some(client_id), "", marrow.Page.all())? { ids.push(role.id.clone() ?? "") }
+    let allowed = std.BTreeSet.new<str>()
+    for role in marrow.role.expand(admin.realm_id, ids)? { let _ = allowed.insert(role.id.clone() ?? "") }
+    let token = lymph.Identity.of_claims(admin.user_id, admin.claims)
+    let clients = [role.container_id.clone() ?? "" for role in effective if role.client_role == .Some(true)]
+    let names = marrow.authorization.directory(admin.realm_id, [], [], clients, [], [])?.clients
+    for role in effective {
+        let place = if role.client_role == .Some(true) { "kc.client.${names.get_cloned(role.container_id ?? "") ?? ""}.roles" } else { "kc.realm.roles" }
+        if allowed.contains(role.id ?? "") || lymph.has(token.attributes, place, role.name ?? "") { let _ = counted.insert(role.id.clone() ?? "") }
+    }
+    counted
+}
+
+/// Whether he has one of these admin roles in the realm, such as `manage-realm`. Everything that has
+/// no fine-grained permissions depends on this alone.
+pub fn Ward.has_role(w: Ward, names: [str]) -> bool {
+    for name in names { if w.roles.contains(name) { return true } }
+    false
+}
+
+/// Whether he has every right in the realm: `realm-admin`, or `admin` of the master realm.
+pub fn Ward.is_realm_admin(w: Ward) -> bool { w.is_realm_admin }
+
+// Fine-grained permissions
+
+/// What the permissions for one object say.
+priv struct Verdict {
+    granted: std.BTreeSet<str> = std.BTreeSet.new(),
+    /// The scopes that any permission was about.
+    heard: std.BTreeSet<str> = std.BTreeSet.new(),
+    said: Vec<lymph.court.Said> = [],
+}
+
+/// Reads the permissions of the realm once.
+fn Ward.load(mut w: Ward) needs { sql.Db } fails { sql.Error } {
+    if w.is_loaded { return }
+    w.is_loaded = true
+    if !w.is_fine_grained { return }
+    let .Some(id) = marrow.authorization.guard(w.realm_id)? else { return }
+    let .Some(chart) = marrow.authorization.chart(w.realm_id, id, .All)? else { return }
+    for i in 0..chart.holdings.len() { w.places.insert(chart.holdings[i].name.clone(), i) }
+    // One that names objects is not about the whole type, also if a file says both.
+    let types = std.BTreeSet.new<str>()
+    for kind in lymph.schema.Kind.all() { if w.places.get_cloned(kind.name()) is .Some(place) { let _ = types.insert(chart.holdings[place].id.clone()) } }
+    let naming = std.BTreeSet.new<str>()
+    for link in chart.rule_holdings { if !types.contains(link.target) { let _ = naming.insert(link.source.clone()) } }
+    chart.rule_holdings.retain { link => !types.contains(link.target) || !naming.contains(link.source) }
+    w.guard = .Some(lymph.court.open(w.realm_id, id, chart, w.who.clone(), w.context.clone())?)
+    w.guard_id = id
+    let groups = marrow.group.memberships(w.realm_id, [w.who.id.clone()])?.get_cloned(w.who.id) ?? []
+    for group in groups { let _ = w.direct.insert(group.clone()) }
+    for group in marrow.group.nodes(w.realm_id, groups)?.keys_cloned() { let _ = w.above.insert(group.clone()) }
+}
+
+/// Whether a permission is about everything of its type.
+fn Ward.is_general(w: Ward, court: lymph.court.Court, rule: u64) -> bool {
+    let .Some(place) = w.places.get_cloned(court.chart.rules[rule].resource_type ?? "") else { return false }
+    court.rule_holdings[rule].contains(court.chart.holdings[place].id)
+}
+
+/// The permissions that count for the members of a group: its own, and those of the groups above it that
+/// are about more than its own. `lineage` is the group with its ancestors, nearest first.
+fn Ward.near(w: Ward, court: lymph.court.Court, lineage: Vec<str>) -> Vec<u64> {
+    let found: Vec<u64> = []
+    let covered = std.BTreeSet.new<str>()
+    for i in 0..lineage.len() {
+        let .Some(place) = w.places.get_cloned(lineage[i]) else { continue }
+        for rule in court.about(place) {
+            let is_new = i == 0
+            for scope in court.rule_scopes[rule] { is_new = is_new || !covered.contains(scope) }
+            if is_new { found.push(rule) }
+        }
+        if i == 0 { for rule in found { for scope in court.rule_scopes[rule] { let _ = covered.insert(scope.clone()) } } }
+    }
+    found
+}
+
+/// Hears the permissions about an object, or about a type as a whole. For a user, `groups` are the
+/// groups that he is in, each with its ancestors, nearest first.
+fn Ward.decide(mut w: Ward, kind: lymph.schema.Kind, object: Option<str>, groups: Vec<Vec<str>>) -> Verdict needs { sql.Db } fails { sql.Error, lymph.Undecided } {
+    w.load()?
+    let verdict = Verdict {}
+    let .Some(court) = w.guard.take() else { return verdict }
+    defer { w.guard = .Some(move court) }
+    let type_place = w.places.get_cloned(kind.name())
+    let own_place = if object is .Some(id) { w.places.get_cloned(id) } else { type_place }
+    let sets: Vec<Vec<u64>> = []
+    if own_place is .Some(place) { sets.push(court.about(place)) }
+    for lineage in groups { sets.push(w.near(court, lineage)) }
+    if !groups.is_empty() { if w.places.get_cloned("Groups") is .Some(place) { sets.push(court.about(place)) } }
+    if object.is_some() { if type_place is .Some(place) { sets.push(court.about(place)) } }
+    let seen = std.BTreeSet.new<u64>()
+    let denied = std.BTreeSet.new<str>()
+    // The scopes that were granted for this very object.
+    let granted_here = std.BTreeSet.new<str>()
+    let own_id = if own_place is .Some(place) { court.chart.holdings[place].id.clone() } else { "" }
+    let scopes = kind.scopes()
+    for set in sets {
+        // Refusals go first, so that the order in the database makes no difference.
+        let for_him: Vec<u64> = []
+        let against: Vec<u64> = []
+        for rule in set {
+            if !seen.insert(rule) { continue }
+            let .Some(said) = court.hear(rule)? else { continue }
+            for scope in court.rule_scopes[rule] { let _ = verdict.heard.insert(scope.clone()) }
+            if said.is_granted { for_him.push(rule) } else { against.push(rule) }
+            verdict.said.push(said.clone())
+        }
+        for rule in against {
+            if !own_id.is_empty() && court.rule_holdings[rule].contains(own_id) {
+                for scope in court.rule_scopes[rule] { let _ = denied.insert(scope.clone()) }
+                continue
+            }
+            let is_of_type = court.chart.rules[rule].resource_type == .Some(kind.name())
+            let is_general = w.is_general(court, rule)
+            for scope in scopes {
+                let is_denied = if is_of_type {
+                    // A refusal for the whole type leaves only what was granted for this object, whatever
+                    // scopes the permission is about.
+                    !granted_here.contains(scope)
+                } else {
+                    gives_to_member(kind, court.rule_scopes[rule], scope) && (!is_general || !verdict.granted.contains(scope))
+                }
+                if is_denied { let _ = denied.insert(scope.clone()) }
+            }
+        }
+        for rule in for_him {
+            let is_of_type = court.chart.rules[rule].resource_type == .Some(kind.name())
+            let is_here = court.rule_holdings[rule].contains(own_id)
+            for scope in scopes {
+                if !(is_of_type && lymph.holds(court.rule_scopes[rule], scope)) && !gives_to_member(kind, court.rule_scopes[rule], scope) { continue }
+                let _ = verdict.granted.insert(scope.clone())
+                if is_here { let _ = granted_here.insert(scope.clone()) }
+            }
+        }
+    }
+    for scope in denied.to_vec_cloned() { let _ = verdict.granted.remove(scope) }
+    verdict
+}
+
+/// Whether a permission for a group gives a scope for its members.
+priv fn gives_to_member(kind: lymph.schema.Kind, rule_scopes: Vec<str>, scope: str) -> bool {
+    if kind != .Users { return false }
+    if lymph.schema.member_scope(scope) is .Some(own) { lymph.holds(rule_scopes, own) } else { false }
+}
+
+// Questions
+
+/// What he may do with these users, in the same order. It takes the same number of queries for one as
+/// for a page of them.
+pub fn Ward.users(mut w: Ward, ids: [str]) -> Vec<UserRights> needs { sql.Db } fails { sql.Error, lymph.Undecided } {
+    let general = w.by_role()
+    if !w.is_fine_grained && !general.impersonate { return [general for _id in ids] }
+    let rights: Vec<UserRights> = Vec.with_capacity(ids.len)
+    let memberships = if w.is_fine_grained { marrow.group.memberships(w.realm_id, ids)? } else { std.BTreeMap.new() }
+    let all: Vec<str> = []
+    memberships.for_each { _user, groups => for group in groups { all.push(group.clone()) } }
+    let nodes = marrow.group.nodes(w.realm_id, all)?
+    let doubtful: Vec<str> = []
+    for id in ids {
+        let own = general
+        if w.is_fine_grained {
+            let verdict = w.decide(.Users, .Some(id.clone()), lineages(memberships.get_cloned(id) ?? [], nodes))?
+            own.view = own.view || verdict.granted.contains("view")
+            own.manage = own.manage || verdict.granted.contains("manage")
+            own.map_roles = own.map_roles || verdict.granted.contains("map-roles")
+            own.manage_group_membership = own.manage_group_membership || verdict.granted.contains("manage-group-membership")
+            own.impersonate = own.impersonate || verdict.granted.contains("impersonate")
+            own.delegate = verdict.granted.contains("delegate")
+            // Without a word about passwords, whoever manages the user sets them too.
+            own.reset_password = own.reset_password || verdict.granted.contains(if verdict.heard.contains("reset-password") { "reset-password" } else { "manage" })
+        }
+        if own.impersonate || own.delegate || own.manage != general.manage || own.reset_password != general.reset_password { doubtful.push(id.clone()) }
+        rights.push(own)
+    }
+    if doubtful.is_empty() || w.is_realm_admin { return rights }
+    let stronger = w.stronger_than_him(doubtful)?
+    for i in 0..ids.len {
+        if stronger.by_any_role.contains(ids[i]) {
+            rights[i].impersonate = false
+            rights[i].delegate = false
+        }
+        if !stronger.really.contains(ids[i]) { continue }
+        // Whoever controls the account of somebody with more rights has these rights himself. What his
+        // own admin roles give him stays.
+        rights[i].impersonate = rights[i].impersonate && general.impersonate
+        rights[i].delegate = false
+        rights[i].manage = general.manage
+        rights[i].reset_password = general.reset_password
+    }
+    rights
+}
+
+/// What he may do with users as a whole: `manage` is needed to add one, and `view` for things that are
+/// not about one user.
+pub fn Ward.users_in_general(mut w: Ward) -> UserRights needs { sql.Db } fails { sql.Error, lymph.Undecided } {
+    let own = w.by_role()
+    let verdict = w.decide(.Users, .None, [])?
+    own.view = own.view || verdict.granted.contains("view")
+    own.manage = own.manage || verdict.granted.contains("manage")
+    own.map_roles = own.map_roles || verdict.granted.contains("map-roles")
+    own.manage_group_membership = own.manage_group_membership || verdict.granted.contains("manage-group-membership")
+    own.impersonate = own.impersonate || verdict.granted.contains("impersonate")
+    own
+}
+
+priv fn Ward.by_role(w: Ward) -> UserRights {
+    let manages = w.has_role(["manage-users"])
+    UserRights { view: w.has_role(["manage-users", "view-users"]), manage: manages, map_roles: manages, manage_group_membership: manages, impersonate: w.has_role(["impersonation"]), reset_password: manages }
+}
+
+/// Each direct group with its ancestors.
+fn lineages(groups: Vec<str>, nodes: std.BTreeMap<str, marrow.group.Node>) -> Vec<Vec<str>> {
+    let found: Vec<Vec<str>> = []
+    for group in groups {
+        let own: Vec<str> = []
+        let at = Option<str>.Some(group.clone())
+        while at is .Some(id) {
+            if lymph.holds(own, id) { break }
+            own.push(id.clone())
+            at = if nodes.get_view(id) is .Some(node) { node.parent_id.clone() } else { Option<str>.None }
+        }
+        found.push(own)
+    }
+    found
+}
+
+/// Users who have rights in the realm that he does not have.
+priv struct Stronger {
+    /// Those with an admin role that he does not have.
+    by_any_role: std.BTreeSet<str> = std.BTreeSet.new(),
+    /// Those with a role that does more than let somebody ask for lists, or with rights that come from
+    /// permissions.
+    really: std.BTreeSet<str> = std.BTreeSet.new(),
+}
+
+priv fn Ward.stronger_than_him(mut w: Ward, ids: [str]) -> Stronger needs { sql.Db } fails { sql.Error, lymph.Undecided } {
+    let lacking = std.BTreeMap.new<str, bool>()
+    let roles = marrow.role.named(w.realm_id, [name.clone() for name in ADMIN_ROLES.split(" ")])?
+    let are_admin = w.are_admin_roles(roles)?
+    for i in 0..roles.len() {
+        let name = roles[i].name ?? ""
+        let is_his = if roles[i].container_id == .Some(w.management_id.clone()) { w.roles.contains(name) } else { w.counted.contains(roles[i].id ?? "") }
+        if are_admin[i] && !is_his { lacking.insert(roles[i].id.clone() ?? "", !name.starts_with("query-")) }
+    }
+    let held = marrow.role.held_by(w.realm_id, ids)?
+    let found = Stronger { really: w.favoured(ids, held)? }
+    held.for_each { user, own =>
+        for role in own {
+            let .Some(is_real) = lacking.get_cloned(role) else { continue }
+            let _ = found.by_any_role.insert(user.clone())
+            if is_real { let _ = found.really.insert(user.clone()) }
+        }
+    }
+    found
+}
+
+/// What he may do with a group, or with groups as a whole.
+pub fn Ward.group(mut w: Ward, id: Option<str>) -> GroupRights needs { sql.Db } fails { sql.Error, lymph.Undecided } {
+    let manages = w.has_role(["manage-users"])
+    if manages { return GroupRights { view: true, manage: true, manage_membership: true, view_members: true, manage_members: true } }
+    let views = w.has_role(["view-users"])
+    let granted = w.decide(.Groups, id, [])?.granted
+    GroupRights {
+        view: views || granted.contains("view"),
+        manage: granted.contains("manage"),
+        manage_membership: granted.contains("manage-membership"),
+        view_members: views || granted.contains("view-members"),
+        manage_members: granted.contains("manage-members"),
+    }
+}
+
+/// What he may do with a client, or with clients as a whole. Client scopes depend on the rights for
+/// clients as a whole.
+pub fn Ward.client(mut w: Ward, id: Option<str>) -> ClientRights needs { sql.Db } fails { sql.Error, lymph.Undecided } {
+    let granted = w.decide(.Clients, id, [])?.granted
+    let manages = w.has_role(["manage-clients"])
+    if !manages && granted.contains("manage") {
+        // Whoever has the secret of a client can act as its service account.
+        let account = if id is .Some(own) { marrow.user.find_service_account(w.realm_id, own)? } else { Option<plasma.User>.None }
+        let user_id = (account ?? plasma.User {}).id ?? ""
+        manages = w.is_realm_admin || user_id.is_empty() || !w.stronger_than_him([user_id.clone()])?.really.contains(user_id)
+    }
+    // The clients that hold the admin roles and permissions are not for the pages of clients.
+    if id is .Some(own) { if w.is_internal(own)? { manages = false } }
+    ClientRights {
+        view: w.has_role(["manage-clients", "view-clients"]) || granted.contains("view"),
+        manage: manages,
+        configure: manages,
+        map_roles: granted.contains("map-roles"),
+        map_roles_composite: granted.contains("map-roles-composite"),
+        map_roles_client_scope: granted.contains("map-roles-client-scope"),
+    }
+}
+
+priv fn Ward.is_internal(mut w: Ward, id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    if id == w.management_id || marrow.authorization.guard(w.realm_id)? == .Some(id.clone()) { return true }
+    if !w.is_master { return false }
+    let client = marrow.client.find(w.realm_id, id)?
+    ((client ?? plasma.Client {}).client_id ?? "").ends_with("-realm")
+}
+
+/// What he may do with an organization, or with organizations as a whole.
+pub fn Ward.organization(mut w: Ward, id: Option<str>) -> OrganizationRights needs { sql.Db } fails { sql.Error, lymph.Undecided } {
+    if w.has_role(["manage-organizations", "manage-realm"]) { return OrganizationRights { view: true, manage: true } }
+    let granted = w.decide(.Organizations, id, [])?.granted
+    OrganizationRights { view: w.has_role(["view-organizations"]) || granted.contains("view"), manage: granted.contains("manage") }
+}
+
+/// Whether he may see (`view`) or change the authorization settings of a client. Those of the client
+/// with the admin permissions are the realm's own, because they give rights to administrators.
+pub fn Ward.authorization(mut w: Ward, client_id: str) -> OrganizationRights needs { sql.Db } fails { sql.Error, lymph.Undecided } {
+    if marrow.authorization.guard(w.realm_id)? == .Some(client_id.clone()) { return OrganizationRights { view: w.has_role(["manage-realm", "view-realm"]), manage: w.has_role(["manage-realm"]) } }
+    let own = w.client(.Some(client_id.clone()))?
+    OrganizationRights { view: w.has_role(["manage-authorization", "view-authorization"]) || own.view, manage: w.has_role(["manage-authorization", "manage-clients"]) || own.manage }
+}
+
+/// What the permissions of the realm say about him and one object, for the evaluation page. `object` is
+/// the id of the object, or the name of the type for all of them. `scopes` are the ones that were
+/// picked, or none for all of the type.
+///
+/// The person on the page is the administrator here: open a ward for him with a token of the client
+/// that was picked.
+pub fn Ward.examine(mut w: Ward, kind: lymph.schema.Kind, object: str, scopes: [str]) -> lymph.report.Report needs { sql.Db } fails { sql.Error, lymph.Undecided } {
+    let is_type = object == kind.name()
+    let groups: Vec<Vec<str>> = []
+    if kind == .Users && !is_type {
+        let own = marrow.group.memberships(w.realm_id, [object.clone()])?.get_cloned(object) ?? []
+        groups = lineages(own, marrow.group.nodes(w.realm_id, own)?)
+    }
+    let verdict = w.decide(kind, if is_type { Option<str>.None } else { .Some(object.clone()) }, groups)?
+    let .Some(court) = w.guard else { return lymph.report.Report { is_granted: false } }
+    if verdict.said.is_empty() { return lymph.report.Report { is_granted: false } }
+    let ids = std.BTreeMap.new<str, str>()
+    for scope in marrow.authorization.scopes(w.realm_id, w.guard_id, marrow.authorization.ScopeFilter {}, marrow.Page.all())? { ids.insert(scope.name.clone() ?? "", scope.id.clone() ?? "") }
+    let asked = if scopes.len == 0 { kind.scopes() } else { [scope.clone() for scope in scopes] }
+    let allowed = [scope.clone() for scope in asked if verdict.granted.contains(scope)]
+    let is_granted = !allowed.is_empty()
+    let shown = if is_granted { allowed.clone() } else { asked.clone() }
+    let voices: Vec<lymph.report.Voice> = []
+    for said in verdict.said {
+        let own = lymph.report.voice(court, said)
+        own.scopes = court.rule_scopes[said.rule].clone()
+        own.resource_type = court.chart.rules[said.rule].resource_type.clone()
+        voices.push(own)
+    }
+    let name = if is_type { object.clone() } else { lymph.schema.object_names(w.realm_id, kind, [object.clone()])?.get_cloned(object) ?? object }
+    let result = lymph.report.Result {
+        id: .Some(if w.places.get_cloned(object) is .Some(place) { court.chart.holdings[place].id.clone() } else { object.clone() }),
+        name: "$name with scopes [${std.text.join(lymph.report.sorted(shown), ", ")}]",
+        is_granted,
+        scopes: with_ids(shown, ids),
+        allowed: with_ids(allowed, ids),
+        denied: with_ids([scope.clone() for scope in asked if !verdict.granted.contains(scope)], ids),
+        voices,
+    }
+    lymph.report.Report { is_granted, results: [result] }
+}
+
+priv fn with_ids(scopes: Vec<str>, ids: std.BTreeMap<str, str>) -> Vec<(str, str)> { [(ids.get_cloned(scope) ?? "", scope.clone()) for scope in scopes] }

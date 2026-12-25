@@ -1,0 +1,714 @@
+/// Changes of resource servers: their settings, scopes, resources and policies, one by one or all
+/// together from an export.
+///
+/// Nothing here checks who asks. The caller does that first. Each function works in one transaction,
+/// and also in one that the caller has open.
+namespace lymph.server
+
+/// Keycloak's columns take no more, and an index of PostgreSQL has a limit too.
+priv const MAX_LENGTH: u64 = 255
+
+priv fn missing() -> lymph.Refused { lymph.Refused { status: 404, error: .Some("HTTP 404 Not Found") } }
+
+/// Fails if a text does not fit.
+priv fn fit(text: Option<str>, what: str) fails { lymph.Refused } { if plasma.java.length(text ?? "") > MAX_LENGTH { fail lymph.wrong("The $what is longer than $MAX_LENGTH characters.") } }
+
+priv fn named(name: Option<str>, what: str) -> str fails { lymph.Refused } {
+    fit(name, what)?
+    let own = name.clone() ?? ""
+    if own.is_empty() { fail lymph.wrong("The $what is missing.") }
+    own
+}
+
+/// What a taken name or id leads to.
+priv fn taken() -> lymph.Refused { lymph.Refused { status: 409, error: .Some("conflict"), error_description: .Some("Duplicate resource error") } }
+
+/// The client that holds admin permissions has a fixed set of scopes and resources.
+priv fn refuse_guard(realm_id: str, server: str) needs { sql.Db } fails { sql.Error, lymph.Refused } {
+    if marrow.authorization.guard(realm_id)? == .Some(server.clone()) { fail lymph.wrong("Not supported for this client.") }
+}
+
+// Settings
+
+/// The settings as `GET .../authz/resource-server` answers.
+pub fn show(realm_id: str, server: str) -> plasma.ResourceServer needs { sql.Db } fails { sql.Error, lymph.Refused } {
+    let own = marrow.authorization.find_server(realm_id, server)? ?? fail missing()
+    let names = marrow.authorization.directory(realm_id, [], [], [server.clone()], [], [])?
+    own.id = .Some(server.clone())
+    own.client_id = .Some(server.clone())
+    own.name = names.clients.get_cloned(server)
+    if marrow.authorization.guard(realm_id)? == .Some(server.clone()) { own.authorization_schema = .Some(lymph.schema.shown()) }
+    own
+}
+
+/// Changes the enforcement mode, the decision strategy and whether the client may manage resources.
+pub fn change(realm_id: str, server: str, settings: plasma.ResourceServer) needs { sql.Db } fails { sql.Error, lymph.Refused } {
+    refuse_guard(realm_id, server)?
+    if marrow.authorization.find_server(realm_id, server)?.is_none() { fail missing() }
+    marrow.authorization.update_server(realm_id, server, settings)?
+}
+
+/// Everything about a server, with names in place of ids, as a client carries it in an export of the
+/// realm. Policies that users made for what they own are not part of it.
+pub fn export(realm_id: str, server: str) -> Option<plasma.ResourceServer> needs { sql.Db } fails { sql.Error } {
+    let .Some(own) = marrow.authorization.find_server(realm_id, server)? else { return .None }
+    let resources = marrow.authorization.resources(realm_id, server, marrow.authorization.ResourceFilter {}, marrow.Page.all())?
+    let policies = marrow.authorization.policies(realm_id, server, marrow.authorization.PolicyFilter {}, marrow.Page.all())?
+    let scopes = marrow.authorization.scopes(realm_id, server, marrow.authorization.ScopeFilter {}, marrow.Page.all())?
+    let names = std.BTreeMap.new<str, str>()
+    for scope in scopes { names.insert(scope.id.clone() ?? "", scope.name.clone() ?? "") }
+    for resource in resources { names.insert(resource.id.clone() ?? "", resource.name.clone() ?? "") }
+    for policy in policies { names.insert(policy.id.clone() ?? "", policy.name.clone() ?? "") }
+    let wanted = lymph.settings.Names {}
+    for policy in policies { wanted.add_stored(policy.type ?? "", policy.config ?? std.BTreeMap.new()) }
+    let directory = wanted.directory(realm_id)?
+    for resource in mut resources {
+        resource.id = .None
+        let owner = resource.owner.take() ?? plasma.ResourceOwner {}
+        if owner.id != .Some(server.clone()) { resource.owner = .Some(plasma.ResourceOwner { name: owner.name }) }
+        for i in 0..resource.scopes.len() { resource.scopes[i] = plasma.AuthorizationScope { name: resource.scopes[i].name.clone() } }
+    }
+    let plain: Vec<plasma.Policy> = []
+    let permissions: Vec<plasma.Policy> = []
+    for policy in move policies {
+        let config = lymph.settings.export(policy, directory)
+        for (key, ids) in [("scopes", policy.scopes ?? []), ("resources", policy.resources ?? []), ("applyPolicies", policy.policies ?? [])] {
+            if !ids.is_empty() { config.insert(key.clone(), .Some(plasma.encode([names.get_cloned(id) ?? "" for id in ids if names.contains(id)]))) }
+        }
+        let shown = plasma.Policy { name: policy.name.clone(), type: policy.type.clone(), description: policy.description.clone(), logic: policy.logic, decision_strategy: policy.decision_strategy, config: .Some(move config) }
+        if policy.type == .Some("resource") || policy.type == .Some("scope") { permissions.push(shown) } else { plain.push(shown) }
+    }
+    std.Vec.append_move(mut plain, permissions)
+    for scope in mut scopes { scope.id = .None }
+    own.id = .None
+    own.client_id = .None
+    own.name = .None
+    own.resources = .Some(move resources)
+    own.policies = .Some(move plain)
+    own.scopes = .Some(move scopes)
+    .Some(own)
+}
+
+/// [[export]] for the API, which has it for other clients than the one with admin permissions.
+pub fn export_settings(realm_id: str, server: str) -> plasma.ResourceServer needs { sql.Db } fails { sql.Error, lymph.Refused } {
+    refuse_guard(realm_id, server)?
+    export(realm_id, server)? ?? fail missing()
+}
+
+/// [[restore]] for the API.
+pub fn import_settings(realm_id: str, server: str, settings: plasma.ResourceServer) needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, lymph.Refused } {
+    refuse_guard(realm_id, server)?
+    restore(realm_id, server, settings)?
+}
+
+/// Makes a client a resource server with these settings, or merges them into what it has. A thing
+/// that is there already, by id or by name, is changed. The rest stays.
+///
+/// This is how the `authorizationSettings` of a client come in from an export of a realm. Call it
+/// after users, roles, groups, clients and client scopes are there, because policies name them.
+pub fn restore(realm_id: str, server: str, settings: plasma.ResourceServer) needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, lymph.Refused } {
+    sql.tx_write(|mut tx: sql.Tx| -> () { provide { sql.InTx(tx.id()) } { merge(realm_id, server, settings)? } }) catch {
+        sql.Error.UniqueViolation { .. } => fail taken(),
+        _ => ?,
+    }
+}
+
+priv fn merge(realm_id: str, server: str, settings: plasma.ResourceServer) needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, lymph.Refused } {
+    let is_new = marrow.authorization.find_server(realm_id, server)?.is_none()
+    if is_new { marrow.authorization.create_server(realm_id, server, settings)? } else { marrow.authorization.update_server(realm_id, server, settings)? }
+    let shelf = Shelf.load(realm_id, server)?
+    for scope in settings.scopes ?? [] { let _ = shelf.place_scope(scope, true)? }
+    let resources = settings.resources ?? []
+    let owners: Vec<str> = []
+    for resource in resources { if resource.owner is .Some(owner) { owners.push(owner.name.clone() ?? (owner.id.clone() ?? "")) } }
+    let users = marrow.authorization.look_up(realm_id, owners, [], [], [], [])?.users
+    let known = std.BTreeMap.new<str, str>()
+    for own in marrow.authorization.holdings(realm_id, server, marrow.authorization.ResourceFilter {}, marrow.Page.all())? {
+        known.insert(own.id.clone(), own.id.clone())
+        known.insert(owned_name(own.owner_id, own.name), own.id.clone())
+    }
+    let fresh: Vec<plasma.Resource> = []
+    let changed: Vec<plasma.Resource> = []
+    for resource in resources {
+        let own = shelf.furnish(resource)?
+        let owner = owner_of(server, resource.owner, users)?
+        own.owner = .Some(plasma.ResourceOwner { id: .Some(owner.clone()) })
+        let key = resource.id.clone() ?? owned_name(owner, own.name ?? "")
+        if known.get_cloned(key) is .Some(id) {
+            own.id = .Some(id)
+            changed.push(own)
+        } else {
+            let id = if resource.id is .Some(given) { given.clone() } else { plasma.new_id()? }
+            own.id = .Some(id.clone())
+            known.insert(id.clone(), id.clone())
+            known.insert(owned_name(owner, own.name ?? ""), id)
+            fresh.push(own)
+        }
+    }
+    shelf.save()?
+    if !fresh.is_empty() { marrow.authorization.add_resources(realm_id, server, fresh)? }
+    for own in changed { marrow.authorization.update_resource(realm_id, server, own)? }
+    merge_policies(realm_id, server, shelf, settings.policies ?? [])?
+}
+
+/// A resource is known by its name and its owner.
+priv fn owned_name(owner: str, name: str) -> str { "$owner\0$name" }
+
+/// As in Keycloak, an owner with a name that no user has leaves the resource to the server.
+priv fn owner_of(server: str, owner: Option<plasma.ResourceOwner>, users: std.BTreeMap<str, str>) -> str fails { lymph.Refused } {
+    let .Some(own) = owner else { return server.clone() }
+    if own.name is .Some(name) { if users.get_cloned(name) is .Some(id) { return id } }
+    let .Some(id) = own.id else { return server.clone() }
+    if id == server { return id.clone() }
+    users.get_cloned(id) ?? fail lymph.wrong("Owner must be a valid username or user identifier. If the resource server, the client id or null.")
+}
+
+/// The scopes of a server, with the ones that a request adds.
+priv struct Shelf {
+    realm_id: str,
+    server: str,
+    /// Ids by id and by name.
+    ids: std.BTreeMap<str, str>,
+    names: std.BTreeMap<str, str>,
+    fresh: Vec<plasma.AuthorizationScope> = [],
+    changed: Vec<plasma.AuthorizationScope> = [],
+}
+
+priv fn Shelf.load(realm_id: str, server: str) -> Shelf needs { sql.Db } fails { sql.Error } {
+    let shelf = Shelf { realm_id: realm_id.clone(), server: server.clone(), ids: std.BTreeMap.new(), names: std.BTreeMap.new() }
+    for scope in marrow.authorization.scopes(realm_id, server, marrow.authorization.ScopeFilter {}, marrow.Page.all())? {
+        shelf.ids.insert(scope.id.clone() ?? "", scope.id.clone() ?? "")
+        shelf.names.insert(scope.name.clone() ?? "", scope.id.clone() ?? "")
+    }
+    shelf
+}
+
+/// The id of a scope. One that is not there is made. `can_change` also takes over the other fields.
+priv fn Shelf.place_scope(mut s: Shelf, scope: plasma.AuthorizationScope, can_change: bool) -> str needs { std.sys.Random } fails { std.os.Errno, lymph.Refused } {
+    let found = if scope.id is .Some(id) { s.ids.get_cloned(id) } else { s.names.get_cloned(scope.name ?? "") }
+    if found.is_none() || can_change {
+        let _ = named(scope.name, "name of a scope")?
+        fit(scope.display_name, "display name of a scope")?
+        fit(scope.icon_uri, "icon of a scope")?
+    }
+    let own = plasma.AuthorizationScope { name: scope.name.clone(), display_name: scope.display_name.clone(), icon_uri: scope.icon_uri.clone() }
+    if found is .Some(id) {
+        if can_change {
+            own.id = .Some(id.clone())
+            s.names.insert(scope.name.clone() ?? "", id.clone())
+            s.changed.push(own)
+        }
+        return id
+    }
+    let id = if scope.id is .Some(given) { given.clone() } else { plasma.new_id()? }
+    own.id = .Some(id.clone())
+    s.ids.insert(id.clone(), id.clone())
+    s.names.insert(scope.name.clone() ?? "", id.clone())
+    s.fresh.push(own)
+    id
+}
+
+/// A resource that is ready to store: checked, and with ids for its scopes.
+priv fn Shelf.furnish(mut s: Shelf, resource: plasma.Resource) -> plasma.Resource needs { std.sys.Random } fails { std.os.Errno, lymph.Refused } {
+    let _ = named(resource.name, "name of a resource")?
+    fit(resource.type, "type of a resource")?
+    fit(resource.display_name, "display name of a resource")?
+    fit(resource.icon_uri, "icon of a resource")?
+    for uri in resource.uris ?? [] {
+        if lymph.path.complain(uri) is .Some(reason) { fail lymph.wrong("URI [$uri] is not a valid template: $reason") }
+        fit(.Some(uri.clone()), "URI of a resource")?
+    }
+    let own = resource.clone()
+    let scopes: Vec<plasma.AuthorizationScope> = []
+    for scope in resource.scopes { scopes.push(plasma.AuthorizationScope { id: .Some(s.place_scope(scope, false)?) }) }
+    own.scopes = scopes
+    if plasma.java.is_blank(own.type ?? "") { own.type = .None }
+    own
+}
+
+priv fn Shelf.save(mut s: Shelf) needs { sql.Db } fails { sql.Error } {
+    if !s.fresh.is_empty() { marrow.authorization.add_scopes(s.realm_id, s.server, s.fresh)? }
+    for scope in s.changed { marrow.authorization.update_scope(s.realm_id, s.server, scope)? }
+    s.fresh = []
+    s.changed = []
+}
+
+/// A list of names or ids from the settings of an exported policy.
+priv fn linked(list: Option<Vec<str>>, policy: plasma.Policy, key: str) -> Option<Vec<str>> fails { lymph.Refused } {
+    if list is .Some(own) { return .Some(own.clone()) }
+    let config = policy.config ?? std.BTreeMap.new()
+    if (config.get_cloned(key) ?? .None).is_none() { return .None }
+    .Some(lymph.settings.listed<str>(policy.name ?? "", config, key)?)
+}
+
+/// Ids for a list of texts, which are ids or names. `before` and `after` go around one that is neither
+/// to tell what is wrong.
+priv fn found(texts: Vec<str>, ids: std.BTreeMap<str, str>, names: std.BTreeMap<str, str>, before: str, after: str) -> Vec<str> fails { lymph.Refused } {
+    let all: Vec<str> = []
+    let seen = std.BTreeSet.new<str>()
+    for text in texts {
+        if text.is_empty() { continue }
+        let id = ids.get_cloned(text) ?? (names.get_cloned(text) ?? fail lymph.wrong("$before$text$after"))
+        if seen.insert(id.clone()) { all.push(id) }
+    }
+    all
+}
+
+/// Stores the policies of an export. They may name each other in any order.
+priv fn merge_policies(realm_id: str, server: str, shelf: Shelf, policies: Vec<plasma.Policy>) needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, lymph.Refused } {
+    if policies.is_empty() { return }
+    let names = std.BTreeMap.new<str, str>()
+    let ids = std.BTreeMap.new<str, str>()
+    for link in marrow.authorization.policy_names(realm_id, server)? {
+        ids.insert(link.source.clone(), link.source.clone())
+        names.insert(link.target.clone(), link.source.clone())
+    }
+    let old = std.BTreeSet.new<str>()
+    let drafts = std.BTreeMap.new<str, plasma.Policy>()
+    let order: Vec<str> = []
+    let wanted = lymph.settings.Names {}
+    for policy in policies {
+        let name = named(policy.name, "name of a policy")?
+        let type = policy.type ?? ""
+        if !lymph.settings.is_known(type) { fail lymph.settings.refuse_type(name, type) }
+        fit(policy.description, "description of a policy")?
+        let known = ids.get_cloned(policy.id ?? "")
+        if known.is_none() { known = names.get_cloned(name) }
+        let id = known.clone() ?? (policy.id.clone() ?? plasma.new_id()?)
+        if known.is_some() && !drafts.contains(id) { let _ = old.insert(id.clone()) }
+        if !drafts.contains(id) { order.push(id.clone()) }
+        ids.insert(id.clone(), id.clone())
+        names.insert(name, id.clone())
+        wanted.add(lymph.settings.read(type, policy.name ?? "", policy.config ?? std.BTreeMap.new())?)
+        drafts.insert(id, policy.clone())
+    }
+    let book = wanted.look_up(realm_id)?
+    let holding_ids = std.BTreeMap.new<str, str>()
+    let holding_names = std.BTreeMap.new<str, str>()
+    for own in marrow.authorization.holdings(realm_id, server, marrow.authorization.ResourceFilter {}, marrow.Page.all())? {
+        holding_ids.insert(own.id.clone(), own.id.clone())
+        // The names of an export do not tell who owns a resource. What the server owns comes first.
+        if own.owner_id == server || !holding_names.contains(own.name) { holding_names.insert(own.name.clone(), own.id.clone()) }
+    }
+    let stored = std.BTreeMap.new<str, plasma.Policy>()
+    if !old.is_empty() {
+        for own in marrow.authorization.policies(realm_id, server, marrow.authorization.PolicyFilter { ids: .Some(old.to_vec_cloned()), any_owner: true }, marrow.Page.all())? { stored.insert(own.id.clone() ?? "", own.clone()) }
+    }
+    let fresh: Vec<plasma.Policy> = []
+    let changed: Vec<plasma.Policy> = []
+    for id in order {
+        let policy = drafts.remove(id) ?? plasma.Policy {}
+        let name = policy.name ?? ""
+        let before = stored.remove(id)
+        let config = policy.config.clone() ?? std.BTreeMap.new()
+        let form = lymph.settings.read(policy.type ?? "", name, config)?
+        let own = plasma.Policy {
+            id: .Some(id.clone()),
+            name: policy.name.clone(),
+            type: policy.type.clone(),
+            description: policy.description.clone(),
+            logic: policy.logic,
+            decision_strategy: policy.decision_strategy,
+            owner: policy.owner.clone(),
+            resource_type: type_of(if policy.resource_type.is_some() { policy.resource_type.clone() } else { config.get_cloned("defaultResourceType") ?? .None }),
+        }
+        let fail_with = "Error while importing policy [$name]."
+        own.policies = match linked(policy.policies, policy, "applyPolicies")? {
+            .Some(texts) => .Some(found(texts, ids, names, "$fail_with Policy with name [", "] not defined.")?),
+            .None => if before is .Some(old_one) { old_one.policies.clone() } else { .None },
+        }
+        own.resources = match linked(policy.resources, policy, "resources")? {
+            .Some(texts) => .Some(found(texts, holding_ids, holding_names, "$fail_with Resource with id or name [", "] does not exist or is not owned by the resource server")?),
+            .None => if before is .Some(old_one) { old_one.resources.clone() } else { .None },
+        }
+        own.scopes = match linked(policy.scopes, policy, "scopes")? {
+            .Some(texts) => .Some(found(texts, shelf.ids, shelf.names, "$fail_with Scope with id or name [", "] does not exist")?),
+            .None => if before is .Some(old_one) { old_one.scopes.clone() } else { .None },
+        }
+        for key in ["applyPolicies", "resources", "scopes", "defaultResourceType"] { let _ = config.remove(key) }
+        for (key, value) in move lymph.settings.check(mut form, book, true)? { if value.is_some() || config.contains(key) { config.insert(key, value) } }
+        own.config = .Some(config)
+        if before.is_some() { changed.push(own) } else { fresh.push(own) }
+    }
+    let all = [own.clone() for own in fresh]
+    for own in changed { all.push(own.clone()) }
+    refuse_circles(realm_id, server, all)?
+    if !fresh.is_empty() { marrow.authorization.add_policies(realm_id, server, fresh)? }
+    for own in changed { marrow.authorization.update_policy(realm_id, server, own)? }
+}
+
+priv fn type_of(text: Option<str>) -> Option<str> { if plasma.java.is_blank(text ?? "") { .None } else { text.clone() } }
+
+/// Fails if one of these policies would contain itself, however deep. The lock on the server makes
+/// sure that nobody else adds a part of a circle meanwhile.
+priv fn refuse_circles(realm_id: str, server: str, policies: Vec<plasma.Policy>) needs { sql.Db } fails { sql.Error, lymph.Refused } {
+    let is_flat = true
+    for policy in policies { is_flat = is_flat && (policy.policies ?? []).is_empty() }
+    if is_flat { return }
+    let below = std.BTreeMap.new<str, Vec<str>>()
+    let replaced = std.BTreeMap.new<str, str>()
+    for policy in policies {
+        replaced.insert(policy.id.clone() ?? "", policy.name.clone() ?? "")
+        below.insert(policy.id.clone() ?? "", policy.policies.clone() ?? [])
+    }
+    for link in marrow.authorization.children(realm_id, server)? {
+        if replaced.contains(link.source) { continue }
+        let own = below.remove(link.source) ?? []
+        own.push(link.target.clone())
+        below.insert(link.source.clone(), own)
+    }
+    // Leaves are taken away until nothing is left, or only circles and what contains them.
+    let above = std.BTreeMap.new<str, Vec<str>>()
+    let open = std.BTreeMap.new<str, u64>()
+    let ready: Vec<str> = []
+    for id in below.keys_cloned() {
+        let children = below.get_cloned(id) ?? []
+        open.insert(id.clone(), children.len())
+        if children.is_empty() { ready.push(id.clone()) }
+        for child in children {
+            let own = above.remove(child) ?? []
+            own.push(id.clone())
+            above.insert(child.clone(), own)
+            if !below.contains(child) && !open.contains(child) {
+                open.insert(child.clone(), 0)
+                ready.push(child.clone())
+            }
+        }
+    }
+    while !ready.is_empty() {
+        let id = ready.pop() ?? ""
+        let _ = open.remove(id)
+        for parent in above.remove(id) ?? [] {
+            let left = (open.get_cloned(parent) ?? 1) - 1
+            open.insert(parent.clone(), left)
+            if left == 0 { ready.push(parent.clone()) }
+        }
+    }
+    for policy in policies { if open.contains(policy.id ?? "") { fail lymph.wrong("Circular reference found [${policy.name ?? ""}].") } }
+}
+
+// Scopes
+
+/// Adds a scope, or changes the one with this name. Returns it as it is stored.
+pub fn add_scope(realm_id: str, server: str, scope: plasma.AuthorizationScope) -> plasma.AuthorizationScope needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, lymph.Refused } {
+    refuse_guard(realm_id, server)?
+    sql.tx_write(|mut tx: sql.Tx| -> plasma.AuthorizationScope {
+        provide { sql.InTx(tx.id()) } {
+            marrow.authorization.touch(realm_id, server)?
+            let shelf = Shelf.load(realm_id, server)?
+            let id = shelf.place_scope(scope, true)?
+            shelf.save()?
+            plasma.AuthorizationScope { id: .Some(id), name: scope.name.clone(), display_name: scope.display_name.clone(), icon_uri: scope.icon_uri.clone() }
+        }
+    }) catch {
+        sql.Error.UniqueViolation { .. } => fail taken(),
+        _ => ?,
+    }
+}
+
+pub fn change_scope(realm_id: str, server: str, id: str, scope: plasma.AuthorizationScope) needs { sql.Db } fails { sql.Error, lymph.Refused } {
+    refuse_guard(realm_id, server)?
+    let _ = named(scope.name, "name of a scope")?
+    fit(scope.display_name, "display name of a scope")?
+    fit(scope.icon_uri, "icon of a scope")?
+    marrow.authorization.update_scope(realm_id, server, plasma.AuthorizationScope { id: .Some(id.clone()), name: scope.name.clone(), display_name: scope.display_name.clone(), icon_uri: scope.icon_uri.clone() }) catch {
+        sql.Error.NotFound => fail lymph.Refused { status: 404 },
+        sql.Error.UniqueViolation { .. } => fail taken(),
+        _ => ?,
+    }
+}
+
+/// Deletes a scope that no resource has, and the permissions that were about nothing else.
+pub fn delete_scope(realm_id: str, server: str, id: str) needs { sql.Db } fails { sql.Error, lymph.Refused } {
+    refuse_guard(realm_id, server)?
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            marrow.authorization.touch(realm_id, server)?
+            let users = marrow.authorization.holdings(realm_id, server, marrow.authorization.ResourceFilter { scopes: .Some([id.clone()]) }, marrow.Page { max: .Some(1) })?
+            if !users.is_empty() { fail lymph.Refused { status: 400, error_message: .Some("Scopes can not be removed while associated with resources.") } }
+            if !marrow.authorization.delete_scope(realm_id, server, id)? { fail lymph.Refused { status: 404 } }
+        }
+    })?
+}
+
+// Resources
+
+/// A resource with everything that belongs to it.
+pub fn find_resource(realm_id: str, server: str, id: str) -> plasma.Resource needs { sql.Db } fails { sql.Error, lymph.Refused } {
+    let own = marrow.authorization.resources(realm_id, server, marrow.authorization.ResourceFilter { ids: .Some([id.clone()]) }, marrow.Page.all())?
+    if own.is_empty() { fail missing() }
+    own[0].clone()
+}
+
+/// Adds a resource, and the scopes that are not there yet. Without an owner it belongs to the server.
+/// An owner is given by the id or the name of a user in `owner.id`.
+pub fn add_resource(realm_id: str, server: str, resource: plasma.Resource) -> plasma.Resource needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, lymph.Refused } {
+    refuse_guard(realm_id, server)?
+    let id = sql.tx_write(|mut tx: sql.Tx| -> str {
+        provide { sql.InTx(tx.id()) } {
+            marrow.authorization.touch(realm_id, server)?
+            let shelf = Shelf.load(realm_id, server)?
+            let own = shelf.furnish(resource)?
+            let owner = server.clone()
+            if resource.owner is .Some(given) {
+                let .Some(text) = given.id.clone() else { fail lymph.wrong("You must specify the resource owner.") }
+                owner = owner_of(server, .Some(plasma.ResourceOwner { id: .Some(text.clone()) }), marrow.authorization.look_up(realm_id, [text], [], [], [], [])?.users)?
+            }
+            let same = marrow.authorization.holdings(realm_id, server, marrow.authorization.ResourceFilter { names: .Some([own.name.clone() ?? ""]), owner: .Some(owner.clone()) }, marrow.Page.all())?
+            if !same.is_empty() { fail lymph.Refused { status: 409, error: .Some("invalid_request"), error_description: .Some("Resource with name [${own.name ?? ""}] already exists.") } }
+            let id = if resource.id is .Some(given) { given.clone() } else { plasma.new_id()? }
+            own.id = .Some(id.clone())
+            own.owner = .Some(plasma.ResourceOwner { id: .Some(owner) })
+            shelf.save()?
+            marrow.authorization.add_resources(realm_id, server, [own])?
+            id
+        }
+    }) catch {
+        sql.Error.UniqueViolation { .. } => fail taken(),
+        _ => ?,
+    }
+    find_resource(realm_id, server, id)?
+}
+
+/// Replaces a resource. The owner stays, and so do attributes that are not sent.
+pub fn change_resource(realm_id: str, server: str, id: str, resource: plasma.Resource) needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, lymph.Refused } {
+    refuse_guard(realm_id, server)?
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            marrow.authorization.touch(realm_id, server)?
+            let _ = find_resource(realm_id, server, id)?
+            let shelf = Shelf.load(realm_id, server)?
+            let own = shelf.furnish(resource)?
+            own.id = .Some(id.clone())
+            shelf.save()?
+            marrow.authorization.update_resource(realm_id, server, own)?
+        }
+    }) catch {
+        sql.Error.UniqueViolation { .. } => fail taken(),
+        _ => ?,
+    }
+}
+
+/// Deletes a resource. A permission for scopes that was only about it goes too, because it would be
+/// about every resource from then on.
+pub fn delete_resource(realm_id: str, server: str, id: str) needs { sql.Db } fails { sql.Error, lymph.Refused } {
+    refuse_guard(realm_id, server)?
+    if !marrow.authorization.delete_resource(realm_id, server, id, .Keep)? { fail missing() }
+}
+
+// Policies and permissions
+
+/// A policy with the ids of everything it is linked to.
+pub fn find_policy(realm_id: str, server: str, id: str) -> plasma.Policy needs { sql.Db } fails { sql.Error, lymph.Refused } {
+    let own = marrow.authorization.policies(realm_id, server, marrow.authorization.PolicyFilter { ids: .Some([id.clone()]), any_owner: true }, marrow.Page.all())?
+    if own.is_empty() { fail missing() }
+    own[0].clone()
+}
+
+/// The resources that a policy is about, as its page shows them. Admin permissions show the names of
+/// the objects.
+pub fn resources_of_policy(realm_id: str, server: str, id: str) -> Vec<plasma.Resource> needs { sql.Db } fails { sql.Error, lymph.Refused } {
+    let policy = find_policy(realm_id, server, id)?
+    let found = marrow.authorization.resources(realm_id, server, marrow.authorization.ResourceFilter { ids: .Some(policy.resources ?? []) }, marrow.Page.all())?
+    let kind = if marrow.authorization.guard(realm_id)? == .Some(server.clone()) { lymph.schema.kind_of(policy.resource_type ?? "") } else { Option<lymph.schema.Kind>.None }
+    let names = if kind is .Some(own) { lymph.schema.object_names(realm_id, own, [resource.name.clone() ?? "" for resource in found])? } else { std.BTreeMap.new() }
+    [plasma.Resource { id: resource.id.clone(), name: resource.name.clone(), display_name: if kind.is_some() { names.get_cloned(resource.name ?? "") } else { resource.display_name.clone() } } for resource in found]
+}
+
+/// Stored policies as the pages for their types show them.
+pub fn forms(realm_id: str, policies: [plasma.Policy]) -> Vec<plasma.PolicyForm> needs { sql.Db } fails { sql.Error } {
+    let names = lymph.settings.Names {}
+    for policy in policies { names.add_stored(policy.type ?? "", policy.config ?? std.BTreeMap.new()) }
+    let directory = names.directory(realm_id)?
+    [lymph.settings.show(policy, directory) for policy in policies]
+}
+
+/// Adds a policy or a permission from the form of its type. Returns the form with ids in place of
+/// names, as Keycloak does.
+pub fn add_policy(realm_id: str, server: str, type: str, move form: plasma.PolicyForm) -> plasma.PolicyForm needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, lymph.Refused } {
+    form.type = .Some(type.clone())
+    sql.tx_write(|mut tx: sql.Tx| -> plasma.PolicyForm {
+        provide { sql.InTx(tx.id()) } {
+            marrow.authorization.touch(realm_id, server)?
+            let name = named(form.name, "name of a policy")?
+            let same = marrow.authorization.policies(realm_id, server, marrow.authorization.PolicyFilter { names: .Some([name.clone()]), any_owner: true }, marrow.Page.all())?
+            if !same.is_empty() { fail lymph.Refused { status: 409, error: .Some("Policy with name [$name] already exists"), error_description: .Some("Conflicting policy") } }
+            if form.id.is_none() { form.id = .Some(plasma.new_id()?) }
+            let own = prepare(realm_id, server, mut form, .None)?
+            marrow.authorization.add_policies(realm_id, server, [own])?
+            form
+        }
+    }) catch {
+        sql.Error.UniqueViolation { .. } => fail taken(),
+        _ => ?,
+    }
+}
+
+/// Replaces a policy or a permission. What a form does not name at all stays linked.
+pub fn change_policy(realm_id: str, server: str, id: str, move form: plasma.PolicyForm) needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, lymph.Refused } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            marrow.authorization.touch(realm_id, server)?
+            let before = find_policy(realm_id, server, id)?
+            form.id = .Some(id.clone())
+            form.type = before.type.clone()
+            let own = prepare(realm_id, server, mut form, .Some(before))?
+            marrow.authorization.update_policy(realm_id, server, own)?
+            sweep(realm_id, server)?
+        }
+    }) catch {
+        sql.Error.UniqueViolation { .. } => fail taken(),
+        _ => ?,
+    }
+}
+
+/// Deletes a policy, and the permissions and policies that had no other.
+pub fn delete_policy(realm_id: str, server: str, id: str) needs { sql.Db } fails { sql.Error, lymph.Refused } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            if !marrow.authorization.delete_policy(realm_id, server, id)? { fail missing() }
+            sweep(realm_id, server)?
+        }
+    })?
+}
+
+/// Admin permissions have a resource for each object that they name, and no others.
+priv fn sweep(realm_id: str, server: str) needs { sql.Db } fails { sql.Error } {
+    if marrow.authorization.guard(realm_id)? != .Some(server.clone()) { return }
+    marrow.authorization.prune(realm_id, server, [kind.name() for kind in lymph.schema.Kind.all()])?
+}
+
+/// Checks a form and turns it into a policy to store.
+priv fn prepare(realm_id: str, server: str, mut form: plasma.PolicyForm, before: Option<plasma.Policy>) -> plasma.Policy needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, lymph.Refused } {
+    let name = named(form.name, "name of a policy")?
+    let type = form.type ?? ""
+    if !lymph.settings.is_known(type) { fail lymph.settings.refuse_type(name, type) }
+    fit(form.description, "description of a policy")?
+    fit(form.resource_type, "resource type of a policy")?
+    if form.logic.is_none() { form.logic = .Some(.Positive) }
+    if form.decision_strategy.is_none() { form.decision_strategy = .Some(.Unanimous) }
+    let is_guard = marrow.authorization.guard(realm_id)? == .Some(server.clone())
+    if is_guard { check_guard(form)? }
+    let wanted = lymph.settings.Names {}
+    wanted.add(form)
+    let settings = lymph.settings.check(mut form, wanted.look_up(realm_id)?, false)?
+    let old = before ?? plasma.Policy {}
+    let config = old.config.clone() ?? std.BTreeMap.new()
+    for (key, value) in move settings { if value.is_some() { config.insert(key, value) } else { let _ = config.remove(key) } }
+    let shelf = Shelf.load(realm_id, server)?
+    if form.scopes is .Some(texts) { form.scopes = .Some(found(texts, shelf.ids, shelf.names, "Scope [", "] does not exist.")?) }
+    if is_guard { check_scopes(form, shelf)? }
+    if form.resources is .Some(texts) { form.resources = .Some(if is_guard { objects(realm_id, server, shelf, form.resource_type ?? "", texts)? } else { resources_of(realm_id, server, texts)? }) }
+    if form.policies is .Some(texts) {
+        let ids = std.BTreeMap.new<str, str>()
+        let names = std.BTreeMap.new<str, str>()
+        for link in marrow.authorization.policy_names(realm_id, server)? {
+            ids.insert(link.source.clone(), link.source.clone())
+            names.insert(link.target.clone(), link.source.clone())
+        }
+        form.policies = .Some(found(texts, ids, names, "Policy with id or name [", "] does not exist")?)
+    }
+    let own = plasma.Policy {
+        id: form.id.clone(),
+        name: form.name.clone(),
+        type: form.type.clone(),
+        description: form.description.clone(),
+        logic: form.logic,
+        decision_strategy: form.decision_strategy,
+        owner: form.owner.clone(),
+        resource_type: type_of(form.resource_type.clone()),
+        config: .Some(config),
+        policies: if form.policies.is_some() { form.policies.clone() } else { old.policies.clone() },
+        resources: if form.resources.is_some() { form.resources.clone() } else { old.resources.clone() },
+        scopes: if form.scopes.is_some() { form.scopes.clone() } else { old.scopes.clone() },
+    }
+    if is_guard && type == "scope" { bind_to_type(realm_id, server, mut own)? }
+    if type == "scope" && !is_guard && own.resource_type.is_none() { check_bound(realm_id, server, own, shelf)? }
+    refuse_circles(realm_id, server, [own.clone()])?
+    own
+}
+
+/// Ids of the resources in a form. By name only those of the server are found.
+priv fn resources_of(realm_id: str, server: str, texts: Vec<str>) -> Vec<str> needs { sql.Db } fails { sql.Error, lymph.Refused } {
+    let ids = std.BTreeMap.new<str, str>()
+    let names = std.BTreeMap.new<str, str>()
+    for own in marrow.authorization.holdings(realm_id, server, marrow.authorization.ResourceFilter { ids: .Some(texts.clone()) }, marrow.Page.all())? { ids.insert(own.id.clone(), own.id.clone()) }
+    for own in marrow.authorization.holdings(realm_id, server, marrow.authorization.ResourceFilter { names: .Some(texts.clone()), owner: .Some(server.clone()) }, marrow.Page.all())? { names.insert(own.name.clone(), own.id.clone()) }
+    found(texts, ids, names, "Resource with id or name [", "] does not exist or is not owned by the resource server")?
+}
+
+/// A permission for scopes of some resources can only have scopes of these resources.
+priv fn check_bound(realm_id: str, server: str, policy: plasma.Policy, shelf: Shelf) needs { sql.Db } fails { sql.Error, lymph.Refused } {
+    let ids = policy.resources ?? []
+    let scopes = policy.scopes ?? []
+    if ids.is_empty() || scopes.is_empty() { return }
+    let .Some(chart) = marrow.authorization.chart(realm_id, server, .Some { holdings: ids.clone(), scopes: [] })? else { return }
+    let known = std.BTreeSet.new<str>()
+    // The chart also has the resources of the server that one of a user inherits scopes from.
+    for link in chart.holding_scopes { let _ = known.insert(link.target.clone()) }
+    for name in shelf.names.keys_cloned() {
+        if lymph.holds(scopes, shelf.names.get_cloned(name) ?? "") && !known.contains(name) { fail lymph.wrong("Scope [$name] is not associated with any of the resources set to the permission") }
+    }
+}
+
+// Admin permissions
+
+priv fn check_guard(form: plasma.PolicyForm) fails { lymph.Refused } {
+    let type = form.type ?? ""
+    if type == "resource" || type == "uma" { fail lymph.settings.invalid("Policy type not supported by feature admin-fine-grained-authz:v2") }
+    if type != "scope" { return }
+    if lymph.schema.kind_of(form.resource_type ?? "").is_none() { fail lymph.wrong("Resource type not provided.") }
+    if (form.scopes ?? []).is_empty() { fail lymph.wrong("Scopes not provided.") }
+    if form.decision_strategy != .Some(.Unanimous) { fail lymph.wrong("Only UNANIMOUS decision strategy is supported for admin permissions.") }
+}
+
+priv fn check_scopes(form: plasma.PolicyForm, shelf: Shelf) fails { lymph.Refused } {
+    let .Some(kind) = lymph.schema.kind_of(form.resource_type ?? "") else { return }
+    let allowed = kind.scopes()
+    for name in shelf.names.keys_cloned() {
+        if lymph.holds(form.scopes ?? [], shelf.names.get_cloned(name) ?? "") && !lymph.holds(allowed, name) { fail lymph.wrong("Scope $name was not found for resource type ${kind.name()}.") }
+    }
+}
+
+/// The resources of the objects that a permission names. The ones that are missing are made.
+priv fn objects(realm_id: str, server: str, shelf: Shelf, type: str, texts: Vec<str>) -> Vec<str> needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, lymph.Refused } {
+    let .Some(kind) = lymph.schema.kind_of(type) else { return [] }
+    let every = marrow.Page.all()
+    // The pages send the id of the resource when they change a permission.
+    let own_names = std.BTreeMap.new<str, str>()
+    for own in marrow.authorization.holdings(realm_id, server, marrow.authorization.ResourceFilter { ids: .Some(texts.clone()) }, every)? { own_names.insert(own.id.clone(), own.name.clone()) }
+    let wanted = [(text.clone(), own_names.get_cloned(text) ?? text.clone()) for text in texts if !text.is_empty()]
+    let objects = lymph.schema.object_ids(realm_id, kind, [own.1.clone() for own in wanted])?
+    let names: Vec<str> = []
+    let seen = std.BTreeSet.new<str>()
+    for (text, object) in wanted {
+        let name = if object == type { object.clone() } else { objects.get_cloned(object) ?? fail lymph.wrong("Resource [$text] does not exist for type [$type]") }
+        if seen.insert(name.clone()) { names.push(name) }
+    }
+    let known = std.BTreeMap.new<str, str>()
+    for own in marrow.authorization.holdings(realm_id, server, marrow.authorization.ResourceFilter { names: .Some(names.clone()) }, every)? { known.insert(own.name.clone(), own.id.clone()) }
+    let fresh: Vec<plasma.Resource> = []
+    for name in names {
+        if known.contains(name) { continue }
+        let id = plasma.new_id()?
+        fresh.push(lymph.schema.resource(kind, server, id, name, shelf.names))
+        known.insert(name.clone(), id)
+    }
+    if !fresh.is_empty() { marrow.authorization.add_resources(realm_id, server, fresh)? }
+    [known.get_cloned(name) ?? "" for name in names]
+}
+
+/// A permission that names no object is bound to the resource of its type, and only then.
+priv fn bind_to_type(realm_id: str, server: str, mut policy: plasma.Policy) needs { sql.Db } fails { sql.Error } {
+    let types = marrow.authorization.holdings(realm_id, server, marrow.authorization.ResourceFilter { names: .Some([kind.name() for kind in lymph.schema.Kind.all()]) }, marrow.Page.all())?
+    let ids = [id.clone() for id in policy.resources ?? []]
+    let own: Vec<str> = []
+    for type in types { if policy.resource_type == .Some(type.name.clone()) { own.push(type.id.clone()) } }
+    let objects: Vec<str> = []
+    for id in ids {
+        let is_type = false
+        for type in types { is_type = is_type || type.id == id }
+        if !is_type { objects.push(id.clone()) }
+    }
+    policy.resources = .Some(if objects.is_empty() { own } else { objects })
+}

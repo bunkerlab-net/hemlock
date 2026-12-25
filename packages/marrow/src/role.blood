@@ -61,7 +61,10 @@ pub fn update(realm_id: str, id: str, role: plasma.Role) needs { sql.Db } fails 
 /// Deletes the role and takes it from everyone who has it. Returns whether it existed.
 pub fn delete(realm_id: str, id: str) -> bool needs { sql.Db } fails { sql.Error } {
     sql.tx_write(|mut tx: sql.Tx| -> bool {
-        provide { sql.InTx(tx.id()) } { marrow.realm.touch(realm_id)? }
+        provide { sql.InTx(tx.id()) } {
+            marrow.realm.touch(realm_id)?
+            marrow.authorization.forget_objects(realm_id, [id.clone()])?
+        }
         tx.exec(sql"DELETE FROM role WHERE id = $id AND realm_id = $realm_id")? > 0
     })?
 }
@@ -163,6 +166,92 @@ pub fn expand(realm_id: str, ids: [str]) -> Vec<plasma.Role> needs { sql.Db } fa
     roles
 }
 
+/// Roles of the realm and of its clients that have one of these names.
+pub fn named(realm_id: str, names: [str]) -> Vec<plasma.Role> needs { sql.Db } fails { sql.Error } {
+    if names.len == 0 { return [] }
+    query(sql"WHERE r.realm_id = $realm_id AND r.name IN ${sql.list(names)}")?
+}
+
+/// For each of these roles every role inside it, at any depth. The number of queries depends on the
+/// depth.
+pub fn inside(realm_id: str, ids: [str]) -> std.BTreeMap<str, Vec<plasma.Role>> needs { sql.Db } fails { sql.Error } {
+    let below = tree(ids)?
+    let all: Vec<str> = []
+    below.for_each { _parent, children => for child in children { all.push(child.clone()) } }
+    let roles = std.BTreeMap.new<str, plasma.Role>()
+    for chunk in marrow.chunks(all) { for role in move query(sql"WHERE r.realm_id = $realm_id AND r.id IN ${sql.list(chunk)}")? { roles.insert(role.id.clone() ?? "", move role) } }
+    let found = std.BTreeMap.new<str, Vec<plasma.Role>>()
+    for id in ids { found.insert(id.clone(), [roles.get_cloned(child) ?? plasma.Role {} for child in reach(below, [id.clone()]) if child != id && roles.contains(child)]) }
+    found
+}
+
+/// The ids of all roles that each of these users has, as [[effective]] finds them. The number of
+/// queries does not depend on the number of users.
+pub fn held_by(realm_id: str, user_ids: [str]) -> std.BTreeMap<str, Vec<str>> needs { sql.Db } fails { sql.Error } {
+    let direct = std.BTreeMap.new<str, Vec<str>>()
+    for link in move sql"""
+        SELECT l.user_id AS source, l.role_id AS target FROM ${marrow.given(user_ids)} CROSS JOIN user_role l CROSS JOIN role r
+        WHERE l.user_id = w.value AND r.id = l.role_id AND r.realm_id = $realm_id
+        """.query_as<marrow.authorization.Link>()? { marrow.gather(mut direct, link.source, link.target) }
+    let memberships = marrow.group.memberships(realm_id, user_ids)?
+    let groups: Vec<str> = []
+    memberships.for_each { _user, own => for group in own { groups.push(group.clone()) } }
+    let nodes = marrow.group.nodes(realm_id, groups)?
+    let of_groups = std.BTreeMap.new<str, Vec<str>>()
+    let all = nodes.keys_cloned()
+    for chunk in marrow.chunks(all) {
+        for link in move sql"SELECT group_id AS source, role_id AS target FROM group_role WHERE group_id IN ${sql.list(chunk)}".query_as<marrow.authorization.Link>()? { marrow.gather(mut of_groups, link.source, link.target) }
+    }
+    let starts: Vec<str> = []
+    for id in user_ids {
+        let own = direct.remove(id) ?? []
+        for group in memberships.get_cloned(id) ?? [] {
+            let at = Option<str>.Some(group.clone())
+            while at is .Some(group_id) {
+                for role in of_groups.get_cloned(group_id) ?? [] { own.push(role.clone()) }
+                at = if nodes.get_view(group_id) is .Some(node) { node.parent_id.clone() } else { Option<str>.None }
+            }
+        }
+        for role in own { starts.push(role.clone()) }
+        direct.insert(id.clone(), own)
+    }
+    let below = tree(starts)?
+    let found = std.BTreeMap.new<str, Vec<str>>()
+    for id in user_ids { found.insert(id.clone(), reach(below, direct.get_cloned(id) ?? [])) }
+    found
+}
+
+/// The children of these roles and of every role below them, one query for each level.
+priv fn tree(ids: [str]) -> std.BTreeMap<str, Vec<str>> needs { sql.Db } fails { sql.Error } {
+    let below = std.BTreeMap.new<str, Vec<str>>()
+    let seen = std.BTreeSet.new<str>()
+    let level: Vec<str> = []
+    for id in ids { if seen.insert(id.clone()) { level.push(id.clone()) } }
+    while !level.is_empty() {
+        let next: Vec<str> = []
+        for chunk in marrow.chunks(level) {
+            for link in move sql"SELECT parent_id AS source, child_id AS target FROM role_composite WHERE parent_id IN ${sql.list(chunk)}".query_as<marrow.authorization.Link>()? {
+                if seen.insert(link.target.clone()) { next.push(link.target.clone()) }
+                marrow.gather(mut below, link.source, link.target)
+            }
+        }
+        level = move next
+    }
+    below
+}
+
+/// These roles and everything below them.
+priv fn reach(below: std.BTreeMap<str, Vec<str>>, ids: [str]) -> Vec<str> {
+    let seen = std.BTreeSet.new<str>()
+    let open: Vec<str> = [id.clone() for id in ids]
+    while !open.is_empty() {
+        let id = open.pop() ?? ""
+        if !seen.insert(id.clone()) { continue }
+        for child in below.get_cloned(id) ?? [] { open.push(child.clone()) }
+    }
+    seen.to_vec_cloned()
+}
+
 /// The roles that a user has directly.
 pub fn of_user(realm_id: str, user_id: str) -> Vec<plasma.Role> needs { sql.Db } fails { sql.Error } {
     query(sql"WHERE r.realm_id = $realm_id AND r.id IN (SELECT role_id FROM user_role WHERE user_id = $user_id) ORDER BY r.name, r.id")?
@@ -180,15 +269,13 @@ pub fn effective(realm_id: str, user_id: str) -> Vec<plasma.Role> needs { sql.Db
 }
 
 /// Users who have the role directly, by username.
-pub fn users(realm_id: str, role_id: str, page: marrow.Page) -> Vec<plasma.User> needs { sql.Db } fails { sql.Error } {
-    marrow.user.query(sql"""
-        WHERE u.realm_id = $realm_id AND u.id IN (SELECT user_id FROM user_role WHERE role_id = $role_id) ORDER BY u.username, u.id ${page.clause()}
-    """, false)?
+pub fn users(realm_id: str, role_id: str, page: marrow.Page, sight: marrow.Sight = marrow.Sight {}) -> Vec<plasma.User> needs { sql.Db } fails { sql.Error } {
+    let conditions = sql.where_all([sql"l.role_id = $role_id AND u.id = l.user_id AND u.realm_id = $realm_id", sight.clause("u.id")])
+    marrow.user.query_from(sql"user_role l CROSS JOIN user_account u $conditions ORDER BY u.username, u.id ${page.clause()}", false)?
 }
 
 /// Groups that have the role directly, by name.
-pub fn groups(realm_id: str, role_id: str, page: marrow.Page) -> Vec<plasma.Group> needs { sql.Db } fails { sql.Error } {
-    marrow.group.query(sql"""
-        WHERE g.realm_id = $realm_id AND g.id IN (SELECT group_id FROM group_role WHERE role_id = $role_id) ORDER BY g.name, g.id ${page.clause()}
-    """)?
+pub fn groups(realm_id: str, role_id: str, page: marrow.Page, sight: marrow.Sight = marrow.Sight {}) -> Vec<plasma.Group> needs { sql.Db } fails { sql.Error } {
+    let conditions = sql.where_all([sql"g.realm_id = $realm_id AND g.id IN (SELECT group_id FROM group_role WHERE role_id = $role_id)", sight.clause("g.id")])
+    marrow.group.query(sql"$conditions ORDER BY g.name, g.id ${page.clause()}")?
 }

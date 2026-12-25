@@ -1,0 +1,149 @@
+/// Who asks, from where, and what goes wrong.
+namespace lymph
+
+/// Why a request is refused: the status and the body that Keycloak answers with.
+@derive(Eq, Show)
+pub struct Refused {
+    pub status: u16,
+    pub error: Option<str> = .None,
+    pub error_description: Option<str> = .None,
+    /// Some answers have their text here.
+    pub error_message: Option<str> = .None,
+}
+
+/// The body of the answer, or nothing for an empty one.
+pub fn Refused.json(r: Refused) -> Option<str> {
+    let fields: Vec<str> = []
+    if r.error is .Some(text) { fields.push("\"error\":${quoted(text)}") }
+    if r.error_description is .Some(text) { fields.push("\"error_description\":${quoted(text)}") }
+    if r.error_message is .Some(text) { fields.push("\"errorMessage\":${quoted(text)}") }
+    if fields.is_empty() { .None } else { .Some("{${std.text.join(fields, ",")}}") }
+}
+
+fn quoted(text: str) -> str { std.json.Value.Str(text.clone()).encode() }
+
+/// A request that is wrong, with the reason.
+fn wrong(description: str) -> Refused { Refused { status: 400, error: .Some("invalid_request"), error_description: .Some(description.clone()) } }
+
+/// A policy that cannot be decided, such as a pattern that takes too long. Nobody gets anything then.
+/// Answer with status 500 and [[SERVER_ERROR]].
+@derive(Eq, Show)
+pub struct Undecided { pub reason: str }
+
+pub const SERVER_ERROR: str = r#"{"error":"server_error","error_description":"Error while evaluating permissions."}"#
+
+/// Somebody who wants something, as policies see them.
+pub struct Identity {
+    /// The owner of resources: the id of the user, or of the client for its own service account.
+    pub id: str,
+    /// The user whose stored roles and groups count.
+    pub user_id: str,
+    /// The claims of the token, with the roles under `kc.realm.roles` and `kc.client.<clientId>.roles`.
+    pub attributes: std.BTreeMap<str, Vec<str>> = std.BTreeMap.new(),
+}
+
+/// Reads an identity from the claims of a verified access token of a user. The service account of the
+/// client that the token was made for owns what the client owns, so its id is that of the client.
+pub fn Identity.of_token(realm_id: str, user_id: str, claims: std.json.Value) -> Identity needs { sql.Db } fails { sql.Error } {
+    let own = Identity.of_claims(user_id, claims)
+    own.user_id = user_id.clone()
+    let azp = own.attributes.get_cloned("azp") ?? []
+    if azp.len() != 1 { return own }
+    let client = marrow.client.find_by_client_id(realm_id, azp[0])? ?? return own
+    if client.service_accounts_enabled != .Some(true) { return own }
+    let id = client.id ?? ""
+    let account = marrow.user.find_service_account(realm_id, id)? ?? return own
+    if account.id == .Some(user_id.clone()) { own.id = id }
+    own
+}
+
+/// The same for an id that is known already.
+fn Identity.of_claims(id: str, claims: std.json.Value) -> Identity {
+    let attributes: std.BTreeMap<str, Vec<str>> = std.BTreeMap.new()
+    if claims is .Object { keys, values } {
+        for i in 0..std.num.min(keys.len(), values.len()) {
+            let texts = texts_of(values.get(i))
+            // Such names are ours. A mapper can put any text into a token, but not a role.
+            if !texts.is_empty() && !keys.get(i).starts_with("kc.") { attributes.insert(keys.get(i).clone(), texts) }
+        }
+    }
+    if claims.get_view("realm_access") is .Some(access) { attributes.insert("kc.realm.roles", roles_of(access)) }
+    if claims.get_view("resource_access") is .Some(.Object { keys, values }) {
+        for i in 0..std.num.min(keys.len(), values.len()) { attributes.insert("kc.client.${keys.get(i)}.roles", roles_of(values.get(i))) }
+    }
+    let user_id = if claims.get_view("sub") is .Some(sub) { sub.as_str() ?? id } else { id }
+    Identity { id: id.clone(), user_id, attributes }
+}
+
+priv fn roles_of(access: std.json.Value) -> Vec<str> { if access.get_view("roles") is .Some(roles) { texts_of(roles) } else { [] } }
+
+/// A list gives its items, an object its JSON, and an empty text nothing.
+fn texts_of(value: std.json.Value) -> Vec<str> {
+    if value is .List { items } {
+        let texts: Vec<str> = Vec.with_capacity(items.len())
+        for i in 0..items.len() { texts.push(text_of(items.get(i))) }
+        return texts
+    }
+    let text = if value is .Object { .. } { value.encode() } else { text_of(value) }
+    if text.is_empty() { [] } else { [text] }
+}
+
+/// A single value as text. Lists and objects have none.
+fn text_of(value: std.json.Value) -> str {
+    match value {
+        .Str { value } => value.clone(),
+        .Null | .Bool { .. } | .Number { .. } => value.encode(),
+        .List { .. } | .Object { .. } => "",
+    }
+}
+
+/// Adds roles of the realm by name, as the evaluation page does with the roles that somebody picked.
+pub fn Identity.with_roles(move who: Identity, names: [str]) -> Identity {
+    let roles = who.attributes.remove("kc.realm.roles") ?? []
+    for name in names { roles.push(name.clone()) }
+    who.attributes.insert("kc.realm.roles", roles)
+    who
+}
+
+/// Where and when a request comes from.
+pub struct Request {
+    /// The name of the realm.
+    pub realm: str,
+    /// Where the client is, behind all trusted proxies: `visit.caller.address`.
+    pub address: str,
+    pub host: str = "",
+    pub user_agent: Option<str> = .None,
+    /// Milliseconds since 1970. Policies see it in UTC.
+    pub now: i64,
+}
+
+/// What policies see of a request that somebody makes with a token. `claims` are pushed by the
+/// application that asks. Names that begin with `kc.` are ours, so pushed ones are left out.
+pub fn Request.attributes(r: Request, who: Identity, claims: std.BTreeMap<str, Vec<str>>) -> std.BTreeMap<str, Vec<str>> {
+    let found: std.BTreeMap<str, Vec<str>> = std.BTreeMap.new()
+    claims.for_each { name, values => if !name.starts_with("kc.") { found.insert(name.clone(), values.clone()) } }
+    found.insert("kc.time.date_time", [lymph.time.show(r.now)])
+    found.insert("kc.client.network.ip_address", [r.address.clone()])
+    found.insert("kc.client.network.host", [if r.host.is_empty() { r.address.clone() } else { r.host.clone() }])
+    if r.user_agent is .Some(agent) { found.insert("kc.client.user_agent", [agent.clone()]) }
+    found.insert("kc.realm.name", [r.realm.clone()])
+    if who.attributes.get_cloned("azp") is .Some(client) { found.insert("kc.client.id", client) }
+    found
+}
+
+/// Replaces attributes by the ones from the evaluation page, where a comma separates values.
+pub fn override(mut attributes: std.BTreeMap<str, Vec<str>>, given: std.BTreeMap<str, str>) {
+    given.for_each { name, text =>
+        let values = [part.clone() for part in text.split(",")]
+        while values.len() > 1 && values[values.len() - 1].is_empty() { let _ = values.pop() ?? "" }
+        attributes.insert(name.clone(), values)
+    }
+}
+
+fn holds(values: Vec<str>, wanted: str) -> bool {
+    for value in values { if value == wanted { return true } }
+    false
+}
+
+/// Whether an attribute has a value.
+fn has(attributes: std.BTreeMap<str, Vec<str>>, name: str, wanted: str) -> bool { if attributes.get_view(name) is .Some(values) { holds(values, wanted) } else { false } }

@@ -22,6 +22,7 @@ priv fn refuse_unsupported(id: str, c: plasma.Client) fails { Unsupported } {
     if c.authorization_settings.is_some() { fail Unsupported { client: c.client_id.clone() ?? id.clone(), field: "authorizationSettings" } }
 }
 
+// `authorization_services_enabled` says whether there is a resource server, so nothing else decides it.
 /// What has columns or tables of its own, and what the server computes, stays out.
 priv fn settings_of(move c: plasma.Client) -> str {
     c.id = .None
@@ -30,10 +31,10 @@ priv fn settings_of(move c: plasma.Client) -> str {
     c.attributes = .None
     c.protocol_mappers = .None
     c.default_client_scopes = .None
-    c.optional_client_scopes = .None
+    c.origin = .None
+    c.authorization_services_enabled = .None
     c.default_roles = .None
     c.access = .None
-    c.origin = .None
     c.claims = .None
     plasma.encode(c)
 }
@@ -107,7 +108,8 @@ priv fn insertion(realm_id: str, id: str, move client: plasma.Client) -> Vec<sql
 ///
 /// Scope lists hold names, and unknown names are skipped, as in Keycloak. An unset list gives the
 /// client the realm's scopes for its protocol. `default_roles` are not stored: they are roles of
-/// their own. `authorization_settings` have no tables yet, so a client that has them is refused.
+/// their own. A client with `authorization_settings` is refused, because dropping them would remove
+/// access rules without a trace: `lymph.server.restore` stores them once the client is there.
 pub fn create(realm_id: str, id: str, move client: plasma.Client) needs { sql.Db } fails { sql.Error, Unsupported } {
     marrow.realm.change(realm_id, insertion(realm_id, id, move client)?)?
 }
@@ -149,6 +151,10 @@ pub fn delete(realm_id: str, id: str) -> bool needs { sql.Db } fails { sql.Error
     sql.tx_write(|mut tx: sql.Tx| -> bool {
         provide { sql.InTx(tx.id()) } {
             marrow.realm.touch(realm_id)?
+            let objects = sql.column<str>(sql"SELECT id FROM role WHERE client_id = $id AND realm_id = $realm_id")?
+            objects.push(id.clone())
+            marrow.authorization.forget_objects(realm_id, objects)?
+            marrow.authorization.forget_client(realm_id, id)?
             if sql"SELECT id FROM user_account WHERE service_client_id = $id AND realm_id = $realm_id".scalar_opt<str>()? is .Some(user) {
                 let _ = marrow.user.delete(realm_id, user)?
             }
@@ -181,19 +187,19 @@ priv fn thaw_row(row: ClientRow) -> plasma.Client fails { sql.Error } {
 }
 
 /// Every client of the realm, by `client_id`.
-pub fn list(realm_id: str, page: marrow.Page) -> Vec<plasma.Client> needs { sql.Db } fails { sql.Error } {
-    query(sql"WHERE realm_id = $realm_id ORDER BY client_id ${page.clause()}")?
+pub fn list(realm_id: str, page: marrow.Page, sight: marrow.Sight = marrow.Sight {}) -> Vec<plasma.Client> needs { sql.Db } fails { sql.Error } {
+    query(sql"${sql.where_all([sql"realm_id = $realm_id", sight.clause("client.id")])} ORDER BY client_id ${page.clause()}")?
 }
 
 /// Clients whose `client_id` contains `text`, ignoring case.
-pub fn search(realm_id: str, text: str, page: marrow.Page) -> Vec<plasma.Client> needs { sql.Db } fails { sql.Error } {
+pub fn search(realm_id: str, text: str, page: marrow.Page, sight: marrow.Sight = marrow.Sight {}) -> Vec<plasma.Client> needs { sql.Db } fails { sql.Error } {
     let pattern = marrow.contains_pattern(text)
-    query(sql"WHERE realm_id = $realm_id AND client_id_lower LIKE $pattern ESCAPE '\\' ORDER BY client_id ${page.clause()}")?
+    query(sql"${sql.where_all([sql"realm_id = $realm_id", sql"client_id_lower LIKE $pattern ESCAPE '\\'", sight.clause("client.id")])} ORDER BY client_id ${page.clause()}")?
 }
 
 /// Clients that have all these attributes with exactly these values.
-pub fn search_by_attributes(realm_id: str, attributes: [(str, str)], page: marrow.Page) -> Vec<plasma.Client> needs { sql.Db } fails { sql.Error } {
-    let conditions: Vec<sql.Query> = [sql"realm_id = $realm_id"]
+pub fn search_by_attributes(realm_id: str, attributes: [(str, str)], page: marrow.Page, sight: marrow.Sight = marrow.Sight {}) -> Vec<plasma.Client> needs { sql.Db } fails { sql.Error } {
+    let conditions: Vec<sql.Query> = [sql"realm_id = $realm_id", sight.clause("client.id")]
     for i in 0..attributes.len {
         let name = attributes[i].0
         let value = attributes[i].1
@@ -202,12 +208,18 @@ pub fn search_by_attributes(realm_id: str, attributes: [(str, str)], page: marro
     query(sql"${sql.where_all(conditions)} ORDER BY client_id ${page.clause()}")?
 }
 
+/// How many clients [[list]] has without a page.
+pub fn count(realm_id: str, sight: marrow.Sight = marrow.Sight {}) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM client ${sql.where_all([sql"realm_id = $realm_id", sight.clause("client.id")])}".scalar<i64>()?
+}
+
 /// The clients that `tail`, a `WHERE` clause, selects, each with its attributes, protocol mappers
 /// and scope names. The number of queries does not depend on the number of clients.
 fn query(tail: sql.Query) -> Vec<plasma.Client> needs { sql.Db } fails { sql.Error } {
     let rows = sql"SELECT id, client_id, enabled, settings FROM client $tail".query_as<ClientRow>()?
     let ids = [row.id.clone() for row in rows]
     let mappers = marrow.mapper.of_clients(ids)?
+    let servers = marrow.authorization.servers_among(ids)?
     let attributes = std.BTreeMap.new<str, Vec<AttributeRow>>()
     let scopes = std.BTreeMap.new<str, Vec<ScopeRow>>()
     for chunk in marrow.chunks(ids) {
@@ -226,6 +238,7 @@ fn query(tail: sql.Query) -> Vec<plasma.Client> needs { sql.Db } fails { sql.Err
     let clients: Vec<plasma.Client> = Vec.with_capacity(rows.len())
     for row in rows {
         let client = thaw_row(row)?
+        if servers.contains(row.id) { client.authorization_services_enabled = .Some(true) }
         let texts = std.BTreeMap.new<str, Option<str>>()
         let own = attributes.remove(row.id) ?? []
         for attribute in move own { texts.insert(attribute.name, .Some(attribute.value)) }

@@ -1,0 +1,104 @@
+/// Imports the authorization settings of Keycloak's own test realms and exports them again. The files
+/// are not copied into this repository: see `marrow`'s test of the same kind.
+namespace lymph
+
+priv const FILES: str = "js/apps/account-ui/test/realms/resources-realm.json quarkus/tests/integration/src/test/resources/fgap-realm.json tests/base/src/test/resources/org/keycloak/tests/admin/authz/acme-resource-server-cleanup-test.json tests/base/src/test/resources/org/keycloak/tests/exportimport/testrealm.json testsuite/integration-arquillian/tests/base/src/test/resources/authorization-test/client-with-authz-settings.json"
+
+/// These have policies that come from a Java extension of the tests.
+priv const EXTENDED: str = "tests/base/src/test/resources/org/keycloak/tests/admin/partialimport/sample-authz-partial-import.json testsuite/integration-arquillian/tests/base/src/test/resources/authorization-test/import-authorization-unordered-settings.json"
+
+/// Every resource server in a file: a realm, a client, or the settings alone.
+priv fn servers_in(value: std.json.Value, mut found: Vec<std.json.Value>) {
+    if value.get_view("authorizationSettings") is .Some(own) { found.push(own.to_owned()) } else if value.get_view("policyEnforcementMode").is_some() { found.push(value.clone()) }
+    for client in items(part(value, "clients")) { servers_in(client, mut found) }
+}
+
+/// Creates everything that the policies name.
+priv fn supply(settings: plasma.ResourceServer) needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, marrow.client.Unsupported } {
+    let names = lymph.settings.Names {}
+    for policy in settings.policies ?? [] { names.add(lymph.settings.read(policy.type ?? "", policy.name ?? "", policy.config ?? std.BTreeMap.new()) ?? plasma.PolicyForm {}) }
+    for resource in settings.resources ?? [] { if resource.owner is .Some(owner) { names.users.push(owner.name.clone() ?? "") } }
+    let known = std.BTreeSet.new<str>()
+    let clients = [client.clone() for client in names.clients]
+    for role in names.roles { if role.contains("/") { clients.push(role.split("/")[0].clone()) } }
+    for client in clients { if known.insert("client $client") { marrow.client.create(HALL, "client $client", plasma.Client { client_id: .Some(client.clone()) })? } }
+    for user in names.users { if !user.is_empty() && known.insert("user $user") { marrow.user.create(HALL, "user $user", plasma.User { username: .Some(user.clone()) }, 0)? } }
+    for scope in names.client_scopes { if known.insert("scope $scope") { marrow.scope.create(HALL, "scope $scope", plasma.ClientScope { name: .Some(scope.clone()) })? } }
+    for role in names.roles {
+        if !known.insert("role $role") { continue }
+        let words = role.split("/")
+        let is_of_client = words.len() > 1
+        marrow.role.create(HALL, if is_of_client { .Some("client ${words[0]}") } else { .None }, "role $role", plasma.Role { name: .Some(words[words.len() - 1].clone()) })?
+    }
+    for path in names.groups {
+        let above: Option<str> = .None
+        let own = ""
+        for word in path.split("/") {
+            if word.is_empty() { continue }
+            own = "$own/$word"
+            if known.insert("group $own") { marrow.group.create(HALL, above, "group $own", plasma.Group { name: .Some(word.clone()) })? }
+            above = .Some("group $own")
+        }
+    }
+}
+
+priv fn called(names: Vec<Option<str>>) -> str {
+    let texts = [name.clone() ?? "" for name in names]
+    texts.sort()
+    std.text.join(texts, ",")
+}
+
+/// What two exports have that the other does not.
+fn differences(server: str, before: plasma.ResourceServer) -> Vec<str> needs { sql.Db } fails { sql.Error, std.json.Bad } {
+    let .Some(after) = lymph.server.export(HALL, server)? else { return ["nothing"] }
+    compare_lists(server, settings_text(std.json.Value.parse(plasma.encode(after))?)?, settings_text(std.json.Value.parse(plasma.encode(before))?)?)
+}
+
+priv fn check_round_trip(settings: plasma.ResourceServer) needs { sql.Db, std.sys.Random, std.test.Asserts } fails { sql.Error, std.os.Errno, std.json.Bad, Refused, marrow.client.Unsupported } {
+    raise_hall()?
+    supply(settings)?
+    lymph.server.restore(HALL, "server", settings)?
+    let .Some(first) = lymph.server.export(HALL, "server")? else { fail sql.Error.NotFound }
+    assert called([own.name.clone() for own in first.policies ?? []]) == called([own.name.clone() for own in settings.policies ?? []])
+    assert called([own.name.clone() for own in first.resources ?? []]) == called([own.name.clone() for own in settings.resources ?? []])
+    marrow.client.create(HALL, "second", plasma.Client { client_id: .Some("second") })?
+    lymph.server.restore(HALL, "second", first)?
+    expect_none(differences("second", first)?)
+    // Once more into the same client changes nothing.
+    lymph.server.restore(HALL, "server", first)?
+    expect_none(differences("server", first)?)
+}
+
+priv fn is_refused(settings: plasma.ResourceServer) -> bool needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, Refused } {
+    lymph.server.restore(HALL, "server", settings) catch { Refused { status: 400, error_description: .Some(reason), .. } => return reason.starts_with("Couldn't find policy provider with type ["), _ => ? }
+    false
+}
+
+test "authorization settings of Keycloak's test realms go in and out" {
+    provide { std.sys.Host } {
+        let root = std.sys.Env.var("HEMLOCK_KEYCLOAK_SRC") ?? ".tmp/ref/keycloak"
+        if !std.sys.Fs.exists(root)? {
+            std.sys.Stdio.eprintln("NOT TESTED: no Keycloak checkout at $root, set HEMLOCK_KEYCLOAK_SRC")
+            return
+        }
+        let count: u64 = 0
+        for file in "$FILES $EXTENDED".split(" ") {
+            let found: Vec<std.json.Value> = []
+            servers_in(std.json.Value.parse(std.sys.Fs.read_text("$root/$file")?)?, mut found)
+            assert !found.is_empty()
+            for own in found {
+                let settings: plasma.ResourceServer = plasma.decode(own.encode())?
+                provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } {
+                    if EXTENDED.contains(file) {
+                        raise_hall()?
+                        assert is_refused(settings)?
+                    } else {
+                        check_round_trip(settings)?
+                    }
+                    count += 1
+                }
+            }
+        }
+        assert count >= 8
+    }
+}

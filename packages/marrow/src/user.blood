@@ -149,9 +149,14 @@ pub fn update(realm_id: str, id: str, patch: plasma.User) needs { sql.Db } fails
 /// Deletes the user with everything that belongs to it, including sessions. Events stay, because
 /// they are the audit trail. Returns whether the user existed.
 ///
-/// It also works for a user of an external store, who has sessions but no account here.
+/// It also works for a user of an external store, who has sessions but no account here. What the user
+/// owns in a resource server goes too.
 pub fn delete(realm_id: str, id: str) -> bool needs { sql.Db } fails { sql.Error } {
     sql.tx_write(|mut tx: sql.Tx| -> bool {
+        provide { sql.InTx(tx.id()) } {
+            marrow.authorization.forget_objects(realm_id, [id.clone()])?
+            marrow.authorization.forget_owner(realm_id, id)?
+        }
         let _ = tx.exec(sql"DELETE FROM user_session WHERE realm_id = $realm_id AND user_id = $id")?
         let _ = tx.exec(sql"DELETE FROM login_failure WHERE realm_id = $realm_id AND user_id = $id")?
         tx.exec(sql"DELETE FROM user_account WHERE id = $id AND realm_id = $realm_id")? > 0
@@ -182,11 +187,11 @@ pub fn find_each(realm_id: str, key: Key, terms: [str]) -> Vec<plasma.User> need
     let wanted = [if key == .Id { term.clone() } else { plasma.java.lower(term) } for term in terms]
     let column = sql.frag(match key { .Id => "u.id", .Username => "u.username", .Email => "u.email" })
     let found = std.BTreeMap.new<str, Vec<plasma.User>>()
-    for chunk in marrow.chunks(wanted) {
-        for user in move query(sql"WHERE u.realm_id = $realm_id AND $column IN ${sql.list(chunk)}", false)? {
-            let own = match key { .Id => user.id.clone(), .Username => user.username.clone(), .Email => user.email.clone() } ?? ""
-            marrow.gather(mut found, own, user)
-        }
+    let once = std.BTreeSet.new<str>()
+    for term in wanted { let _ = once.insert(term.clone()) }
+    for user in move query_from(sql"${marrow.given(once.to_vec_cloned())} CROSS JOIN user_account u WHERE $column = w.value AND u.realm_id = $realm_id", false)? {
+        let own = match key { .Id => user.id.clone(), .Username => user.username.clone(), .Email => user.email.clone() } ?? ""
+        marrow.gather(mut found, own, user)
     }
     let out: Vec<plasma.User> = []
     for term in wanted { for user in found.get_cloned(term) ?? [] { out.push(user.clone()) } }
@@ -199,14 +204,11 @@ pub struct Namesake { pub id: str, pub username: str, pub email: Option<str> }
 
 /// Everyone who has one of `names` as username or email address. `names` are in lower case.
 pub fn namesakes(realm_id: str, names: [str]) -> Vec<Namesake> needs { sql.Db } fails { sql.Error } {
-    let found: Vec<Namesake> = []
-    for chunk in marrow.chunks(names) {
-        for own in move sql"""
-            SELECT id, username, email FROM user_account WHERE realm_id = $realm_id AND username IN ${sql.list(chunk)}
-            UNION SELECT id, username, email FROM user_account WHERE realm_id = $realm_id AND email IN ${sql.list(chunk)}
-            """.query_as<Namesake>()? { found.push(own) }
-    }
-    found
+    if names.len == 0 { return [] }
+    sql"""
+        SELECT u.id, u.username, u.email FROM ${marrow.given(names)} CROSS JOIN user_account u WHERE u.username = w.value AND u.realm_id = $realm_id
+        UNION SELECT u.id, u.username, u.email FROM ${marrow.given(names)} CROSS JOIN user_account u WHERE u.email = w.value AND u.realm_id = $realm_id
+        """.query_as<Namesake>()?
 }
 
 /// [[namesakes]] for someone who is about to give a user one of the names. It makes other callers that
@@ -278,6 +280,8 @@ pub struct Filter {
     /// Keycloak includes service accounts when a request filters by a field, and leaves them out of
     /// a plain list and of a text search.
     pub service_accounts: bool = false,
+    /// Whom the caller may see.
+    pub sight: marrow.Sight = marrow.Sight {},
 }
 
 priv fn field_matches(column: str, wanted: Option<str>, exact: bool) -> sql.Query {
@@ -302,7 +306,7 @@ priv fn word_matches(word: str) -> sql.Query {
 /// The most words that a text search looks at, because each one adds four comparisons.
 priv const MAX_WORDS: u64 = 32
 
-priv fn where_clause(realm_id: str, f: Filter) -> sql.Query {
+priv fn where_clause(realm_id: str, f: Filter) -> sql.Query needs { sql.Db } {
     let whole = f.exact ?? false
     let parts: Vec<sql.Query> = [
         sql"u.realm_id = $realm_id",
@@ -316,6 +320,7 @@ priv fn where_clause(realm_id: str, f: Filter) -> sql.Query {
         sql.opt(f.created_before) { at => sql"u.created_at <= $at" },
     ]
     if !f.service_accounts { parts.push(sql"u.service_client_id IS NULL") }
+    parts.push(f.sight.clause("u.id"))
     if f.text is .Some(text) {
         let words = std.text.split_whitespace(text)
         for i in 0..std.num.min(words.len(), MAX_WORDS) { parts.push(word_matches(words[i])) }
@@ -349,22 +354,28 @@ pub fn count(realm_id: str, filter: Filter) -> i64 needs { sql.Db } fails { sql.
 
 /// The users that `tail` selects from `user_account u`, each with required actions and, unless
 /// `brief`, attributes. The number of queries does not depend on the number of users.
-fn query(tail: sql.Query, brief: bool) -> Vec<plasma.User> needs { sql.Db } fails { sql.Error } {
+fn query(tail: sql.Query, brief: bool) -> Vec<plasma.User> needs { sql.Db } fails { sql.Error } { query_from(sql"user_account u $tail", brief)? }
+
+/// [[query]] with everything after `FROM`, which has `user_account u` somewhere.
+fn query_from(source: sql.Query, brief: bool) -> Vec<plasma.User> needs { sql.Db } fails { sql.Error } {
     let rows = sql"""
         SELECT u.id, u.username, u.email, u.first_name, u.last_name, u.enabled, u.email_verified, u.created_at, u.not_before,
         u.federation_id, u.service_client_id,
         (SELECT count(*) FROM credential c WHERE c.user_id = u.id AND c.type = 'otp') AS otp_count
-        FROM user_account u $tail
+        FROM $source
     """.query_as<UserRow>()?
     let ids = [row.id.clone() for row in rows]
     let attributes = std.BTreeMap.new<str, std.BTreeMap<str, Vec<str>>>()
     let actions = std.BTreeMap.new<str, Vec<str>>()
-    for chunk in marrow.chunks(ids) {
-        for row in move sql"SELECT user_id, action FROM user_required_action WHERE user_id IN ${sql.list(chunk)} ORDER BY action".query_as<ActionRow>()? {
+    if !ids.is_empty() {
+        for row in move sql"SELECT a.user_id, a.action FROM ${marrow.given(ids)} CROSS JOIN user_required_action a WHERE a.user_id = w.value ORDER BY a.action".query_as<ActionRow>()? {
             marrow.gather(mut actions, row.user_id, row.action)
         }
-        if brief { continue }
-        for row in move sql"SELECT user_id, name, value FROM user_attribute WHERE user_id IN ${sql.list(chunk)} ORDER BY user_id, name, position".query_as<AttributeRow>()? {
+    }
+    if !ids.is_empty() && !brief {
+        for row in move sql"""
+            SELECT a.user_id, a.name, a.value FROM ${marrow.given(ids)} CROSS JOIN user_attribute a WHERE a.user_id = w.value ORDER BY a.user_id, a.name, a.position
+            """.query_as<AttributeRow>()? {
             let own = attributes.remove(row.user_id) ?? std.BTreeMap.new()
             marrow.gather(mut own, row.name, row.value)
             attributes.insert(row.user_id, move own)

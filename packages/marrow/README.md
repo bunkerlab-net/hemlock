@@ -21,8 +21,10 @@ The functions are grouped by entity, for example `marrow.client.find`. They decl
 - To add many rows, call the function that takes a list, such as `client.create_all` or
   `role.add_children`. It is one round trip, where a loop over `create` makes several for each row.
 - `client.create` and `client.update` refuse a client that has `authorizationSettings`, and fail with
-  `client.Unsupported`, which names the client and the field. Nothing stores these settings yet, and
-  dropping them would remove access rules without a trace.
+  `client.Unsupported`, which names the client and the field. Take them out, and give them to
+  `lymph.server.restore` when everything that they name is there.
+- Lists of users, groups, clients and organizations take a `Sight`, which says what an administrator may
+  see. The functions of `lymph.ward` pass it. The admin API calls those and never these.
 
 ## Transactions
 
@@ -102,6 +104,11 @@ To add one:
 
 Blood's SQLite does not support `WITH RECURSIVE`, indexes on expressions, an alias in `DELETE`, or a
 subquery in `VALUES`.
+
+It uses an index for `column = $x`, and reads the whole table for `IN (...)`, for `IN (SELECT ...)` and for
+several conditions joined by `OR`. Where a table grows with the number of users or sessions, start with
+the list: `FROM ${marrow.given(ids)} CROSS JOIN user_role l WHERE l.user_id = w.value`. For 20 of 100,000
+users that takes 0.03 ms, and `IN` takes 28 ms. PostgreSQL is quick with both.
 
 ## Secrets
 

@@ -1,0 +1,181 @@
+/// The evaluation page: what somebody would get, and which policy said what.
+namespace lymph.report
+
+/// What one policy or permission said.
+pub struct Voice {
+    pub policy: plasma.Policy,
+    pub is_granted: bool,
+    pub scopes: Vec<str> = [],
+    pub resource_type: Option<str> = .None,
+    /// The policies of a permission.
+    pub parts: Vec<Voice> = [],
+}
+
+/// The result for one resource. The ids and names of scopes come sorted by name.
+pub struct Result {
+    pub id: Option<str>,
+    /// The name with its scopes, as the page shows it.
+    pub name: str,
+    pub is_granted: bool,
+    pub scopes: Vec<(str, str)>,
+    pub allowed: Vec<(str, str)> = [],
+    pub denied: Vec<(str, str)> = [],
+    pub voices: Vec<Voice> = [],
+}
+
+pub struct Report {
+    pub is_granted: bool,
+    pub results: Vec<Result> = [],
+    /// What the token would carry.
+    pub grants: Vec<lymph.court.Grant> = [],
+}
+
+/// The answer for the page. `claims` are those of the token that stands for the person. Without
+/// them, as for admin permissions, the answer has no token.
+pub fn Report.json(r: Report, claims: Option<std.json.Value>) -> str {
+    let fields: Vec<str> = ["\"results\":[${std.text.join([result.json() for result in r.results], ",")}]", "\"entitlements\":false", "\"status\":${status(r.is_granted)}"]
+    if claims is .Some(own) {
+        let grants = std.text.join([grant.json(std.BTreeMap.new(), true) for grant in r.grants], ",")
+        let token = own.encode()
+        // The permissions go into the token as the last claim.
+        let inner = if token.len() > 2 { "${token[1..token.len() - 1]}," } else { "" }
+        fields.push("\"rpt\":{$inner\"authorization\":{\"permissions\":[$grants]}}")
+    }
+    "{${std.text.join(fields, ",")}}"
+}
+
+priv fn status(is_granted: bool) -> str { if is_granted { "\"PERMIT\"" } else { "\"DENY\"" } }
+
+priv fn Result.json(r: Result) -> str {
+    let resource = plasma.encode(plasma.Resource { id: r.id.clone(), name: .Some(r.name.clone()) })
+    let voices = std.text.join([voice.json() for voice in r.voices], ",")
+    "{\"resource\":$resource,\"scopes\":${scopes_json(r.scopes)},\"policies\":[$voices],\"status\":${status(r.is_granted)},\"allowedScopes\":${scopes_json(r.allowed)},\"deniedScopes\":${scopes_json(r.denied)}}"
+}
+
+priv fn scopes_json(scopes: Vec<(str, str)>) -> str {
+    let texts: Vec<str> = []
+    for own in scopes { texts.push("{\"id\":${lymph.quoted(own.0)},\"name\":${lymph.quoted(own.1)}}") }
+    "[${std.text.join(texts, ",")}]"
+}
+
+priv fn Voice.json(v: Voice) -> str {
+    let parts = std.text.join([part.json() for part in v.parts], ",")
+    let type = if v.resource_type is .Some(own) { ",\"resourceType\":${lymph.quoted(own)}" } else { "" }
+    "{\"policy\":${plasma.encode(v.policy)},\"status\":${status(v.is_granted)},\"associatedPolicies\":[$parts],\"scopes\":${plasma.encode(v.scopes)}$type}"
+}
+
+/// What a finding says about one permission.
+fn voice(court: lymph.court.Court, said: lymph.court.Said) -> Voice {
+    let own = plain(court, said.rule, said.is_granted)
+    own.parts = [plain(court, part.0, part.1) for part in said.parts]
+    own
+}
+
+priv fn plain(court: lymph.court.Court, rule: u64, is_granted: bool) -> Voice {
+    let own = court.chart.rules[rule]
+    let resources: Vec<str> = []
+    for id in court.rule_holdings[rule].to_vec_cloned() { if court.holdings.get_cloned(id) is .Some(place) { resources.push(court.chart.holdings[place].name.clone()) } }
+    let policy = plasma.Policy {
+        id: .Some(own.id.clone()),
+        name: .Some(own.name.clone()),
+        type: .Some(own.type.clone()),
+        decision_strategy: .Some(own.strategy()),
+        resources: .Some(resources),
+        scopes: .Some(court.rule_scopes[rule].clone()),
+        config: .Some(std.BTreeMap.new()),
+    }
+    Voice { policy, is_granted, scopes: if is_granted { [] } else { court.rule_scopes[rule].clone() } }
+}
+
+/// Decides for the page. `resources` are what was picked there: by id, by name or by type, each with
+/// scopes, or scopes alone. If that finds nothing, the page shows everything.
+pub fn examine(realm_id: str, server: str, move who: lymph.Identity, move context: std.BTreeMap<str, Vec<str>>, resources: Vec<plasma.Resource>) -> Report
+    needs { sql.Db } fails { sql.Error, lymph.Refused, lymph.Undecided } {
+    let owner = who.id.clone()
+    let .Some(chart) = marrow.authorization.chart(realm_id, server, .All)? else { fail lymph.wrong("Client does not support permissions") }
+    let ids = std.BTreeMap.new<str, str>()
+    for scope in marrow.authorization.scopes(realm_id, server, marrow.authorization.ScopeFilter {}, marrow.Page.all())? { ids.insert(scope.name.clone() ?? "", scope.id.clone() ?? "") }
+    let court = lymph.court.open(realm_id, server, chart, who, context)?
+    let asks = picked(court, resources, ids)
+    if asks.is_empty() { asks = lymph.everything(court, owner, .None) }
+    let report = Report { is_granted: true }
+    let results: Vec<Result> = []
+    for ask in move asks {
+        let finding = court.judge(ask)?
+        if finding.is_silent { continue }
+        report.is_granted = report.is_granted && finding.grant.is_some()
+        let scopes = if finding.grant is .Some(grant) { grant.scopes.clone() } else { sorted(finding.ask.scopes) }
+        let voices: Vec<Voice> = []
+        for said in finding.said {
+            let own = voice(court, said)
+            // A permission for a resource is about all of its scopes.
+            if own.policy.type == .Some("resource") { if finding.ask.holding is .Some(place) { own.policy.scopes = .Some(court.scopes[place].clone()) } }
+            voices.push(own)
+        }
+        let place = finding.ask.holding
+        let listed: Vec<(str, str)> = [(ids.get_cloned(scope) ?? "", scope.clone()) for scope in scopes]
+        results.push(Result {
+            id: if place is .Some(i) { .Some(court.chart.holdings[i].id.clone()) } else { .None },
+            name: if place is .Some(i) { with_scopes(court.chart.holdings[i].name, scopes) } else { "Any Resource with Scopes [${std.text.join(scopes, ", ")}]" },
+            is_granted: finding.grant.is_some(),
+            allowed: if finding.grant.is_some() { listed.clone() } else { [] },
+            scopes: listed,
+            voices,
+        })
+        if finding.grant is .Some(grant) { report.grants.push(grant.clone()) }
+    }
+    results.sort_by { (a: Result, b: Result) -> Ordering => a.name.cmp(b.name) }
+    for own in move results { merge(mut report.results, own) }
+    report
+}
+
+fn with_scopes(name: str, scopes: Vec<str>) -> str { if scopes.is_empty() { name.clone() } else { "$name with scopes [${std.text.join(scopes, ", ")}]" } }
+
+fn sorted(scopes: Vec<str>) -> Vec<str> {
+    let own = scopes.clone()
+    own.sort()
+    own
+}
+
+/// Results for the same resource are shown as one, and so are all that have none.
+priv fn merge(mut results: Vec<Result>, move own: Result) {
+    for i in 0..results.len() {
+        if results[i].id != own.id { continue }
+        results[i].is_granted = results[i].is_granted || own.is_granted
+        if results[i].is_granted { results[i].allowed = results[i].scopes.clone() }
+        std.Vec.append_move(mut results[i].voices, own.voices)
+        return
+    }
+    results.push(own)
+}
+
+priv fn picked(court: lymph.court.Court, resources: Vec<plasma.Resource>, known: std.BTreeMap<str, str>) -> Vec<lymph.court.Ask> {
+    let asks: Vec<lymph.court.Ask> = []
+    for resource in resources {
+        let scopes: Vec<str> = []
+        for scope in resource.scopes { if known.contains(scope.name ?? "") { scopes.push(scope.name.clone() ?? "") } }
+        let places: Vec<u64> = []
+        for i in 0..court.chart.holdings.len() {
+            let own = court.chart.holdings[i]
+            let is_meant = if resource.id is .Some(id) {
+                own.id == id
+            } else if resource.name is .Some(name) {
+                own.name == name && own.owner_id == court.server
+            } else {
+                resource.type.is_some() && own.type == resource.type && own.owner_id == court.server
+            }
+            if is_meant { places.push(i) }
+        }
+        if places.is_empty() && resource.id.is_none() && !scopes.is_empty() {
+            for i in 0..court.scopes.len() { if has_any(court.scopes[i], scopes) { places.push(i) } }
+            if places.is_empty() { for scope in scopes { asks.push(lymph.court.Ask { holding: .None, scopes: [scope.clone()] }) } }
+        }
+        for place in places { asks.push(lymph.court.Ask { holding: .Some(place), scopes: lymph.shared(court.scopes_of(place), scopes) }) }
+    }
+    asks
+}
+
+priv fn has_any(own: Vec<str>, wanted: Vec<str>) -> bool {
+    for scope in wanted { if lymph.holds(own, scope) { return true } }
+    false
+}

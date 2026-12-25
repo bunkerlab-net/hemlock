@@ -1,0 +1,351 @@
+/// The rules that a policy can have, and whether somebody fits them.
+namespace lymph.policy
+
+/// A role or client scope that a policy names.
+@derive(Eq, Show)
+pub struct Wanted { pub id: str, pub is_required: bool = false }
+
+@derive(Eq, Show)
+pub struct WantedGroup {
+    pub id: str,
+    /// Whether members of the groups below it fit too.
+    pub is_tree: bool = false,
+}
+
+/// What a policy looks at.
+pub enum Rule {
+    User { ids: Vec<str> },
+    /// With `is_stored` the roles come from the database, otherwise from the token.
+    Role { roles: Vec<Wanted>, is_stored: bool },
+    /// With a claim the groups come from the token.
+    Group { claim: str, groups: Vec<WantedGroup> },
+    Client { ids: Vec<str> },
+    ClientScope { scopes: Vec<Wanted> },
+    Time { config: std.BTreeMap<str, Option<str>> },
+    Regex { claim: str, is_context: bool, pattern: str },
+    /// Other policies decide. `lymph.court` weighs them.
+    Aggregate,
+    /// A permission. It binds policies to resources and scopes.
+    Permission,
+    Unknown { type: str },
+    /// The stored settings cannot be read.
+    Broken { reason: str },
+}
+
+/// Reads the settings as they are stored. Ones that are damaged decide nothing.
+pub fn read(type: str, name: str, text: str) -> Rule {
+    parse(type, text) catch { own => .Broken { reason: "The settings of the policy [$name] are damaged: ${own.reason}" } }
+}
+
+priv fn parse(type: str, text: str) -> Rule fails { lymph.Undecided } {
+    let config: std.BTreeMap<str, Option<str>> = plasma.decode_stored(text) catch { _ => fail lymph.Undecided { reason: "they are no texts by name" } }
+    match type {
+        "user" => .User { ids: names(config, "users")? },
+        "role" => .Role { roles: wanted(config, "roles")?, is_stored: setting(config, "fetchRoles") == "true" },
+        "group" => .Group { claim: setting(config, "groupsClaim"), groups: [WantedGroup { id: word(item, "groups")?, is_tree: is_set(item, "extendChildren") } for item in items_of(config, "groups")?] },
+        "client" => .Client { ids: names(config, "clients")? },
+        "client-scope" => .ClientScope { scopes: wanted(config, "clientScopes")? },
+        "time" => {
+            .Time { config }
+        },
+        "regex" => .Regex { claim: needed(config, "targetClaim")?, is_context: setting(config, "targetContextAttributes") == "true", pattern: needed(config, "pattern")? },
+        "aggregate" => .Aggregate,
+        "resource" | "scope" | "uma" => .Permission,
+        _ => .Unknown { type: type.clone() },
+    }
+}
+
+fn setting(config: std.BTreeMap<str, Option<str>>, name: str) -> str { if config.get_view(name) is .Some(.Some(text)) { text.clone() } else { "" } }
+
+priv fn needed(config: std.BTreeMap<str, Option<str>>, name: str) -> str fails { lymph.Undecided } {
+    if config.get_view(name) is .Some(.Some(text)) { text.clone() } else { fail lymph.Undecided { reason: "[$name] is missing" } }
+}
+
+/// The items of a JSON list.
+priv fn items_of(config: std.BTreeMap<str, Option<str>>, name: str) -> Vec<std.json.Value> fails { lymph.Undecided } {
+    let list = std.json.Value.parse(needed(config, name)?) ?? std.json.Value.Null
+    let .List { items } = list else { fail lymph.Undecided { reason: "[$name] is no list" } }
+    [items.get(i).clone() for i in 0..items.len()]
+}
+
+priv fn names(config: std.BTreeMap<str, Option<str>>, name: str) -> Vec<str> fails { lymph.Undecided } {
+    let found: Vec<str> = []
+    for item in items_of(config, name)? { found.push(filled(item.as_str(), name)?) }
+    found
+}
+
+priv fn wanted(config: std.BTreeMap<str, Option<str>>, name: str) -> Vec<Wanted> fails { lymph.Undecided } {
+    let found: Vec<Wanted> = []
+    for item in items_of(config, name)? { found.push(Wanted { id: word(item, name)?, is_required: is_set(item, "required") }) }
+    found
+}
+
+priv fn word(item: std.json.Value, name: str) -> str fails { lymph.Undecided } { filled(if item.get_view("id") is .Some(value) { value.as_str() } else { Option<str>.None }, name)? }
+
+priv fn filled(move id: Option<str>, name: str) -> str fails { lymph.Undecided } {
+    let own = id ?? ""
+    if own.is_empty() { fail lymph.Undecided { reason: "[$name] has something without an id" } }
+    own
+}
+
+priv fn is_set(item: std.json.Value, name: str) -> bool { if item.get_view(name) is .Some(value) { value.as_bool() ?? (value.as_str() == .Some("true")) } else { false } }
+
+/// Everything that rules need to know about somebody and about what they name.
+pub struct Facts {
+    pub who: lymph.Identity,
+    pub context: std.BTreeMap<str, Vec<str>>,
+    pub directory: marrow.authorization.Directory = marrow.authorization.Directory {},
+    /// The ids of the roles that somebody has in the database.
+    pub held: std.BTreeSet<str> = std.BTreeSet.new(),
+    /// The paths of the groups that somebody is directly in.
+    pub paths: Vec<str> = [],
+    /// The ids of the groups at the top of the realm that have the name of a group in a claim.
+    pub tops: std.BTreeMap<str, str> = std.BTreeMap.new(),
+}
+
+/// Reads from the database what these rules need, and nothing else.
+pub fn learn(realm_id: str, move who: lymph.Identity, move context: std.BTreeMap<str, Vec<str>>, rules: [Rule]) -> Facts needs { sql.Db } fails { sql.Error } {
+    let roles = std.BTreeSet.new<str>()
+    let groups = std.BTreeSet.new<str>()
+    let clients = std.BTreeSet.new<str>()
+    let scopes = std.BTreeSet.new<str>()
+    let claimed: Vec<str> = []
+    let needs_stored_roles = false
+    let needs_stored_groups = false
+    for rule in rules {
+        match rule {
+            .Role { roles: own, is_stored } => {
+                needs_stored_roles = needs_stored_roles || is_stored
+                for role in own { let _ = roles.insert(role.id.clone()) }
+            },
+            .Group { claim, groups: own } => {
+                for group in own { let _ = groups.insert(group.id.clone()) }
+                if claimed_groups(who, claim) is .Some(values) { for value in values { claimed.push(value.clone()) } } else { needs_stored_groups = true }
+            },
+            .Client { ids } => { for id in ids { let _ = clients.insert(id.clone()) } },
+            .ClientScope { scopes: own } => { for scope in own { let _ = scopes.insert(scope.id.clone()) } },
+            .User { .. } | .Time { .. } | .Regex { .. } | .Aggregate | .Permission | .Unknown { .. } | .Broken { .. } => {},
+        }
+    }
+    let facts = Facts { who, context }
+    facts.directory = marrow.authorization.directory(realm_id, roles.to_vec_cloned(), groups.to_vec_cloned(), clients.to_vec_cloned(), scopes.to_vec_cloned(), [])?
+    if needs_stored_roles { for role in move marrow.role.effective(realm_id, facts.who.user_id)? { let _ = facts.held.insert(role.id ?? "") } }
+    if needs_stored_groups {
+        let memberships = marrow.group.memberships(realm_id, [facts.who.user_id.clone()])?
+        let own = memberships.remove(facts.who.user_id) ?? []
+        let paths = marrow.group.paths(realm_id, own)?
+        for id in own { if paths.get_view(id) is .Some(path) { facts.paths.push(path.to_owned()) } }
+        for path in facts.paths { claimed.push(path.clone()) }
+    }
+    if !claimed.is_empty() { facts.tops = marrow.group.tops(realm_id, claimed)? }
+    facts
+}
+
+/// The groups in a claim, or nothing if the stored ones count.
+priv fn claimed_groups(who: lymph.Identity, claim: str) -> Option<Vec<str>> {
+    if claim.is_empty() { return .None }
+    let values = who.attributes.get_cloned(claim) ?? []
+    if values.is_empty() { .None } else { .Some(move values) }
+}
+
+/// Whether somebody fits a rule. The logic of the policy is not applied yet.
+pub fn fits(rule: Rule, facts: Facts) -> bool fails { lymph.Undecided } {
+    match rule {
+        .User { ids } => lymph.holds(ids, facts.who.id),
+        .Role { roles, is_stored } => {
+            let has_any = false
+            for role in roles {
+                // A role that is gone neither helps nor hinders.
+                let .Some(own) = facts.directory.roles.get_view(role.id) else { continue }
+                let place = if own.1 is .Some(client) { "kc.client.$client.roles" } else { "kc.realm.roles" }
+                if if is_stored { facts.held.contains(role.id) } else { lymph.has(facts.who.attributes, place, own.0) } { has_any = true } else if role.is_required { return false }
+            }
+            has_any
+        },
+        .Group { claim, groups } => {
+            let values = claimed_groups(facts.who, claim) ?? facts.paths.clone()
+            for group in groups {
+                let .Some(path) = facts.directory.groups.get_view(group.id) else { continue }
+                for value in values {
+                    // The name of a group at the top stands for that group only.
+                    if facts.tops.get_view(value) is .Some(top) {
+                        if top == group.id { return true }
+                    } else if value.contains("/") && (value == path || (group.is_tree && value.starts_with("$path/"))) {
+                        return true
+                    }
+                }
+            }
+            false
+        },
+        .Client { ids } => {
+            for id in ids { if facts.directory.clients.get_view(id) is .Some(name) { if lymph.has(facts.context, "kc.client.id", name) { return true } } }
+            false
+        },
+        .ClientScope { scopes } => {
+            let has_any = false
+            for scope in scopes {
+                let .Some(name) = facts.directory.client_scopes.get_view(scope.id) else { continue }
+                let .Some(claim) = facts.who.attributes.get_view("scope") else { fail lymph.Undecided { reason: "The token has no scope" } }
+                if claim.len() > 0 && lymph.holds(claim[0].split(" "), name) { has_any = true } else if scope.is_required { return false }
+            }
+            has_any
+        },
+        .Time { config } => is_time(config, facts.context)?,
+        .Regex { claim, is_context, pattern } => {
+            let own = phenotype.pattern.compile(pattern) catch { refused => fail lymph.Undecided { reason: refused.message } }
+            let .Some(value) = value_at(if is_context { facts.context } else { facts.who.attributes }, claim)? else { return false }
+            match own.matches(value) {
+                .Yes => true,
+                .No => false,
+                .TooHard => fail lymph.Undecided { reason: "The pattern [$pattern] takes too long" },
+            }
+        },
+        .Aggregate | .Permission => false,
+        .Unknown { type } => fail lymph.Undecided { reason: "Unknown policy type [$type]" },
+        .Broken { reason } => fail lymph.Undecided { reason: reason.clone() },
+    }
+}
+
+/// Somebody as the database knows him, without a token.
+pub struct Person {
+    pub id: str = "",
+    pub roles: std.BTreeSet<str> = std.BTreeSet.new(),
+    /// The groups that he is directly in, and those with all groups above them.
+    pub groups: std.BTreeSet<str> = std.BTreeSet.new(),
+    pub above: std.BTreeSet<str> = std.BTreeSet.new(),
+}
+
+/// Whether a rule fits because of who somebody is, or nothing for a rule about something else.
+/// `directory` has the roles that are still there.
+pub fn suits(rule: Rule, person: Person, directory: marrow.authorization.Directory) -> Option<bool> fails { lymph.Undecided } {
+    match rule {
+        .User { ids } => .Some(lymph.holds(ids, person.id)),
+        .Role { roles, .. } => {
+            let has_any = false
+            for role in roles {
+                if !directory.roles.contains(role.id) { continue }
+                if person.roles.contains(role.id) { has_any = true } else if role.is_required { return .Some(false) }
+            }
+            .Some(has_any)
+        },
+        .Group { groups, .. } => {
+            for group in groups { if person.groups.contains(group.id) || (group.is_tree && person.above.contains(group.id)) { return .Some(true) } }
+            .Some(false)
+        },
+        .Unknown { type } => fail lymph.Undecided { reason: "Unknown policy type [$type]" },
+        .Broken { reason } => fail lymph.Undecided { reason: reason.clone() },
+        _ => .None,
+    }
+}
+
+priv fn is_time(config: std.BTreeMap<str, Option<str>>, context: std.BTreeMap<str, Vec<str>>) -> bool fails { lymph.Undecided } {
+    let given = context.get_cloned("kc.time.date_time") ?? []
+    let text = if given.is_empty() { "" } else { given[0].clone() }
+    let now = date(text)?
+    let first = setting(config, "nbf")
+    let is_limited = false
+    if !first.is_empty() {
+        is_limited = true
+        if now < date(first)? { return false }
+    }
+    let last = setting(config, "noa")
+    if !last.is_empty() {
+        is_limited = true
+        if now > date(last)? { return false }
+    }
+    let parts = lymph.time.split(now)
+    for (name, value) in [("dayMonth", parts.day), ("month", parts.month), ("year", parts.year), ("hour", parts.hour), ("minute", parts.minute)] {
+        let .Some(.Some(from)) = config.get_view(name) else { continue }
+        is_limited = true
+        let least = number(from)?
+        let most = if config.get_view("${name}End") is .Some(.Some(to)) { number(to)? } else { least }
+        if value < least || value > most { return false }
+    }
+    // One without any time in it would be true for everybody, always.
+    if !is_limited { fail lymph.Undecided { reason: "The policy names no time" } }
+    true
+}
+
+priv fn number(text: str) -> i64 fails { lymph.Undecided } {
+    let own: i32 = phenotype.number.parse_int(text) ?? fail lymph.Undecided { reason: "[$text] is no number" }
+    own.to_i64()
+}
+
+/// A date of a policy may have no time.
+fn date(text: str) -> i64 fails { lymph.Undecided } { lymph.time.read(with_time(text)) ?? fail lymph.Undecided { reason: "[$text] is no date" } }
+
+fn with_time(text: str) -> str {
+    let date = plasma.java.trim(text)
+    if date.len() == 10 { "$date 00:00:00" } else { text.clone() }
+}
+
+/// The first value of a claim, or the value at a path inside its JSON, such as `address.city` or
+/// `places[0]`. A backslash takes away the meaning of a dot.
+priv fn value_at(attributes: std.BTreeMap<str, Vec<str>>, claim: str) -> Option<str> fails { lymph.Undecided } {
+    let steps = steps_of(claim)
+    if steps.len() < 2 && !claim.ends_with(".") { return first(attributes, claim) }
+    let .Some(text) = first(attributes, steps[0]) else { return .None }
+    let node = std.json.Value.parse(text) catch { _ => fail lymph.Undecided { reason: "The claim [${steps[0]}] is no JSON" } }
+    // Keycloak reads the rest as a path of its own, so a dot in a name divides it here.
+    let rest = std.text.join([steps[i].clone() for i in 1..steps.len()], ".")
+    if rest.is_empty() || rest.ends_with(".") { return .None }
+    descend(node, steps_of(rest))
+}
+
+priv fn first(attributes: std.BTreeMap<str, Vec<str>>, name: str) -> Option<str> {
+    let .Some(values) = attributes.get_view(name) else { return .None }
+    if values.is_empty() { .None } else { .Some(values[0].clone()) }
+}
+
+priv fn steps_of(claim: str) -> Vec<str> {
+    let steps: Vec<str> = []
+    let step: Vec<u8> = []
+    let at: u64 = 0
+    while at < claim.len() {
+        let byte = claim.byte(at)
+        if byte == '\\' && at + 1 < claim.len() {
+            at += 1
+            step.push(claim.byte(at))
+        } else if byte == '.' && !step.is_empty() {
+            steps.push(str.from_utf8_lossy(step))
+            step.clear()
+        } else {
+            step.push(byte)
+        }
+        at += 1
+    }
+    if !step.is_empty() { steps.push(str.from_utf8_lossy(step)) }
+    steps
+}
+
+priv fn descend(root: std.json.Value, steps: [str]) -> Option<str> {
+    let node = root.clone()
+    for step in steps {
+        let name = step.clone()
+        let index: Option<u64> = .None
+        if step.ends_with("]") {
+            let .Some(open) = lymph.path.place_of(step, "[") else { return .None }
+            let own = phenotype.number.parse_int(plasma.java.trim(step[open + 1..step.len() - 1])) ?? return .None
+            if own < 0 { return .None }
+            index = .Some(own.to_u64())
+            name = plasma.java.trim(step[..open]).to_owned()
+        }
+        let .Some(below) = node.get_view(name) else { return .None }
+        let next = below.to_owned()
+        if index is .Some(i) { if next.is_array() { next = (next.at_view(i) ?? return .None).to_owned() } }
+        node = move next
+        if !node.is_object() { return shown(node) }
+    }
+    .Some(node.encode())
+}
+
+/// A value as Java shows it: a list as `[a, b]`, and a single one without spaces around it.
+priv fn shown(value: std.json.Value) -> Option<str> {
+    if value is .List { items } {
+        let texts: Vec<str> = []
+        for i in 0..items.len() { texts.push(if items.get(i).is_object() || items.get(i).is_array() { items.get(i).encode() } else { lymph.text_of(items.get(i)) }) }
+        return if texts.is_empty() { .None } else { .Some("[${std.text.join(texts, ", ")}]") }
+    }
+    let text = if value.is_null() { "" } else { plasma.java.trim(lymph.text_of(value)).to_owned() }
+    if text.is_empty() { .None } else { .Some(move text) }
+}

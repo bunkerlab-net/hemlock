@@ -1,0 +1,161 @@
+/// Sends the requests that `scripts/record-lymph.sh` sent to the admin API for authorization, good
+/// and bad ones in a row, and compares the answers.
+namespace lymph
+
+priv struct Reply { status: u16, body: Option<str> = .None }
+
+priv fn ok(body: str) -> Reply { Reply { status: 200, body: .Some(body.clone()) } }
+
+/// Does what the route for a request will do.
+priv fn send(server: str, method: str, path: str, body: str) -> Reply
+    needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, plasma.Rejected, Refused }
+{
+    let steps = [step.clone() for step in path.split("/")]
+    let kind = if steps.len() > 1 { steps[1].clone() } else { "" }
+    let first = if steps.len() > 2 { steps[2].clone() } else { "" }
+    let second = if steps.len() > 3 { steps[3].clone() } else { "" }
+    let words = "$method $kind"
+    match words {
+        "GET " => ok(plasma.encode(lymph.server.show(LAB, server)?)),
+        "PUT " => {
+            lymph.server.change(LAB, server, plasma.decode(body)?)?
+            Reply { status: 204 }
+        },
+        "GET settings" => ok(plasma.encode(lymph.server.export_settings(LAB, server)?)),
+        "POST import" => {
+            lymph.server.import_settings(LAB, server, plasma.decode(body)?)?
+            Reply { status: 204 }
+        },
+        "GET scope" => {
+            let found = marrow.authorization.scopes(LAB, server, marrow.authorization.ScopeFilter { ids: .Some([first]) }, marrow.Page.all())?
+            if found.is_empty() { Reply { status: 404 } } else { ok(plasma.encode(found[0])) }
+        },
+        "POST scope" => Reply { status: 201, body: .Some(plasma.encode(lymph.server.add_scope(LAB, server, plasma.decode(body)?)?)) },
+        "PUT scope" => {
+            lymph.server.change_scope(LAB, server, first, plasma.decode(body)?)?
+            Reply { status: 204 }
+        },
+        "DELETE scope" => {
+            lymph.server.delete_scope(LAB, server, first)?
+            Reply { status: 204 }
+        },
+        "GET resource" => ok(plasma.encode(lymph.server.find_resource(LAB, server, first)?)),
+        "POST resource" => Reply { status: 201, body: .Some(plasma.encode(lymph.server.add_resource(LAB, server, plasma.decode(body)?)?)) },
+        "PUT resource" => {
+            lymph.server.change_resource(LAB, server, first, plasma.decode(body)?)?
+            Reply { status: 204 }
+        },
+        "DELETE resource" => {
+            lymph.server.delete_resource(LAB, server, first)?
+            Reply { status: 204 }
+        },
+        "POST policy" | "POST permission" => {
+            if !lymph.settings.is_known(first) { fail lymph.Refused { status: 404, error: .Some("HTTP 404 Not Found") } }
+            Reply { status: 201, body: .Some(plasma.encode(lymph.server.add_policy(LAB, server, first, plasma.decode(body)?)?)) }
+        },
+        "PUT policy" | "PUT permission" => {
+            lymph.server.change_policy(LAB, server, second, plasma.decode(body)?)?
+            Reply { status: 201 }
+        },
+        "DELETE policy" => {
+            lymph.server.delete_policy(LAB, server, first)?
+            Reply { status: 204 }
+        },
+        "GET policy" | "GET permission" => {
+            if second == "resources" { return ok(plasma.encode(lymph.server.resources_of_policy(LAB, server, first)?)) }
+            if second.is_empty() { return ok(plasma.encode(lymph.settings.generic(lymph.server.find_policy(LAB, server, first)?))) }
+            ok(plasma.encode(lymph.server.forms(LAB, [lymph.server.find_policy(LAB, server, second)?])?[0]))
+        },
+        _ => Reply { status: 405 },
+    }
+}
+
+/// Ids that are made while the test runs become `new`, as in the recording.
+priv fn settled(text: str) -> str {
+    let out = text.replace("scope-email", "new").replace("scope-phone", "new").replace("scope-address", "new")
+    let at: u64 = 0
+    while at + 36 <= out.len() {
+        let is_id = true
+        for i in 0..36u64 {
+            let byte = out.byte(at + i)
+            let is_dash = i == 8 || i == 13 || i == 18 || i == 23
+            if if is_dash { byte != '-' } else { !(std.text.is_ascii_digit(byte) || (byte >= 'a' && byte <= 'f')) } {
+                is_id = false
+                break
+            }
+        }
+        if is_id { out = "${out[..at]}new${out[at + 36..]}" }
+        at += 1
+    }
+    out
+}
+
+/// Makes the realm of the recording.
+priv fn build_lab() needs { sql.Db, std.sys.Fs, std.sys.Random } fails { sql.Error, std.os.Errno, std.sys.IoError, std.Malformed, plasma.Rejected, Refused, marrow.client.Unsupported } {
+    let realm: plasma.Realm = plasma.decode(std.sys.Fs.read_text("packages/lymph/testdata/lab.json")?)?
+    plant(realm)?
+    for client in realm.clients ?? [] { if client.authorization_settings is .Some(settings) { lymph.server.restore(LAB, client.id ?? "", settings)? } }
+    marrow.client.create(LAB, "client-permissions", plasma.Client { client_id: .Some("admin-permissions") })?
+    lymph.schema.plant(LAB, "client-permissions")?
+    marrow.realm.set_admin_client(LAB, .Some("client-permissions"))?
+}
+
+/// Sends a request from a list, and turns a failure into the answer that a route will give.
+priv fn attempt(request: std.json.Value) -> Reply needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let server = if text_of(item(request, 0)) == "guard" { "client-permissions" } else { "client-bench" }
+    send(server, text_of(item(request, 1)), text_of(item(request, 2)), item(request, 3).encode()) catch {
+        Refused { status, error, error_description, error_message } => Reply { status, body: Refused { status, error, error_description, error_message }.json() },
+        plasma.Rejected { .. } => Reply { status: 400 },
+        _ => ?,
+    }
+}
+
+priv fn send_all() -> Vec<str> needs { sql.Db, std.sys.Fs, std.sys.Random } fails { sql.Error, std.os.Errno, std.sys.IoError, std.Malformed, std.json.Bad, plasma.Rejected, Refused, marrow.client.Unsupported } {
+    build_lab()?
+    let requests = items(recorded("mistakes")?)
+    let answers = items(recorded("mistakes-answers")?)
+    assert requests.len() == answers.len() && !answers.is_empty()
+    let wrong: Vec<str> = []
+    for i in 0..requests.len() {
+        let reply = attempt(requests[i])?
+        let status = item(answers[i], 3).as_i64() ?? 0
+        if text_of(item(requests[i], 2)) == "/settings" && status == 200 {
+            for line in compare_lists("settings", settings_text(std.json.Value.parse(reply.body ?? "null")?)?, settings_text(item(answers[i], 4))?) { wrong.push(line.clone()) }
+            continue
+        }
+        let ours = "${reply.status} ${loose(std.json.Value.parse(settled(reply.body ?? "null"))?)?}"
+        let theirs = "$status ${loose(item(answers[i], 4))?}"
+        if ours != theirs { wrong.push("${requests[i].encode()}\n  ours   $ours\n  theirs $theirs") }
+    }
+    wrong
+}
+
+/// Policies that name something that is not there, contain themselves, or could never be evaluated.
+/// Each is refused with a reason, and leaves nothing behind.
+priv fn send_refused() -> Vec<str> needs { sql.Db, std.sys.Fs, std.sys.Random } fails { sql.Error, std.os.Errno, std.sys.IoError, std.Malformed, std.json.Bad, plasma.Rejected, Refused, marrow.client.Unsupported } {
+    build_lab()?
+    let before = marrow.authorization.version(LAB, "client-bench")?
+    let wrong: Vec<str> = []
+    for request in items(recorded("refusals")?) {
+        let reply = attempt(request)?
+        if reply.status != 400 || marrow.authorization.version(LAB, "client-bench")? != before { wrong.push("${request.encode()}: ${reply.status} ${reply.body ?? ""}") }
+    }
+    wrong
+}
+
+test "policies that could not be evaluated are refused" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } { expect_none(send_refused()?) }
+    }
+}
+
+test "changes of policies are answered as in Keycloak" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } { expect_none(send_all()?) }
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { expect_none(send_all()?) }
+        }
+    }
+}

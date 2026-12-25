@@ -1,0 +1,634 @@
+/// Resource servers: what a client protects, and the policies that decide who may use it.
+///
+/// `server` is always the internal id of the client. These functions store what they get. `lymph`
+/// checks it and gives it its meaning.
+///
+/// A change does not raise the realm's version. Each writer raises the version of the resource server
+/// instead, which also makes changes to one server wait for each other.
+namespace marrow.authorization
+
+@derive(sql.Row)
+priv struct ServerRow { client_id: str, name: str, enforcement_mode: str, decision_strategy: str, remote_management: bool }
+
+@derive(sql.Row)
+priv struct ScopeRow { id: str, name: str, display_name: Option<str>, icon_uri: Option<str> }
+
+@derive(sql.Row)
+priv struct ResourceRow {
+    id: str,
+    server_id: str,
+    name: str,
+    owner_id: str,
+    type: Option<str>,
+    display_name: Option<str>,
+    icon_uri: Option<str>,
+    owner_managed: bool,
+    client_name: Option<str>,
+    username: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct UriRow { resource_id: str, uri: str }
+
+@derive(sql.Row)
+priv struct AttributeRow { resource_id: str, name: str, value: str }
+
+@derive(sql.Row)
+priv struct ResourceScopeRow { id: str, name: str, icon_uri: Option<str> }
+
+@derive(sql.Row)
+priv struct PolicyRow {
+    id: str,
+    name: str,
+    type: str,
+    description: Option<str>,
+    decision_strategy: str,
+    logic: str,
+    owner_id: Option<str>,
+    resource_type: Option<str>,
+    config: str,
+}
+
+/// Two ids that belong together, such as a policy and one of its scopes.
+@derive(sql.Row)
+pub struct Link { pub source: str, pub target: str }
+
+priv fn mode_text(mode: plasma.PolicyEnforcementMode) -> str {
+    match mode { .Enforcing => "ENFORCING", .Permissive => "PERMISSIVE", .Disabled => "DISABLED" }
+}
+
+/// A newer replica may know another mode. The strict one is the safe one.
+priv fn mode_of(text: str) -> plasma.PolicyEnforcementMode {
+    match text { "PERMISSIVE" => .Permissive, "DISABLED" => .Disabled, _ => .Enforcing }
+}
+
+priv fn strategy_text(strategy: plasma.DecisionStrategy) -> str {
+    match strategy { .Affirmative => "AFFIRMATIVE", .Unanimous => "UNANIMOUS", .Consensus => "CONSENSUS" }
+}
+
+priv fn strategy_of(text: str) -> plasma.DecisionStrategy {
+    match text { "AFFIRMATIVE" => .Affirmative, "CONSENSUS" => .Consensus, _ => .Unanimous }
+}
+
+priv fn lowered(text: Option<str>) -> Option<str> { if text is .Some(t) { .Some(plasma.java.lower(t)) } else { .None } }
+
+/// Limits a query on `server_id` to a server of the realm.
+priv fn owned(realm_id: str, server: str) -> sql.Query { sql"server_id = $server AND server_id IN (SELECT id FROM client WHERE realm_id = $realm_id)" }
+
+/// Raises the server's version. Every function that changes a resource server calls this first in its
+/// transaction. Fails with `NotFound` if the realm has no such server.
+pub fn touch(realm_id: str, server: str) needs { sql.Db } fails { sql.Error } {
+    marrow.must_change(sql"""
+        UPDATE resource_server SET version = version + 1
+        WHERE client_id = $server AND client_id IN (SELECT id FROM client WHERE realm_id = $realm_id)
+        """.exec()?)?
+}
+
+/// Every change raises it, so a decision that read the same version before and after is about one
+/// state of the server.
+pub fn version(realm_id: str, server: str) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT version FROM resource_server WHERE client_id = $server AND client_id IN (SELECT id FROM client WHERE realm_id = $realm_id)".scalar_opt<i64>()?
+}
+
+/// Makes a client a resource server. The lists in `settings` are not stored.
+pub fn create_server(realm_id: str, server: str, settings: plasma.ResourceServer) needs { sql.Db } fails { sql.Error } {
+    marrow.must_change(sql"""
+        INSERT INTO resource_server (client_id, version, enforcement_mode, decision_strategy, remote_management)
+        SELECT id, ${marrow.clock()}, ${mode_text(settings.policy_enforcement_mode ?? .Enforcing)}, ${strategy_text(settings.decision_strategy ?? .Unanimous)},
+        ${settings.allow_remote_resource_management} FROM client WHERE id = $server AND realm_id = $realm_id
+        """.exec()?)?
+}
+
+/// Replaces the three settings of a resource server.
+pub fn update_server(realm_id: str, server: str, settings: plasma.ResourceServer) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } { touch(realm_id, server)? }
+        let _ = tx.exec(sql"""
+            UPDATE resource_server SET enforcement_mode = ${mode_text(settings.policy_enforcement_mode ?? .Enforcing)},
+            decision_strategy = ${strategy_text(settings.decision_strategy ?? .Unanimous)}, remote_management = ${settings.allow_remote_resource_management}
+            WHERE client_id = $server
+            """)?
+    })?
+}
+
+/// Takes the authorization services from a client, with everything in them. Returns whether it had any.
+pub fn delete_server(realm_id: str, server: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"DELETE FROM resource_server WHERE client_id = $server AND client_id IN (SELECT id FROM client WHERE realm_id = $realm_id)".exec()? > 0
+}
+
+/// The settings of a resource server, without its lists.
+pub fn find_server(realm_id: str, server: str) -> Option<plasma.ResourceServer> needs { sql.Db } fails { sql.Error } {
+    let row = sql"""
+        SELECT s.client_id, c.client_id AS name, s.enforcement_mode, s.decision_strategy, s.remote_management
+        FROM resource_server s JOIN client c ON c.id = s.client_id WHERE s.client_id = $server AND c.realm_id = $realm_id
+        """.query_opt<ServerRow>()?
+    let .Some(own) = move row else { return .None }
+    .Some(plasma.ResourceServer {
+        id: .Some(own.client_id.clone()),
+        client_id: .Some(own.client_id),
+        name: .Some(own.name),
+        allow_remote_resource_management: own.remote_management,
+        policy_enforcement_mode: .Some(mode_of(own.enforcement_mode)),
+        decision_strategy: .Some(strategy_of(own.decision_strategy)),
+    })
+}
+
+/// Which of these clients are resource servers.
+fn servers_among(ids: [str]) -> std.BTreeSet<str> needs { sql.Db } fails { sql.Error } {
+    let found = std.BTreeSet.new<str>()
+    for chunk in marrow.chunks(ids) {
+        for id in move sql.column<str>(sql"SELECT client_id FROM resource_server WHERE client_id IN ${sql.list(chunk)}")? { let _ = found.insert(id) }
+    }
+    found
+}
+
+// Scopes
+
+/// Adds scopes. Each needs an id and a name.
+pub fn add_scopes(realm_id: str, server: str, scopes: Vec<plasma.AuthorizationScope>) needs { sql.Db } fails { sql.Error } {
+    let rows = [(marrow.required(scope.id)?, marrow.required(scope.name)?, scope.display_name.clone(), scope.icon_uri.clone()) for scope in scopes]
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            touch(realm_id, server)?
+            insert_scopes(server, rows)?
+        }
+    })?
+}
+
+priv fn insert_scopes(server: str, rows: Vec<(str, str, Option<str>, Option<str>)>) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.insert_many_chunked("authorization_scope", ["id", "server_id", "name", "name_lower", "display_name", "icon_uri"], rows, marrow.MAX_BINDS,
+        |row: (str, str, Option<str>, Option<str>), mut out: Vec<sql.Val>| -> () {
+            out.push(sql.text(row.0))
+            out.push(sql.text(server))
+            out.push(sql.text(row.1))
+            out.push(sql.text(plasma.java.lower(row.1)))
+            out.push(optional(row.2))
+            out.push(optional(row.3))
+        })?
+}
+
+priv fn optional(text: Option<str>) -> sql.Val { if text is .Some(own) { sql.text(own) } else { sql.null() } }
+
+/// Replaces a scope, found by its id.
+pub fn update_scope(realm_id: str, server: str, scope: plasma.AuthorizationScope) needs { sql.Db } fails { sql.Error } {
+    let id = marrow.required(scope.id)?
+    let name = marrow.required(scope.name)?
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } { touch(realm_id, server)? }
+        marrow.must_change(tx.exec(sql"""
+            UPDATE authorization_scope SET name = $name, name_lower = ${plasma.java.lower(name)}, display_name = ${scope.display_name}, icon_uri = ${scope.icon_uri}
+            WHERE id = $id AND server_id = $server
+            """)?)?
+    })?
+}
+
+/// Deletes a scope, and the policies that were about nothing else. Returns whether it existed.
+pub fn delete_scope(realm_id: str, server: str, id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> bool {
+        provide { sql.InTx(tx.id()) } {
+            touch(realm_id, server)?
+            let lonely = sql.column<str>(sql"""
+                SELECT policy_id FROM policy_scope WHERE scope_id = $id
+                AND NOT EXISTS (SELECT 1 FROM policy_scope o WHERE o.policy_id = policy_scope.policy_id AND o.scope_id <> $id)
+                AND policy_id IN (SELECT id FROM policy WHERE server_id = $server)
+                """)?
+            discard_policies(server, lonely)?
+            sql"DELETE FROM authorization_scope WHERE id = $id AND server_id = $server".exec()? > 0
+        }
+    })?
+}
+
+/// What a list of scopes can be filtered by.
+pub struct ScopeFilter {
+    pub ids: Option<Vec<str>> = .None,
+    pub names: Option<Vec<str>> = .None,
+    /// A part of the name, ignoring case, where `*` stands for anything.
+    pub search: Option<str> = .None,
+}
+
+/// Scopes by name.
+pub fn scopes(realm_id: str, server: str, filter: ScopeFilter, page: marrow.Page) -> Vec<plasma.AuthorizationScope> needs { sql.Db } fails { sql.Error } {
+    let conditions = sql.where_all([
+        owned(realm_id, server), sql.opt(filter.ids) { ids => marrow.among(sql.frag("id"), ids) }, sql.opt(filter.names) { names => marrow.among(sql.frag("name"), names) },
+        sql.opt(filter.search) { text => sql"name_lower LIKE ${part_of(text)} ESCAPE '\\'" },
+    ])
+    let rows = sql"SELECT id, name, display_name, icon_uri FROM authorization_scope $conditions ORDER BY name ${page.clause()}".query_as<ScopeRow>()?
+    [plasma.AuthorizationScope { id: .Some(row.id.clone()), name: .Some(row.name.clone()), display_name: row.display_name.clone(), icon_uri: row.icon_uri.clone() } for row in rows]
+}
+
+priv fn part_of(text: str) -> str { "%${marrow.wildcards(plasma.java.lower(text))}%" }
+
+// Resources
+
+/// Adds resources with their URIs, attributes and scopes. Each needs an id, a name and the id of its
+/// owner, and each scope an id.
+pub fn add_resources(realm_id: str, server: str, resources: Vec<plasma.Resource>) needs { sql.Db } fails { sql.Error } {
+    for own in resources { let _ = (marrow.required(own.id)?, marrow.required(own.name)?, marrow.required((own.owner ?? plasma.ResourceOwner {}).id)?) }
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            touch(realm_id, server)?
+            insert_resources(server, resources)?
+            add_details(resources)?
+        }
+    })?
+}
+
+priv fn insert_resources(server: str, resources: Vec<plasma.Resource>) needs { sql.Db } fails { sql.Error } {
+    let columns = ["id", "server_id", "name", "name_lower", "owner_id", "type", "type_lower", "display_name", "icon_uri", "owner_managed"]
+    let _ = sql.insert_many_chunked("resource", columns, resources, marrow.MAX_BINDS, |own: plasma.Resource, mut out: Vec<sql.Val>| -> () {
+        let name = own.name ?? ""
+        out.push(sql.text(own.id ?? ""))
+        out.push(sql.text(server))
+        out.push(sql.text(name))
+        out.push(sql.text(plasma.java.lower(name)))
+        out.push(sql.text((own.owner ?? plasma.ResourceOwner {}).id ?? ""))
+        out.push(optional(own.type))
+        out.push(optional(lowered(own.type)))
+        out.push(optional(own.display_name))
+        out.push(optional(own.icon_uri))
+        out.push(sql.bool(own.owner_managed_access ?? false))
+    })?
+}
+
+/// Adds what has tables of its own.
+priv fn add_details(resources: Vec<plasma.Resource>) needs { sql.Db } fails { sql.Error } {
+    let uris: Vec<(str, str)> = []
+    let attributes: Vec<(str, str, i64, str)> = []
+    let links: Vec<(str, str)> = []
+    for own in resources {
+        let id = own.id ?? ""
+        let seen = std.BTreeSet.new<str>()
+        for uri in own.uris ?? [] { if seen.insert(uri.clone()) { uris.push((id.clone(), uri.clone())) } }
+        if own.attributes is .Some(all) {
+            all.for_each { name, values => for i in 0..values.len() { attributes.push((id.clone(), name.clone(), i.to_i64(), values[i].clone())) } }
+        }
+        for scope in own.scopes { if scope.id is .Some(target) { if seen.insert("\0$target") { links.push((id.clone(), target.clone())) } } }
+    }
+    let _ = sql.insert_many_chunked("resource_uri", ["resource_id", "uri", "uri_lower"], uris, marrow.MAX_BINDS, |row: (str, str), mut out: Vec<sql.Val>| -> () {
+        out.push(sql.text(row.0))
+        out.push(sql.text(row.1))
+        out.push(sql.text(plasma.java.lower(row.1)))
+    })?
+    let _ = sql.insert_many_chunked("resource_attribute", ["resource_id", "name", "position", "value"], attributes, marrow.MAX_BINDS,
+        |row: (str, str, i64, str), mut out: Vec<sql.Val>| -> () {
+            out.push(sql.text(row.0))
+            out.push(sql.text(row.1))
+            out.push(sql.int(row.2))
+            out.push(sql.text(row.3))
+        })?
+    add_links("resource_scope", ["resource_id", "scope_id"], links)?
+}
+
+priv fn add_links(table: str, columns: [str], links: Vec<(str, str)>) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.insert_many_chunked(table, columns, links, marrow.MAX_BINDS, |row: (str, str), mut out: Vec<sql.Val>| -> () {
+        out.push(sql.text(row.0))
+        out.push(sql.text(row.1))
+    })?
+}
+
+/// Replaces a resource, found by its id, with its URIs and scopes. The owner stays. Attributes are
+/// replaced when they are set.
+pub fn update_resource(realm_id: str, server: str, resource: plasma.Resource) needs { sql.Db } fails { sql.Error } {
+    let id = marrow.required(resource.id)?
+    let name = marrow.required(resource.name)?
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            touch(realm_id, server)?
+            marrow.must_change(sql"""
+                UPDATE resource SET name = $name, name_lower = ${plasma.java.lower(name)}, type = ${resource.type}, type_lower = ${lowered(resource.type)},
+                display_name = ${resource.display_name}, icon_uri = ${resource.icon_uri}, owner_managed = ${resource.owner_managed_access ?? false}
+                WHERE id = $id AND server_id = $server
+                """.exec()?)?
+            let _ = sql"DELETE FROM resource_uri WHERE resource_id = $id".exec()?
+            let _ = sql"DELETE FROM resource_scope WHERE resource_id = $id".exec()?
+            if resource.attributes.is_some() { let _ = sql"DELETE FROM resource_attribute WHERE resource_id = $id".exec()? }
+            add_details([resource.clone()])?
+        }
+    })?
+}
+
+/// What to do with a permission that was only about a resource that goes away.
+@derive(Copy, Eq, Show)
+pub enum Lonely {
+    Delete,
+    /// Keep a permission for the resource, which then says nothing. One for scopes goes in any case,
+    /// because it would be about the scopes of every resource from now on.
+    Keep,
+}
+
+/// Deletes a resource. Returns whether it existed.
+pub fn delete_resource(realm_id: str, server: str, id: str, lonely: Lonely) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> bool {
+        provide { sql.InTx(tx.id()) } {
+            touch(realm_id, server)?
+            discard_resources(server, [id.clone()], lonely)? > 0
+        }
+    })?
+}
+
+priv fn discard_resources(server: str, ids: [str], lonely: Lonely) -> i64 needs { sql.Db } fails { sql.Error } {
+    if ids.len == 0 { return 0 }
+    let alone = sql.column<str>(sql"""
+        SELECT DISTINCT l.policy_id FROM policy_resource l JOIN policy p ON p.id = l.policy_id WHERE p.server_id = $server AND ${marrow.among(sql.frag("l.resource_id"), ids)}
+        ${sql.frag(if lonely == .Keep { "AND p.type <> 'resource'" } else { "" })}
+        AND NOT EXISTS (SELECT 1 FROM policy_resource o WHERE o.policy_id = l.policy_id AND NOT ${marrow.among(sql.frag("o.resource_id"), ids)})
+        """)?
+    discard_policies(server, alone)?
+    sql"DELETE FROM resource WHERE server_id = $server AND ${marrow.among(sql.frag("id"), ids)}".exec()?
+}
+
+/// What a list of resources can be filtered by. Every set field must match.
+pub struct ResourceFilter {
+    pub ids: Option<Vec<str>> = .None,
+    pub names: Option<Vec<str>> = .None,
+    /// A part of the name, ignoring case, where `*` stands for anything.
+    pub search: Option<str> = .None,
+    /// The whole name, ignoring case.
+    pub exact_name: Option<str> = .None,
+    /// One of the URIs, ignoring case.
+    pub uri: Option<str> = .None,
+    /// Whether there is any URI.
+    pub has_uri: bool = false,
+    pub owner: Option<str> = .None,
+    pub not_owner: Option<str> = .None,
+    pub type: Option<str> = .None,
+    /// A part of the type, as in `search`.
+    pub type_search: Option<str> = .None,
+    /// The ids or names of scopes, of which it has one or more.
+    pub scopes: Option<Vec<str>> = .None,
+    pub scope_names: Option<Vec<str>> = .None,
+}
+
+fn ResourceFilter.clause(f: ResourceFilter, realm_id: str, server: str) -> sql.Query needs { sql.Db } {
+    sql.where_all([
+        sql"r.server_id = $server AND r.server_id IN (SELECT id FROM client WHERE realm_id = $realm_id)",
+        sql.opt(f.ids) { ids => marrow.among(sql.frag("r.id"), ids) },
+        sql.opt(f.names) { names => marrow.among(sql.frag("r.name"), names) },
+        sql.opt(f.search) { text => sql"r.name_lower LIKE ${part_of(text)} ESCAPE '\\'" },
+        sql.opt(f.exact_name) { text => sql"r.name_lower = ${plasma.java.lower(text)}" },
+        sql.opt(f.uri) { text => sql"r.id IN (SELECT resource_id FROM resource_uri WHERE uri_lower = ${plasma.java.lower(text)})" },
+        if f.has_uri { sql.frag("EXISTS (SELECT 1 FROM resource_uri i WHERE i.resource_id = r.id)") } else { sql.frag("") },
+        sql.opt(f.owner) { id => sql"r.owner_id = $id" },
+        sql.opt(f.not_owner) { id => sql"r.owner_id <> $id" },
+        sql.opt(f.type) { text => sql"r.type = $text" },
+        sql.opt(f.type_search) { text => sql"r.type_lower LIKE ${part_of(text)} ESCAPE '\\'" },
+        sql.opt(f.scopes) { ids => sql"r.id IN (SELECT resource_id FROM resource_scope WHERE ${marrow.among(sql.frag("scope_id"), ids)})" },
+        sql.opt(f.scope_names) { names => sql"""
+            r.id IN (SELECT l.resource_id FROM resource_scope l JOIN authorization_scope s ON s.id = l.scope_id WHERE s.server_id = $server AND ${marrow.among(sql.frag("s.name"), names)})
+            """ },
+    ])
+}
+
+/// Resources by name, with everything that belongs to them. The number of queries does not depend on
+/// the number of resources.
+pub fn resources(realm_id: str, server: str, filter: ResourceFilter, page: marrow.Page) -> Vec<plasma.Resource> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"""
+        SELECT r.id, r.server_id, r.name, r.owner_id, r.type, r.display_name, r.icon_uri, r.owner_managed, c.client_id AS client_name, u.username
+        FROM resource r LEFT JOIN client c ON c.id = r.owner_id LEFT JOIN user_account u ON u.id = r.owner_id
+        ${filter.clause(realm_id, server)} ORDER BY r.name, r.id ${page.clause()}
+        """.query_as<ResourceRow>()?
+    let ids = [row.id.clone() for row in rows]
+    let uris = std.BTreeMap.new<str, Vec<str>>()
+    let scopes = std.BTreeMap.new<str, Vec<plasma.AuthorizationScope>>()
+    let attributes = std.BTreeMap.new<str, std.BTreeMap<str, Vec<str>>>()
+    let ties: Vec<Link> = []
+    let shown = std.BTreeMap.new<str, plasma.AuthorizationScope>()
+    let of_these = parts_of("resource", "l.resource_id", server, ids)
+    for row in move sql"SELECT l.resource_id, l.uri FROM resource_uri l $of_these ORDER BY l.uri".query_as<UriRow>()? { marrow.gather(mut uris, row.resource_id, row.uri) }
+    for link in move links(sql"SELECT l.resource_id AS source, l.scope_id AS target FROM resource_scope l $of_these")? {
+        if !shown.contains(link.target) { shown.insert(link.target.clone(), plasma.AuthorizationScope {}) }
+        ties.push(move link)
+    }
+    for row in move sql"SELECT l.resource_id, l.name, l.value FROM resource_attribute l $of_these ORDER BY l.resource_id, l.name, l.position".query_as<AttributeRow>()? {
+        let own = attributes.remove(row.resource_id) ?? std.BTreeMap.new()
+        marrow.gather(mut own, row.name, row.value)
+        attributes.insert(row.resource_id, move own)
+    }
+    for chunk in marrow.chunks(shown.keys_cloned()) {
+        for row in move sql"SELECT id, name, icon_uri FROM authorization_scope WHERE id IN ${sql.list(chunk)}".query_as<ResourceScopeRow>()? {
+            shown.insert(row.id.clone(), plasma.AuthorizationScope { id: .Some(row.id), name: .Some(row.name), icon_uri: row.icon_uri })
+        }
+    }
+    for link in ties { if shown.get_cloned(link.target) is .Some(scope) { marrow.gather(mut scopes, link.source, scope) } }
+    let found: Vec<plasma.Resource> = Vec.with_capacity(rows.len())
+    for row in move rows {
+        let own_scopes = scopes.remove(row.id) ?? []
+        own_scopes.sort_by { (a: plasma.AuthorizationScope, b: plasma.AuthorizationScope) -> Ordering => (a.name ?? "").cmp(b.name ?? "") }
+        found.push(plasma.Resource {
+            uris: .Some(uris.remove(row.id) ?? []),
+            scopes: own_scopes,
+            attributes: .Some(attributes.remove(row.id) ?? std.BTreeMap.new()),
+            owner: .Some(plasma.ResourceOwner { id: .Some(row.owner_id), name: if row.client_name.is_some() { row.client_name } else { row.username } }),
+            id: .Some(row.id),
+            name: .Some(row.name),
+            type: row.type,
+            display_name: row.display_name,
+            icon_uri: row.icon_uri,
+            owner_managed_access: .Some(row.owner_managed),
+        })
+    }
+    found
+}
+
+// Policies and permissions
+
+/// Adds policies with their links. Each needs an id, a name and a type. `resources`, `scopes` and
+/// `policies` hold ids, and may name policies of the same list.
+pub fn add_policies(realm_id: str, server: str, policies: Vec<plasma.Policy>) needs { sql.Db } fails { sql.Error } {
+    for own in policies { let _ = (marrow.required(own.id)?, marrow.required(own.name)?, marrow.required(own.type)?) }
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            touch(realm_id, server)?
+            insert_policies(server, policies)?
+            add_policy_links(policies)?
+        }
+    })?
+}
+
+priv fn insert_policies(server: str, policies: Vec<plasma.Policy>) needs { sql.Db } fails { sql.Error } {
+    let columns = ["id", "server_id", "name", "name_lower", "type", "description", "decision_strategy", "logic", "owner_id", "resource_type", "config"]
+    let _ = sql.insert_many_chunked("policy", columns, policies, marrow.MAX_BINDS, |own: plasma.Policy, mut out: Vec<sql.Val>| -> () {
+        let name = own.name ?? ""
+        out.push(sql.text(own.id ?? ""))
+        out.push(sql.text(server))
+        out.push(sql.text(name))
+        out.push(sql.text(plasma.java.lower(name)))
+        out.push(sql.text(own.type ?? ""))
+        out.push(optional(own.description))
+        out.push(sql.text(strategy_text(own.decision_strategy ?? .Unanimous)))
+        out.push(sql.text(logic_text(own.logic)))
+        out.push(optional(own.owner))
+        out.push(optional(own.resource_type))
+        out.push(sql.text(config_text(own)))
+    })?
+}
+
+priv fn logic_text(logic: Option<plasma.Logic>) -> str { if logic == .Some(.Negative) { "NEGATIVE" } else { "POSITIVE" } }
+
+priv fn config_text(policy: plasma.Policy) -> str { plasma.encode(policy.config ?? std.BTreeMap.new()) }
+
+priv fn add_policy_links(policies: Vec<plasma.Policy>) needs { sql.Db } fails { sql.Error } {
+    let resources: Vec<(str, str)> = []
+    let scopes: Vec<(str, str)> = []
+    let children: Vec<(str, str)> = []
+    for own in policies {
+        let id = own.id ?? ""
+        pair(mut resources, id, own.resources ?? [])
+        pair(mut scopes, id, own.scopes ?? [])
+        pair(mut children, id, own.policies ?? [])
+    }
+    add_links("policy_resource", ["policy_id", "resource_id"], resources)?
+    add_links("policy_scope", ["policy_id", "scope_id"], scopes)?
+    add_links("policy_child", ["parent_id", "child_id"], children)?
+}
+
+/// Notes a link from `id` to each of the targets, once.
+priv fn pair(mut links: Vec<(str, str)>, id: str, targets: [str]) {
+    let seen = std.BTreeSet.new<str>()
+    for target in targets { if seen.insert(target.clone()) { links.push((id.clone(), target.clone())) } }
+}
+
+/// Replaces a policy, found by its id, with all its links. The owner stays, and without a type the type does too.
+pub fn update_policy(realm_id: str, server: str, policy: plasma.Policy) needs { sql.Db } fails { sql.Error } {
+    let id = marrow.required(policy.id)?
+    let name = marrow.required(policy.name)?
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            touch(realm_id, server)?
+            marrow.must_change(sql"""
+                UPDATE policy SET type = COALESCE(${policy.type}, type), name = $name, name_lower = ${plasma.java.lower(name)}, description = ${policy.description},
+                decision_strategy = ${strategy_text(policy.decision_strategy ?? .Unanimous)}, logic = ${logic_text(policy.logic)},
+                resource_type = ${policy.resource_type}, config = ${config_text(policy)} WHERE id = $id AND server_id = $server
+                """.exec()?)?
+            let _ = sql"DELETE FROM policy_resource WHERE policy_id = $id".exec()?
+            let _ = sql"DELETE FROM policy_scope WHERE policy_id = $id".exec()?
+            let _ = sql"DELETE FROM policy_child WHERE parent_id = $id".exec()?
+            add_policy_links([policy.clone()])?
+        }
+    })?
+}
+
+/// Deletes a policy, and the policies and permissions that had no other. Returns whether it existed.
+pub fn delete_policy(realm_id: str, server: str, id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> bool {
+        provide { sql.InTx(tx.id()) } {
+            touch(realm_id, server)?
+            if sql"SELECT id FROM policy WHERE id = $id AND server_id = $server".scalar_opt<str>()?.is_none() { return false }
+            discard_policies(server, [id.clone()])?
+            true
+        }
+    })?
+}
+
+/// Deletes policies and everything that would be left without a policy. A permission without one
+/// would say nothing.
+priv fn discard_policies(server: str, ids: [str]) needs { sql.Db } fails { sql.Error } {
+    let doomed = std.BTreeSet.new<str>()
+    let level: Vec<str> = []
+    for id in ids { if doomed.insert(id.clone()) { level.push(id.clone()) } }
+    while !level.is_empty() {
+        let parents = sql.column<str>(sql"SELECT DISTINCT parent_id FROM policy_child WHERE ${marrow.among(sql.frag("child_id"), level)}")?
+        level.clear()
+        let others = std.BTreeMap.new<str, Vec<str>>()
+        for link in move links(sql"SELECT parent_id AS source, child_id AS target FROM policy_child WHERE ${marrow.among(sql.frag("parent_id"), parents)}")? { marrow.gather(mut others, link.source, link.target) }
+        for parent in parents {
+            let is_left = false
+            if others.get_view(parent) is .Some(own) { for i in 0..own.len() { is_left = is_left || !doomed.contains(own[i]) } }
+            if !is_left && doomed.insert(parent.clone()) { level.push(parent.clone()) }
+        }
+    }
+    let all = doomed.to_vec_cloned()
+    if !all.is_empty() { let _ = sql"DELETE FROM policy WHERE server_id = $server AND ${marrow.among(sql.frag("id"), all)}".exec()? }
+}
+
+priv fn links(query: sql.Query) -> Vec<Link> needs { sql.Db } fails { sql.Error } { query.query_as<Link>()? }
+
+/// Which policies a list has.
+@derive(Copy, Eq, Show)
+pub enum Kind { All, Permissions, Policies }
+
+/// What a list of policies can be filtered by. Every set field must match.
+pub struct PolicyFilter {
+    pub ids: Option<Vec<str>> = .None,
+    pub names: Option<Vec<str>> = .None,
+    /// A part of the name, ignoring case, where `*` stands for anything.
+    pub search: Option<str> = .None,
+    /// A part of the type, as in `search`.
+    pub type_search: Option<str> = .None,
+    /// Users make policies for what they own. Without this, a list leaves those out.
+    pub owner: Option<str> = .None,
+    pub any_owner: bool = false,
+    pub kind: Kind = .All,
+    /// The ids of resources or scopes, of which it is about one or more.
+    pub resources: Option<Vec<str>> = .None,
+    pub scopes: Option<Vec<str>> = .None,
+    /// A part of the resource type, where `*` stands for anything.
+    pub resource_type: Option<str> = .None,
+    /// The policy that it depends on.
+    pub child: Option<str> = .None,
+}
+
+/// Policies by name, with the ids of what they are about and of the policies that they use.
+pub fn policies(realm_id: str, server: str, filter: PolicyFilter, page: marrow.Page) -> Vec<plasma.Policy> needs { sql.Db } fails { sql.Error } {
+    let permission = sql.frag("p.type IN ('resource', 'scope', 'uma')")
+    let rows = sql"""
+        SELECT p.id, p.name, p.type, p.description, p.decision_strategy, p.logic, p.owner_id, p.resource_type, p.config FROM policy p
+        ${sql.where_all([
+            sql"p.server_id = $server AND p.server_id IN (SELECT id FROM client WHERE realm_id = $realm_id)",
+            sql.opt(filter.ids) { ids => marrow.among(sql.frag("p.id"), ids) },
+            sql.opt(filter.names) { names => marrow.among(sql.frag("p.name"), names) },
+            sql.opt(filter.search) { text => sql"p.name_lower LIKE ${part_of(text)} ESCAPE '\\'" },
+            sql.opt(filter.type_search) { text => sql"p.type LIKE ${part_of(text)} ESCAPE '\\'" },
+            if filter.owner is .Some(id) { sql"p.owner_id = $id" } else { sql.frag(if filter.any_owner { "" } else { "p.owner_id IS NULL" }) },
+            match filter.kind { .All => sql.frag(""), .Permissions => permission, .Policies => sql"NOT ($permission)" },
+            sql.opt(filter.resources) { ids => sql"p.id IN (SELECT policy_id FROM policy_resource WHERE ${marrow.among(sql.frag("resource_id"), ids)})" },
+            sql.opt(filter.scopes) { ids => sql"p.id IN (SELECT policy_id FROM policy_scope WHERE ${marrow.among(sql.frag("scope_id"), ids)})" },
+            sql.opt(filter.resource_type) { text => sql"p.resource_type LIKE ${"%${marrow.wildcards(text)}%"} ESCAPE '\\'" },
+            sql.opt(filter.child) { id => sql"p.id IN (SELECT parent_id FROM policy_child WHERE child_id = $id)" },
+        ])} ORDER BY p.name ${page.clause()}
+        """.query_as<PolicyRow>()?
+    let ids = [row.id.clone() for row in rows]
+    let resources = targets("policy_resource", "policy_id", "resource_id", server, ids)?
+    let scopes = targets("policy_scope", "policy_id", "scope_id", server, ids)?
+    let children = targets("policy_child", "parent_id", "child_id", server, ids)?
+    let found: Vec<plasma.Policy> = Vec.with_capacity(rows.len())
+    for row in move rows {
+        let own = thaw_policy(row)?
+        own.resources = .Some(resources.remove(row.id) ?? [])
+        own.scopes = .Some(scopes.remove(row.id) ?? [])
+        own.policies = .Some(children.remove(row.id) ?? [])
+        found.push(move own)
+    }
+    found
+}
+
+priv fn thaw_policy(row: PolicyRow) -> plasma.Policy fails { sql.Error } {
+    plasma.Policy {
+        id: .Some(row.id.clone()),
+        name: .Some(row.name.clone()),
+        type: .Some(row.type.clone()),
+        description: row.description.clone(),
+        logic: .Some(if row.logic == "NEGATIVE" { .Negative } else { .Positive }),
+        decision_strategy: .Some(strategy_of(row.decision_strategy)),
+        owner: row.owner_id.clone(),
+        resource_type: row.resource_type.clone(),
+        config: .Some(marrow.thaw(row.config)?),
+    }
+}
+
+/// How many rows are looked up by id. For more, everything of the server is read once.
+priv const FEW: u64 = 500
+
+/// Narrows a table `l` of details to those of these rows of a server.
+priv fn parts_of(table: str, column: str, server: str, ids: [str]) -> sql.Query needs { sql.Db } {
+    let own = if ids.len > FEW { sql.frag("") } else { sql"AND ${marrow.among(sql.frag(column), ids)}" }
+    sql"JOIN ${sql.ident(table)} o ON o.id = ${sql.frag(column)} WHERE o.server_id = $server $own"
+}
+
+/// The policies, resources or scopes that these policies link to.
+priv fn targets(table: str, from: str, to: str, server: str, ids: [str]) -> std.BTreeMap<str, Vec<str>> needs { sql.Db } fails { sql.Error } {
+    let found = std.BTreeMap.new<str, Vec<str>>()
+    let own = parts_of("policy", "l.$from", server, ids)
+    for link in move links(sql"SELECT ${sql.frag("l.$from")} AS source, ${sql.frag("l.$to")} AS target FROM ${sql.ident(table)} l $own ORDER BY 1, 2")? { marrow.gather(mut found, link.source, link.target) }
+    found
+}

@@ -1,0 +1,274 @@
+/// Decides what an application asks for a person: named resources and scopes, or everything.
+namespace lymph
+
+/// One wish: a resource with scopes, a resource, or with an empty name any resource with the scopes.
+/// The resource is an id, a name, or `resource-type:`, `resource-type-any:`, `resource-type-instance:`
+/// or `resource-type-owner:` with a type.
+@derive(Eq, Show)
+pub struct Wish { pub resource: str, pub scopes: Vec<str> = [] }
+
+/// How much of a server is worth reading as a whole. For fewer resources only what they need is read.
+priv const FEW: u64 = 500
+
+/// The most resources and scopes that a request can name, so that it cannot keep a server busy.
+priv const MOST: u64 = 2000
+
+priv fn too_much() -> Refused { Refused { status: 400, error: .Some("invalid_request"), error_description: .Some("A request can name at most $MOST resources and scopes") } }
+
+/// Refuses parameters that name too much, before anything else looks at them.
+priv fn bound(texts: [str]) fails { Refused } {
+    let count = texts.len
+    for text in texts { count += text.split(",").len() - 1 }
+    if count > MOST { fail too_much() }
+}
+
+/// Reads the `permission` parameters of a request, such as `album#view,delete`.
+pub fn wishes(texts: [str]) -> Vec<Wish> fails { Refused } {
+    bound(texts)?
+    let found: Vec<Wish> = []
+    for text in texts {
+        let parts = text.split("#")
+        let scopes = if parts.len() > 1 { listed(parts[1]) } else { [] }
+        add_wish(mut found, parts[0], scopes)
+    }
+    found
+}
+
+priv fn listed(text: str) -> Vec<str> { [part.clone() for part in text.split(",") if !part.is_empty()] }
+
+/// Wishes for one resource become one.
+priv fn add_wish(mut wishes: Vec<Wish>, resource: str, scopes: Vec<str>) {
+    if !resource.is_empty() { for i in 0..wishes.len() { if wishes[i].resource == resource {
+        for scope in scopes { if !holds(wishes[i].scopes, scope) { wishes[i].scopes.push(scope.clone()) } }
+        return
+    } } }
+    wishes.push(Wish { resource: resource.clone(), scopes: scopes.clone() })
+}
+
+/// Reads parameters that name a resource by its URI. With `matching`, a path also finds the resource
+/// with the most specific pattern. `most` limits the resources of one URI.
+pub fn wishes_by_uri(realm_id: str, server: str, texts: [str], matching: bool, most: Option<i32>) -> Vec<Wish> needs { sql.Db } fails { sql.Error, Refused } {
+    bound(texts)?
+    let known = marrow.authorization.with_uris(realm_id, server, [text.split("#")[0].clone() for text in texts])?
+    let found: Vec<Wish> = []
+    let patterns: Option<Patterns> = .None
+    for text in texts {
+        let parts = text.split("#")
+        let scopes = if parts.len() > 1 { listed(parts[1]) } else { [] }
+        if parts[0].is_empty() {
+            if scopes.is_empty() { fail wrong("You must provide the uri") }
+            add_wish(mut found, "", scopes)
+            // Keycloak reads no further after scopes without a resource.
+            return found
+        }
+        let ids = exact(known, parts[0], most)
+        if ids.is_empty() && matching {
+            if patterns.is_none() { patterns = .Some(read_patterns(realm_id, server)?) }
+            if patterns is .Some(own) { if own.index.find(parts[0]) is .Some(place) { ids = [own.ids[place].clone()] } }
+        }
+        if ids.is_empty() { fail Refused { status: 400, error: .Some("invalid_resource"), error_description: .Some("Resource with uri [${parts[0]}] does not exist.") } }
+        for id in ids { add_wish(mut found, id, scopes) }
+    }
+    found
+}
+
+/// The ids of the resources with a URI. If there are none and `matching` is set, it is the one of the
+/// server whose pattern fits best.
+pub fn locate(realm_id: str, server: str, uri: str, matching: bool, most: Option<i32>) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let found = exact(marrow.authorization.with_uris(realm_id, server, [uri.clone()])?, uri, most)
+    if !found.is_empty() || !matching { return found }
+    let patterns = read_patterns(realm_id, server)?
+    if patterns.index.find(uri) is .Some(place) { [patterns.ids[place].clone()] } else { [] }
+}
+
+priv fn exact(known: std.BTreeMap<str, Vec<str>>, uri: str, most: Option<i32>) -> Vec<str> {
+    let ids = known.get_cloned(plasma.java.lower(uri)) ?? []
+    if most is .Some(limit) { if limit >= 0 && limit.to_u64() < ids.len() { return [ids[i].clone() for i in 0..limit.to_u64()] } }
+    ids
+}
+
+/// The patterns of a server, with the id of the resource for each.
+priv struct Patterns { index: lymph.path.Index, ids: Vec<str> }
+
+priv fn read_patterns(realm_id: str, server: str) -> Patterns needs { sql.Db } fails { sql.Error } {
+    let all = marrow.authorization.patterns(realm_id, server)?
+    Patterns { index: lymph.path.index([own.target.clone() for own in all]), ids: [own.source.clone() for own in all] }
+}
+
+/// What wishes turned into, before the scopes of the resources are known.
+priv enum Candidate {
+    /// `name` is set if it is an error when nothing comes of it.
+    Holdings { ids: Vec<str>, scopes: Vec<str>, name: Option<str> },
+    Scopes { ids: Vec<str>, scopes: Vec<str> },
+}
+
+/// What somebody gets out of these wishes. Nothing at all means that he is refused: see [[refusal]].
+///
+/// `extra` are the scopes of the request that apply to every wish, and `limit` is the most resources
+/// that are looked at.
+pub fn decide(realm_id: str, server: str, move who: Identity, move context: std.BTreeMap<str, Vec<str>>, wishes: Vec<Wish>, extra: [str], limit: Option<u64>) -> Vec<lymph.court.Grant>
+    needs { sql.Db } fails { sql.Error, Refused, Undecided } {
+    let (candidates, ids, scopes) = look_up(realm_id, server, who.id, wishes, extra)?
+    let focus = if ids.len() > FEW { marrow.authorization.Focus.All } else { marrow.authorization.Focus.Some { holdings: ids, scopes } }
+    let .Some(chart) = marrow.authorization.chart(realm_id, server, focus)? else { fail wrong("Client does not support permissions") }
+    let court = lymph.court.open(realm_id, server, chart, who, context)?
+    let asks = expand(court, candidates, limit)?
+    let grants: Vec<lymph.court.Grant> = []
+    for ask in move asks { if court.judge(ask)?.grant is .Some(grant) { grants.push(grant.clone()) } }
+    grants
+}
+
+/// Everything that somebody gets on a server.
+pub fn decide_all(realm_id: str, server: str, move who: Identity, move context: std.BTreeMap<str, Vec<str>>, limit: Option<u64>) -> Vec<lymph.court.Grant>
+    needs { sql.Db } fails { sql.Error, Refused, Undecided } {
+    let id = who.id.clone()
+    let .Some(chart) = marrow.authorization.chart(realm_id, server, .All)? else { fail wrong("Client does not support permissions") }
+    let court = lymph.court.open(realm_id, server, chart, who, context)?
+    let grants: Vec<lymph.court.Grant> = []
+    for ask in move everything(court, id, limit) { if court.judge(ask)?.grant is .Some(grant) { grants.push(grant.clone()) } }
+    grants
+}
+
+/// How Keycloak refuses somebody who gets nothing.
+pub fn refusal() -> Refused { Refused { status: 403, error: .Some("access_denied"), error_description: .Some("not_authorized") } }
+
+/// The resources of the server, and those of the person.
+fn everything(court: lymph.court.Court, id: str, limit: Option<u64>) -> Vec<lymph.court.Ask> {
+    let asks: Vec<lymph.court.Ask> = []
+    let owners: Vec<str> = [court.server.clone()]
+    if id != court.server { owners.push(id.clone()) }
+    for owner in owners {
+        for i in 0..court.chart.holdings.len() {
+            if asks.len() >= (limit ?? u64.MAX) { return asks }
+            if court.chart.holdings[i].owner_id != owner { continue }
+            // Scopes that come with the type only count for a resource without its own.
+            asks.push(lymph.court.Ask { holding: .Some(i), scopes: if court.scopes[i].is_empty() { court.scopes_of(i) } else { court.scopes[i].clone() } })
+        }
+    }
+    asks
+}
+
+/// Finds the resources of the wishes, and every id and scope that the chart has to show.
+priv fn look_up(realm_id: str, server: str, owner: str, wishes: Vec<Wish>, extra: [str]) -> (Vec<Candidate>, Vec<str>, Vec<str>) needs { sql.Db } fails { sql.Error, Refused } {
+    let named: Vec<str> = []
+    for wish in wishes { for scope in wish.scopes { named.push(scope.clone()) } }
+    for scope in extra { named.push(scope.clone()) }
+    if named.len() + wishes.len() > MOST { fail too_much() }
+    let shelf = find_resources(realm_id, server, wishes)?
+    let known = std.BTreeSet.new<str>()
+    if !named.is_empty() {
+        for scope in move marrow.authorization.scopes(realm_id, server, marrow.authorization.ScopeFilter { names: .Some(named) }, marrow.Page.all())? { let _ = known.insert(scope.name ?? "") }
+    }
+    let candidates: Vec<Candidate> = []
+    let all = std.BTreeSet.new<str>()
+    let all_scopes = std.BTreeSet.new<str>()
+    for wish in wishes {
+        let asked = wish.scopes.clone()
+        for scope in extra { if !holds(asked, scope) { asked.push(scope.clone()) } }
+        let scopes = [scope.clone() for scope in asked if known.contains(scope)]
+        if !asked.is_empty() && scopes.is_empty() {
+            let shown = std.text.join(plasma.java.set_order(asked), ", ")
+            fail Refused { status: 400, error: .Some("invalid_scope"), error_description: .Some("One of the given scopes [$shown] is invalid") }
+        }
+        for scope in scopes { let _ = all_scopes.insert(scope.clone()) }
+        if wish.resource.is_empty() {
+            let ids = if scopes.is_empty() { [] } else { ids_of(realm_id, server, marrow.authorization.ResourceFilter { scope_names: .Some(scopes.clone()) })? }
+            for id in ids { let _ = all.insert(id.clone()) }
+            candidates.push(.Scopes { ids, scopes })
+        } else {
+            let (ids, must_exist) = find_resource(realm_id, server, owner, shelf, wish.resource)?
+            for id in ids { let _ = all.insert(id.clone()) }
+            candidates.push(.Holdings { ids, scopes, name: if must_exist { .Some(wish.resource.clone()) } else { .None } })
+        }
+    }
+    (candidates, all.to_vec_cloned(), all_scopes.to_vec_cloned())
+}
+
+priv fn ids_of(realm_id: str, server: str, filter: marrow.authorization.ResourceFilter) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    [own.id.clone() for own in marrow.authorization.holdings(realm_id, server, filter, marrow.Page.all())?]
+}
+
+/// The resources that wishes name by their id or their name.
+priv struct Named { ids: std.BTreeSet<str>, names: std.BTreeMap<str, Vec<marrow.authorization.Holding>> }
+
+priv fn find_resources(realm_id: str, server: str, wishes: Vec<Wish>) -> Named needs { sql.Db } fails { sql.Error } {
+    let texts = [wish.resource.clone() for wish in wishes if !wish.resource.is_empty()]
+    let found = Named { ids: std.BTreeSet.new(), names: std.BTreeMap.new() }
+    if texts.is_empty() { return found }
+    for id in ids_of(realm_id, server, marrow.authorization.ResourceFilter { ids: .Some([text.clone() for text in texts if text.contains("-")]) })? { let _ = found.ids.insert(id.clone()) }
+    for own in marrow.authorization.holdings(realm_id, server, marrow.authorization.ResourceFilter { names: .Some(texts) }, marrow.Page.all())? {
+        let same = found.names.remove(own.name) ?? []
+        same.push(own.clone())
+        found.names.insert(own.name.clone(), same)
+    }
+    found
+}
+
+/// The ids that a wish names, and whether it is an error if nothing comes of them.
+priv fn find_resource(realm_id: str, server: str, owner: str, shelf: Named, name: str) -> (Vec<str>, bool) needs { sql.Db } fails { sql.Error } {
+    if shelf.ids.contains(name) { return ([name.clone()], false) }
+    for prefix in ["resource-type:", "resource-type-any:", "resource-type-instance:", "resource-type-owner:"] {
+        if !name.starts_with(prefix) { continue }
+        let filter = marrow.authorization.ResourceFilter { type: .Some(name[prefix.len()..].clone()) }
+        match prefix {
+            "resource-type:" => filter.owner = .Some(server.clone()),
+            "resource-type-instance:" => filter.not_owner = .Some(server.clone()),
+            "resource-type-owner:" => filter.owner = .Some(owner.clone()),
+            _ => {},
+        }
+        return (ids_of(realm_id, server, filter)?, false)
+    }
+    // Names are unique for each owner. What the person owns comes first.
+    let found = shelf.names.get_cloned(name) ?? []
+    let ids = [own.id.clone() for own in found if own.owner_id == owner]
+    if owner != server { for own in found { if own.owner_id == server { ids.push(own.id.clone()) } } }
+    (ids, owner != server)
+}
+
+/// Turns candidates into questions, now that the scopes of the resources are known.
+priv fn expand(court: lymph.court.Court, candidates: Vec<Candidate>, limit: Option<u64>) -> Vec<lymph.court.Ask> fails { Refused } {
+    let most = limit ?? u64.MAX
+    let asks: Vec<lymph.court.Ask> = []
+    let places = std.BTreeMap.new<str, u64>()
+    for candidate in candidates {
+        if asks.len() >= most { break }
+        match candidate {
+            .Holdings { ids, scopes, name } => {
+                for id in ids {
+                    if places.contains(id) { continue }
+                    let .Some(holding) = court.holdings.get_cloned(id) else { continue }
+                    let own = shared(court.scopes_of(holding), scopes)
+                    if own.is_empty() && !scopes.is_empty() { continue }
+                    places.insert(id.clone(), asks.len())
+                    asks.push(lymph.court.Ask { holding: .Some(holding), scopes: own })
+                }
+                if asks.is_empty() { if name is .Some(own) { fail Refused { status: 400, error: .Some("invalid_resource"), error_description: .Some("Resource with id [$own] does not exist.") } } }
+            },
+            .Scopes { ids, scopes } => {
+                for id in ids {
+                    if asks.len() >= most { break }
+                    let .Some(holding) = court.holdings.get_cloned(id) else { continue }
+                    if places.get_cloned(id) is .Some(place) {
+                        for scope in shared(court.scopes[holding], scopes) { if !holds(asks[place].scopes, scope) { asks[place].scopes.push(scope.clone()) } }
+                    } else {
+                        places.insert(id.clone(), asks.len())
+                        asks.push(lymph.court.Ask { holding: .Some(holding), scopes: shared(court.scopes_of(holding), scopes) })
+                    }
+                }
+                if ids.is_empty() {
+                    for scope in scopes {
+                        if asks.len() >= most { break }
+                        // A scope and a resource never have the same key here.
+                        if places.contains("#$scope") { continue }
+                        places.insert("#$scope", asks.len())
+                        asks.push(lymph.court.Ask { holding: .None, scopes: [scope.clone()] })
+                    }
+                }
+            },
+        }
+    }
+    asks
+}
+
+/// The scopes that are in both lists, or all if nothing is wanted.
+fn shared(own: Vec<str>, wanted: Vec<str>) -> Vec<str> { if wanted.is_empty() { own.clone() } else { [scope.clone() for scope in own if holds(wanted, scope)] } }

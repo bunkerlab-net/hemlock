@@ -1,0 +1,163 @@
+/// What fine-grained admin permissions can be about. A client of the realm holds them as resources
+/// and policies, like any other server: one resource for each type, and one for each object that a
+/// permission names. The name of such a resource is the id of the object.
+namespace lymph.schema
+
+/// The `clientId` of the client that holds the permissions of a realm.
+pub const CLIENT: str = "admin-permissions"
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Clients, Groups, Organizations, Roles, Users }
+
+pub fn Kind.all() -> [Kind; 5] { [.Clients, .Groups, .Organizations, .Roles, .Users] }
+
+/// The name that permissions and the API have for it.
+pub fn Kind.name(k: Kind) -> str { match k { .Clients => "Clients", .Groups => "Groups", .Organizations => "Organizations", .Roles => "Roles", .Users => "Users" } }
+
+pub fn kind_of(name: str) -> Option<Kind> {
+    for kind in Kind.all() { if kind.name() == name { return .Some(kind) } }
+    .None
+}
+
+/// What somebody can be allowed to do with an object.
+pub fn Kind.scopes(k: Kind) -> Vec<str> {
+    match k {
+        .Clients => ["manage", "map-roles", "map-roles-client-scope", "map-roles-composite", "view"],
+        .Groups => ["delegate-members", "impersonate-members", "manage", "manage-members", "manage-membership", "manage-membership-of-members", "view", "view-members"],
+        .Organizations => ["manage", "view"],
+        .Roles => ["map-role", "map-role-client-scope", "map-role-composite"],
+        .Users => ["delegate", "impersonate", "manage", "manage-group-membership", "map-roles", "reset-password", "view"],
+    }
+}
+
+/// The scope of a group that gives the same for its members.
+pub fn member_scope(scope: str) -> Option<str> {
+    match scope {
+        "view" => .Some("view-members"),
+        "manage" => .Some("manage-members"),
+        "impersonate" => .Some("impersonate-members"),
+        "delegate" => .Some("delegate-members"),
+        "manage-group-membership" => .Some("manage-membership-of-members"),
+        _ => .None,
+    }
+}
+
+/// The schema as the settings of the client show it.
+pub fn shown() -> plasma.AuthorizationSchema {
+    let types = plasma.ResourceTypes {}
+    for kind in Kind.all() {
+        let own = plasma.ResourceType { type: .Some(kind.name()), scopes: kind.scopes() }
+        if kind == .Users {
+            for scope in kind.scopes() { if member_scope(scope) is .Some(other) { own.scope_aliases.insert(scope.clone(), [other]) } }
+            own.group_type = .Some(Kind.Groups.name())
+        }
+        types.by_name.insert(kind.name(), own)
+    }
+    plasma.AuthorizationSchema { resource_types: types }
+}
+
+/// Gives a realm what fine-grained admin permissions need, and returns the id of the client that holds
+/// them. Call it whenever `adminPermissionsEnabled` is on after a change or an import of the realm. It
+/// keeps what is there and adds what a newer version knows.
+pub fn enable(realm_id: str) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    sql.tx_write(|mut tx: sql.Tx| -> str {
+        provide { sql.InTx(tx.id()) } {
+            // Two requests at once wait for each other here.
+            marrow.realm.touch(realm_id)?
+            let .Some(realm) = marrow.realm.find(realm_id)? else { fail sql.Error.NotFound }
+            if realm.admin_permissions_client is .Some(own) { if own.id is .Some(id) {
+                plant(realm_id, id)?
+                return id.clone()
+            } }
+            // An import can have made the client before.
+            let known = marrow.client.find_by_client_id(realm_id, CLIENT)?
+            let id = if known is .Some(own) { own.id.clone() ?? "" } else { plasma.new_id()? }
+            if known.is_none() {
+                marrow.client.create(realm_id, id, plasma.Client { client_id: .Some(CLIENT), protocol: .Some("openid-connect"), enabled: .Some(true), standard_flow_enabled: .Some(true), service_accounts_enabled: .Some(true) }) catch {
+                    marrow.client.Unsupported { .. } => fail sql.Error.Usage,
+                    _ => ?,
+                }
+            }
+            plant(realm_id, id)?
+            marrow.realm.set_admin_client(realm_id, .Some(id.clone()))?
+            id
+        }
+    })?
+}
+
+/// Makes a client the holder of the realm's admin permissions, or adds what a newer version knows.
+/// It can run again at any time. [[enable]] does this and everything else.
+fn plant(realm_id: str, server: str) needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            if marrow.authorization.find_server(realm_id, server)?.is_none() { marrow.authorization.create_server(realm_id, server, plasma.ResourceServer { decision_strategy: .Some(.Unanimous) })? }
+            let ids = std.BTreeMap.new<str, str>()
+            for scope in marrow.authorization.scopes(realm_id, server, marrow.authorization.ScopeFilter {}, marrow.Page.all())? { ids.insert(scope.name.clone() ?? "", scope.id.clone() ?? "") }
+            let missing: Vec<plasma.AuthorizationScope> = []
+            for kind in Kind.all() {
+                for scope in kind.scopes() {
+                    if ids.contains(scope) { continue }
+                    let id = plasma.new_id()?
+                    ids.insert(scope.clone(), id.clone())
+                    missing.push(plasma.AuthorizationScope { id: .Some(id), name: .Some(scope.clone()) })
+                }
+            }
+            if !missing.is_empty() { marrow.authorization.add_scopes(realm_id, server, missing)? }
+            let names = [kind.name() for kind in Kind.all()]
+            let known = marrow.authorization.holdings(realm_id, server, marrow.authorization.ResourceFilter { names: .Some(names) }, marrow.Page.all())?
+            let fresh: Vec<plasma.Resource> = []
+            for kind in Kind.all() {
+                let is_known = false
+                for own in known { is_known = is_known || own.name == kind.name() }
+                if !is_known { fresh.push(resource(kind, server, plasma.new_id()?, kind.name(), ids)) }
+            }
+            if !fresh.is_empty() { marrow.authorization.add_resources(realm_id, server, fresh)? }
+        }
+    })?
+}
+
+/// The resource of a type or of one object, with all scopes of the type.
+fn resource(kind: Kind, server: str, id: str, name: str, scope_ids: std.BTreeMap<str, str>) -> plasma.Resource {
+    plasma.Resource {
+        id: .Some(id.clone()),
+        name: .Some(name.clone()),
+        type: if name == kind.name() { .Some(kind.name()) } else { .None },
+        owner: .Some(plasma.ResourceOwner { id: .Some(server.clone()) }),
+        scopes: [plasma.AuthorizationScope { id: scope_ids.get_cloned(scope), name: .Some(scope.clone()) } for scope in kind.scopes()],
+    }
+}
+
+/// The ids of objects by the texts that name them. Users and clients can be named by their name too.
+fn object_ids(realm_id: str, kind: Kind, texts: [str]) -> std.BTreeMap<str, str> needs { sql.Db } fails { sql.Error } {
+    match kind {
+        .Clients => return marrow.authorization.look_up(realm_id, [], [], texts, [], [])?.clients,
+        .Users => return marrow.authorization.look_up(realm_id, texts, [], [], [], [])?.users,
+        _ => {},
+    }
+    let known = match kind {
+        .Groups => marrow.group.nodes(realm_id, texts)?.keys_cloned(),
+        .Roles => marrow.authorization.directory(realm_id, texts, [], [], [], [])?.roles.keys_cloned(),
+        _ => [own.id.clone() ?? "" for own in organizations(realm_id, texts)?],
+    }
+    let found = std.BTreeMap.new<str, str>()
+    for id in known { found.insert(id.clone(), id.clone()) }
+    found
+}
+
+priv fn organizations(realm_id: str, ids: [str]) -> Vec<plasma.Organization> needs { sql.Db } fails { sql.Error } {
+    marrow.organization.list(realm_id, "", false, true, marrow.Page.all(), marrow.Sight { within: .Some(marrow.Reach { ids: ids.to_vec() }) })?
+}
+
+/// The names that the pages show for objects, by id. What is gone has the name of its type.
+pub fn object_names(realm_id: str, kind: Kind, ids: [str]) -> std.BTreeMap<str, str> needs { sql.Db } fails { sql.Error } {
+    let names = std.BTreeMap.new<str, str>()
+    for id in ids { names.insert(id.clone(), kind.name()) }
+    match kind {
+        .Clients => marrow.authorization.directory(realm_id, [], [], ids, [], [])?.clients.for_each { id, name => names.insert(id.clone(), name.clone()) },
+        .Users => marrow.authorization.directory(realm_id, [], [], [], [], ids)?.users.for_each { id, name => names.insert(id.clone(), name.clone()) },
+        .Roles => marrow.authorization.directory(realm_id, ids, [], [], [], [])?.roles.for_each { id, own => names.insert(id.clone(), own.0.clone()) },
+        .Groups => marrow.group.nodes(realm_id, ids)?.for_each { id, node => if names.contains(id) { names.insert(id.clone(), node.name.clone()) } },
+        .Organizations => { for own in organizations(realm_id, ids)? { names.insert(own.id.clone() ?? "", own.name.clone() ?? "") } },
+    }
+    names
+}

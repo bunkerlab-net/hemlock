@@ -1,0 +1,379 @@
+/// What a decision needs to know about a resource server, in few round trips.
+namespace marrow.authorization
+
+@derive(sql.Row)
+pub struct Holding { pub id: str, pub name: str, pub type: Option<str>, pub owner_id: str, pub owner_managed: bool }
+
+@derive(sql.Row)
+pub struct Rule {
+    pub id: str,
+    pub name: str,
+    pub type: str,
+    priv decision_strategy: str,
+    priv logic: str,
+    pub owner_id: Option<str>,
+    pub resource_type: Option<str>,
+    pub config: str,
+    /// Whether it is about certain resources.
+    pub is_bound: bool,
+}
+
+pub fn Rule.strategy(r: Rule) -> plasma.DecisionStrategy { strategy_of(r.decision_strategy) }
+pub fn Rule.is_negative(r: Rule) -> bool { r.logic == "NEGATIVE" }
+
+/// Resources, and every policy that can say something about them. Links to scopes have the name of the
+/// scope, which is unique in a server.
+pub struct Chart {
+    pub mode: plasma.PolicyEnforcementMode,
+    pub strategy: plasma.DecisionStrategy,
+    pub holdings: Vec<Holding> = [],
+    pub holding_scopes: Vec<Link> = [],
+    pub rules: Vec<Rule> = [],
+    pub rule_holdings: Vec<Link> = [],
+    pub rule_scopes: Vec<Link> = [],
+    pub rule_children: Vec<Link> = [],
+}
+
+/// What a chart is about.
+pub enum Focus {
+    /// The whole server.
+    All,
+    /// These resources, the resources of the server that they inherit from, and these scopes by name.
+    Some { holdings: Vec<str>, scopes: Vec<str> },
+}
+
+/// How many levels of policies in policies are read one by one.
+priv const MAX_LEVELS: u64 = 8
+
+/// How often [[chart]] begins again when somebody changes the server meanwhile.
+priv const TRIES: u64 = 20
+
+@derive(sql.Row)
+priv struct StateRow { version: i64, enforcement_mode: str, decision_strategy: str }
+
+priv const RULE: str = "p.id, p.name, p.type, p.decision_strategy, p.logic, p.owner_id, p.resource_type, p.config, EXISTS (SELECT 1 FROM policy_resource b WHERE b.policy_id = p.id) AS is_bound"
+
+/// The server as it was at one moment, or nothing if the realm has no such server. A change by another
+/// replica in between makes it read again. Fails with `Busy` if that never ends.
+pub fn chart(realm_id: str, server: str, focus: Focus) -> Option<Chart> needs { sql.Db } fails { sql.Error } {
+    if sql"SELECT client_id FROM resource_server WHERE client_id = $server AND client_id IN (SELECT id FROM client WHERE realm_id = $realm_id)".scalar_opt<str>()?.is_none() { return .None }
+    for _i in 0..TRIES {
+        let (found, is_steady) = match focus { .All => draw_all(server)?, .Some { holdings, scopes } => draw_some(server, holdings, scopes)? }
+        if is_steady { return .Some(move found) }
+    }
+    fail sql.Error.Busy
+}
+
+priv fn state(server: str) -> sql.Query { sql"SELECT version, enforcement_mode, decision_strategy FROM resource_server WHERE client_id = $server" }
+
+priv fn chart_of(state: StateRow) -> Chart { Chart { mode: mode_of(state.enforcement_mode), strategy: strategy_of(state.decision_strategy) } }
+
+priv fn draw_all(server: str) -> (Chart, bool) needs { sql.Db } fails { sql.Error } {
+    let batch = sql.Batch.with_capacity(8)
+    let before = batch.query_one<StateRow>(state(server))
+    let holdings = batch.query_all<Holding>(sql"SELECT id, name, type, owner_id, owner_managed FROM resource WHERE server_id = $server ORDER BY name, id")
+    let holding_scopes = batch.query_all<Link>(sql"""
+        SELECT l.resource_id AS source, s.name AS target FROM resource_scope l JOIN authorization_scope s ON s.id = l.scope_id WHERE s.server_id = $server ORDER BY 1, 2
+        """)
+    let rules = batch.query_all<Rule>(sql"SELECT ${sql.frag(RULE)} FROM policy p WHERE p.server_id = $server ORDER BY p.name")
+    let rule_holdings = batch.query_all<Link>(sql"SELECT l.policy_id AS source, l.resource_id AS target FROM policy_resource l JOIN policy p ON p.id = l.policy_id WHERE p.server_id = $server ORDER BY 1, 2")
+    let rule_scopes = batch.query_all<Link>(sql"""
+        SELECT l.policy_id AS source, s.name AS target FROM policy_scope l JOIN authorization_scope s ON s.id = l.scope_id WHERE s.server_id = $server ORDER BY 1, 2
+        """)
+    let rule_children = batch.query_all<Link>(sql"SELECT l.parent_id AS source, l.child_id AS target FROM policy_child l JOIN policy p ON p.id = l.parent_id WHERE p.server_id = $server ORDER BY 1, 2")
+    let after = batch.query_one<StateRow>(state(server))
+    let done = batch.run()?
+    let first = done.one(before)?
+    let found = chart_of(first)
+    found.holdings = done.rows(holdings)?
+    found.holding_scopes = done.rows(holding_scopes)?
+    found.rules = done.rows(rules)?
+    found.rule_holdings = done.rows(rule_holdings)?
+    found.rule_scopes = done.rows(rule_scopes)?
+    found.rule_children = done.rows(rule_children)?
+    (move found, done.one(after)?.version == first.version)
+}
+
+priv const HOLDING: str = "id, name, type, owner_id, owner_managed"
+
+priv fn draw_some(server: str, wanted: Vec<str>, scopes: Vec<str>) -> (Chart, bool) needs { sql.Db } fails { sql.Error } {
+    let opening = sql.Batch.with_capacity(2)
+    let before = opening.query_one<StateRow>(state(server))
+    let own = opening.query_all<Holding>(sql"SELECT ${sql.frag(HOLDING)} FROM resource WHERE ${marrow.among(sql.frag("id"), wanted)} AND server_id = $server ORDER BY name, id")
+    let opened = opening.run()?
+    let first = opened.one(before)?
+    let found = chart_of(first)
+    found.holdings = opened.rows(own)?
+    // A resource of a user inherits from the resources of the server that have its type.
+    let types = std.BTreeSet.new<str>()
+    let shared = std.BTreeSet.new<str>()
+    for holding in found.holdings {
+        let .Some(type) = holding.type else { continue }
+        let _ = types.insert(type.clone())
+        if holding.owner_id != server { let _ = shared.insert(type.clone()) }
+    }
+    if !shared.is_empty() {
+        let known = std.BTreeSet.new<str>()
+        for holding in found.holdings { let _ = known.insert(holding.id.clone()) }
+        for holding in move sql"""
+            SELECT ${sql.frag(HOLDING)} FROM resource WHERE server_id = $server AND owner_id = $server AND ${marrow.among(sql.frag("type"), shared.to_vec_cloned())} ORDER BY name, id
+            """.query_as<Holding>()? { if known.insert(holding.id.clone()) { found.holdings.push(move holding) } }
+    }
+    let ids = [holding.id.clone() for holding in found.holdings]
+    let direct = sql"""
+        SELECT policy_id FROM policy_resource WHERE ${marrow.among(sql.frag("resource_id"), ids)}
+        UNION SELECT id FROM policy WHERE server_id = $server AND ${marrow.among(sql.frag("resource_type"), types.to_vec_cloned())}
+        UNION SELECT p.id FROM policy_scope l JOIN policy p ON p.id = l.policy_id WHERE l.scope_id IN (
+                SELECT scope_id FROM resource_scope WHERE ${marrow.among(sql.frag("resource_id"), ids)}
+                UNION SELECT id FROM authorization_scope WHERE server_id = $server AND ${marrow.among(sql.frag("name"), scopes)}
+            ) AND p.type = 'scope' AND p.resource_type IS NULL AND NOT EXISTS (SELECT 1 FROM policy_resource b WHERE b.policy_id = p.id)
+        """
+    let batch = sql.Batch.with_capacity(6)
+    let holding_scopes = batch.query_all<Link>(sql"""
+        SELECT l.resource_id AS source, s.name AS target FROM resource_scope l JOIN authorization_scope s ON s.id = l.scope_id WHERE ${marrow.among(sql.frag("l.resource_id"), ids)} ORDER BY 1, 2
+        """)
+    let rules = batch.query_all<Rule>(sql"SELECT ${sql.frag(RULE)} FROM policy p WHERE p.id IN ($direct) ORDER BY p.name")
+    let rule_holdings = batch.query_all<Link>(sql"SELECT policy_id AS source, resource_id AS target FROM policy_resource WHERE ${marrow.among(sql.frag("resource_id"), ids)} ORDER BY 1, 2")
+    let rule_scopes = batch.query_all<Link>(sql"""
+        SELECT l.policy_id AS source, s.name AS target FROM policy_scope l JOIN authorization_scope s ON s.id = l.scope_id WHERE l.policy_id IN ($direct) ORDER BY 1, 2
+        """)
+    let children = batch.query_all<Link>(sql"SELECT parent_id AS source, child_id AS target FROM policy_child WHERE parent_id IN ($direct) ORDER BY 1, 2")
+    let after = batch.query_one<StateRow>(state(server))
+    let done = batch.run()?
+    let latest = done.one(after)?.version
+    found.holding_scopes = done.rows(holding_scopes)?
+    found.rules = done.rows(rules)?
+    found.rule_holdings = done.rows(rule_holdings)?
+    found.rule_scopes = done.rows(rule_scopes)?
+    let known = std.BTreeSet.new<str>()
+    for rule in found.rules { let _ = known.insert(rule.id.clone()) }
+    let level = done.rows(children)?
+    // One round trip for each level of policies in policies.
+    for depth in 0..u64.MAX {
+        // One look at everything is quicker than a long way down.
+        if depth == MAX_LEVELS && !level.is_empty() { return draw_all(server)? }
+        let ids: Vec<str> = []
+        for link in move level {
+            if known.insert(link.target.clone()) { ids.push(link.target.clone()) }
+            found.rule_children.push(move link)
+        }
+        if ids.is_empty() { break }
+        let deeper = sql.Batch.with_capacity(3)
+        let more = deeper.query_all<Rule>(sql"SELECT ${sql.frag(RULE)} FROM policy p WHERE ${marrow.among(sql.frag("p.id"), ids)} ORDER BY p.name")
+        let below = deeper.query_all<Link>(sql"SELECT parent_id AS source, child_id AS target FROM policy_child WHERE ${marrow.among(sql.frag("parent_id"), ids)} ORDER BY 1, 2")
+        let last = deeper.query_one<StateRow>(state(server))
+        let read = deeper.run()?
+        std.Vec.append_move(mut found.rules, read.rows(more)?)
+        level = read.rows(below)?
+        latest = read.one(last)?.version
+    }
+    (move found, latest == first.version)
+}
+
+/// Resources by name, without what belongs to them.
+pub fn holdings(realm_id: str, server: str, filter: ResourceFilter, page: marrow.Page) -> Vec<Holding> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT r.id, r.name, r.type, r.owner_id, r.owner_managed FROM resource r ${filter.clause(realm_id, server)} ORDER BY r.name, r.id ${page.clause()}".query_as<Holding>()?
+}
+
+/// The resources that have one of these URIs, ignoring case: their ids by the URI in lower case, ordered
+/// by the name of the resource.
+pub fn with_uris(realm_id: str, server: str, uris: [str]) -> std.BTreeMap<str, Vec<str>> needs { sql.Db } fails { sql.Error } {
+    let lowered = std.BTreeSet.new<str>()
+    for uri in uris { let _ = lowered.insert(plasma.java.lower(uri)) }
+    let found = std.BTreeMap.new<str, Vec<str>>()
+    for link in move links(sql"""
+        SELECT u.uri_lower AS source, r.id AS target FROM ${marrow.given(lowered.to_vec_cloned())} CROSS JOIN resource_uri u CROSS JOIN resource r
+        WHERE u.uri_lower = w.value AND r.id = u.resource_id AND r.server_id = $server AND r.server_id IN (SELECT id FROM client WHERE realm_id = $realm_id) ORDER BY r.name, r.id
+        """)? { marrow.gather(mut found, link.source, link.target) }
+    found
+}
+
+/// Every URI of a resource that the server owns, with the id of the resource.
+pub fn patterns(realm_id: str, server: str) -> Vec<Link> needs { sql.Db } fails { sql.Error } {
+    links(sql"""
+        SELECT u.resource_id AS source, u.uri AS target FROM resource_uri u JOIN resource r ON r.id = u.resource_id
+        WHERE r.server_id = $server AND r.owner_id = $server AND r.server_id IN (SELECT id FROM client WHERE realm_id = $realm_id) ORDER BY r.name, u.uri
+        """)?
+}
+
+/// Names for ids that policies have in their settings. What is gone has no entry.
+pub struct Directory {
+    /// The name of a role, and the `clientId` of its client if it has one.
+    pub roles: std.BTreeMap<str, (str, Option<str>)> = std.BTreeMap.new(),
+    /// The path of a group.
+    pub groups: std.BTreeMap<str, str> = std.BTreeMap.new(),
+    pub clients: std.BTreeMap<str, str> = std.BTreeMap.new(),
+    pub client_scopes: std.BTreeMap<str, str> = std.BTreeMap.new(),
+    pub users: std.BTreeMap<str, str> = std.BTreeMap.new(),
+}
+
+@derive(sql.Row)
+priv struct RoleNameRow { id: str, name: str, client: Option<str> }
+
+pub fn directory(realm_id: str, roles: [str], groups: [str], clients: [str], client_scopes: [str], users: [str]) -> Directory needs { sql.Db } fails { sql.Error } {
+    let found = Directory {}
+    for chunk in marrow.chunks(roles) {
+        for row in move sql"SELECT r.id, r.name, c.client_id AS client FROM role r LEFT JOIN client c ON c.id = r.client_id WHERE r.realm_id = $realm_id AND ${marrow.among(sql.frag("r.id"), chunk)}".query_as<RoleNameRow>()? {
+            found.roles.insert(row.id, (row.name, row.client))
+        }
+    }
+    if groups.len > 0 { found.groups = marrow.group.paths(realm_id, groups)? }
+    if clients.len > 0 { for row in move links(sql"SELECT id AS source, client_id AS target FROM client WHERE realm_id = $realm_id AND ${marrow.among(sql.frag("id"), clients)}")? { found.clients.insert(row.source, row.target) } }
+    if users.len > 0 { for row in move links(sql"SELECT id AS source, username AS target FROM user_account WHERE realm_id = $realm_id AND ${marrow.among(sql.frag("id"), users)}")? { found.users.insert(row.source, row.target) } }
+    if client_scopes.len > 0 { for row in move links(sql"SELECT id AS source, name AS target FROM client_scope WHERE realm_id = $realm_id AND ${marrow.among(sql.frag("id"), client_scopes)}")? { found.client_scopes.insert(row.source, row.target) } }
+    found
+}
+
+/// The ids of what a text in the settings of a policy names. A text can be an id or a name.
+pub struct Book {
+    pub users: std.BTreeMap<str, str> = std.BTreeMap.new(),
+    /// A role of a client is named `client/role`.
+    pub roles: std.BTreeMap<str, str> = std.BTreeMap.new(),
+    /// The name of each role that was found, by id.
+    pub role_names: std.BTreeMap<str, str> = std.BTreeMap.new(),
+    pub clients: std.BTreeMap<str, str> = std.BTreeMap.new(),
+    pub client_scopes: std.BTreeMap<str, str> = std.BTreeMap.new(),
+    pub groups: std.BTreeMap<str, str> = std.BTreeMap.new(),
+    /// Those of the groups that belong to an organization.
+    pub organization_groups: std.BTreeSet<str> = std.BTreeSet.new(),
+}
+
+/// Looks up everything that policies name. Groups are given by id or by path.
+pub fn look_up(realm_id: str, users: [str], roles: [str], clients: [str], client_scopes: [str], groups: [str]) -> Book needs { sql.Db } fails { sql.Error } {
+    let book = Book {}
+    // What comes later wins, so a user is found by his id first, and the others by their name.
+    if users.len > 0 {
+        let lowered = [plasma.java.lower(text) for text in users]
+        let named = std.BTreeMap.new<str, str>()
+        for own in move links(sql"SELECT u.username AS source, u.id AS target FROM ${marrow.given(lowered)} CROSS JOIN user_account u WHERE u.username = w.value AND u.realm_id = $realm_id")? { named.insert(own.source, own.target) }
+        for i in 0..users.len { if named.get_cloned(lowered[i]) is .Some(id) { book.users.insert(users[i].clone(), id) } }
+        for id in move sql.column<str>(sql"SELECT u.id FROM ${marrow.given(users)} CROSS JOIN user_account u WHERE u.id = w.value AND u.realm_id = $realm_id")? { book.users.insert(id.clone(), id) }
+    }
+    let names: Vec<str> = []
+    for text in roles { names.push(if text.contains("/") { text[text.find("/") ?? 0..][1..].clone() } else { text.clone() }) }
+    for chunk in marrow.chunks(names) {
+        for row in move sql"""
+            SELECT r.id, r.name, c.client_id AS client FROM role r LEFT JOIN client c ON c.id = r.client_id
+            WHERE r.realm_id = $realm_id AND (r.id IN ${sql.list(chunk)} OR r.name IN ${sql.list(chunk)})
+            """.query_as<RoleNameRow>()? {
+            book.role_names.insert(row.id.clone(), row.name.clone())
+            if !book.roles.contains(row.id) { book.roles.insert(row.id.clone(), row.id.clone()) }
+            book.roles.insert(if row.client is .Some(client) { "$client/${row.name}" } else { row.name.clone() }, row.id)
+        }
+    }
+    // A role is found by its name first, but for a text that looks like an id.
+    for text in roles { if (try std.Uuid.parse(text)).ok().is_some() && book.role_names.contains(text) { book.roles.insert(text.clone(), text.clone()) } }
+    for chunk in marrow.chunks(clients) {
+        let found = links(sql"SELECT id AS source, client_id AS target FROM client WHERE realm_id = $realm_id AND (id IN ${sql.list(chunk)} OR client_id IN ${sql.list(chunk)})")?
+        for own in found { book.clients.insert(own.source.clone(), own.source.clone()) }
+        for own in found { book.clients.insert(own.target.clone(), own.source.clone()) }
+    }
+    for chunk in marrow.chunks(client_scopes) {
+        let found = links(sql"SELECT id AS source, name AS target FROM client_scope WHERE realm_id = $realm_id AND (id IN ${sql.list(chunk)} OR name IN ${sql.list(chunk)})")?
+        for own in found { book.client_scopes.insert(own.source.clone(), own.source.clone()) }
+        for own in found { book.client_scopes.insert(own.target.clone(), own.source.clone()) }
+    }
+    for chunk in marrow.chunks(groups) {
+        for row in move sql"SELECT id, is_organization FROM user_group WHERE realm_id = $realm_id AND ${marrow.among(sql.frag("id"), chunk)}".query_as<GroupKindRow>()? {
+            if row.is_organization { let _ = book.organization_groups.insert(row.id.clone()) }
+            book.groups.insert(row.id.clone(), row.id)
+        }
+    }
+    for text in groups {
+        if book.groups.contains(text) { continue }
+        if marrow.group.find_by_path(realm_id, text)? is .Some(group) { book.groups.insert(text.clone(), group.id ?? "") }
+    }
+    book
+}
+
+@derive(sql.Row)
+priv struct GroupKindRow { id: str, is_organization: bool }
+
+/// The client that holds the admin permissions of a realm, if it is a resource server.
+pub fn guard(realm_id: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT s.client_id FROM realm_anchor a JOIN resource_server s ON s.client_id = a.admin_client_id WHERE a.realm_id = $realm_id".scalar_opt<str>()?
+}
+
+/// Deletes resources that no permission is about, but for those with a name in `keep`.
+pub fn prune(realm_id: str, server: str, keep: [str]) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } { touch(realm_id, server)? }
+        let _ = tx.exec(sql"""
+            DELETE FROM resource WHERE server_id = $server AND NOT ${marrow.among(sql.frag("name"), keep)}
+            AND NOT EXISTS (SELECT 1 FROM policy_resource l WHERE l.resource_id = resource.id)
+            """)?
+    })?
+}
+
+/// Which policies use which others, by id, in the whole server.
+pub fn children(realm_id: str, server: str) -> Vec<Link> needs { sql.Db } fails { sql.Error } {
+    links(sql"SELECT l.parent_id AS source, l.child_id AS target FROM policy_child l JOIN policy p ON p.id = l.parent_id WHERE ${owned(realm_id, server)} ORDER BY 1, 2")?
+}
+
+/// The id and name of every policy of a server, also of those that users made.
+pub fn policy_names(realm_id: str, server: str) -> Vec<Link> needs { sql.Db } fails { sql.Error } { links(sql"SELECT id AS source, name AS target FROM policy WHERE ${owned(realm_id, server)} ORDER BY name")? }
+
+// When something else is deleted
+
+/// Takes objects out of the realm's admin permissions: users, groups, roles, clients or organizations
+/// that are about to go away. A permission that was only about them goes too, because without a
+/// resource it would be about all of them.
+fn forget_objects(realm_id: str, ids: [str]) needs { sql.Db } fails { sql.Error } {
+    let .Some(server) = guard(realm_id)? else { return }
+    let known = sql.column<str>(sql"SELECT id FROM resource WHERE server_id = $server AND ${marrow.among(sql.frag("name"), ids)}")?
+    if known.is_empty() { return }
+    touch(realm_id, server)?
+    let _ = discard_resources(server, known, .Delete)?
+}
+
+/// Deletes the resources of a user, and the policies that were only about them.
+fn forget_owner(realm_id: str, user_id: str) needs { sql.Db } fails { sql.Error } {
+    let servers = sql.column<str>(sql"SELECT DISTINCT r.server_id FROM resource r JOIN client c ON c.id = r.server_id WHERE r.owner_id = $user_id AND c.realm_id = $realm_id ORDER BY r.server_id")?
+    for server in servers {
+        touch(realm_id, server)?
+        let ids = sql.column<str>(sql"SELECT id FROM resource WHERE server_id = $server AND owner_id = $user_id")?
+        let _ = discard_resources(server, ids, .Delete)?
+    }
+    let _ = sql"DELETE FROM policy WHERE owner_id = $user_id AND server_id IN (SELECT id FROM client WHERE realm_id = $realm_id)".exec()?
+}
+
+/// Changes the setting `name` of all policies of a type in the realm. `change` returns the new value,
+/// or nothing to delete the policy.
+priv fn change_settings(realm_id: str, type: str, name: str, needle: str, change: |str| -> Option<str> from { change }) needs { sql.Db } fails { sql.Error } {
+    let found = sql"""
+        SELECT p.id AS source, p.server_id AS target FROM policy p JOIN client c ON c.id = p.server_id
+        WHERE c.realm_id = $realm_id AND p.type = $type AND p.config LIKE ${"%${marrow.wildcards(needle)}%"} ESCAPE '\\' ORDER BY p.server_id, p.id
+        """.query_as<Link>()?
+    for link in found {
+        touch(realm_id, link.target)?
+        let config: std.BTreeMap<str, Option<str>> = marrow.thaw(sql"SELECT config FROM policy WHERE id = ${link.source}".scalar<str>()?)?
+        if change((config.get_cloned(name) ?? .None) ?? "[]") is .Some(value) {
+            config.insert(name.clone(), .Some(value))
+            let _ = sql"UPDATE policy SET config = ${plasma.encode(config)} WHERE id = ${link.source}".exec()?
+        } else {
+            discard_policies(link.target, [link.source.clone()])?
+        }
+    }
+}
+
+/// Takes a client out of the policies that name it. As in Keycloak, a policy without a client stays,
+/// and is true for nobody.
+fn forget_client(realm_id: str, id: str) needs { sql.Db } fails { sql.Error } {
+    change_settings(realm_id, "client", "clients", id) { text => .Some(without(text) { item => (item.as_str() ?? "") == id }) }?
+}
+
+/// Takes a client scope out of the policies that name it, and deletes those that name no other.
+fn forget_client_scope(realm_id: str, id: str) needs { sql.Db } fails { sql.Error } {
+    change_settings(realm_id, "client-scope", "clientScopes", id) { text =>
+        let left = without(text) { item => (item.get("id") ?? std.json.Value.Null).as_str() == .Some(id.clone()) }
+        if left == "[]" { .None } else { .Some(move left) }
+    }?
+}
+
+/// A JSON list without the items that `is_gone` picks.
+priv fn without(text: str, is_gone: |std.json.Value| -> bool from { is_gone }) -> str {
+    let kept: Vec<str> = []
+    let list = std.json.Value.parse(text) ?? std.json.Value.Null
+    if list is .List { items } { for i in 0..items.len() { if !is_gone(items.get(i)) { kept.push(items.get(i).encode()) } } }
+    "[${std.text.join(kept, ",")}]"
+}

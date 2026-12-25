@@ -1,0 +1,346 @@
+/// Which roles and groups an administrator may give away, so that nobody raises himself with them.
+namespace lymph.ward
+
+/// What a role is given to, by id. A client or a client scope gets a role into its scope.
+@derive(Eq, Show)
+pub enum Receiver { User { id: str }, Group { id: str }, Role { id: str }, Client { id: str }, ClientScope }
+
+/// Whether he may give all of these roles to somebody, or take them away. This is everything that a
+/// request to change role mappings, composite roles or scope mappings needs.
+pub fn Ward.may_assign(mut w: Ward, roles: [plasma.Role], receiver: Receiver) -> bool needs { sql.Db } fails { sql.Error, lymph.Undecided } {
+    let is_open = match receiver {
+        .User { id } => w.users([id.clone()])?[0].map_roles,
+        .Group { id } => w.group(.Some(id.clone()))?.manage,
+        .Role { id } => if marrow.role.find(w.realm_id, id)? is .Some(role) { if role.client_role == .Some(true) { w.client(role.container_id.clone())?.manage } else { w.has_role(["manage-realm"]) } } else { false },
+        .Client { id } => w.client(.Some(id.clone()))?.manage,
+        .ClientScope => w.client(.None)?.manage,
+    }
+    if !is_open { return false }
+    for may in w.may_give(roles, receiver)? { if !may { return false } }
+    true
+}
+
+/// Which of these roles he may give to a receiver, in the same order. The pages offer these. It does not
+/// say whether he may change the receiver: [[Ward.may_assign]] does.
+pub fn Ward.may_give(mut w: Ward, roles: [plasma.Role], receiver: Receiver) -> Vec<bool> needs { sql.Db } fails { sql.Error, lymph.Undecided } {
+    let is_scope = receiver is .Client { .. } | .ClientScope
+    let is_his = match receiver {
+        .User { id } => id == w.who.id,
+        .Group { id } => w.is_in(id)?,
+        .Role { id } => w.held.contains(id),
+        .Client { .. } | .ClientScope => false,
+    }
+    let inside = std.BTreeMap.new<str, Vec<plasma.Role>>()
+    if !is_scope && !w.is_realm_admin {
+        let composites = [role.id.clone() ?? "" for role in roles if role.composite]
+        if !composites.is_empty() { inside = marrow.role.inside(w.realm_id, composites)? }
+    }
+    let clients = std.BTreeMap.new<str, ClientRights>()
+    let found: Vec<bool> = Vec.with_capacity(roles.len)
+    for role in roles {
+        let is_of_client = role.client_role == .Some(true)
+        let client_id = if is_of_client { role.container_id ?? "" } else { "" }
+        if is_of_client && !clients.contains(client_id) { clients.insert(client_id.clone(), w.client(.Some(client_id.clone()))?) }
+        let rights = clients.get_cloned(client_id) ?? ClientRights {}
+        let id = role.id.clone() ?? ""
+        let all = [own.clone() for own in inside.get_cloned(id) ?? []]
+        all.push(role.clone())
+        let manager = if is_of_client { "manage-clients" } else { "manage-realm" }
+        let (by_role, by_client, scope) = match receiver {
+            .User { .. } | .Group { .. } => (w.has_role(["manage-users"]), rights.map_roles, "map-role"),
+            .Role { .. } => (w.has_role([manager]), rights.map_roles_composite, "map-role-composite"),
+            .Client { .. } | .ClientScope => (w.has_role([manager]), rights.map_roles_client_scope, "map-role-client-scope"),
+        }
+        if !is_scope && !w.is_realm_admin {
+            let ids = [own.id.clone() ?? "" for own in all]
+            if !w.may_give_admin_roles(all)? || (is_his && w.decides_by(ids, [], "")?) || (!by_role && w.brings_more(ids, [])?) {
+                found.push(false)
+                continue
+            }
+        }
+        found.push(by_role || by_client || w.decide(.Roles, .Some(id), [])?.granted.contains(scope))
+    }
+    found
+}
+
+/// Which of these roles he may see on their own: through the realm or client that they belong to, or
+/// because he may give them to a user.
+pub fn Ward.may_see(mut w: Ward, roles: [plasma.Role]) -> Vec<bool> needs { sql.Db } fails { sql.Error, lymph.Undecided } {
+    let may_give = w.may_give(roles, .User { id: "" })?
+    let found: Vec<bool> = Vec.with_capacity(roles.len)
+    for i in 0..roles.len { found.push(may_give[i] || w.may_open_roles_of(roles[i])?) }
+    found
+}
+
+/// Whether he may view the realm or client that a role belongs to.
+fn Ward.may_open_roles_of(mut w: Ward, role: plasma.Role) -> bool needs { sql.Db } fails { sql.Error, lymph.Undecided } {
+    if role.client_role == .Some(true) { w.client(role.container_id.clone())?.view } else { w.has_role(["manage-realm", "view-realm"]) }
+}
+
+// Groups
+
+/// Whether he may put a user into a group.
+pub fn Ward.may_add_member(mut w: Ward, user_id: str, group_id: str) -> bool needs { sql.Db } fails { sql.Error, lymph.Undecided } {
+    w.may_change_membership(user_id, group_id)? && w.may_give_roles_of([group_id.clone()])?
+}
+
+/// Whether he may take a user out of a group.
+pub fn Ward.may_remove_member(mut w: Ward, user_id: str, group_id: str) -> bool needs { sql.Db } fails { sql.Error, lymph.Undecided } { w.may_change_membership(user_id, group_id)? }
+
+priv fn Ward.may_change_membership(mut w: Ward, user_id: str, group_id: str) -> bool needs { sql.Db } fails { sql.Error, lymph.Undecided } {
+    if !w.users([user_id.clone()])?[0].manage_group_membership || !w.group(.Some(group_id.clone()))?.manage_membership { return false }
+    user_id != w.who.id || !w.are_decided_by([group_id.clone()])?
+}
+
+/// Whether he may add a user who is in these groups from the start. Without groups it takes the right to
+/// manage all users, and with some also the right to manage their members is enough.
+pub fn Ward.may_add_user(mut w: Ward, group_ids: [str]) -> bool needs { sql.Db } fails { sql.Error, lymph.Undecided } {
+    let is_general = w.users_in_general()?.manage
+    if !is_general && group_ids.len == 0 { return false }
+    for id in group_ids {
+        let rights = w.group(.Some(id.clone()))?
+        if !rights.manage_membership || !(is_general || rights.manage_members) { return false }
+    }
+    w.may_give_roles_of(group_ids)?
+}
+
+/// Whether he may move a group into another one, or to the top.
+pub fn Ward.may_move_group(mut w: Ward, id: str, parent_id: Option<str>) -> bool needs { sql.Db } fails { sql.Error, lymph.Undecided } {
+    if !w.group(.Some(id.clone()))?.manage || !w.group(parent_id.clone())?.manage { return false }
+    if w.is_in(id)? {
+        // He leaves the groups above it, and joins the new ones.
+        let above = [own.clone() for own in marrow.group.nodes(w.realm_id, [id.clone()])?.keys_cloned() if own != id]
+        if parent_id is .Some(parent) { above.push(parent.clone()) }
+        if w.are_decided_by(above)? { return false }
+    }
+    if parent_id is .Some(parent) { w.may_give_roles_of([parent.clone()])? } else { true }
+}
+
+/// Whether he may delete a group with everything below it. A policy that names it would say something else
+/// afterwards, so that takes every right.
+pub fn Ward.may_delete_group(mut w: Ward, id: str) -> bool needs { sql.Db } fails { sql.Error, lymph.Undecided } {
+    if !w.group(.Some(id.clone()))?.manage { return false }
+    w.is_realm_admin || !w.decides_by([], marrow.group.with_descendants(w.realm_id, [id.clone()])?, "")?
+}
+
+/// Whether he may delete a client with its roles.
+pub fn Ward.may_delete_client(mut w: Ward, id: str) -> bool needs { sql.Db } fails { sql.Error, lymph.Undecided } {
+    if !w.client(.Some(id.clone()))?.manage { return false }
+    w.is_realm_admin || !w.decides_by([role.id.clone() ?? "" for role in marrow.role.list(w.realm_id, .Some(id.clone()), "", marrow.Page.all())?], [], id)?
+}
+
+/// Whether he may delete a role.
+pub fn Ward.may_delete_role(mut w: Ward, role: plasma.Role) -> bool needs { sql.Db } fails { sql.Error, lymph.Undecided } {
+    if role.client_role != .Some(true) { return w.has_role(["manage-realm"]) }
+    if !w.client(role.container_id.clone())?.manage { return false }
+    w.is_realm_admin || !w.decides_by([role.id.clone() ?? ""], [], "")?
+}
+
+/// The roles that groups and the groups above them bring along, with everything inside them.
+priv fn Ward.roles_of(w: Ward, groups: [str]) -> Vec<plasma.Role> needs { sql.Db } fails { sql.Error } {
+    let ids: Vec<str> = []
+    for id in groups { for role in marrow.group.roles(w.realm_id, id)? { ids.push(role.id.clone() ?? "") } }
+    marrow.role.expand(w.realm_id, ids)?
+}
+
+/// Whether he may give away what these groups and those above them bring along.
+priv fn Ward.may_give_roles_of(mut w: Ward, group_ids: [str]) -> bool needs { sql.Db } fails { sql.Error, lymph.Undecided } {
+    if w.is_realm_admin { return true }
+    let roles = w.roles_of(marrow.group.nodes(w.realm_id, group_ids)?.keys_cloned())?
+    if !w.may_give_admin_roles(roles)? { return false }
+    w.has_role(["manage-users"]) || !w.brings_more([role.id.clone() ?? "" for role in roles], group_ids)?
+}
+
+/// Whether a policy of the admin permissions asks for one of these groups, for one above them, or for a
+/// role that they bring along. For somebody with every right that makes no difference.
+priv fn Ward.are_decided_by(mut w: Ward, group_ids: [str]) -> bool needs { sql.Db } fails { sql.Error } {
+    if w.is_realm_admin { return false }
+    let groups = marrow.group.nodes(w.realm_id, group_ids)?.keys_cloned()
+    w.decides_by([role.id.clone() ?? "" for role in w.roles_of(groups)?], groups, "")?
+}
+
+/// Whether a policy of the admin permissions asks for one of these roles or groups, or for this client.
+/// Nobody but an administrator with every right gives these to himself, or takes them from himself.
+priv fn Ward.decides_by(mut w: Ward, roles: Vec<str>, groups: Vec<str>, client: str) -> bool needs { sql.Db } fails { sql.Error } {
+    w.load()?
+    let .Some(court) = w.guard else { return false }
+    for i in 0..court.chart.rules.len() {
+        match court.rule(i) {
+            .Role { roles: own, .. } => { for role in own { if lymph.holds(roles, role.id) { return true } } },
+            .Group { groups: own, .. } => { for group in own { if lymph.holds(groups, group.id) { return true } } },
+            .Client { ids } => { if lymph.holds(ids, client) { return true } },
+            _ => {},
+        }
+    }
+    false
+}
+
+/// Whether he is in a group or in one below it.
+priv fn Ward.is_in(mut w: Ward, group_id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    w.load()?
+    w.above.contains(group_id)
+}
+
+// Rights that come from permissions alone
+
+/// The permissions that grant something to certain others, and nothing to him.
+struct Lack {
+    rules: Vec<u64> = [],
+    /// What such a permission asks for.
+    roles: std.BTreeSet<str> = std.BTreeSet.new(),
+    groups: std.BTreeSet<str> = std.BTreeSet.new(),
+    /// Groups that count for everybody below them.
+    trees: std.BTreeSet<str> = std.BTreeSet.new(),
+    /// All that the policies tell people apart by.
+    marks: std.BTreeSet<str> = std.BTreeSet.new(),
+}
+
+/// Works out once what he lacks. A permission that anybody meets is not worth taking over an account
+/// for, and neither is one that an admin role gives him anyway.
+priv fn Ward.lacking(mut w: Ward) needs { sql.Db } fails { sql.Error, lymph.Undecided } {
+    if w.lack.is_some() { return }
+    w.load()?
+    let lack = Lack {}
+    let .Some(court) = w.guard.take() else {
+        w.lack = .Some(move lack)
+        return
+    }
+    defer { w.guard = .Some(move court) }
+    let all = [i for i in 0..court.chart.rules.len() if court.chart.rules[i].type == "scope" && !w.gives_by_role(court.chart.rules[i].resource_type ?? "", court.rule_scopes[i])]
+    let met = std.BTreeSet.new<u64>()
+    for rule in court.granting(lymph.policy.Person {}, all)? { let _ = met.insert(rule) }
+    for rule in court.granting(lymph.policy.Person { id: w.who.id.clone(), roles: w.counted.clone(), groups: w.direct.clone(), above: w.above.clone() }, all)? { let _ = met.insert(rule) }
+    for rule in all {
+        if met.contains(rule) { continue }
+        lack.rules.push(rule)
+        for (policy, is_turned) in court.beneath(rule) {
+            match court.rule(policy) {
+                .User { ids } => { for id in ids { let _ = lack.marks.insert(id.clone()) } },
+                .Role { roles, .. } => {
+                    for role in roles {
+                        let _ = lack.marks.insert(role.id.clone())
+                        if !is_turned { let _ = lack.roles.insert(role.id.clone()) }
+                    }
+                },
+                .Group { groups, .. } => {
+                    for group in groups {
+                        let _ = lack.marks.insert(group.id.clone())
+                        if is_turned { continue }
+                        let _ = if group.is_tree { lack.trees.insert(group.id.clone()) } else { lack.groups.insert(group.id.clone()) }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    w.lack = .Some(move lack)
+}
+
+/// Whether an admin role gives him everything that a permission is about.
+priv fn Ward.gives_by_role(w: Ward, kind: str, scopes: Vec<str>) -> bool {
+    for scope in scopes {
+        let gives = match kind {
+            "Users" | "Groups" => match scope {
+                "view" | "view-members" => w.has_role(["manage-users", "view-users"]),
+                "impersonate" | "impersonate-members" => w.has_role(["impersonation"]),
+                "delegate" | "delegate-members" => false,
+                _ => w.has_role(["manage-users"]),
+            },
+            "Clients" => match scope { "view" => w.has_role(["manage-clients", "view-clients"]), "manage" => w.has_role(["manage-clients"]), _ => false },
+            "Organizations" => w.has_role(["manage-organizations", "manage-realm"]) || (scope == "view" && w.has_role(["view-organizations"])),
+            _ => false,
+        }
+        if !gives { return false }
+    }
+    true
+}
+
+/// Whether these roles, or being in these groups, can give somebody a right that he does not have.
+/// He could set the password of that account, or know it already.
+priv fn Ward.brings_more(mut w: Ward, roles: Vec<str>, groups: [str]) -> bool needs { sql.Db } fails { sql.Error, lymph.Undecided } {
+    w.lacking()?
+    let .Some(lack) = w.lack else { return false }
+    for role in roles { if lack.roles.contains(role) { return true } }
+    for group in groups { if lack.groups.contains(group) { return true } }
+    if lack.trees.is_empty() || groups.len == 0 { return false }
+    for group in marrow.group.nodes(w.realm_id, groups)?.keys_cloned() { if lack.trees.contains(group) { return true } }
+    false
+}
+
+/// Those of the users whom a permission grants something that it does not grant him. `held` has the
+/// roles of each.
+fn Ward.favoured(mut w: Ward, ids: [str], held: std.BTreeMap<str, Vec<str>>) -> std.BTreeSet<str> needs { sql.Db } fails { sql.Error, lymph.Undecided } {
+    let found = std.BTreeSet.new<str>()
+    w.lacking()?
+    let .Some(lack) = w.lack.take() else { return found }
+    defer { w.lack = .Some(move lack) }
+    if lack.rules.is_empty() { return found }
+    let .Some(court) = w.guard.take() else { return found }
+    defer { w.guard = .Some(move court) }
+    let memberships = marrow.group.memberships(w.realm_id, ids)?
+    let all: Vec<str> = []
+    memberships.for_each { _user, groups => for group in groups { all.push(group.clone()) } }
+    let nodes = marrow.group.nodes(w.realm_id, all)?
+    for id in ids {
+        if id == w.who.id { continue }
+        let person = lymph.policy.Person { id: id.clone() }
+        for role in held.get_cloned(id) ?? [] { let _ = person.roles.insert(role.clone()) }
+        let own = memberships.get_cloned(id) ?? []
+        for lineage in lineages(own, nodes) { for group in lineage { let _ = person.above.insert(group.clone()) } }
+        for group in own { let _ = person.groups.insert(group.clone()) }
+        // Most people are nobody special, and that is quick to see.
+        let is_marked = lack.marks.contains(id)
+        for role in person.roles.to_vec_cloned() { is_marked = is_marked || lack.marks.contains(role) }
+        for group in person.above.to_vec_cloned() { is_marked = is_marked || lack.marks.contains(group) }
+        if is_marked && !court.granting(person, lack.rules)?.is_empty() { let _ = found.insert(id.clone()) }
+    }
+    found
+}
+
+// Admin roles
+
+/// Whether he may give all the admin roles among these. In a realm with fine-grained permissions only
+/// somebody with every right gives any. Elsewhere it takes the same right as the role has.
+priv fn Ward.may_give_admin_roles(w: Ward, roles: Vec<plasma.Role>) -> bool needs { sql.Db } fails { sql.Error } {
+    if w.is_realm_admin { return true }
+    let are_admin = w.are_admin_roles(roles)?
+    for i in 0..roles.len() { if are_admin[i] && (w.is_guarded || !w.has_equal(roles[i])) { return false } }
+    true
+}
+
+/// Which of these are admin roles. The master realm has those of every realm, in its clients named
+/// `<realm>-realm`. A role of another client can have the same name and is none.
+fn Ward.are_admin_roles(w: Ward, roles: Vec<plasma.Role>) -> Vec<bool> needs { sql.Db } fails { sql.Error } {
+    let owners: Vec<str> = []
+    if w.is_master { for role in roles { if role.client_role == .Some(true) && is_admin_role(role.name ?? "") { owners.push(role.container_id.clone() ?? "") } } }
+    let clients = marrow.authorization.directory(w.realm_id, [], [], owners, [], [])?.clients
+    let found: Vec<bool> = Vec.with_capacity(roles.len())
+    for role in roles {
+        let is_of_realm = role.client_role != .Some(true)
+        let is_of_management = role.container_id == .Some(w.management_id.clone())
+        let owner = clients.get_cloned(role.container_id ?? "") ?? ""
+        found.push(is_admin_role(role.name ?? "") && (is_of_management || (w.is_master && (is_of_realm || owner.ends_with("-realm")))))
+    }
+    found
+}
+
+/// Whether he has the right that an admin role gives.
+priv fn Ward.has_equal(w: Ward, role: plasma.Role) -> bool {
+    let id = role.id ?? ""
+    if w.counted.contains(id) { return true }
+    if role.container_id != .Some(w.management_id.clone()) { return false }
+    match role.name.clone() ?? "" {
+        "query-users" | "query-clients" | "query-realms" | "query-groups" | "query-organizations" => true,
+        "create-client" | "manage-clients" => w.has_role(["manage-clients"]),
+        "view-clients" => w.has_role(["manage-clients", "view-clients"]),
+        "view-users" => w.has_role(["manage-users", "view-users"]),
+        "view-events" => w.has_role(["manage-events", "view-events"]),
+        "view-realm" => w.has_role(["manage-realm", "view-realm"]),
+        "view-identity-providers" => w.has_role(["manage-identity-providers", "view-identity-providers"]),
+        "view-authorization" => w.has_role(["manage-authorization", "view-authorization"]),
+        "manage-authorization" => w.has_role(["manage-authorization", "manage-clients"]),
+        "view-organizations" => w.has_role(["manage-organizations", "view-organizations", "manage-realm"]),
+        "manage-organizations" => w.has_role(["manage-organizations", "manage-realm"]),
+        name => w.has_role([name.clone()]),
+    }
+}
