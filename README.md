@@ -1,0 +1,109 @@
+# Hemlock
+
+Hemlock is Keycloak 26.8.4 reimplemented in [Blood](https://github.com/anomalyco/blood). One binary is the server and its admin tools. It uses Keycloak's endpoints, realm files and admin API, and the goal is that existing clients work unchanged.
+
+Hemlock is an independent project. It has no connection with Keycloak or its owners.
+
+- To see whether it can replace your Keycloak, read [State](#state) and [What differs on purpose](#what-differs-on-purpose).
+- To run it, go to [Try it](#try-it).
+- To change the code, go to [Develop](#develop).
+
+## State
+
+Hemlock is at an early stage and is not ready for production. There is no release yet. Nobody has audited its cryptography, which comes from Blood's own packages and from this repository, so don't let it protect real accounts or data.
+
+| Area | Works today | Missing today |
+|---|---|---|
+| Login | Passwords, one-time codes, recovery codes, security keys, passkeys | Login through identity providers |
+| Self-service | Registration, password reset, required actions | Account console |
+| OpenID Connect | Code flow, refresh tokens, client credentials, password grant, logout | DPoP, PAR, device flow, CIBA, token exchange, client registration |
+| SAML | Nothing | All of it |
+| Administration | Admin REST API for realms, users, groups, clients, client scopes and roles | Admin console, API for authentication flows and identity providers |
+| Realm files | `hemlock apply` with files for keycloak-config-cli, for the objects that the admin API covers | Import and export of whole realms |
+| User directories | Nothing | Users from LDAP and Kerberos |
+| Organizations | Nothing | All of it |
+| Authorization services | Nothing | All of it |
+
+At each start, Hemlock logs the features that Keycloak has on by default and Hemlock doesn't have yet. The [parity list](docs/parity/README.md) has the status of every endpoint, option and feature.
+
+## Try it
+
+You need Docker, `curl` and `jq`. The image runs on amd64 and arm64, and `latest` is the newest build of `master`.
+
+```sh
+docker run -d --name hemlock -p 127.0.0.1:8080:8080 \
+  -e HEMLOCK_DB_URL=sqlite:hemlock.sqlite \
+  -e HEMLOCK_HOSTNAME=http://localhost:8080 \
+  -e HEMLOCK_LOG_FORMAT=pretty \
+  -e HEMLOCK_BOOTSTRAP_ADMIN_USERNAME=admin \
+  -e HEMLOCK_BOOTSTRAP_ADMIN_PASSWORD=change-me \
+  ghcr.io/bunkerlab-net/hemlock:latest
+```
+
+The first start creates the realm `master` and the administrator `admin`. When `docker logs hemlock` says `created the temporary admin user admin`, get a token:
+
+```sh
+TOKEN=$(curl -s http://localhost:8080/realms/master/protocol/openid-connect/token \
+  -d grant_type=password -d client_id=admin-cli \
+  -d username=admin -d password=change-me | jq -r .access_token)
+```
+
+The token is valid for one minute. If a later command answers 401, get a new one. Create a realm and a user in it:
+
+```sh
+curl -i http://localhost:8080/admin/realms \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"realm": "demo", "enabled": true}'
+
+curl -i http://localhost:8080/admin/realms/demo/users \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"username": "ada", "email": "ada@example.com", "firstName": "Ada", "lastName": "Lovelace",
+       "enabled": true, "credentials": [{"type": "password", "value": "change-me-too"}]}'
+```
+
+Both answer `201 Created`. Now open this address in a browser and sign in as `ada` with the password `change-me-too`:
+
+```text
+http://localhost:8080/realms/demo/protocol/openid-connect/auth?client_id=account&redirect_uri=http://localhost:8080/realms/demo/account/&response_type=code&scope=openid
+```
+
+After the login you see "Page not found", because the account console doesn't exist yet. The address bar then has the `code` that an application would exchange for tokens.
+
+Remove the container and its data with `docker rm -f hemlock`.
+
+For Kubernetes, use the Helm chart as the [deployment guide](docs/deployment.md#install-the-chart) describes. For a local cluster that rebuilds when you change the code, [use Tilt](docs/deployment.md#run-locally).
+
+## Settings
+
+Hemlock reads its settings from environment variables that start with `HEMLOCK_`. `docker exec hemlock hemlock start --help` lists them all with their defaults. The database is SQLite for one replica, or PostgreSQL 19 for one or more. The deployment guide explains [the settings](docs/deployment.md#change-the-settings) and [the first administrator](docs/deployment.md#create-the-first-administrator).
+
+## What differs on purpose
+
+- All pages have Hemlock's own look. A realm can change the main colour, the logo and the texts. Custom Keycloak themes don't work.
+- Java extensions and JavaScript policies, mappers and authenticators don't work.
+- Settings are named `HEMLOCK_*`, and Hemlock doesn't read `KC_*`.
+- SQLite and PostgreSQL 19 are the only databases. Hemlock has its own schema, so it can't start on the database of a Keycloak server.
+
+[conflicts.md](docs/parity/conflicts.md) explains the reasons, and [decisions.md](docs/parity/decisions.md) lists what was decided, with the smaller differences.
+
+## Develop
+
+Install [mise](https://mise.jdx.dev) and activate it in your shell. It installs the Blood compiler and the other tools. `hk install` adds the commit hook, which checks the code and tests the packages that you changed.
+
+```sh
+git clone https://github.com/bunkerlab-net/hemlock.git
+cd hemlock
+mise install
+hk install
+blood pkg fetch
+blood check
+scripts/heavy.sh blood test packages/plasma
+```
+
+`scripts/heavy.sh` lets only one worktree run a build or test at a time, because each can take several gigabytes of memory.
+
+Read [AGENTS.md](AGENTS.md) for the working rules and [docs/architecture.md](docs/architecture.md) for the design before you change code. The packages are named after parts of the body and tools of medicine, and [this table](docs/architecture.md#packages) says what each one does.
+
+## License
+
+Hemlock has the [Apache License 2.0](LICENSE). The message texts and their translations come from Keycloak, as [packages/skin/NOTICE](packages/skin/NOTICE) says. [packages/antigen/NOTICE](packages/antigen/NOTICE) credits Keycloak's list of authenticator names, and [packages/epitope/NOTICE](packages/epitope/NOTICE) credits the test data for security keys.
