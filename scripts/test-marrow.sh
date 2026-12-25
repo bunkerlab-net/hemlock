@@ -44,7 +44,7 @@ if [ -z "${GITHUB_ACTIONS:-}" ]; then mapfile -t packages < <(grep -l "$uses" pa
 # Blood would otherwise repeat the verdict of a run without a database.
 BLOOD_NO_VERDICT_CACHE=1 \
 HEMLOCK_TEST_PG_URL="postgres://postgres:marrow@127.0.0.1:$port/postgres?sslmode=disable" \
-    blood test "${packages[@]}" --timeout 120 "$@"
+    scripts/heavy.sh blood test "${packages[@]}" --timeout 120 "$@"
 
 # Each test that uses PostgreSQL creates a schema of its own, so the server knows how many did.
 used="$(docker exec "$container" psql --username postgres --tuples-only --no-align \

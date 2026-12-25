@@ -30,7 +30,7 @@ if [ "${#packages[@]}" -eq 0 ]; then exit 0; fi
 # compile. Only its message tells the two apart. The time limit for one test is that of CI, because
 # others may use the processor at the same time.
 code=0
-output=$(blood test "${!packages[@]}" --skip-tag slow --timeout 120 2>&1) || code=$?
+output=$(scripts/heavy.sh blood test "${!packages[@]}" --skip-tag slow --timeout 120 2>&1) || code=$?
 printf '%s\n' "$output"
 if [ "$code" -eq 2 ] && [[ $output == *"refused : no matching tests"* ]]; then exit 0; fi
 exit "$code"
