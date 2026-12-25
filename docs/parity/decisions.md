@@ -46,6 +46,8 @@ The tests take 31 recorded walks through a login of Keycloak 26.8.4, with its re
 | What | Hemlock |
 |---|---|
 | A flow with a step that Hemlock does not have, or with flows that run each other | Nobody gets in with it, wherever the step is. The page names the step, and so does the log. A step that needs settings and has none does the same. |
+| A flow whose steps prove nothing | A login ends only when one of its steps has proved who the user is: a password, a one-time or recovery code, a key, a passkey, a ticket, a link from a mail, a login that the browser has already, or a new account. A typed or remembered name proves nothing, and neither do conditions, `allow-access-authenticator`, a step that does not apply, and a code device or key that the user would only set up behind the flow. The page says that nobody can log in this way, the event has `generic_authentication_error`, and the log names the realm and the flow. If no step of the flow could prove anything, the page comes before anybody types a name, so it is the same for every name. |
+| A forgotten password, in a browser with a login | The login says whose password it is, and proves nothing. The link from the mail does. |
 | A password in the `Authorization` header (`http-basic-authenticator`) | Answers 401 for an unknown name, as for a wrong password. Failures count towards the lock. |
 | Protection against guessing | One try at a time for each user, across all replicas. Unknown names, locked users and wrong passwords take the same work. A busy server answers 503, and that counts nothing. |
 | An empty username, and the page that asks only for a name | Count no failure, and the name alone is no used password for `conditional-credential`. |

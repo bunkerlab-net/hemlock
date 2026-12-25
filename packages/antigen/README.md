@@ -51,6 +51,9 @@ What the next units add, and where:
 Rules for steps:
 
 - **A flow in which nothing succeeded lets nobody in**, and neither does one without a user.
+- **A step that proves who the user is calls `Passage.prove`**, after it has checked the secret. A step that finds a user by
+  name, or lets everybody pass, never does. Without that call the engine lets nobody through. Say in `Kind.can_prove` whether
+  the step could, so that a flow which never can is refused before it asks for a name.
 - **A step takes the turn of the user with `guard.take` before it checks a secret.** `Desk` counts the failure and gives the turn back.
 - **A change with an event waits in `deeds`**, such as a lock or a login that has to end. `Desk.run` stores both in one transaction.
 - **Unknown names take the work of known ones**, down to the number of queries. `cost_tests.blood` in `heart` compares them.
