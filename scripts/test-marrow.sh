@@ -37,9 +37,9 @@ echo "Testing on PostgreSQL 19, port $port"
 
 # How a test takes a PostgreSQL schema of its own.
 uses='let pool = \([a-z]*\.\)\{0,1\}postgres_specimen(url)?'
-# CI runs all tests here, so that none runs twice.
+# GitHub runs all tests here, so that none runs twice. Other tools set `CI` too.
 packages=()
-if [ -z "${CI:-}" ]; then mapfile -t packages < <(grep -l "$uses" packages/*/src/*_tests.blood | cut -d / -f 1,2 | sort -u); fi
+if [ -z "${GITHUB_ACTIONS:-}" ]; then mapfile -t packages < <(grep -l "$uses" packages/*/src/*_tests.blood | cut -d / -f 1,2 | sort -u); fi
 
 # Blood would otherwise repeat the verdict of a run without a database.
 BLOOD_NO_VERDICT_CACHE=1 \

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Compiles everything, and runs the tests of the packages that the given files and those that Git is
 # about to delete belong to. Finding the tests of other packages that a change reaches takes Blood most
-# of a minute, so that is left to CI, which runs all tests.
+# of a minute, so that is left to CI. CI also runs the tests with the tag `slow`.
 #
 # Usage: scripts/test-changed.sh FILE...
 set -euo pipefail
@@ -30,7 +30,7 @@ if [ "${#packages[@]}" -eq 0 ]; then exit 0; fi
 # compile. Only its message tells the two apart. The time limit for one test is that of CI, because
 # others may use the processor at the same time.
 code=0
-output=$(blood test "${!packages[@]}" --timeout 120 2>&1) || code=$?
+output=$(blood test "${!packages[@]}" --skip-tag slow --timeout 120 2>&1) || code=$?
 printf '%s\n' "$output"
 if [ "$code" -eq 2 ] && [[ $output == *"refused : no matching tests"* ]]; then exit 0; fi
 exit "$code"
