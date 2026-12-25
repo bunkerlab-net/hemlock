@@ -10,8 +10,8 @@ Addresses are below `/realms/{realm}`, and `…` stands for `protocol/openid-con
 |---|---|---|
 | `vein.realm` | the realm itself, `clients/{client_id}/redirect`, `…/certs` | The realm for old clients, the way to a client, the public keys |
 | `vein.doorstep` | `…/auth` | The first page of a login, or the answer to the client |
-| `vein.counter` | `…/token`, `…/token/introspect`, `…/userinfo`, `…/revoke`, `clients-managements/*` | Tokens for codes, refresh tokens and clients themselves, and what is known about a token |
-| `vein.discharge` | `…/logout` with a refresh token, `…/logout/backchannel-logout` | The end of a session |
+| `vein.counter` | `…/token`, `…/token/introspect`, `…/userinfo`, `…/revoke`, `clients-managements/*` | Tokens for codes, refresh tokens, passwords and clients themselves, and what is known about a token. The password is in `vein.direct` |
+| `vein.discharge` | `…/logout`, `…/logout/logout-confirm`, `…/logout/backchannel-logout` | The end of a session. The pages for browsers are in `vein.parting` |
 | `vein.window` | `…/login-status-iframe.html`, `…/3p-cookies/*`, `…/oauth/oob` | Pages for frames, and the page that shows a code |
 | `vein.signboard` | `.well-known/*` | Discovery |
 
@@ -21,6 +21,7 @@ Start a new endpoint with [`hilum`](../hilum/README.md), and get the `Address` f
 - **A client:** `vein.borrow_plan(stay, client_id)` returns its plan from memory, for every endpoint.
 - **Which client asks:** `vein.counter.identify(stay, form, report, now)` finds the client and checks its proof in the way that its flow allows. It returns the plan, which the caller releases. An assertion works once across all replicas.
 - **A new grant** needs a row in `GRANTS` of `counter.blood`. Discovery reads that table.
+- **A password** goes through the direct grant flow with `antigen.direct`. A refusal there has written its event. The session, the client in it, the tokens and the event are stored together, so a client that may not have offline tokens leaves nothing behind.
 - **Discovery** names an endpoint if the server has a route for it, and with the login page and the logout page everything that needs them. So it needs no change when a package connects its routes.
 
 ### Addresses of clients
@@ -31,6 +32,12 @@ Start a new endpoint with [`hilum`](../hilum/README.md), and get the `Address` f
 
 A client can keep its keys at an address (`use.jwks.url`). `vein.keyring.refresh` puts them into the plan. All replicas together ask a client at most once in 10 seconds, also after a failure, and keep its keys for a day. If the client does not answer for that long, it has no keys any more. A key that nobody knows is a reason to ask again. An administrator can change both times. The call takes up to 5 seconds, so never make it in a transaction.
 
+### Logout in a browser
+
+A client that sends an ID token of the session needs no answer of the user. Every other one gets the page that asks, unless nobody is logged in and there is an address to go back to. The page holds the request in its `session_code`, sealed with a key of the realm and tied to the `AUTH_SESSION_ID` of the browser. So the server stores nothing before the logout, any replica can take the form, and a form from another browser or another site does nothing.
+
+The session of the ID token ends, and the one of the browser too if it is another, because nobody can reach that one without its cookie. A user who gets there has agreed on the page. The first request ends it and tells the clients. Others at the same moment end at the same place and tell nobody. A client with `frontchannelLogout` hears in a frame if the logout is in the browser of the session. A logout with nothing but an ID token has no browser to load a frame, so such a client does not hear of it.
+
 ### Notices about a logout
 
 `vein.farewell.end` removes a session and stores the event in one transaction, and hands a notice for each client in the session to `Herald`. Only the request that removed the session does that, so each client hears once. Eight tasks of the server deliver the notices, at most two at the same time to one client, and each may take 5 seconds. Nobody who signs out waits for them.
@@ -39,7 +46,9 @@ Notices are kept in memory, at most 4,096 of them and at most 512 for one client
 
 ### Orders of an administrator
 
-`vein.farewell.order` and `order_all` tell the admin URL of a client that all its sessions are over, that older tokens no longer count, or nothing but a test whether it answers. The order goes to each server that the client registered in time, or else to the URL itself. The administrator waits, so all calls together may take 20 seconds, and the answer has the addresses that took the order and those that did not. Store the new `notBefore` first: then Hemlock refuses the old tokens whatever the client does.
+`vein.farewell.command(stay, client_id, action)` tells the admin URL of one client, or of all clients of the realm with `.None`, that all its sessions are over, that older tokens no longer count, or nothing but a test whether it answers. The order goes to each server that the client registered in time, or else to the URL itself. The administrator waits, so all calls together may take 20 seconds, and the answer has the addresses that took the order and those that did not. Store the new `notBefore` first: then Hemlock refuses the old tokens whatever the client does. The call fails inside a transaction, because it would hold the locks while it waits. Each order holds a worker of the server, so one replica sends two at the same time and answers others with status 503.
+
+An administrator who ends single sessions calls `marrow.session.end` in the transaction of the admin event, and after the commit `vein.farewell.announce`, which fails before it, with the clients that it returned.
 
 ## What a caller does
 
@@ -53,7 +62,7 @@ Notices are kept in memory, at most 4,096 of them and at most 512 for one client
 |---|---|
 | Token, `authorization_code` | `vein.grant.exchange` |
 | Token, `refresh_token` | `vein.grant.refresh` |
-| Token, `password` | `vein.grant.check_password` before the password, `vein.scope.check`, then steps 3 and 4 with `vein.grant.issue(.., .Password, ..)` |
+| Token, `password` | `vein.direct.answer` does all of it: `vein.grant.check_password` before the password, `vein.scope.check`, `antigen.direct`, then `vein.grant.issue(.., .Password, ..)` |
 | Token, `client_credentials` | `vein.scope.check`, `vein.session.service`, then `vein.grant.issue(.., .ClientCredentials, ..)` |
 | UserInfo | `vein.check.read`, the plan of the client in `azp`, then `vein.check.user_info` |
 | Introspection | `vein.check.introspection_token`, `vein.check.read`, the plan of the client in `azp`, then `vein.check.introspect` |

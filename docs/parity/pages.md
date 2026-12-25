@@ -40,8 +40,8 @@ Everything Keycloak shows to people. Templates are FreeMarker files in `themes/s
 | PAGE-LOGIN-32 | `login-passkeys-conditional-authenticate.ftl` | Passkey login with autofill | `themes/src/main/resources/theme/base/login/login-passkeys-conditional-authenticate.ftl` | default | skin | missing |
 | PAGE-LOGIN-33 | `delete-credential.ftl` | Confirm that a credential is deleted | `themes/src/main/resources/theme/base/login/delete-credential.ftl` | default | skin | missing |
 | PAGE-LOGIN-34 | `delete-account-confirm.ftl` | Confirm that the account is deleted | `themes/src/main/resources/theme/base/login/delete-account-confirm.ftl` | default | skin | missing |
-| PAGE-LOGIN-35 | `logout-confirm.ftl` | Confirm logout | `themes/src/main/resources/theme/base/login/logout-confirm.ftl` | default | skin | missing |
-| PAGE-LOGIN-36 | `frontchannel-logout.ftl` | Loads the logout URL of each client in an iframe | `themes/src/main/resources/theme/base/login/frontchannel-logout.ftl` | default | skin | missing |
+| PAGE-LOGIN-35 | `logout-confirm.ftl` | Confirm logout | `themes/src/main/resources/theme/base/login/logout-confirm.ftl` | default | skin | done |
+| PAGE-LOGIN-36 | `frontchannel-logout.ftl` | Loads the logout URL of each client in an iframe | `themes/src/main/resources/theme/base/login/frontchannel-logout.ftl` | default | skin | done |
 | PAGE-LOGIN-37 | `info.ftl` | Message with a link to continue | `themes/src/main/resources/theme/base/login/info.ftl` | default | skin | done |
 | PAGE-LOGIN-38 | `error.ftl` | Error with a link to the application | `themes/src/main/resources/theme/base/login/error.ftl` | default | skin | done |
 | PAGE-LOGIN-39 | `code.ftl` | Shows the code for `urn:ietf:wg:oauth:2.0:oob` | `themes/src/main/resources/theme/base/login/code.ftl` | default | skin | done |

@@ -1,0 +1,348 @@
+/// The logout in a browser (OpenID Connect RP-Initiated Logout 1.0 and Front-Channel Logout 1.0).
+///
+/// Nothing is stored before the user is logged out. What the client asked for is in the page that asks the user,
+/// sealed with a key of the realm. Only the browser that got the page can send it back, because the seal
+/// holds the id in its `AUTH_SESSION_ID`.
+namespace vein.parting
+
+/// Where a request stands.
+enum Step {
+    /// A client sends a browser to log its user out.
+    Ask,
+    /// The user says yes.
+    Agree,
+    /// The page once more, in another language.
+    Again,
+}
+
+/// What the client asked for.
+struct Wish {
+    /// Empty if no client is known.
+    client_id: str = "",
+    redirect_uri: Option<str> = .None,
+    state: Option<str> = .None,
+    /// `ui_locales`
+    locales: Option<str> = .None,
+    /// The session of the ID token that came, and the second in which the token was made. Empty without one.
+    session_id: str = "",
+    issued_at: i64 = 0,
+}
+
+/// The parameters that go into the page, and how long each may be.
+priv const LIMITED: [str; 4] = ["post_logout_redirect_uri", "state", "ui_locales", "initiating_idp"]
+priv const LONGEST: u64 = 4_000
+/// A longer address is no good for a link, so such a page has no menu of languages.
+priv const LONGEST_LINK: u64 = 6_000
+/// The field of the page with the wish in it, and the parameter in links to it.
+priv const CODE: str = "session_code"
+/// The name in a sealed wish that keeps it apart from a login.
+priv const BROWSER: str = "logout_browser"
+
+fn answer(stay: hilum.Stay, step: Step) -> aorta.Reply
+    needs {
+        sql.Db, hilum.Memory, hilum.Trail, vein.Shelf, antigen.Library, antigen.Protocol, vein.farewell.Herald, pulse.Vitals, std.Log, std.sys.Clock, std.sys.Random,
+    }
+    fails { aorta.Fault }
+{
+    antigen.desk.open(stay, "LOGOUT", { d, mut t => try handle(d, mut t, step) })?.with_header("Cache-Control", "no-cache")
+}
+
+priv fn handle(d: antigen.desk.Desk, mut t: antigen.desk.Tray, step: Step) -> aorta.Reply
+    needs { sql.Db, hilum.Memory, hilum.Trail, vein.Shelf, antigen.Protocol, vein.farewell.Herald, pulse.Vitals, std.Log, std.sys.Clock, std.sys.Random } fails { aorta.Fault }
+{
+    try {
+        match step {
+            .Ask => ask(d, mut t)?,
+            .Agree => agree(d, mut t)?,
+            .Again => again(d, mut t)?,
+        }
+    } catch {
+        aorta.Fault { status, error, description } => fail aorta.Fault { status, error, description },
+        clot.Error.NoEntropy | clot.Error.BadKey { .. } | clot.Error.BadSignature | clot.Error.BadToken { .. } | clot.Error.Undecryptable | clot.Error.Unsupported { .. }
+            | clot.Error.BadCredential { .. } | clot.Error.Fault => fail antigen.desk.unsealed(d.stay, "a key does not work"),
+        problem => fail hilum.trouble(d.stay.visit, problem),
+    }
+}
+
+priv fn sent(d: antigen.desk.Desk, name: str) -> Option<str> { if d.request.is_post { d.request.field(name) } else { d.request.parameter(name) } }
+
+/// A page that says what is wrong with the request, with a way back to the client. `error` and `reason` go into the event.
+priv fn refuse(d: antigen.desk.Desk, mut t: antigen.desk.Tray, client: Option<plasma.Client>, error: str, reason: str, text: str, word: str) -> aorta.Reply needs { antigen.Protocol } {
+    t.event.detail(plasma.detail.REASON, reason)
+    t.report(error)
+    d.failure_for(client, 400, text, word)
+}
+
+priv fn ask(d: antigen.desk.Desk, mut t: antigen.desk.Tray) -> aorta.Reply
+    needs { sql.Db, hilum.Memory, hilum.Trail, vein.Shelf, antigen.Protocol, vein.farewell.Herald, pulse.Vitals, std.Log, std.sys.Clock, std.sys.Random }
+    fails { sql.Error, clot.Error, aorta.Fault }
+{
+    let (hint, named, asked) = (sent(d, "id_token_hint"), sent(d, "client_id"), sent(d, "post_logout_redirect_uri"))
+    if asked.is_some() && hint.is_none() && named.is_none() {
+        let why = "Either the parameter 'client_id' or the parameter 'id_token_hint' is required when 'post_logout_redirect_uri' is used."
+        return refuse(d, mut t, .None, "invalid_request", why, "missingParameterMessage", "id_token_hint")
+    }
+    for name in LIMITED {
+        if plasma.java.length(sent(d, name) ?? "") > LONGEST { return refuse(d, mut t, .None, "invalid_request", "Parameter $name is too long", "invalidParameterMessage", name) }
+    }
+    let wish = Wish { redirect_uri: asked, state: sent(d, "state"), locales: sent(d, "ui_locales") }
+    let issued_for: Option<str> = .None
+    if hint is .Some(text) {
+        let niche = hilum.Memory.niche()
+        defer niche.close()
+        let read = vein.check.open(niche, d.stay.estate.id, d.stay.estate.version, text)?
+        let .Some(claims) = read else { return refuse(d, mut t, .None, "invalid_token", "Invalid IDToken", "invalidParameterMessage", "id_token_hint") }
+        if claims.type != .Some("ID") {
+            return refuse(d, mut t, .None, "invalid_token", "Token type is incorrect. Expected '[ID]' but was '${claims.type ?? "null"}'", "invalidParameterMessage", "id_token_hint")
+        }
+        issued_for = claims.client_id.clone()
+        wish.session_id = claims.session_id.clone() ?? ""
+        wish.issued_at = claims.issued_at ?? 0
+    }
+    if named is .Some(own) && issued_for is .Some(other) && own != other {
+        t.event.client_id = own.clone()
+        return refuse(d, mut t, .None, "invalid_token", "Parameter client_id is different than the client for which ID Token was issued.", "invalidParameterMessage", "id_token_hint")
+    }
+    let client: Option<plasma.Client> = .None
+    let wanted = if named.is_some() { named } else { issued_for }
+    if wanted is .Some(id) { client = antigen.Protocol.client(d.stay, id)? }
+    if client is .Some(own) { wish.client_id = own.client_id.clone() ?? "" }
+    if move check(d, mut t, client, wish) is .Some(reply) { return move reply }
+    // A client that is not known, or that nobody vouches for, cannot decide this for the user.
+    let asks_user = client.is_none() || issued_for.is_none()
+    let known = d.known(mut t)?
+    let user: Option<plasma.User> = .None
+    if known is .Some(login) {
+        user = .Some(login.user.clone())
+        // A token of another session, or of none, says nothing about this one.
+        if wish.session_id != login.session.id { asks_user = true }
+    } else if hint.is_none() {
+        // Nobody is logged in here, so there is nothing to ask.
+        if client.is_some() && wish.redirect_uri.is_some() { asks_user = false }
+    } else if find_session(d, wish)? is .Some(session) {
+        if move check_age(d, mut t, client, wish, session) is .Some(reply) { return move reply }
+        user = marrow.user.find(d.stay.estate.id, session.user_id)?
+    }
+    if asks_user { return show(d, mut t, wish, client, user)? }
+    leave(d, mut t, wish, client)?
+}
+
+/// Whether the client may have what it asked for, or the page that says why not. An administrator can change the client while
+/// the user reads the page.
+priv fn check(d: antigen.desk.Desk, mut t: antigen.desk.Tray, client: Option<plasma.Client>, wish: Wish) -> Option<aorta.Reply> needs { antigen.Protocol } {
+    if client is .Some(own) {
+        t.event.client_id = own.client_id.clone() ?? ""
+        if !(own.enabled ?? false) { return .Some(refuse(d, mut t, client, "client_disabled", "", "clientDisabledMessage", "")) }
+    }
+    if wish.redirect_uri is .Some(uri) && target(d, client, wish).is_none() {
+        t.event.detail(plasma.detail.REDIRECT_URI, uri)
+        return .Some(refuse(d, mut t, client, "invalid_redirect_uri", "", "invalidRedirectUriMessage", ""))
+    }
+    .None
+}
+
+/// Where the browser goes afterwards.
+priv fn target(d: antigen.desk.Desk, client: Option<plasma.Client>, wish: Wish) -> Option<str> {
+    let .Some(own) = client else { return .None }
+    let .Some(uri) = wish.redirect_uri else { return .None }
+    vein.redirect.resolve_farewell(vein.realm.address_of(d.stay), own, uri)
+}
+
+/// The session of the ID token that came.
+priv fn find_session(d: antigen.desk.Desk, wish: Wish) -> Option<plasma.UserSession> needs { sql.Db } fails { sql.Error } {
+    if wish.session_id.is_empty() { return .None }
+    marrow.session.find(d.stay.estate.id, wish.session_id, false, marrow.session.Lifetimes { limits: d.stay.realm().session_limits(), now: d.now })?
+}
+
+/// Refuses a token from before the session. It belongs to another login.
+priv fn check_age(d: antigen.desk.Desk, mut t: antigen.desk.Tray, client: Option<plasma.Client>, wish: Wish, session: plasma.UserSession) -> Option<aorta.Reply> needs { antigen.Protocol } {
+    if !vein.session.is_before(.Some(wish.issued_at), session.started_at) { return .None }
+    .Some(refuse(d, mut t, client, "invalid_token", "Token issued before the user session started", "sessionNotActiveMessage", ""))
+}
+
+// The page that asks the user.
+
+priv fn seal(d: antigen.desk.Desk, wish: Wish, root: str) -> str needs { std.sys.Random } fails { clot.Error } {
+    let state = plasma.AuthenticationState { action: .Some("LOGGING_OUT"), redirect_uri: wish.redirect_uri.clone() }
+    state.client_notes.insert(BROWSER.clone(), root.clone())
+    state.client_notes.insert("client_id", wish.client_id.clone())
+    state.client_notes.insert("sid", wish.session_id.clone())
+    state.client_notes.insert("iat", "${wish.issued_at}")
+    state.client_notes.insert("until", "${d.now + d.lifespan()}")
+    if wish.state is .Some(own) { state.client_notes.insert("state", own.clone()) }
+    if wish.locales is .Some(own) { state.client_notes.insert("ui_locales", own.clone()) }
+    antigen.identity.seal_wish(d.ring, "logout", state, d.now)?
+}
+
+/// The wish in a page that this browser got a while ago at most.
+priv fn unseal(d: antigen.desk.Desk, t: antigen.desk.Tray, code: Option<str>) -> Option<Wish> {
+    let .Some(text) = code else { return .None }
+    let .Some(root) = d.root(t) else { return .None }
+    let .Some(own) = antigen.identity.open_wish(d.ring, text) else { return .None }
+    let notes = own.notes
+    if notes.get_cloned(BROWSER) != .Some(root.clone()) { return .None }
+    if (phenotype.number.parse_long(vein.note(notes, "until")) ?? 0) < d.now { return .None }
+    .Some(Wish {
+        client_id: vein.note(notes, "client_id"), redirect_uri: own.redirect_uri.clone(), state: notes.get_cloned("state"), locales: notes.get_cloned("ui_locales"),
+        session_id: vein.note(notes, "sid"), issued_at: phenotype.number.parse_long(vein.note(notes, "iat")) ?? 0,
+    })
+}
+
+priv fn web(address: str) -> skin.Url { skin.Url.web(address) ?? skin.Url.nowhere() }
+
+/// The way back to the application, if it has a page of its own.
+priv fn way_back(d: antigen.desk.Desk, client: Option<plasma.Client>) -> Option<skin.Url> {
+    let .Some(own) = client else { return .None }
+    let .Some(home) = vein.redirect.home(vein.realm.address_of(d.stay), own) else { return .None }
+    skin.Url.app(home)
+}
+
+/// The language that the user chose, or else the one that the client asked for.
+priv fn wishes_of(wish: Wish, user: Option<plasma.User>) -> skin.TongueWishes {
+    let profile: Option<str> = .None
+    if user is .Some(own) { if own.attributes is .Some(all) { if all.get_view("locale") is .Some(values) { if !values.is_empty() { profile = .Some(values[0].clone()) } } } }
+    skin.TongueWishes { profile, client: wish.locales.clone() }
+}
+
+priv fn show(d: antigen.desk.Desk, mut t: antigen.desk.Tray, wish: Wish, client: Option<plasma.Client>, user: Option<plasma.User>) -> aorta.Reply needs { std.sys.Random } fails { clot.Error } {
+    let known = d.root(t)
+    let root = if known is .Some(own) { own.clone() } else {
+        let fresh = clot.random_uuid()?
+        t.set(.AuthSessionId, antigen.identity.seal_id(d.ring, fresh, d.now)?, .BrowserSession)
+        fresh
+    }
+    let code = seal(d, wish, root)?
+    let here = "${d.stay.issuer()}/protocol/openid-connect/logout/logout-confirm"
+    let back = way_back(d, client)
+    d.stay.page(200, wishes_of(wish, user), { base =>
+        let languages = [skin.LanguageLink { tag: own.tag.clone(), url: web("$here?$CODE=$code&kc_locale=${own.tag}") } for own in base.languages if code.len() <= LONGEST_LINK]
+        skin.logout_page(skin.Frame { languages, ..base.clone() }, skin.LogoutView { action: web(here), code: code.clone(), back: back.clone() })
+    })
+}
+
+/// The answer when a page is too old, belongs to another browser, or comes back after the logout.
+priv fn lost(d: antigen.desk.Desk, mut t: antigen.desk.Tray, error: str, reason: str) -> aorta.Reply needs { sql.Db, antigen.Protocol } fails { sql.Error } {
+    if d.known(mut t)?.is_none() {
+        t.report("session_expired")
+        t.report("cookie_not_found")
+        return over(d, 400, Wish {}, .None, .None)
+    }
+    if error != "session_expired" {
+        t.report("session_expired")
+        t.event.detail("redirected_to_client", "false")
+        t.report("already_logged_in")
+    }
+    refuse(d, mut t, .None, error, reason, "failedLogout", "")
+}
+
+priv fn agree(d: antigen.desk.Desk, mut t: antigen.desk.Tray) -> aorta.Reply
+    needs { sql.Db, hilum.Memory, hilum.Trail, vein.Shelf, antigen.Protocol, vein.farewell.Herald, pulse.Vitals, std.Log, std.sys.Clock, std.sys.Random }
+    fails { sql.Error, clot.Error, aorta.Fault }
+{
+    let .Some(wish) = unseal(d, t, d.request.field(CODE)) else { return lost(d, mut t, "session_expired", "Failed verification during logout.")? }
+    let client: Option<plasma.Client> = if wish.client_id.is_empty() { .None } else { antigen.Protocol.client(d.stay, wish.client_id)? }
+    if move check(d, mut t, client, wish) is .Some(reply) { return move reply }
+    leave(d, mut t, wish, client)?
+}
+
+priv fn again(d: antigen.desk.Desk, mut t: antigen.desk.Tray) -> aorta.Reply
+    needs { sql.Db, antigen.Protocol, std.sys.Random } fails { sql.Error, clot.Error, aorta.Fault }
+{
+    let .Some(wish) = unseal(d, t, d.request.parameter(CODE)) else { return lost(d, mut t, "logout_failed", "Failed verification when changing locale during logout.")? }
+    let client: Option<plasma.Client> = if wish.client_id.is_empty() { .None } else { antigen.Protocol.client(d.stay, wish.client_id)? }
+    let known = d.known(mut t)?
+    show(d, mut t, wish, client, if known is .Some(login) { .Some(login.user.clone()) } else { .None })?
+}
+
+// The logout.
+
+/// Ends the session of the ID token and the one of this browser, which mostly are the same.
+priv fn leave(d: antigen.desk.Desk, mut t: antigen.desk.Tray, wish: Wish, client: Option<plasma.Client>) -> aorta.Reply
+    needs { sql.Db, hilum.Memory, hilum.Trail, vein.Shelf, antigen.Protocol, vein.farewell.Herald, pulse.Vitals, std.Log, std.sys.Clock, std.sys.Random }
+    fails { sql.Error, clot.Error, aorta.Fault }
+{
+    let session = find_session(d, wish)?
+    if session is .Some(own) { if move check_age(d, mut t, client, wish, own) is .Some(reply) { return move reply } }
+    // Another tab or another replica was quicker, or the session ran out.
+    if session.is_none() && !wish.session_id.is_empty() { t.report("session_expired") }
+    let known = d.known(mut t)?
+    let is_here = known.is_some() || session is .Some(own) && t.crumbs.get(.Session) == .Some(antigen.identity.session_hash(own.id))
+    let ending: Vec<plasma.UserSession> = []
+    if session is .Some(own) { ending.push(own.clone()) }
+    if known is .Some(login) && !ending.any({ own => own.id == login.session.id }) { ending.push(login.session.clone()) }
+    let onward = target(d, client, wish)
+    let frames: Vec<Frame> = []
+    for own in ending {
+        let heard = if is_here { frames_of(d, own)? } else { [] }
+        let report = d.stay.event(.Logout)
+        if client is .Some(it) { report.client(it.client_id ?? "") }
+        report.detail(plasma.detail.REDIRECT_URI, onward ?? "")
+        // A browser that was quicker has shown them.
+        if vein.farewell.end(d.stay, own, mut report, d.now)? { std.Vec.append_move(mut frames, heard) }
+    }
+    if is_here {
+        t.forget()
+        // Whoever comes to this browser next begins anew.
+        if d.root(t) is .Some(root) { let _ = marrow.login.delete_root(d.stay.estate.id, root)? }
+    }
+    if !frames.is_empty() { return farewell(d, wish, frames, onward) }
+    over(d, 200, wish, client, onward)
+}
+
+/// The page or the redirect at the end.
+priv fn over(d: antigen.desk.Desk, status: u16, wish: Wish, client: Option<plasma.Client>, onward: Option<str>) -> aorta.Reply {
+    let next: Option<skin.Url> = way_back(d, client)
+    if onward is .Some(uri) {
+        let to = vein.answer.with_state(uri, wish.state)
+        let .Some(own) = client else { return aorta.Reply.redirect(302, to) }
+        if !vein.has_flag(own, "logout.confirmation.enabled") { return aorta.Reply.redirect(302, to) }
+        next = skin.Url.app(to)
+    }
+    let way: Option<skin.Onward> = if next is .Some(url) { .Some(.Application { url: url.clone() }) } else { .None }
+    d.stay.page(status, wishes_of(wish, .None), { frame => skin.info_page(frame, skin.InfoView { text: frame.tongue.say("successLogout", []), onward: way.clone() }) })
+}
+
+// The clients that hear of the logout in the browser.
+
+/// A client with a page for the logout, which a frame loads.
+priv struct Frame { name: str, address: skin.Url, source: str }
+
+priv fn frames_of(d: antigen.desk.Desk, session: plasma.UserSession) -> Vec<Frame> needs { sql.Db, std.Log } fails { sql.Error } {
+    let out: Vec<Frame> = []
+    let address = vein.realm.address_of(d.stay)
+    for visit in marrow.session.clients(session)? {
+        if visit.protocol != vein.PROTOCOL || visit.action == .Some("LOGGED_OUT") { continue }
+        let .Some(client) = marrow.client.find(d.stay.estate.id, visit.client_id)? else { continue }
+        if !(client.frontchannel_logout ?? false) || !(client.enabled ?? true) { continue }
+        let made = frame_of(address, client, session, visit)
+        if made is .Some(own) { out.push(own.clone()) } else {
+            std.Log.warn("a client cannot hear of a logout in the browser, because it has no address for that", [.Str("hemlock.realm", d.stay.estate.name), .Str("client.id", client.client_id ?? "")])
+        }
+    }
+    out
+}
+
+priv fn frame_of(address: vein.Address, client: plasma.Client, session: plasma.UserSession, visit: plasma.ClientSession) -> Option<Frame> {
+    let own = vein.attribute(client, "frontchannel.logout.url")
+    if own.trim().is_empty() { own = client.base_url.clone() ?? "" }
+    if own.trim().is_empty() { return .None }
+    let url = vein.redirect.absolute(address, client, own.trim())
+    if vein.has_flag(client, "frontchannel.logout.session.required") {
+        let issuer = vein.note(visit.notes, "iss")
+        url = vein.answer.with_fields(url, [("sid", session.id.clone()), ("iss", if issuer.is_empty() { address.issuer.clone() } else { issuer })])
+    }
+    let parsed = phenotype.uri.parse(url) catch { _ => return .None }
+    let host = parsed.host.clone() ?? ""
+    if host.is_empty() || host.contains(";") || host.contains(",") { return .None }
+    let source = if parsed.port is .Some(port) { "$host:$port" } else { host }
+    let .Some(href) = skin.Url.web(url) else { return .None }
+    .Some(Frame { name: client.name.clone() ?? client.client_id.clone() ?? "", address: href, source })
+}
+
+priv fn farewell(d: antigen.desk.Desk, wish: Wish, frames: Vec<Frame>, onward: Option<str>) -> aorta.Reply {
+    let next: Option<skin.Url> = if onward is .Some(uri) { skin.Url.app(vein.answer.with_state(uri, wish.state)) } else { .None }
+    let clients = [skin.FarewellClient { name: own.name.clone(), address: own.address.clone() } for own in frames]
+    let openings = aorta.Openings { frame_source: .Some(std.text.join([own.source.clone() for own in frames], " ")), own_script: true }
+    let script = web(d.stay.asset(skin.Asset.iris().name))
+    d.stay.page_with(200, wishes_of(wish, .None), .Some(openings), { frame => skin.farewell_page(frame, skin.FarewellView { clients: clients.clone(), onward: next.clone(), script: script.clone() }) })
+}

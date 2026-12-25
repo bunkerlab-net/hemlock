@@ -16,6 +16,7 @@ with the rules of a realm about them, and the flows in which a browser logs some
 | `identity` | The cookies |
 | `library` | Flows, rules and gates of each realm, kept while the version of the realm is current |
 | `desk`, `desk_page` | Runs the engine for a request, stores the login, and draws the screen with `skin` |
+| `direct` | The same for a program that sends a name and a password, without cookies and pages |
 | `counter` | The endpoints below `/realms/{realm}/login-actions` |
 
 The endpoint of a protocol begins a login like this. `vein.doorstep` is the example:
@@ -38,7 +39,6 @@ What the next units add, and where:
 | Security keys, passkeys, Kerberos | A `Kind` in `step.blood`, its verdict, and a screen |
 | Organizations | The step `organization` lets everybody pass until then |
 | Identity providers | The screen `Broker` sends the browser to `/realms/{realm}/broker/{alias}/login` |
-| Password grant | `Desk.run` with `flow` of the passage from `Pathways.for_direct_grant`. Nobody else may run the engine, because `Desk.run` stores the locks that come of it |
 | Another protocol | A layer for `antigen.Protocol` |
 
 Rules for steps:

@@ -505,3 +505,72 @@ test "an older replica works on what a newer one stored" {
         }
     }
 }
+
+/// Uses the online session `s1` and then moves it to an offline one, as a login does that hands out an offline token.
+priv fn move_offline(used: std.sync.Latch) needs { sql.Db, std.tasks.Tasks } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            assert marrow.session.touch("r1", "s1", false, .None, at(1))?
+            used.count_down()
+            pause(100)
+            marrow.session.take_offline("r1", "s1", "shop", at(1))?
+        }
+    })?
+}
+
+/// Finishes one of two logins of the browser `root`, which goes on with the session `s1`.
+priv fn finish_slowly(finished: std.sync.Latch) needs { sql.Db, std.tasks.Tasks } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            assert marrow.login.finish("r1", "root", "t1", 1, 1_000)? == .Others
+            finished.count_down()
+            pause(100)
+            let _ = marrow.session.touch("r1", "s1", false, .None, at(1))?
+        }
+    })?
+}
+
+test "an offline session can end while a login makes it anew" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } {
+                prepare()?
+                seed_session("r1", "s1", "ann", 0)?
+                marrow.session.enter_client("r1", client_session("s1", "shop", 0))?
+                marrow.session.take_offline("r1", "s1", "shop", at(1))?
+                let used = std.sync.Latch.new(1)
+                let (is_moved, ended) = scope {
+                    let moving = fork { provide { sql.pg.Pooled(pool) } { move_offline(used)? } }
+                    used.wait()
+                    let ended = (try marrow.session.end(plasma.UserSession { id: "s1", realm_id: "r1", user_id: "ann", offline: true, started_at: 0, last_seen_at: 0 })).ok()
+                    (std.tasks.Task.join(move moving) is .Ok(_), ended is .Some(.Some(_)))
+                }
+                assert is_moved && ended && sql"SELECT count(*) FROM user_session".scalar<i64>()? == 0
+            }
+        }
+    }
+}
+
+test "a browser can begin anew while one of its logins ends" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } {
+                prepare()?
+                seed_session("r1", "s1", "ann", 0)?
+                for tab in ["t1", "t2"] { marrow.login.create(plasma.AuthenticationSession { root_id: "root", tab_id: tab.clone(), realm_id: "r1", client_id: "shop", created_at: 0 }, 1_000)? }
+                let finished = std.sync.Latch.new(1)
+                let (is_finished, is_left) = scope {
+                    let finishing = fork { provide { sql.pg.Pooled(pool) } { finish_slowly(finished)? } }
+                    finished.wait()
+                    let left = try marrow.login.abandon("r1", "root", "s1")
+                    (std.tasks.Task.join(move finishing) is .Ok(_), left.is_ok())
+                }
+                assert is_finished && is_left && sql"SELECT count(*) FROM user_session".scalar<i64>()? == 0 && !marrow.login.is_open("r1", "root", 1)?
+            }
+        }
+    }
+}
