@@ -56,6 +56,7 @@ The tests take 31 recorded walks through a login of Keycloak 26.8.4, with its re
 | Request objects | `exp` and `nbf` count, with 15 seconds of tolerance. |
 | Pushed requests | One that is refused leaves one event. The client reads the reason in `error_description`, also where Keycloak sends the name of a text, `invalidRequestMessage`. A login can take longer than the request lives, as long as it began in time. |
 | DPoP | As in Keycloak, the server hands out no nonces, and accepts a proof with one. A proof names an address that discovery names: the one for browsers, or the one in the request with `HEMLOCK_HOSTNAME_BACKCHANNEL_DYNAMIC`. The admin API also takes its own. A logout with a bound refresh token takes a proof. A proof with a key that is none is answered with 400. |
+| Certificates of clients in a header | The server starts with `spi-x509cert-lookup--provider` only if `proxy-trusted-addresses` is set too. |
 | Tokens that belong to a certificate | The admin API takes one only with its certificate, as UserInfo does. |
 | `authorization_details` | No type is known by default, as in Keycloak, so each use is refused with a reason. |
 | Token exchange | A token gets the scope `openid` only if the client asks for it in this exchange. One of an online session is always an online one, also with `offline_access`. A refusal because of a certificate leaves an event. |
