@@ -38,6 +38,7 @@ The first five have no default, so a door without a right or without a deed does
 3. The realm in the path has to exist, and the administrator has to come from that realm or from `master`.
 4. The right of the door has to be there. For a door about one user, group, client, scope or role, the gate finds it by the path, always inside the realm, and hands it to the function. Whoever may not look for such objects gets 403, whether it exists or not. A group that a body or a second parameter names follows the same rule with `closed_group`.
 5. A door that changes something first runs `prepare`, for what takes long, such as a password hash or a new key. Then `change` runs in one transaction, together with the admin events. If somebody else deleted the object since the gate found it, the answer is 404.
+6. `follow_up` tells clients what they have to hear, such as the end of a session. A call to a client can take 20 seconds, so it never runs inside the transaction.
 
 A door with `need: .Later` decides itself, because its right depends on the body. It has to call `turn.allow(...)`. If it does not, nothing is committed and the answer is 500. The same happens to a `Change` that records no event, unless it says with `turn.leave()` that nothing changed.
 
@@ -66,7 +67,6 @@ The tests in `gate_tests.blood` walk through all doors. They check that none ope
 - A new realm takes settings only. If the body has users, clients or other objects, the answer is 501 and names the field.
 - A client cannot turn authorization services on. The answer is 501.
 - Nothing enforces client policies. They are checked, stored and shown. No policy rotates secrets, so a change of a client removes an older secret.
-- `logout-all`, `push-revocation` and `test-nodes-available` answer with empty lists, because no client is called. The clients of a session that an administrator ends do not hear of it either.
 - Users: links to a user store, emails with actions, and impersonation.
 - Clients: Java key stores under `certificates`, the client description converter, initial access tokens, example SAML responses, and installation files for SAML and Docker.
 - `serverinfo` and `sub-component-types` do not describe the settings of component types and mappers, and there is no list of the policies for clients that register themselves.

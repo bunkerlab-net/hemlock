@@ -84,8 +84,9 @@ A browser finds its login by a signed cookie, and its session by a signed token 
 Every endpoint below `/admin` is a line in a table of `serum`: its path, the right that opens it, whether it changes something, and its description. One function takes all requests through the same steps: the token, the realm, the right, the work. So an endpoint without a right does not compile, and a test finds one that opens too early. [The page of `serum`](../packages/serum/README.md) tells how to add one.
 
 - `lymph.ward` decides what an administrator may do, also with fine-grained permissions. `serum` never looks at roles itself, except where Keycloak asks for a certain one.
-- A change and its admin events are one transaction. What takes long runs before it: password hashes and new keys.
+- A change and its admin events are one transaction. What takes long runs before it: password hashes and new keys. Clients hear of ended sessions through `vein.farewell`, after the transaction.
 - Two administrators can change the same object at once, on any two replicas. The row of the realm is locked while a change reads and writes, so none of the changes is lost.
+- Whoever locks several rows of a login takes the browser first (`root_authentication_session`), then its sessions by id and online before offline, and the client last. Two requests that keep this order never wait for each other.
 
 ## Features
 

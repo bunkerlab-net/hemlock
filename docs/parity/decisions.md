@@ -96,6 +96,7 @@ The tests take 31 recorded walks through a login of Keycloak 26.8.4, with its re
 | The character U+0000 in a body | Answers 400, because PostgreSQL cannot store it. |
 | A link of a user to an identity provider | The realm must have the provider. |
 | A registration access token | The token names no `exp`, because it has no end. |
+| `logout-all` | The sessions end together with their admin event, and then the clients hear of it. So the answer names the clients that took the order, and the event does not. |
 | Key stores of Java for the key of a client | Answer 501. A certificate, a public key or a JSON Web Key Set does the same. |
 | Lists in a new realm, and authorization services of a client | Answer 501 and name the field, until the units that read them. |
 

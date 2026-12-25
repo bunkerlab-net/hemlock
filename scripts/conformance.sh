@@ -78,9 +78,9 @@ start_hemlock() {
 }
 
 mkdir -p target
-blood build assay.main -o target/assay >&2
+scripts/heavy.sh blood build assay.main -o target/assay >&2
 if [ "$candidate" = hemlock ]; then
-    blood build hemlock.main -o target/hemlock >&2
+    scripts/heavy.sh blood build hemlock.main -o target/hemlock >&2
 fi
 
 start_keycloak
