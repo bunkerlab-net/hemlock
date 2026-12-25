@@ -1,0 +1,201 @@
+/// A scripted server for the tests of this package.
+namespace cannula
+
+priv const PATIENCE_MS: u64 = 3_000
+/// How often a waiting server looks whether the test is over.
+priv const GLANCE_MS: u64 = 20
+
+/// What the server needs from the machine.
+bundle Props = { std.sys.Net, std.sys.Poll, std.sys.Clock }
+
+/// What the server does when a request arrives. `PORT` in a text becomes its own port.
+enum Act {
+    Say(str),
+    /// Sends the text and closes the connection.
+    Finish(str),
+    /// Sends the text one byte at a time, with a pause after each.
+    Drip(str, i64),
+    /// Sends the first text and then the second one until the client leaves.
+    Flood(str, str),
+    /// Never answers.
+    Ignore,
+    HangUp,
+}
+
+/// A request that the server got, and the number of its connection.
+struct Heard {
+    connection: u64,
+    head: str,
+    body: str,
+}
+
+struct Stage {
+    listener: std.os.Fd,
+    port: u16,
+    log: std.sync.Mutex<Vec<Heard>>,
+    over: std.sync.Atomic<bool>,
+}
+
+fn Stage.open() -> Stage needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    errdefer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    Stage { listener: move listener, port, log: std.sync.Mutex.new(Vec.new<Heard>()), over: std.sync.Atomic.new(false) }
+}
+
+/// Ends the server and returns what it heard.
+fn Stage.close(move s: Stage) -> Vec<Heard> needs { std.sys.Net } {
+    let Stage { listener, log, .. } = move s
+    std.sys.Net.close_quiet(move listener)
+    std.sync.Mutex.into_inner(move log)
+}
+
+/// Follows one script for each connection, in the order in which they come.
+fn Stage.play(s: Stage, scripts: Vec<Vec<Act>>) needs { Props, std.tasks.Tasks } {
+    let turn: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+    defer { let _ = std.sync.Mutex.into_inner(move turn) }
+    scope {
+        let running: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for _ in scripts { running.push_linear(fork { s.follow(scripts, turn) }) }
+        Vec.drain_with(move running) { move task => task.join_ok() }
+    }
+}
+
+priv fn Stage.follow(s: Stage, scripts: Vec<Vec<Act>>, turn: std.sync.Mutex<u64>) needs { Props } {
+    let index: u64 = 0
+    let accepted = turn.with { mut n =>
+        index = n
+        n += 1
+        s.accept_soon()
+    }
+    let .Some(fd) = move accepted else { return }
+    let line = match move try lumen.Lumen.from_fd(move fd) { .Ok(l) => move l, .Err(_) => return }
+    let rx = std.bytes.Bytes.new()
+    for act in scripts[index] {
+        let (head, body) = s.next_request(mut line, mut rx) ?? break
+        s.log.with { mut all => all.push(Heard { connection: index, head, body }) }
+        if !s.perform(mut line, act) {
+            line.close()
+            return
+        }
+    }
+    let _ = s.next_request(mut line, mut rx)
+    line.close()
+}
+
+/// The next connection, unless the test ends before.
+fn Stage.accept_soon(s: Stage) -> Option<std.os.Fd> needs { Props } {
+    let poller = std.sys.Poll.open() ?? return .None
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register_fd(mut poller, s.listener.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) ?? return .None
+    let events: Vec<std.sys.PollEvent> = []
+    while !s.over.load(.Acquire) {
+        if (std.sys.Poll.wait(mut poller, mut events, .Some(GLANCE_MS * 1_000_000)) ?? 0) > 0 {
+            return match move try std.sys.Net.accept(s.listener) { .Ok(fd) => .Some(move fd), .Err(_) => .None }
+        }
+    }
+    .None
+}
+
+/// How long the body is that the head announces.
+priv fn body_length(head: str) -> u64 {
+    let name = "\r\nContent-Length: "
+    let at = (head.find(name) ?? return 0) + name.len()
+    let end = head.find_from("\r\n", at) ?? head.len()
+    std.text.parse_u64(head[at..end]) ?? 0
+}
+
+/// The head and body of the next request, unless the client leaves or the test ends before.
+priv fn Stage.next_request(s: Stage, mut line: lumen.Lumen, mut rx: std.bytes.Bytes) -> Option<(str, str)> needs { Props } {
+    while !s.over.load(.Acquire) {
+        let text = std.text.from_utf8_lossy(rx.view_of())
+        if (try text.find("\r\n\r\n")) is .Ok(end) {
+            let head = text[..end].clone()
+            let total = end + 4 + body_length(head)
+            if rx.len() >= total {
+                let body = std.text.from_utf8_lossy(rx.view_range(end + 4, total))
+                rx.consume(total)
+                return .Some((head, body))
+            }
+        }
+        match try line.read(mut rx, lumen.deadline_in(GLANCE_MS)) {
+            .Ok(open) => if !open { return .None },
+            .Err(fault) => if !(fault is .TimedOut { .. }) { return .None },
+        }
+    }
+    .None
+}
+
+priv fn Stage.tell(s: Stage, mut line: lumen.Lumen, text: str) -> bool needs { Props } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(text.replace("PORT", "${s.port}"))
+    (try line.write(bytes, lumen.deadline_in(PATIENCE_MS))) is .Ok(_)
+}
+
+/// Returns false when the connection is over.
+priv fn Stage.perform(s: Stage, mut line: lumen.Lumen, act: Act) -> bool needs { Props } {
+    match act {
+        .Say(text) => s.tell(mut line, text),
+        .Finish(text) => {
+            let _ = s.tell(mut line, text)
+            false
+        }
+        .Drip(text, pause_ms) => {
+            for i in 0..text.len() {
+                if s.over.load(.Acquire) || !s.tell(mut line, text[i..i + 1]) { return false }
+                std.sys.Clock.sleep(std.time.millis(pause_ms))
+            }
+            true
+        }
+        .Flood(first, rest) => {
+            if !s.tell(mut line, first) { return false }
+            while !s.over.load(.Acquire) && s.tell(mut line, rest) {}
+            false
+        }
+        .Ignore => true,
+        .HangUp => false,
+    }
+}
+
+/// Runs `body` with the port of a server that follows `scripts`. Returns its result and what the server
+/// heard.
+fn staged<T>(scripts: Vec<Vec<Act>>, body: |u16| -> T) -> (T, Vec<Heard>) needs { Props, std.tasks.Tasks } fails { std.sys.IoError } {
+    let stage = Stage.open()?
+    let result = scope {
+        let playing = fork { stage.play(scripts) }
+        let result = body(stage.port)
+        stage.over.store(true, .Release)
+        playing.join_ok()
+        result
+    }
+    (result, stage.close())
+}
+
+/// The connections in the order of their requests.
+fn connections(heard: Vec<Heard>) -> Vec<u64> { [h.connection for h in heard] }
+
+/// The answer as text, or the name of the fault.
+fn outcome(request: Request) -> str needs { Cannula } {
+    try {
+        let answer = Cannula.send(request)?
+        "${answer.status} ${std.text.from_utf8_lossy(answer.body)}"
+    } catch { fault => fault.name() }
+}
+
+/// A call to the server of the test, as an administrator may make it.
+fn here(port: u16) -> Request { strange(port).from_administrator() }
+
+/// The same call with an address from somebody else.
+fn strange(port: u16) -> Request { Request.get("http://127.0.0.1:$port/a?code=secret") }
+
+fn here_with(port: u16, headers: [(str, str)]) -> Request {
+    let out = here(port)
+    for (name, value) in headers { out.headers.set(name, value) ?? () }
+    out
+}
+
+fn elapsed_ms(since: u64) -> u64 needs { std.sys.Clock } { (lumen.now_ns() - since) / 1_000_000 }
+
+const OK: str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"
+
+fn redirect(status: u16, target: str) -> str { "HTTP/1.1 $status Moved\r\nLocation: $target\r\nContent-Length: 0\r\n\r\n" }

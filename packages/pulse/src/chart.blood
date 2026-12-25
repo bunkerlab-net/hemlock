@@ -1,0 +1,215 @@
+/// What the server knows about the request in its hands: its trace, and whom it is about.
+///
+/// Whoever finds out the realm, client, user or session of a request notes it here:
+///
+///     pulse.Chart.note(.RealmName, .Some(realm.name))
+///
+/// The note then stands in every log line that the request writes afterwards and in its span, as far
+/// as the settings allow. A chart belongs to one request and is thrown away with it.
+namespace pulse
+
+/// What a note is about. The names are those of `log-mdc-keys` in Keycloak.
+@derive(Copy, Eq, Show)
+pub enum Mark {
+    RealmName,
+    ClientId,
+    UserId,
+    IpAddress,
+    /// The alias of the organization.
+    Organization,
+    SessionId,
+    AuthenticationSessionId,
+    AuthenticationTabId,
+}
+
+pub const MARKS: [Mark; 8] = [.RealmName, .ClientId, .UserId, .IpAddress, .Organization, .SessionId, .AuthenticationSessionId, .AuthenticationTabId]
+
+/// The name in `log-mdc-keys`.
+pub fn Mark.name(m: Mark) -> str {
+    match m {
+        .RealmName => "realmName",
+        .ClientId => "clientId",
+        .UserId => "userId",
+        .IpAddress => "ipAddress",
+        .Organization => "org",
+        .SessionId => "sessionId",
+        .AuthenticationSessionId => "authenticationSessionId",
+        .AuthenticationTabId => "authenticationTabId",
+    }
+}
+
+pub fn Mark.from_name(name: str) -> Option<Mark> {
+    for m in MARKS { if m.name() == name { return .Some(m) } }
+    .None
+}
+
+/// The field in a log line: that of ECS where it has one, and else the name that Keycloak uses.
+priv fn Mark.log_field(m: Mark) -> str {
+    match m {
+        .RealmName => "kc.realmName",
+        .ClientId => "kc.clientId",
+        .UserId => "user.id",
+        .IpAddress => "client.ip",
+        .Organization => "organization.name",
+        .SessionId => "kc.sessionId",
+        .AuthenticationSessionId => "kc.authenticationSessionId",
+        .AuthenticationTabId => "kc.authenticationTabId",
+    }
+}
+
+/// The attribute of a span, for the notes that Keycloak also puts there.
+priv fn Mark.attribute(m: Mark) -> Option<str> {
+    match m {
+        .RealmName => .Some("kc.realmName"),
+        .ClientId => .Some("kc.clientId"),
+        .SessionId => .Some("kc.sessionId"),
+        .AuthenticationSessionId => .Some("kc.authenticationSessionId"),
+        .AuthenticationTabId => .Some("kc.authenticationTabId"),
+        .UserId | .IpAddress | .Organization => .None,
+    }
+}
+
+/// What the settings allow in log lines.
+pub struct ChartConfig {
+    /// `log-mdc-keys`, or nothing if `log-mdc-enabled` is off.
+    pub marks: Vec<Mark> = [],
+    pub trace_ids: bool = true,
+}
+
+priv struct Note {
+    mark: Mark,
+    value: str,
+}
+
+pub shareable service Chart default Chart.Blank {
+    /// Notes what the request is about, or removes the note.
+    fn note(mark: Mark, value: Option<str>)
+    /// The notes that may stand in a log line, each as its field and its value.
+    fn notes() -> Vec<(str, str)>
+    /// The innermost open span. It is invalid without a trace.
+    fn context() -> otel.SpanContext
+    /// The ids for a log line, if there is a trace and the settings allow them.
+    fn log_context() -> Option<std.log.SpanContext>
+    /// Opens a span inside the innermost one. The caller must close it. `start_ns` is Unix time, and 0
+    /// means now.
+    fn enter(name: str, kind: otel.SpanKind, start_ns: u64)
+    /// Adds a text to the innermost span. Never pass a secret, a code, a token or a query string.
+    fn describe(key: str, value: str)
+    fn describe_number(key: str, value: i64)
+    /// Closes the innermost span. `problem` is a short and fixed name of what went wrong.
+    fn leave(problem: Option<str>)
+}
+
+/// Work that no request asked for.
+pub layer Chart.Blank: Chart {
+    @inline fn note(_mark: Mark, _value: Option<str>) {}
+    fn notes() -> Vec<(str, str)> { [] }
+    fn context() -> otel.SpanContext { otel.SpanContext.invalid() }
+    fn log_context() -> Option<std.log.SpanContext> { .None }
+    @inline fn enter(_name: str, _kind: otel.SpanKind, _start_ns: u64) {}
+    @inline fn describe(_key: str, _value: str) {}
+    @inline fn describe_number(_key: str, _value: i64) {}
+    @inline fn leave(_problem: Option<str>) {}
+}
+
+priv struct Page {
+    /// The caller's trace, until the first span is open.
+    outer: otel.SpanContext,
+    spans: Vec<otel.Span>,
+    notes: Vec<Note>,
+}
+
+/// What a chart is written on. Whoever takes a request opens it, passes it along and closes it.
+pub struct Sheet {
+    priv config: ChartConfig,
+    priv page: std.sync.Mutex<Page>,
+}
+
+/// `caller` is the trace that the request belongs to, if it named one.
+pub fn Sheet.open(config: ChartConfig, caller: otel.SpanContext) -> Sheet {
+    Sheet { config: config.clone(), page: std.sync.Mutex.new(Page { outer: caller.clone(), spans: [], notes: [] }) }
+}
+
+/// Ends the spans that a request left open when it failed half way.
+pub fn Sheet.close(move s: Sheet) needs { Tracer } {
+    let Sheet { page, .. } = move s
+    let Page { spans, .. } = std.sync.Mutex.into_inner(move page)
+    while !spans.is_empty() { Tracer.finish(spans.items.pop()) }
+}
+
+/// The chart of one request.
+pub layer Chart.On(sheet: Sheet): Chart needs { Tracer } {
+    fn note(mark: Mark, value: Option<str>) {
+        sheet.page.with { mut p =>
+            if sheet.config.marks.contains(mark) {
+                p.notes.retain { n => n.mark != mark }
+                if value is .Some(text) { p.notes.push(Note { mark, value: text.clone() }) }
+            }
+            if !p.spans.is_empty() && value is .Some(text) && mark.attribute() is .Some(key) { p.spans[0].set_str(key, text) }
+        }
+    }
+
+    fn notes() -> Vec<(str, str)> {
+        if sheet.config.marks.is_empty() { return [] }
+        sheet.page.with { mut p => [(n.mark.log_field(), n.value.clone()) for n in p.notes] }
+    }
+
+    fn context() -> otel.SpanContext { sheet.page.with { mut p => innermost(p) } }
+
+    fn log_context() -> Option<std.log.SpanContext> {
+        if !sheet.config.trace_ids || !Tracer.is_on() { return .None }
+        let c = sheet.page.with { mut p => if p.spans.is_empty() { otel.SpanContext.invalid() } else { innermost(p) } }
+        if !c.is_valid() { return .None }
+        .Some(std.log.SpanContext { trace_id: std.log.TraceId.from_u64s(c.trace_id.hi, c.trace_id.lo), span_id: std.log.SpanId.from_u64(c.span_id.raw), flags: c.trace_flags.raw })
+    }
+
+    fn enter(name: str, kind: otel.SpanKind, start_ns: u64) {
+        if !Tracer.is_on() { return }
+        sheet.page.with { mut p =>
+            let parent = innermost(p)
+            p.spans.push(Tracer.start(name, kind, parent, start_ns))
+        }
+    }
+
+    fn describe(key: str, value: str) { if Tracer.is_on() { sheet.page.with { mut p => if !p.spans.is_empty() { p.spans[p.spans.len() - 1].set_str(key, value) } } } }
+
+    fn describe_number(key: str, value: i64) { if Tracer.is_on() { sheet.page.with { mut p => if !p.spans.is_empty() { p.spans[p.spans.len() - 1].set_int(key, value) } } } }
+
+    fn leave(problem: Option<str>) {
+        if !Tracer.is_on() { return }
+        let last: Option<otel.Span> = sheet.page.with { mut p => if p.spans.is_empty() { .None } else { .Some(p.spans.items.pop()) } }
+        if move last is .Some(span) {
+            if problem is .Some(name) {
+                span.set_str("error.type", name)
+                span.set_status(.Error)
+            }
+            Tracer.finish(move span)
+        }
+    }
+}
+
+priv fn innermost(p: Page) -> otel.SpanContext { if p.spans.is_empty() { p.outer.clone() } else { p.spans[p.spans.len() - 1].context.clone() } }
+
+/// Runs `body` in a span of its own, for work inside the server that is worth a look.
+pub fn charted<T>(name: str, body: || -> T from { body } fails E) -> T needs { Chart } fails E {
+    Chart.enter(name, .Internal, 0)
+    errdefer Chart.leave(.Some("failure"))
+    let result = body()?
+    Chart.leave(.None)
+    result
+}
+
+/// Adds the notes and the trace of the request to each log line. `target` names the package that
+/// answers, for lines that do not name one.
+pub layer Charted(target: str): std.Log needs { std.Log, Chart } {
+    fn enabled(level: std.log.Level, own: str) -> bool { std.Log.enabled(level, if own.is_empty() { target } else { own }) }
+
+    fn emit(level: std.log.Level, own: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let notes = Chart.notes()
+        let all: Vec<std.log.Field> = fields.to_vec()
+        for n in notes { all.push(.Str(n.0, n.1)) }
+        std.Log.emit(level, if own.is_empty() { target } else { own }, if ctx is .Some(_) { ctx } else { Chart.log_context() }, msg, all)
+    }
+
+    ..
+}

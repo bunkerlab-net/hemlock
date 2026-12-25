@@ -1,0 +1,164 @@
+/// Finds the addresses of host names, with a limit on how long a caller waits.
+///
+/// The system's resolver cannot be interrupted. Background tasks call it, and a caller whose time is up
+/// goes away while the task still waits.
+namespace cannula
+
+/// How long an answer counts, and how long a name without one. Java has the same limits.
+priv const FOUND_NS: u64 = 30_000_000_000
+priv const MISSING_NS: u64 = 10_000_000_000
+/// Strangers can name hosts, so the memory for them has a limit.
+priv const MAX_NAMES: u64 = 1_024
+/// Callers that may wait for a task.
+priv const MAX_ERRANDS: u64 = 256
+
+priv struct Answer {
+    done: std.sync.WaitFlag,
+    found: std.sync.Mutex<Vec<str>>,
+}
+
+priv linear struct Errand {
+    host: str,
+    /// When the caller goes away.
+    until_ns: u64,
+    answer: std.sync.Shared<Answer>,
+}
+
+priv struct Known {
+    addresses: Vec<str>,
+    until_ns: u64,
+}
+
+/// Callers that wait for a task.
+priv struct Queue {
+    errands: std.sync.Channel<Errand>,
+    /// Tasks that take errands. Without any, the caller asks the resolver itself.
+    helpers: std.sync.Atomic<u64>,
+}
+
+/// Names that strangers choose wait in a queue of their own, so a name server that never answers for
+/// them cannot hold up the calls of an administrator.
+struct Lookups {
+    known: std.sync.Mutex<Map<str, Known>>,
+    administrators: Queue,
+    strangers: Queue,
+    /// All tasks that ever came to help.
+    joined: std.sync.Atomic<u64>,
+}
+
+priv fn drop_answer(move a: Answer) {
+    let Answer { done, found } = move a
+    std.sync.WaitFlag.close(move done)
+    let _ = std.sync.Mutex.into_inner(move found)
+}
+
+priv fn release(move e: Errand) {
+    let Errand { answer, .. } = move e
+    std.sync.Shared.release_with(move answer) { move a => drop_answer(move a) }
+}
+
+priv fn Queue.new() -> Queue { Queue { errands: std.sync.Channel.new<Errand>(MAX_ERRANDS), helpers: std.sync.Atomic.new(0u64) } }
+
+priv fn Queue.close(move q: Queue) {
+    let Queue { errands, .. } = move q
+    std.sync.Channel.close_drain(move errands) { move e => release(move e) }
+}
+
+fn Lookups.new() -> Lookups {
+    Lookups { known: std.sync.Mutex.new(Map.new<str, Known>()), administrators: Queue.new(), strangers: Queue.new(), joined: std.sync.Atomic.new(0u64) }
+}
+
+fn Lookups.close(move l: Lookups) {
+    let Lookups { known, administrators, strangers, .. } = move l
+    let _ = std.sync.Mutex.into_inner(move known)
+    administrators.close()
+    strangers.close()
+}
+
+priv fn Lookups.recall(l: Lookups, host: str, now: u64) -> Option<Vec<str>> {
+    l.known.with { mut names => if names.get_view(host) is .Some(k) && now < k.until_ns { .Some(k.addresses.clone()) } else { .None } }
+}
+
+/// Asks the resolver and remembers the answer. A name without an address gives an empty list.
+priv fn Lookups.ask(l: Lookups, host: str) -> Vec<str> needs { std.sys.Dns, std.sys.Clock } {
+    let addresses = std.sys.Dns.resolve(host) ?? []
+    let until_ns = lumen.now_ns() + if addresses.is_empty() { MISSING_NS } else { FOUND_NS }
+    l.known.with { mut names =>
+        if names.len() >= MAX_NAMES { names.clear() }
+        names.insert(host.clone(), Known { addresses: addresses.clone(), until_ns })
+    }
+    addresses
+}
+
+/// Runs errands until [[Lookups.dismiss]]. Every second task works for strangers.
+fn Lookups.attend(l: Lookups) needs { std.sys.Dns, std.sys.Clock } {
+    if l.joined.fetch_add(1, .AcqRel) % 2 == 0 { l.serve(l.administrators) } else { l.serve(l.strangers) }
+}
+
+priv fn Lookups.serve(l: Lookups, q: Queue) needs { std.sys.Dns, std.sys.Clock } {
+    let _ = q.helpers.fetch_add(1, .AcqRel)
+    loop {
+        let next = try q.errands.recv()
+        match move next {
+            .Ok(errand) => {
+                let now = lumen.now_ns()
+                if now < errand.until_ns {
+                    let found = l.recall(errand.host, now) ?? l.ask(errand.host)
+                    std.sync.Shared.with(errand.answer) { a => a.give(found) }
+                }
+                release(move errand)
+            }
+            .Err(_) => return,
+        }
+    }
+}
+
+priv fn Answer.give(a: Answer, addresses: Vec<str>) {
+    a.found.with { mut f => f = addresses.clone() }
+    a.done.notify_all()
+}
+
+/// Ends all [[Lookups.attend]].
+fn Lookups.dismiss(l: Lookups) {
+    l.administrators.dismiss()
+    l.strangers.dismiss()
+}
+
+priv fn Queue.dismiss(q: Queue) {
+    q.helpers.store(0, .Release)
+    q.errands.close()
+}
+
+/// The addresses of `host`, which may itself be an address. Never empty. Nobody checks here whether they
+/// are private.
+fn Lookups.find(l: Lookups, host: str, source: Source, deadline: u64) -> Vec<str> needs { std.sys.Dns, std.sys.Clock } fails { Fault } {
+    let bare = if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host.clone() }
+    if http.parse_ip(bare) is .Some(_) { return [bare] }
+    let now = lumen.now_ns()
+    if now >= deadline { fail Fault.TimedOut { phase: .Lookup } }
+    let found = match l.recall(bare, now) {
+        .Some(addresses) => addresses,
+        .None => match source {
+            .Administrator => l.send_for(l.administrators, bare, now, deadline)?,
+            .Stranger => l.send_for(l.strangers, bare, now, deadline)?,
+        },
+    }
+    if found.is_empty() { fail Fault.NoAddress { host: bare } }
+    found
+}
+
+priv fn Lookups.send_for(l: Lookups, q: Queue, host: str, now: u64, deadline: u64) -> Vec<str> needs { std.sys.Dns, std.sys.Clock } fails { Fault } {
+    if q.helpers.load(.Acquire) == 0 { return l.ask(host) }
+    let answer = std.sync.Shared.new(Answer { done: std.sync.WaitFlag.new(), found: std.sync.Mutex.new(Vec.new<str>()) })
+    let errand = Errand { host: host.clone(), until_ns: deadline, answer: std.sync.Shared.share(answer) }
+    let sent = match move q.errands.try_send(move errand) {
+        .Ok(_) => true,
+        .Err(refused) => {
+            match move refused { .Full { item } | .Closed { item } => release(move item) }
+            false
+        }
+    }
+    let found: Option<Vec<str>> = std.sync.Shared.with(answer) { a => if sent && a.done.wait_timeout(deadline - now) { .Some(a.found.with { mut f => f.clone() }) } else { .None } }
+    std.sync.Shared.release_with(move answer) { move a => drop_answer(move a) }
+    found ?? fail Fault.TimedOut { phase: .Lookup }
+}

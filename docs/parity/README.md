@@ -49,7 +49,9 @@ A row that says `missing` tells nothing about the current code. Someone may have
 | Login action endpoints | `antigen` |
 | Event listeners for logs and metrics | `pulse` |
 | Account REST API, themes, messages | `skin` |
-| Host name, CORS, security headers, outbound HTTP, trust store, vault | `heart` |
+| Host name, CORS, security headers | `heart` |
+| Outbound HTTP, trust store | `cannula` |
+| Vault | `spleen` |
 | AuthZEN | `lymph` |
 | Shared signals | `capillary` |
 | OID4VP login | `graft` |

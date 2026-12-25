@@ -1,0 +1,183 @@
+/// Certificates and proxies.
+namespace cannula
+
+priv const CA_SCALAR: [u8; 32] = [1; 32]
+priv const LEAF_SCALAR: [u8; 32] = [2; 32]
+
+/// 2020 to 2050.
+priv fn validity() -> tls.CertValidity {
+    tls.CertValidity { not_before: std.time.Timestamp { ns: 1_577_836_800i64 * 1_000_000_000 }, not_after: std.time.Timestamp { ns: 2_524_608_000i64 * 1_000_000_000 } }
+}
+
+/// The certificate of a new authority.
+priv fn authority() -> Vec<u8> fails { tls.CertWriteError } {
+    tls.cert_ca_p256(tls.CertAuthority { common_name: "Hemlock test authority", key: CA_SCALAR, serial: [3; 16], validity: validity() })?
+}
+
+/// A certificate for `host` from that authority.
+priv fn leaf(root: Vec<u8>, host: str) -> Vec<u8> fails { tls.CertWriteError } {
+    tls.cert_leaf_p256(host, validity(), root.view_of(), CA_SCALAR, LEAF_SCALAR, [4; 16])?
+}
+
+/// Answers the requests of one connection over TLS with this certificate.
+priv fn Stage.answer_sealed(s: Stage, certificate: Vec<u8>) needs { Props } fails { tls.ServerConfigError } {
+    let identity = tls.ServerIdentity { chain: [certificate.clone()], key: tls.ServerKey.p256(LEAF_SCALAR)?, names: [] }
+    let server = tls.TlsServer.from_config(tls.ServerConfig { identities: [identity], fallback: .Some(0) })?
+    defer server.close()
+    let .Some(fd) = s.accept_soon() else { return }
+    std.sys.Net.set_nonblocking(fd, true) ?? ()
+    let opened: Option<tls.io.Stream> = loop (hs: tls.io.Handshake = tls.io.Handshake.server_manual(server, move fd, [5; 32])) {
+        match move try hs.advance() {
+            .Err(_) => break .None,
+            .Ok(.Open { stream }) => break .Some(move stream),
+            .Ok(.Waiting { hs: next }) => {
+                if s.over.load(.Acquire) {
+                    next.close()
+                    break .None
+                }
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue(move next)
+            }
+        }
+    }
+    let .Some(stream) = move opened else { return }
+    let heard = std.bytes.Bytes.new()
+    loop (stream: tls.io.Stream = move stream) {
+        let (next, _) = stream.read(mut heard)
+        if s.over.load(.Acquire) {
+            next.close()
+            break
+        }
+        if !heard.view_of().ends_with(std.bytes.of_str("\r\n\r\n")) {
+            std.sys.Clock.sleep(std.time.millis(1))
+            continue(move next)
+        }
+        heard.clear()
+        let (after, _) = next.write(std.bytes.of_str(OK))
+        continue(move after)
+    }
+}
+
+/// Calls a TLS server at `localhost` whose certificate has the name `host` two times. The client trusts
+/// the server's authority if `trusts` is set.
+priv fn ask_sealed(host: str, trusts: bool) -> str needs { Props, std.sys.Dns, std.sys.Random, std.tasks.Tasks }
+    fails { std.sys.IoError, tls.CertWriteError, tls.ServerConfigError, tls.CertRejected }
+{
+    let root = authority()?
+    let roots = tls.TrustStore.new()
+    if trusts { roots.insert_der(root.view_of())? }
+    let certificate = leaf(root, host)?
+    let stage = Stage.open()?
+    let seen = provide { Cannula.Live(Settings {}, roots) } {
+        scope {
+            let serving = fork { stage.answer_sealed(certificate) ?? () }
+            let request = Request.get("https://localhost:${stage.port}/").from_administrator()
+            let seen = "${outcome(request)}, ${outcome(request.clone().within(1_000))}"
+            stage.over.store(true, .Release)
+            serving.join_ok()
+            seen
+        }
+    }
+    let _ = stage.close()
+    seen
+}
+
+test "only a certificate from a trusted authority with the right name is accepted" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // The server takes only one connection, so the second call has the same one.
+        assert ask_sealed("localhost", true)? == "200 hi, 200 hi"
+        assert ask_sealed("localhost", false)?.starts_with("untrusted_certificate")
+        assert ask_sealed("other.example", true)?.starts_with("untrusted_certificate")
+    }
+}
+
+test "certificates come from files and folders, and a mistake is an error" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("cannula")?
+        defer folder.close_quiet()
+        let root = folder.path()
+        let pem = std.text.from_utf8_lossy(tls.cert_pem(authority()?).view_of())
+        std.sys.Fs.make_dir_all("$root/more/deep")?
+        std.sys.Fs.make_dir_all("$root/none")?
+        std.sys.write_text("$root/one.crt", "# a comment\n$pem")?
+        std.sys.write_text("$root/more/deep/two.crt", pem)?
+        std.sys.write_text("$root/more/notes.txt", "nothing")?
+        std.sys.write_text("$root/none/store.p12", "x")?
+        let own = Roots.load([], ["$root/absent"])?
+        let roots = Roots.load(["$root/one.crt", "$root/more"], ["$root/absent", "$root/more/deep/two.crt"])?
+        assert roots.files == ["$root/one.crt", "$root/more/deep/two.crt", "$root/more/deep/two.crt"] && roots.skipped == 0
+        assert roots.store.len() > own.store.len()
+        std.sys.write_text("$root/torn.crt", "$pem${pem[..pem.len() / 2]}")?
+        std.sys.write_text("$root/mangled.crt", "$pem${pem.replace("MII", "M*I")}")?
+        for (path, says) in [
+            ("$root/gone", "could not read"), ("$root/more/notes.txt", "no certificate"), ("$root/none", "key store"),
+            ("$root/torn.crt", "damaged certificate"), ("$root/mangled.crt", "damaged certificate"),
+        ] {
+            let why = try { let _ = Roots.load([path.clone()], [])?; "" } catch { Misfit { why } => why }
+            assert why.contains(says)
+        }
+        // OpenShift creates the file of its authority before it knows the certificate.
+        std.sys.write_text("$root/empty.crt", "")?
+        assert Roots.load([], ["$root/empty.crt"])?.files.is_empty()
+    }
+}
+
+test "the first pattern decides which proxy a host needs" {
+    let some = Proxies.from_mappings([".*\\.(google|googleapis)\\.com;http://www-proxy.example:8080", ".*\\.acme\\.example;NO_PROXY", ".*;http://user01:pas%40s@localhost"])?
+    assert [some.name_for(h) for h in ["login.google.com", "mail.acme.example", "google.com", "other.example"]] == ["www-proxy.example:8080", "", "localhost:80", "localhost:80"]
+    assert some.route("other.example") is .Some(p) && p.login == "Basic dXNlcjAxOnBhc0Bz"
+    let all = Proxies.for_all("http://proxy.example:3128", " .internal.example, localhost ")?
+    assert [all.name_for(h) for h in ["a.internal.example", "internal.example", "notinternal.example", "localhost"]] == ["", "", "proxy.example:3128", ""]
+    for wrong in ["nothing", "(;http://p", ".*;https://p:1", ".*;http://name@p:1", ".*;http://:x@p:1", ".*;http://", ".*;"] {
+        let why = try { let _ = Proxies.from_mappings([wrong.clone()])?; "" } catch { Misfit { why } => why }
+        assert !why.is_empty() && !why.contains("name@")
+    }
+}
+
+priv fn Proxies.name_for(p: Proxies, host: str) -> str { if p.route(host) is .Some(found) { "${found.host}:${found.port}" } else { "" } }
+
+test "a call through a proxy names the whole address, and TLS goes through a tunnel" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let stage = Stage.open()?
+        errdefer { let _ = stage.close() }
+        let settings = Settings { proxies: Proxies.for_all("http://me:secret@127.0.0.1:${stage.port}", "")? }
+        let seen = provide { Cannula.Live(settings, tls.TrustStore.new()) } {
+            scope {
+                let playing = fork { stage.play([[.Say(OK)], [.Finish("HTTP/1.1 407 No\r\nContent-Length: 0\r\n\r\n")], [.Finish("HTTP/1.1 200 OK\r\n\r\nearly")]]) }
+                let plain = Request.get("http://nowhere.example/a?b=1").with_header("X-Own", "1") ?? Request.get("/")
+                let sealed = Request.get("https://nowhere.example/").from_administrator()
+                let seen = [outcome(plain.from_administrator()), outcome(sealed.clone()), outcome(sealed), outcome(Request.get("http://127.0.0.1/"))]
+                stage.over.store(true, .Release)
+                playing.join_ok()
+                seen
+            }
+        }
+        let heard = stage.close()
+        assert seen == ["200 hi", "proxy_refused", "garbled", "private_address"]
+        assert heard[0].head.starts_with("GET http://nowhere.example/a?b=1 HTTP/1.1\r\nHost: nowhere.example\r\n") && heard[0].head.contains("Proxy-Authorization: Basic bWU6c2VjcmV0")
+        assert heard[1].head.starts_with("CONNECT nowhere.example:443 HTTP/1.1\r\nHost: nowhere.example:443\r\nProxy-Authorization: Basic bWU6c2VjcmV0")
+    }
+}
+
+test "a proxy gets the address that was checked for a stranger, whatever the name leads to later" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let stage = Stage.open()?
+        errdefer { let _ = stage.close() }
+        let settings = Settings { proxies: Proxies.for_all("http://127.0.0.1:${stage.port}", "")? }
+        let seen = provide { Names, Cannula.Live(settings, tls.TrustStore.new()) } {
+            scope {
+                let open = "HTTP/1.1 200 OK\r\n\r\n"
+                let playing = fork { stage.play([[.Say(open.clone()), .Say(OK)], [.Finish("HTTP/1.1 403 No\r\nContent-Length: 0\r\n\r\n")], [.Finish(open.clone())]]) }
+                let seen = [outcome(Request.get(url)) for url in ["http://public.example/a", "https://public.example/a", "http://wide.example:81/"]]
+                stage.over.store(true, .Release)
+                playing.join_ok()
+                seen
+            }
+        }
+        let heard = stage.close()
+        assert seen == ["200 hi", "proxy_refused", "dropped"]
+        assert heard[0].head.starts_with("CONNECT 192.0.32.7:80 HTTP/1.1\r\nHost: 192.0.32.7:80")
+        assert heard[1].head.starts_with("GET /a HTTP/1.1\r\nHost: public.example\r\n") && !heard[1].head.contains("Proxy-")
+        assert heard[2].head.starts_with("CONNECT 192.0.32.7:443 HTTP/1.1") && heard[3].head.starts_with("CONNECT [2620:0:2d0:200::7]:81 HTTP/1.1")
+    }
+}

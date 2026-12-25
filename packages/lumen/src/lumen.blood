@@ -1,35 +1,56 @@
-/// One socket to a directory, in plain text or under TLS 1.3. The lumen is the inside of a vessel.
+/// One socket to another server, in plain text or under TLS 1.3. The lumen is the inside of a vessel.
 ///
 /// The socket never blocks. Every wait goes through a poller with a deadline, so a server that stops
 /// answering cannot hold a worker.
-namespace graft
+namespace lumen
 
 priv const READ_CHUNK: u64 = 65_536
+
+/// What was in progress when a time limit passed.
+@derive(Copy, Eq, Show)
+pub enum Phase { Connect, Handshake, Write, Read }
+
+/// No text in here ever holds what was sent.
+@derive(Eq, Show)
+pub enum Fault {
+    /// The server refused the connection, or there is no way to it.
+    Unreachable { host: str, why: str },
+    TimedOut { phase: Phase },
+    /// The server's certificate was refused.
+    Untrusted { why: str },
+    /// The handshake failed for another reason.
+    Tls { why: str },
+    /// The connection ended.
+    Dropped { why: str },
+    /// The operating system gave no random bytes.
+    NoEntropy,
+}
 
 priv enum Channel {
     Plain { fd: std.os.Fd },
     Sealed { stream: tls.io.Stream },
 }
 
-struct Lumen {
+pub struct Lumen {
     priv channel: Channel,
     priv poller: std.sys.Poller,
     priv events: Vec<std.sys.PollEvent>,
 }
 
-priv fn dropped(fault: std.sys.IoError) -> Error { Error.Dropped { why: "$fault" } }
+priv fn dropped(fault: std.sys.IoError) -> Fault { Fault.Dropped { why: "$fault" } }
 
-priv fn tls_error(fault: tls.Error) -> Error {
+priv fn tls_fault(fault: tls.Error) -> Fault {
     match fault {
         .Io { fault: io } => dropped(io),
-        .Truncated { .. } => Error.Dropped { why: "the server closed the connection without a TLS goodbye" },
-        _ => Error.Tls { why: "$fault" },
+        .Truncated { .. } => Fault.Dropped { why: "the server closed the connection without a TLS goodbye" },
+        .Cert { fault: reason, .. } => Fault.Untrusted { why: "$reason" },
+        _ => Fault.Tls { why: "$fault" },
     }
 }
 
-fn now_ns() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() }
+pub fn now_ns() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() }
 
-fn deadline_in(limit_ms: u64) -> u64 needs { std.sys.Clock } {
+pub fn deadline_in(limit_ms: u64) -> u64 needs { std.sys.Clock } {
     now_ns().saturating_add(limit_ms.saturating_mul(1_000_000))
 }
 
@@ -42,7 +63,7 @@ priv fn open_poller(fd: std.os.Fd) -> std.sys.Poller needs { std.sys.Poll } fail
 
 /// Waits until the socket is ready, and fails with a timeout at the deadline.
 priv fn await_ready(fd: std.os.BorrowedFd, mut poller: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, write: bool, deadline: u64, phase: Phase)
-    needs { std.sys.Poll, std.sys.Clock } fails { Error }
+    needs { std.sys.Poll, std.sys.Clock } fails { Fault }
 {
     // A socket that waits to send must not wake up for data that nobody reads yet.
     let wanted = std.sys.Interest.of(if write { .Writable } else { .Readable })
@@ -50,32 +71,32 @@ priv fn await_ready(fd: std.os.BorrowedFd, mut poller: std.sys.Poller, mut event
     std.sys.Poll.modify_fd(mut poller, fd, std.sys.Token { raw: 1 }, wanted) catch { fault => fail dropped(fault) }
     loop {
         let now = now_ns()
-        if now >= deadline { fail Error.TimedOut { phase } }
+        if now >= deadline { fail Fault.TimedOut { phase } }
         // A signal ends the wait early, with no event.
         let ready = std.sys.Poll.wait(mut poller, mut events, .Some(deadline - now)) catch { fault => fail dropped(fault) }
         if ready > 0 { return }
     }
 }
 
-/// Connects without TLS.
-fn Lumen.open(addr: std.sys.SocketAddr, host: str, deadline: u64) -> Lumen
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error }
+/// Connects without TLS. `host` is only for the error.
+pub fn Lumen.open(addr: std.sys.SocketAddr, host: str, deadline: u64) -> Lumen
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fault }
 {
     let now = now_ns()
-    if now >= deadline { fail Error.TimedOut { phase: .Connect } }
+    if now >= deadline { fail Fault.TimedOut { phase: .Connect } }
     let left = deadline - now
     let limit = std.os.Timespec { sec: (left / 1_000_000_000).to_i64(), nsec: (left % 1_000_000_000).to_i64() }
     let fd = std.sys.Net.connect(addr, .Some(limit)) catch {
         fault => {
-            if fault.kind is .TimedOut { fail Error.TimedOut { phase: .Connect } }
-            fail Error.Unreachable { host: host.clone(), why: "$fault" }
+            if fault.kind is .TimedOut { fail Fault.TimedOut { phase: .Connect } }
+            fail Fault.Unreachable { host: host.clone(), why: "$fault" }
         }
     }
     Lumen.from_fd(move fd)?
 }
 
 /// Takes over a connected socket.
-fn Lumen.from_fd(move fd: std.os.Fd) -> Lumen needs { std.sys.Net, std.sys.Poll } fails { Error } {
+pub fn Lumen.from_fd(move fd: std.os.Fd) -> Lumen needs { std.sys.Net, std.sys.Poll } fails { Fault } {
     errdefer std.sys.Net.close_quiet(move fd)
     std.sys.Net.set_nonblocking(fd, true) catch { fault => fail dropped(fault) }
     let poller = open_poller(fd) catch { fault => fail dropped(fault) }
@@ -83,8 +104,8 @@ fn Lumen.from_fd(move fd: std.os.Fd) -> Lumen needs { std.sys.Net, std.sys.Poll 
 }
 
 /// Starts TLS and checks the server's certificate against `roots` and `host`.
-fn Lumen.seal(move l: Lumen, host: str, roots: std.sync.Shared<tls.TrustStore>, deadline: u64) -> Lumen
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error }
+pub fn Lumen.seal(move l: Lumen, host: str, roots: std.sync.Shared<tls.TrustStore>, deadline: u64) -> Lumen
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Fault }
 {
     let Lumen { channel, poller, events } = move l
     errdefer { std.sys.Poll.close(mut poller) ?? () }
@@ -92,12 +113,12 @@ fn Lumen.seal(move l: Lumen, host: str, roots: std.sync.Shared<tls.TrustStore>, 
         .Plain { fd } => move fd,
         .Sealed { stream } => {
             stream.close()
-            fail Error.Tls { why: "the connection already uses TLS" }
+            fail Fault.Tls { why: "the connection already uses TLS" }
         }
     }
     let hs = start_handshake(move fd, host, roots)?
     let stream = loop (hs: tls.io.Handshake = move hs) {
-        let drive = hs.advance() catch { fault => fail tls_error(fault) }
+        let drive = hs.advance() catch { fault => fail tls_fault(fault) }
         match move drive {
             .Open { stream } => break move stream,
             .Waiting { hs: next } => {
@@ -114,12 +135,12 @@ fn Lumen.seal(move l: Lumen, host: str, roots: std.sync.Shared<tls.TrustStore>, 
 }
 
 priv fn start_handshake(move fd: std.os.Fd, host: str, roots: std.sync.Shared<tls.TrustStore>) -> tls.io.Handshake
-    needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { Error }
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { Fault }
 {
     errdefer std.sys.Net.close_quiet(move fd)
-    let name = tls.ServerName.parse(host) catch { tls.BadServerName {} => fail Error.Tls { why: "the host name cannot be on a certificate" } }
-    let random = std.sys.Random.bytes(32) catch { std.os.Errno { .. } => fail Error.NoEntropy }
-    if random.len() != 32 { fail Error.NoEntropy }
+    let name = tls.ServerName.parse(host) catch { tls.BadServerName {} => fail Fault.Tls { why: "the host name cannot be on a certificate" } }
+    let random = std.sys.Random.bytes(32) catch { std.os.Errno { .. } => fail Fault.NoEntropy }
+    if random.len() != 32 { fail Fault.NoEntropy }
     let seed = tls.array32(random)
     std.crypto.Wipe.wipe_in_place(mut random)
     let client = tls.Client.from_shared(move name, std.sync.Shared.share(roots), [], [])
@@ -130,8 +151,8 @@ priv fn start_handshake(move fd: std.os.Fd, host: str, roots: std.sync.Shared<tl
 }
 
 /// Sends all of `bytes`.
-fn Lumen.write(mut l: Lumen, bytes: std.bytes.Bytes, deadline: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error }
+pub fn Lumen.write(mut l: Lumen, bytes: std.bytes.Bytes, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fault }
 {
     let at: u64 = 0
     loop {
@@ -141,7 +162,7 @@ fn Lumen.write(mut l: Lumen, bytes: std.bytes.Bytes, deadline: u64)
     }
 }
 
-priv fn Lumen.await_socket(mut l: Lumen, write: bool, deadline: u64, phase: Phase) needs { std.sys.Poll, std.sys.Clock } fails { Error } {
+priv fn Lumen.await_socket(mut l: Lumen, write: bool, deadline: u64, phase: Phase) needs { std.sys.Poll, std.sys.Clock } fails { Fault } {
     match l.channel {
         .Plain { fd } => await_ready(fd.borrow(), mut l.poller, mut l.events, write, deadline, phase)?,
         .Sealed { stream } => await_ready(stream.borrow_fd(), mut l.poller, mut l.events, write, deadline, phase)?,
@@ -149,7 +170,7 @@ priv fn Lumen.await_socket(mut l: Lumen, write: bool, deadline: u64, phase: Phas
 }
 
 /// Sends what the socket takes now, from `at` on. Whether it must wait for room.
-priv fn Lumen.write_some(mut l: Lumen, bytes: std.bytes.Bytes, mut at: u64) -> bool needs { std.sys.Net } fails { Error } {
+priv fn Lumen.write_some(mut l: Lumen, bytes: std.bytes.Bytes, mut at: u64) -> bool needs { std.sys.Net } fails { Fault } {
     match move l.channel {
         .Plain { fd } => {
             let result = try send_plain(fd, bytes, mut at)
@@ -164,7 +185,7 @@ priv fn Lumen.write_some(mut l: Lumen, bytes: std.bytes.Bytes, mut at: u64) -> b
     }
 }
 
-priv fn send_plain(fd: std.os.Fd, bytes: std.bytes.Bytes, mut at: u64) -> bool needs { std.sys.Net } fails { Error } {
+priv fn send_plain(fd: std.os.Fd, bytes: std.bytes.Bytes, mut at: u64) -> bool needs { std.sys.Net } fails { Fault } {
     while at < bytes.len() {
         let sent = std.sys.Net.send_from(fd, bytes, at) catch {
             fault => {
@@ -173,19 +194,19 @@ priv fn send_plain(fd: std.os.Fd, bytes: std.bytes.Bytes, mut at: u64) -> bool n
                 fail dropped(fault)
             }
         }
-        if sent == 0 { fail Error.Dropped { why: "the socket takes no data" } }
+        if sent == 0 { fail Fault.Dropped { why: "the socket takes no data" } }
         at += sent
     }
     false
 }
 
-priv fn send_sealed(move stream: tls.io.Stream, bytes: std.bytes.Bytes, mut at: u64) -> (tls.io.Stream, Result<bool, Error>) needs { std.sys.Net } {
+priv fn send_sealed(move stream: tls.io.Stream, bytes: std.bytes.Bytes, mut at: u64) -> (tls.io.Stream, Result<bool, Fault>) needs { std.sys.Net } {
     loop (s: tls.io.Stream = move stream) {
         if at >= bytes.len() {
-            let result: Result<bool, Error> = match s.flush() {
+            let result: Result<bool, Fault> = match s.flush() {
                 .Done => .Ok(false),
                 .Pending => .Ok(true),
-                .Failed { error } => .Err(tls_error(error)),
+                .Failed { error } => .Err(tls_fault(error)),
             }
             return (move s, move result)
         }
@@ -194,22 +215,23 @@ priv fn send_sealed(move stream: tls.io.Stream, bytes: std.bytes.Bytes, mut at: 
         match flow {
             .Moved { n } => at += n,
             .Blocked => return (move next, .Ok(true)),
-            .Ended => return (move next, .Err(Error.Dropped { why: "the server closed the connection" })),
-            .Failed { error } => return (move next, .Err(tls_error(error))),
+            .Ended => return (move next, .Err(Fault.Dropped { why: "the server closed the connection" })),
+            .Failed { error } => return (move next, .Err(tls_fault(error))),
         }
         continue(move next)
     }
 }
 
-/// Appends what arrives to `rx`. It fails if the server closes the connection.
-fn Lumen.read(mut l: Lumen, mut rx: std.bytes.Bytes, deadline: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error }
+/// Appends what arrives to `rx`. Returns false when the server has closed the connection, which TLS
+/// proves with a goodbye.
+pub fn Lumen.read(mut l: Lumen, mut rx: std.bytes.Bytes, deadline: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fault }
 {
     loop {
         match l.read_some(mut rx)? {
-            .Data => return,
+            .Data => return true,
             .Nothing => l.await_socket(l.wants_write(), deadline, .Read)?,
-            .End => fail Error.Dropped { why: "the server closed the connection" },
+            .End => return false,
         }
     }
 }
@@ -219,7 +241,7 @@ priv fn Lumen.wants_write(l: Lumen) -> bool { if l.channel is .Sealed { stream }
 @derive(Copy, Eq)
 priv enum Arrival { Data, Nothing, End }
 
-priv fn Lumen.read_some(mut l: Lumen, mut rx: std.bytes.Bytes) -> Arrival needs { std.sys.Net } fails { Error } {
+priv fn Lumen.read_some(mut l: Lumen, mut rx: std.bytes.Bytes) -> Arrival needs { std.sys.Net } fails { Fault } {
     match move l.channel {
         .Plain { fd } => {
             let result = try std.sys.Net.recv_upto(fd, mut rx, READ_CHUNK)
@@ -236,7 +258,7 @@ priv fn Lumen.read_some(mut l: Lumen, mut rx: std.bytes.Bytes) -> Arrival needs 
                 .Moved { .. } => .Data,
                 .Blocked => .Nothing,
                 .Ended => .End,
-                .Failed { error } => fail tls_error(error),
+                .Failed { error } => fail tls_fault(error),
             }
         }
     }
@@ -244,12 +266,12 @@ priv fn Lumen.read_some(mut l: Lumen, mut rx: std.bytes.Bytes) -> Arrival needs 
 
 /// Whether an unused connection is still open and the server has sent nothing. A server that closes
 /// an unused connection may say so first.
-fn Lumen.is_quiet(mut l: Lumen) -> bool needs { std.sys.Net } {
+pub fn Lumen.is_quiet(mut l: Lumen) -> bool needs { std.sys.Net } {
     let unexpected = std.bytes.Bytes.new()
     (l.read_some(mut unexpected) ?? .End) == .Nothing
 }
 
-fn Lumen.close(move l: Lumen) needs { std.sys.Net, std.sys.Poll } {
+pub fn Lumen.close(move l: Lumen) needs { std.sys.Net, std.sys.Poll } {
     let Lumen { channel, poller, events: _ } = move l
     std.sys.Poll.close(mut poller) ?? ()
     match move channel {

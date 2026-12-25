@@ -1,0 +1,197 @@
+/// Sends finished spans to a collector as OTLP. It runs beside the requests, so a collector that is slow
+/// or down only costs the spans that no longer fit in the queue.
+namespace cannula
+
+/// How long spans wait for a full batch.
+priv const BATCH_WAIT_MS: u64 = 5_000
+/// The time for one try.
+priv const TRY_LIMIT_MS: u64 = 5_000
+/// How often a batch is sent before it counts as lost.
+priv const MAX_TRIES: u64 = 5
+priv const FIRST_WAIT_MS: u64 = 1_000
+/// The time for the spans that are left when the server stops.
+priv const LAST_FLUSH_MS: u64 = 2_000
+/// The largest answer of a collector.
+priv const MAX_RECEIPT: u64 = 65_536
+priv const EXPORT_METHOD: str = "/opentelemetry.proto.collector.trace.v1.TraceService/Export"
+
+@derive(Copy, Eq, Show)
+pub enum Protocol { Grpc, HttpProtobuf }
+
+/// Where spans go.
+pub struct Collector {
+    pub protocol: Protocol,
+    /// The whole URL for `HttpProtobuf`, and one without a path for `Grpc`.
+    pub url: str,
+    pub headers: Vec<(str, str)> = [],
+    pub gzip: bool = false,
+}
+
+/// Why a batch did not arrive.
+priv struct Refusal {
+    why: str,
+    /// Whether another try can help.
+    again: bool = false,
+    /// Whether the connection was gone before the collector could answer.
+    gone: bool = false,
+}
+
+/// Fails if a call to this collector could never work.
+pub fn Collector.check(c: Collector) fails { Misfit } {
+    let url = http.parse_url(c.url) catch { http.BadUrl { .. } => fail Misfit { why: "the endpoint must be a URL that starts with http:// or https://" } }
+    if c.protocol == .Grpc && url.target != "/" { fail Misfit { why: "the endpoint for grpc must not have a path" } }
+    for (name, value) in c.headers {
+        // The text of the error would show the value.
+        let metadata = grpc.Metadata.new()
+        let fits = match c.protocol {
+            .Grpc => (try metadata.append(std.text.ascii_lower_str(name), value)) is .Ok(_),
+            .HttpProtobuf => (try Request.get("").with_header(name, value)) is .Ok(_),
+        }
+        if !fits { fail Misfit { why: "the header $name for the endpoint is not valid" } }
+    }
+}
+
+priv fn Collector.metadata(c: Collector) -> Option<grpc.Metadata> {
+    let out = grpc.Metadata.new()
+    for (name, value) in c.headers { out.append(std.text.ascii_lower_str(name), value) catch { grpc.Status { .. } => return .None } }
+    .Some(out)
+}
+
+/// The addresses of a collector, from the lookups that all calls share.
+priv layer SharedLookup(limit_ms: u64): http.HostLookup needs { Cannula } {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        Cannula.find(host, limit_ms) catch { _ => fail http.FetchError.NoAddress { host: host.clone() } }
+    }
+}
+
+/// What the courier keeps between two batches.
+priv struct Satchel {
+    /// The connection for gRPC while it works, or nothing.
+    channels: Vec<grpc.Channel>,
+    scratch: std.compress.deflate.CompressScratch,
+}
+
+/// Sends spans until [[pulse.Tracer.retire]], and then what is left if the collector takes it quickly.
+pub fn deliver(collector: Collector) needs { Cannula, pulse.Tracer, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let satchel = Satchel { channels: Vec.new_linear<grpc.Channel>(), scratch: std.compress.deflate.CompressScratch.new() }
+    let working = true
+    let last_moment: u64 = 0
+    loop {
+        let batch = pulse.Tracer.collect(BATCH_WAIT_MS)
+        let retired = pulse.Tracer.is_retired()
+        if retired && last_moment == 0 { last_moment = lumen.deadline_in(LAST_FLUSH_MS) }
+        if batch.count == 0 {
+            if retired { break }
+            continue
+        }
+        let result = try send_batch(collector, mut satchel, batch.message, last_moment)
+        match result {
+            .Ok(refused) => {
+                pulse.Tracer.delivered(batch.count, refused)
+                if !working { std.Log.info("the trace collector takes spans again") }
+                working = true
+            }
+            .Err(refusal) => {
+                pulse.Tracer.lost(batch.count)
+                // Once for each time it goes away, so the log does not fill up.
+                if working { std.Log.warn("spans are lost because the trace collector does not take them", [.Str("error.message", refusal.why)]) }
+                working = false
+            }
+        }
+    }
+    let Satchel { channels, .. } = move satchel
+    Vec.drain_with(move channels) { move channel => channel.close() }
+}
+
+/// Tries until the collector takes the batch, and returns how many spans it refused. After
+/// `last_moment`, if that is not 0, it no longer tries.
+priv fn send_batch(collector: Collector, mut satchel: Satchel, message: Vec<u8>, last_moment: u64) -> u64
+    needs { Cannula, pulse.Tracer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Refusal }
+{
+    let wait_ms = FIRST_WAIT_MS
+    let tries: u64 = 1
+    loop {
+        let limit_ms = if last_moment == 0 { TRY_LIMIT_MS } else { last_moment.saturating_sub(lumen.now_ns()) / 1_000_000 }
+        if limit_ms == 0 { fail Refusal { why: "the server stops" } }
+        let result = match collector.protocol {
+            .Grpc => try send_grpc(collector, mut satchel, message, limit_ms),
+            .HttpProtobuf => try send_http(collector, mut satchel, message, limit_ms),
+        }
+        match result {
+            .Ok(refused) => return refused,
+            .Err(refusal) => if !refusal.again || tries == MAX_TRIES || pulse.Tracer.is_retired() { fail refusal },
+        }
+        pulse.Tracer.rest(wait_ms)
+        wait_ms *= 2
+        tries += 1
+    }
+}
+
+/// How many spans the collector refused.
+priv fn read_receipt(bytes: [u8]) -> u64 {
+    let receipt = otel.decode_export_trace_response(bytes) catch { _ => return 0 }
+    if receipt.partial_success is .Some(partial) { std.num.max(partial.rejected_spans, 0).to_u64() } else { 0 }
+}
+
+priv fn send_http(collector: Collector, mut satchel: Satchel, message: Vec<u8>, limit_ms: u64) -> u64 needs { Cannula } fails { Refusal } {
+    let body: Vec<u8> = []
+    if collector.gzip { let _ = std.compress.gzip.compress_with_scratch_into(message.view_of(), mut satchel.scratch, mut body) } else { body = message.clone() }
+    let request = Request { method: .Post, url: collector.url.clone(), body, source: .Administrator, max_bytes: MAX_RECEIPT, limit_ms, direct: true }
+    try {
+        for (name, value) in collector.headers { request.headers.set(name, value)? }
+        request.headers.set("Content-Type", "application/x-protobuf")?
+        if collector.gzip { request.headers.set("Content-Encoding", "gzip")? }
+    } catch { _ => fail Refusal { why: "a header is not valid" } }
+    let answer = Cannula.send(request) catch { fault => fail Refusal { why: "$fault", again: true } }
+    if answer.is_ok() { return read_receipt(answer.body.view_of()) }
+    fail Refusal { why: "status ${answer.status}", again: answer.status == 429 || answer.status == 502 || answer.status == 503 || answer.status == 504 }
+}
+
+priv fn send_grpc(collector: Collector, mut satchel: Satchel, message: Vec<u8>, limit_ms: u64) -> u64
+    needs { Cannula, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Refusal }
+{
+    // The collector may have closed a connection that rested, so that failure says nothing yet.
+    if !satchel.channels.is_empty() {
+        match try export(collector, satchel.channels.items.pop(), mut satchel, message, limit_ms) {
+            .Ok(refused) => return refused,
+            .Err(refusal) => if !refusal.gone { fail refusal },
+        }
+    }
+    export(collector, open_channel(collector, limit_ms)?, mut satchel, message, limit_ms)?
+}
+
+priv fn open_channel(collector: Collector, limit_ms: u64) -> grpc.Channel
+    needs { Cannula, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Refusal }
+{
+    provide { SharedLookup(limit_ms) } {
+        try {
+            let url = http.parse_url(collector.url)?
+            let config = if url.scheme is .Https { grpc.ChannelConfig.tls_url(move url, Cannula.roots())? } else { grpc.ChannelConfig.cleartext_url(move url)? }
+            grpc.Channel.open(config.with_private_ips().with_connect_timeout_ms(limit_ms))?
+        } catch {
+            http.BadUrl { .. } => fail Refusal { why: "bad_url" },
+            grpc.Status { message, .. } => fail Refusal { why: message, again: true },
+        }
+    }
+}
+
+/// Sends the batch on this connection, and keeps the connection if that works.
+priv fn export(collector: Collector, move channel: grpc.Channel, mut satchel: Satchel, message: Vec<u8>, limit_ms: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Refusal }
+{
+    let options = grpc.CallOptions.default().with_timeout_ms(limit_ms).with_compression(if collector.gzip { .Gzip } else { .Identity }).with_metadata(collector.metadata() ?? grpc.Metadata.new())
+    match try channel.unary(EXPORT_METHOD, message.view_of(), options) {
+        .Ok(reply) => {
+            satchel.channels.push_linear(move channel)
+            read_receipt(reply.payload.view_of())
+        }
+        .Err(status) => {
+            channel.close()
+            let again = match status.code {
+                .Cancelled | .DeadlineExceeded | .Aborted | .OutOfRange | .Unavailable | .DataLoss | .ResourceExhausted => true,
+                _ => false,
+            }
+            fail Refusal { why: "${status.code} ${status.message}", again, gone: status.code == .Unavailable }
+        }
+    }
+}

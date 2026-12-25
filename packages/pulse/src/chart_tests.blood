@@ -1,0 +1,153 @@
+namespace pulse
+
+/// Keeps every log line as its target, its message, its trace and its text fields.
+priv layer Scribe(lines: std.sync.Shared<std.sync.Mutex<Vec<str>>>): std.Log {
+    fn enabled(_level: std.log.Level, _target: str) -> bool { true }
+    fn emit(_level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let line = "$target|$msg|${if ctx is .Some(c) { c.trace_id.to_hex() } else { "" }}"
+        for f in fields { if f is .Str(name, value) { line.push("|$name=$value") } }
+        std.sync.Shared.with_mutex(lines, { mut all => all.push(line) })
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = std.log.SpanOpen.into_parts(move open) }
+}
+
+priv fn tracing(sampler: otel.Sampler) -> TracerConfig { TracerConfig { sampler, resource: otel.Resource.with_service_name("hemlock"), version: "1" } }
+
+priv const CALLER: str = "4bf92f3577b34da6a3ce929d0e0e4736"
+
+priv fn caller(flags: str) -> otel.SpanContext { otel.extract_trace_context_from_str("00-$CALLER-00f067aa0ba902b7-$flags", "vendor=1") ?? otel.SpanContext.invalid() }
+
+priv fn write_lines(sheet: Sheet, lines: std.sync.Shared<std.sync.Mutex<Vec<str>>>) needs { Tracer } {
+    provide { Scribe(lines), Chart.On(sheet), Charted("vein") } {
+        std.Log.info("early")
+        Chart.enter("GET /realms/{realm}", .Server, 0)
+        Chart.note(.RealmName, .Some("main"))
+        Chart.note(.UserId, .Some("u-1"))
+        std.Log.info("late", [.Str("event.action", "login")])
+        Chart.note(.RealmName, .None)
+        std.Log.log(.Warn, "spleen", "later")
+        Chart.leave(.None)
+    }
+}
+
+/// The log lines of a request about realm `main` and a user.
+priv fn lines_of(config: ChartConfig) -> Vec<str> needs { Tracer } {
+    let lines = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move lines)
+    let sheet = Sheet.open(config, caller("01"))
+    write_lines(sheet, lines)
+    sheet.close()
+    std.sync.Shared.with_mutex(lines, { mut all => all.clone() })
+}
+
+test "notes and the trace stand in the log lines that follow, as the settings allow" {
+    provide { std.sys.Host, Tracer.Live(tracing(otel.Sampler.always_on())) } {
+        assert lines_of(ChartConfig { marks: [.RealmName, .UserId] }) == [
+            "vein|early|", "vein|late|$CALLER|event.action=login|kc.realmName=main|user.id=u-1", "spleen|later|$CALLER|user.id=u-1",
+        ]
+        assert lines_of(ChartConfig { trace_ids: false }) == ["vein|early|", "vein|late||event.action=login", "spleen|later|"]
+    }
+    provide { std.sys.Host, Tracer.Off } { assert lines_of(ChartConfig { marks: [.RealmName] })[1] == "vein|late||event.action=login|kc.realmName=main" }
+}
+
+test "every key of Keycloak has a mark" {
+    for m in MARKS { assert Mark.from_name(m.name()) == .Some(m) }
+    assert Mark.from_name("realm") is .None
+}
+
+priv fn text_of(span: otel.SpanData, key: str) -> str {
+    for a in span.attributes { if a.key == key { return "${a.value}" } }
+    ""
+}
+
+priv fn write_call(sheet: Sheet) needs { Tracer } {
+    provide { Chart.On(sheet) } {
+        Chart.enter("GET /realms/{realm}", .Server, 1_000)
+        Chart.enter("SELECT", .Client, 0)
+        Chart.leave(.Some("timeout"))
+        Chart.note(.RealmName, .Some("main"))
+        Chart.note(.UserId, .Some("u-1"))
+        Chart.describe_number("http.response.status_code", 200)
+    }
+}
+
+test "spans of a request form one tree below the caller" {
+    let spans = provide { std.sys.Host, Tracer.Live(tracing(otel.Sampler.always_on())) } {
+        let sheet = Sheet.open(ChartConfig {}, caller("00"))
+        write_call(sheet)
+        // This also ends the span that is still open.
+        sheet.close()
+        Tracer.collect(0).spans()?
+    }
+    assert spans.len() == 2
+    let inner = spans[0]
+    let outer = spans[1]
+    assert outer.context.trace_id.to_hex() == CALLER && inner.context.trace_id.to_hex() == CALLER
+    assert outer.parent_span_id.to_hex() == "00f067aa0ba902b7" && inner.parent_span_id == outer.context.span_id
+    assert outer.start_time_unix_nano == 1_000 && inner.status.code == otel.StatusCode.Error && text_of(inner, "error.type").contains("timeout")
+    assert text_of(outer, "kc.realmName").contains("main") && text_of(outer, "http.response.status_code").contains("200")
+    // A user id is personal data, so it stays out of traces.
+    assert !outer.attributes.any({ a => a.key.contains("user") })
+}
+
+priv fn write_empty(sheet: Sheet) needs { Tracer } {
+    provide { Chart.On(sheet) } {
+        Chart.enter("GET /", .Server, 0)
+        Chart.leave(.None)
+    }
+}
+
+test "the sampler of Keycloak ignores the caller's wish, and the parent-based one follows it" {
+    provide { std.sys.Host } {
+        for (sampler, flags, want) in [
+            (otel.Sampler.trace_id_ratio(1.0), "00", 1u64), (otel.Sampler.trace_id_ratio(0.0), "01", 0u64),
+            (otel.Sampler.parent_based(otel.SampleRule.ratio(1.0)), "00", 0u64), (otel.Sampler.parent_based(otel.SampleRule.ratio(0.0)), "01", 1u64),
+        ] {
+            let kept = provide { Tracer.Live(tracing(sampler)) } {
+                let sheet = Sheet.open(ChartConfig {}, caller(flags))
+                write_empty(sheet)
+                sheet.close()
+                Tracer.collect(0).count
+            }
+            assert kept == want
+        }
+    }
+}
+
+test "spans that nobody collects are bounded and counted" {
+    let (text, first) = provide { std.sys.Host, Tracer.Live(tracing(otel.Sampler.always_on())) } {
+        for _ in 0..MAX_WAITING_SPANS + 10 { Tracer.finish(Tracer.start("x", .Internal, otel.SpanContext.invalid(), 0)) }
+        let first = Tracer.collect(0).count
+        Tracer.delivered(500, 12)
+        Tracer.lost(3)
+        (Tracer.scrape(), first)
+    }
+    assert first == MAX_WAITING_SPANS
+    assert text.contains("\nhemlock_spans_sent_total 488\n") && text.contains("\nhemlock_spans_lost_total 25\n")
+}
+
+test "a batch never grows beyond what a collector takes" {
+    provide { std.sys.Host, Tracer.Live(tracing(otel.Sampler.always_on())) } {
+        for _ in 0..MAX_WAITING_SPANS {
+            let span = Tracer.start("x", .Internal, otel.SpanContext.invalid(), 0)
+            for name in ["a", "b", "c"] { span.set_str(name, "x".repeat(5_000)) }
+            Tracer.finish(move span)
+        }
+        let batch = Tracer.collect(0)
+        assert batch.message.len() < 4_194_304 && batch.count > 400 && batch.spans()?.len() == batch.count
+        assert Tracer.collect(0).count == 0
+    }
+}
+
+test "a batch names the server once, however long its attributes are" {
+    for extra in ["", "y".repeat(100), "y".repeat(20_000)] {
+        let resource = otel.Resource.new([otel.Attribute.str("service.name", "hemlock"), otel.Attribute.str("extra", extra)])
+        provide { std.sys.Host, Tracer.Live(TracerConfig { sampler: otel.Sampler.always_on(), resource: resource.clone(), version: "1" }) } {
+            for name in ["one", "two"] { Tracer.finish(Tracer.start(name, .Internal, otel.SpanContext.invalid(), 0)) }
+            let request = otel.decode_export_trace_request(Tracer.collect(0).message.view_of())?
+            assert request.resource_spans.len() == 1 && request.resource_spans[0].resource == resource
+            assert [s.scope.name.clone() for s in request.resource_spans[0].scope_spans] == ["hemlock", "hemlock"]
+        }
+    }
+}

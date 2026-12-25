@@ -1,0 +1,94 @@
+/// The span exporter against collectors that work, refuse, are silent or are down.
+namespace cannula
+
+priv const TAKEN: str = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+priv const BUSY: str = "HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n\r\n"
+
+priv struct Trip {
+    sent: str = "",
+    lost: str = "",
+    /// How long the exporter took to stop.
+    stop_ms: u64 = 0,
+}
+
+/// The value of a counter.
+priv fn counter(text: str, name: str) -> str {
+    let from = (text.find("\n$name ") ?? return "") + name.len() + 2
+    text[from..text.find_from("\n", from) ?? text.len()].clone()
+}
+
+priv fn finish_some(count: u64) needs { pulse.Tracer } {
+    for _ in 0..count { pulse.Tracer.finish(pulse.Tracer.start("GET /probe", .Server, otel.SpanContext.invalid(), 0)) }
+}
+
+/// Sends `count` spans to `collector` for `wait_ms`, and then `late` more while the exporter stops.
+priv fn travel(collector: Collector, count: u64, late: u64, wait_ms: i64) -> Trip
+    needs { Cannula, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { std.os.Errno }
+{
+    let config = pulse.TracerConfig { sampler: otel.Sampler.always_on(), resource: otel.Resource.with_service_name("hemlock"), version: "1" }
+    provide { pulse.Tracer.Live(config) } {
+        scope {
+            finish_some(count)
+            let sending = fork { deliver(collector) }
+            std.sys.Clock.sleep(std.time.millis(wait_ms))
+            finish_some(late)
+            let began = lumen.now_ns()
+            pulse.Tracer.retire()
+            sending.join_ok()
+            let text = pulse.Tracer.scrape()
+            Trip { sent: counter(text, "hemlock_spans_sent_total"), lost: counter(text, "hemlock_spans_lost_total"), stop_ms: elapsed_ms(began) }
+        }
+    }
+}
+
+priv fn collector_at(port: u16) -> Collector { Collector { protocol: .HttpProtobuf, url: "http://127.0.0.1:$port/v1/traces", headers: [("X-Tenant", "blood")] } }
+
+test "a full batch leaves at once, and the rest when the server stops" {
+    provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks, Cannula.Live(Settings {}, tls.TrustStore.new()) } {
+        let (trip, heard) = staged([[.Say(TAKEN), .Say(TAKEN)]], { port => travel(collector_at(port), pulse.SPAN_BATCH, 1, 300) ?? Trip {} })?
+        assert trip.sent == "513" && trip.lost == "0" && heard.len() == 2
+        for h in heard {
+            assert h.head.starts_with("POST /v1/traces HTTP/1.1") && h.head.contains("X-Tenant: blood") && h.head.contains("Content-Type: application/x-protobuf")
+            assert h.body.contains("GET /probe")
+        }
+    }
+}
+
+test "a busy collector is asked again, and one that refuses is not" {
+    provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks, Cannula.Live(Settings {}, tls.TrustStore.new()) } {
+        let (trip, heard) = staged([[.Say(BUSY), .Say(TAKEN)]], { port => travel(Collector { gzip: true, ..collector_at(port) }, pulse.SPAN_BATCH, 0, 1_500) ?? Trip {} })?
+        assert trip.sent == "512" && trip.lost == "0" && heard.len() == 2 && heard[1].head.contains("Content-Encoding: gzip")
+        let (refused, once) = staged([[.Say("HTTP/1.1 401 No\r\nContent-Length: 0\r\n\r\n")]], { port => travel(collector_at(port), pulse.SPAN_BATCH, 0, 300) ?? Trip {} })?
+        assert refused.sent == "0" && refused.lost == "512" && once.len() == 1
+    }
+}
+
+test "a collector that is silent or down costs its spans and little time at the stop" {
+    provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks, Cannula.Live(Settings {}, tls.TrustStore.new()) } {
+        for protocol in [Protocol.HttpProtobuf, Protocol.Grpc] {
+            let (silent, _) = staged([[.Ignore]], { port => travel(Collector { protocol, url: "http://127.0.0.1:$port/" }, 3, 0, 20) ?? Trip {} })?
+            assert silent.lost == "3" && silent.stop_ms < LAST_FLUSH_MS + 1_000
+            let gone = Stage.open()?
+            let port = gone.port
+            let _ = gone.close()
+            // The exporter rests between two tries when the server stops.
+            let down = travel(Collector { protocol, url: "http://127.0.0.1:$port/" }, pulse.MAX_WAITING_SPANS + 100, 0, 300)?
+            assert down.sent == "0" && down.lost == "2148" && down.stop_ms < LAST_FLUSH_MS + 1_000
+        }
+    }
+}
+
+test "a collector that can never work is refused, without its header" {
+    for (protocol, url, name, value, says) in [
+        (Protocol.Grpc, "http://localhost:4317/v1/traces", "a", "b", "path"),
+        (Protocol.Grpc, "localhost:4317", "a", "b", "URL"),
+        (Protocol.Grpc, "http://localhost:4317", "te", "secret", "header te"),
+        (Protocol.HttpProtobuf, "http://localhost:4318/v1/traces", "a b", "secret", "header a b"),
+        (Protocol.HttpProtobuf, "http://localhost:4318/v1/traces", "a", "secret\r\nb: c", "header a"),
+    ] {
+        let collector = Collector { protocol, url: url.clone(), headers: [(name.clone(), value.clone())] }
+        let why = try { collector.check()?; "" } catch { Misfit { why } => why }
+        assert why.contains(says) && !why.contains("secret")
+    }
+    Collector { protocol: .Grpc, url: "https://collector.example:4317", headers: [("Authorization", "Bearer x")] }.check()?
+}

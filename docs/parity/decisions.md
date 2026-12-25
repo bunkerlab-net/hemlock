@@ -34,12 +34,14 @@ The customer's answers to [conflicts.md](conflicts.md), given on 2026-12-24.
 
 | Conflict | Decision |
 |---|---|
-| CONF-22, password lists only | The lists are in the database as Bloom filters in parts of 4 KB, and all realms and replicas share them. A check reads only the parts that it needs. `antigen.denylist` reads Keycloak's text files and `.bloom` files. The way for administrators to load a file comes with `CFG-SPI-34`. |
+| CONF-22, password lists | The lists are in the database as Bloom filters in parts of 4 KB, and all realms and replicas share them. A check reads only the parts that it needs. `antigen.denylist` reads Keycloak's text files and `.bloom` files. The way for administrators to load a file comes with `CFG-SPI-34`. |
+| CONF-22, other files | Secrets of the vault, certificates and similar files come from read-only mounts of Kubernetes Secrets and ConfigMaps. Every replica has the same mount, so no file belongs to one replica. Logs go to stderr only. The realm import folder and the override of the OpenID configuration are still open, for the units that need them. |
+| CONF-23 | Traces go out over gRPC by default, as in Keycloak, and over HTTP with `http/protobuf`. Blood's official package `pkg/grpc` has the gRPC client. |
 | CONF-25 | `phenotype.pattern` reads Java's syntax, writes the pattern anew for `pkg/regex`, and refuses what it cannot run when the setting is saved. The engine without backtracking runs it where possible, and else the PCRE engine with its work limit. A text that is too hard for a pattern does not match. [The package's page](../../packages/phenotype/README.md#differences-from-keycloak) lists what is refused. Use it for every pattern that an administrator can set. |
 
 ## Open
 
-CONF-06, CONF-07, CONF-13, CONF-14, CONF-17 and CONF-22 to CONF-24 are not decided, but for the password lists of CONF-22. Decide each one in the unit that needs it, and record it here.
+CONF-06, CONF-07, CONF-13, CONF-14, CONF-17 and CONF-24 are not decided. Decide each one in the unit that needs it, and record it here.
 
 A realm refuses these keys with a clear message (`packages/stem`), and the customer accepts that:
 

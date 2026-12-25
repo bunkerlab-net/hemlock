@@ -11,7 +11,7 @@ The LDAP client of Hemlock, and the rules by which Keycloak reads and writes a d
 | `Crossmatch` | The result of a password check |
 | `Harvest` | The result of a search |
 | `Drip` | A search that arrives page by page. Linear, so the owner must call `end_drip` |
-| `Shunt`, `Lumen` | Internal: one LDAP connection, and its socket with or without TLS |
+| `Shunt` | Internal: one LDAP connection, over a socket of the package `lumen` |
 
 `Dn`, `Filter`, `Search`, `Change`, `Entry` and `Vendor` keep their usual names.
 

@@ -1,0 +1,88 @@
+namespace spleen
+
+test "only a whole vault expression names a key" {
+    for (value, want) in [
+        ("$${vault.smtp}", "smtp"), ("$${vault.a.b_c}", "a.b_c"), ("$${vault.a}b}", "a}b"),
+        ("$${vault.}", ""), ("$${vault.a} ", ""), (" $${vault.a}", ""), ("$${env.a}", ""), ("$${vault.a\n}", ""), ("vault.a", ""), ("", ""),
+    ] {
+        assert (vault_key(value) ?? "") == want
+    }
+}
+
+test "file names follow the rules of Keycloak" {
+    assert KeyRule.RealmUnderscoreKey.path("my_realm", "smtp_password") == .Some("my__realm_smtp__password")
+    assert KeyRule.KeyOnly.path("my_realm", "smtp_password") == .Some("smtp__password")
+    assert KeyRule.RealmFolder.path("my_realm", "smtp_password") == .Some("my_realm/smtp_password")
+    assert KeyRule.from_name("KEY_ONLY") == .Some(.KeyOnly) && KeyRule.from_name("FACTORY_PROVIDED") is .None
+}
+
+test "no name leads out of the vault" {
+    for rule in [KeyRule.RealmUnderscoreKey, KeyRule.KeyOnly, KeyRule.RealmFolder] {
+        for key in ["../secret", "/etc/passwd", "a/b", "a\0", "..\\a"] { assert rule.path("main", key) is .None }
+    }
+    for key in ["..", ".", ""] {
+        assert KeyRule.KeyOnly.path("main", key) is .None
+        assert KeyRule.RealmFolder.path("main", key) is .None
+    }
+    for realm in ["../x", "..", "..data", ""] { assert KeyRule.RealmFolder.path(realm, "a") is .None }
+    assert KeyRule.RealmUnderscoreKey.path("a/b", "c") is .None
+}
+
+test "no two realms share a file" {
+    assert KeyRule.RealmUnderscoreKey.path("a_", "b") == .Some("a___b") && KeyRule.RealmUnderscoreKey.path("a", "_b") is .None
+    assert KeyRule.RealmUnderscoreKey.path("a", "b_c") != KeyRule.RealmUnderscoreKey.path("a_b", "c")
+}
+
+/// Fills `root` with a folder like those that Kubernetes mounts, with links to the files of version
+/// `one`, and with a file outside of it.
+priv fn mount(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/vault/..one")?
+    std.sys.write_text("$root/vault/..one/main_smtp", "first\n")?
+    std.sys.Fs.symlink("..one", "$root/vault/..data")?
+    std.sys.Fs.symlink("..data/main_smtp", "$root/vault/main_smtp")?
+    std.sys.write_text("$root/outside", "not yours")?
+    std.sys.Fs.symlink("../outside", "$root/vault/main_leak")?
+}
+
+/// Replaces version `one` as Kubernetes does.
+priv fn remount(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/vault/..two")?
+    std.sys.write_text("$root/vault/..two/main_smtp", "second")?
+    std.sys.Fs.symlink("..two", "$root/vault/..next")?
+    std.sys.Fs.rename("$root/vault/..next", "$root/vault/..data")?
+    std.sys.Fs.remove_tree("$root/vault/..one")?
+}
+
+test "a secret changes when Kubernetes replaces the files, and a link that leads outside is refused" {
+    provide { std.sys.Host, std.Log.Null } {
+        let folder = std.r#test.TempDir.with_prefix("spleen")?
+        defer folder.close_quiet()
+        let root = folder.path()
+        mount(root)?
+        let seen = provide { Vault.Files("$root/vault", [.RealmUnderscoreKey]) } {
+            let before = Vault.reveal("main", "$${vault.smtp}")
+            remount(root)?
+            [before, Vault.reveal("main", "$${vault.smtp}"), Vault.reveal("other", "$${vault.smtp}"), Vault.reveal("main", "$${vault.leak}"), Vault.reveal("main", "plain")]
+        }
+        assert seen == ["first\n", "second", "$${vault.smtp}", "$${vault.leak}", "plain"]
+    }
+}
+
+test "the first rule that finds a file decides" {
+    provide { std.sys.Host, std.Log.Null } {
+        let folder = std.r#test.TempDir.with_prefix("spleen")?
+        defer folder.close_quiet()
+        let root = folder.path()
+        std.sys.Fs.make_dir_all("$root/main")?
+        std.sys.write_text("$root/shared", "for all")?
+        std.sys.write_text("$root/main/shared", "for main")?
+        std.sys.write_text("$root/main/large", "x".repeat(MAX_SECRET + 1))?
+        std.sys.write_text("$root/main/empty", "")?
+        std.sys.Fs.write("$root/main/binary", [0xff, 0xfe, 0x41])?
+        let seen = provide { Vault.Files(root, [.RealmFolder, .KeyOnly]) } {
+            [Vault.secret("main", "shared"), Vault.secret("other", "shared"), Vault.secret("main", "large"), Vault.secret("main", "../shared"), Vault.secret("main", "empty"), Vault.secret("main", "binary")]
+        }
+        // Many servers take an empty password for a login without a name.
+        assert seen == [.Some("for main"), .Some("for all"), .None, .None, .None, .None]
+    }
+}

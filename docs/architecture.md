@@ -75,7 +75,7 @@ Each route describes itself in its `operation` field: an id, a tag, a summary, t
 
 ## Settings
 
-`heart.settings()` in `packages/heart/src/config.blood` lists every setting with its help text and default. `hemlock start --help` prints it, and a `HEMLOCK_*` variable that is not in it stops the server. A new setting needs one line there, one field in `Config`, and a test for a bad value.
+`heart.settings()` lists every setting with its help text and default, from `config.blood`, `config_telemetry.blood` and `config_outbound.blood` in `packages/heart/src`. `hemlock start --help` prints it, and a `HEMLOCK_*` variable that is not in it stops the server. A new setting needs one line there, one field in `Config`, and a test for a bad value. A name that ends with `<...>` stands for a family, such as one header each.
 
 ## Shutdown
 
@@ -83,16 +83,48 @@ Each route describes itself in its `operation` field: an id, a tag, a summary, t
 
 1. Readiness fails, so Kubernetes stops sending traffic. Liveness still succeeds.
 2. After a short delay for endpoint updates, the public listener closes and open requests finish, up to the drain limit.
-3. The workers stop, this replica releases its job leases, and the database pool closes.
+3. The workers stop, this replica releases its job leases, the last spans go to the collector, and the database pool closes. A collector that does not answer holds this up for about 7 seconds: 5 for a call that is under way, and 2 for the rest.
 4. The management port closes last, and the process exits with status 0.
 
 No wait on a database socket lasts longer than `HEMLOCK_DB_READ_TIMEOUT_MS`, 10 seconds by default, so a frozen database cannot hold a worker or block these steps. If they still take 15 seconds longer than the shutdown delay and drain limit together, the process ends with status 70.
 
-## Logs and metrics
+## Logs, metrics and traces
 
-Logs go to stderr. `HEMLOCK_LOG_FORMAT` chooses the format: `ecs` writes one Elastic Common Schema JSON object per line and is the default, and `pretty` writes plain text for people.
+Logs go to stderr. `HEMLOCK_LOG_FORMAT` chooses the format: `ecs` writes one Elastic Common Schema JSON object per line and is the default, and `pretty` writes plain text for people. The category of a line is the package that answers the request, such as `vein`, and administrators can set a level for each.
 
 Metrics use the Prometheus text format. Route labels are route patterns, never raw paths, so callers cannot create new series.
+
+With `HEMLOCK_TRACING_ENABLED=true`, each request that a package answers gets a span, and so does each of its database calls and each call to another server. `HEMLOCK_TRACING_ENDPOINT` names the collector, by default `http://localhost:4317`, and stops the start if traces are off. `pulse` keeps the spans, and `cannula` sends them to an OpenTelemetry collector from a task of its own. A request never waits for the collector. At most 2048 spans wait, and `/metrics` counts the ones that were lost.
+
+Each request has a chart, `pulse.Chart`. `hilum` notes the realm on it, and an event notes its client, user and session. Code that finds out more writes it there too, and the server adds it to the log lines and the span as far as the settings allow:
+
+```blood
+pulse.Chart.note(.RealmName, .Some(realm.name))
+pulse.charted("hash password") { hash(password) }
+```
+
+The second line gives a piece of work its own span. **Never put a secret, a code, a token, a path or a query string into a span or a log line.** The span of a request has its route pattern, the span of a database call has the statement with its placeholders, and the span of an outbound call has the host. User ids, addresses and organizations stay out of spans.
+
+`scripts/test-traces.sh` sends traces to a real collector over both protocols. Blood's allocator does not reuse a small block that another thread freed until everything around it is free too. So a worker that hands many small values to a background task must write them into one buffer, as `pulse` does with spans.
+
+## Calls to other servers
+
+All HTTP calls go through `cannula.Cannula`, so that the administrator's proxies, certificates and limits apply to each of them:
+
+```blood
+let answer = cannula.Cannula.send(cannula.Request.get(url)) catch { fault => ... }
+```
+
+- **Say who chose the address.** Without a mark, a call cannot reach private, loopback or link-local addresses, by name or by redirect, unless the administrator allows them. The server connects to the very addresses that it checked. That is right for every URL that comes from a user, a client or another server, for example a sector identifier or the JWKS URL of a client that registered itself. Only a URL that an administrator set, who may name internal servers, gets `from_administrator()`.
+- **Behind a proxy**, a call without the mark goes through a `CONNECT` tunnel to the address that was checked, also for `http`. The proxy looks up names only for the calls of an administrator.
+- **Redirects** are off by default. If they are on, only a `GET` or `HEAD` without a body goes to another address, no secret goes to another server, and another host counts as the choice of a stranger.
+- **Repetition.** The settings can repeat a call whose connection broke. That never happens to a `POST` or `PATCH`, because the server may have done its work already.
+- **Compression.** The client asks for answers without it. A caller that sends `Accept-Encoding` unpacks the answer itself, and must limit the size.
+- **Limits.** Lookup, connection, silence, the whole call and the size of the answer each have a limit in the settings. `within` and `at_most` lower the last two for one call. A call holds a worker for that time.
+- **Errors** never hold a path, a query, a header or a body, so they can go to the log.
+- **Other protocols** take the certificates from `Cannula.roots()` and addresses from `Cannula.find()`.
+
+A realm setting can hold `${vault.key}` in place of a secret. Use `spleen.Vault.reveal(realm.name, value)` where the secret is needed, and never store, show or log the result. Each use reads the file again, so a changed Secret counts at once.
 
 ## Audit trail
 
@@ -152,7 +184,7 @@ Each package is laid out like a Rust crate: `packages/<name>/package.blood`, `sr
 | `hemlock` | The one binary: command line, help, and nothing else | The poison itself |
 | `heart` | Server behind `hemlock start`: settings, listeners, the list of routes from all packages, shutdown | It pumps every request |
 | `aorta` | What all endpoints share: routes, requests and replies, base URLs, proxy and origin rules, browser headers, cookies, features | Every request leaves the heart through it |
-| `pulse` | ECS logs, metrics, health state | The signs of life |
+| `pulse` | ECS logs, metrics, traces, what a log line says about its request, health state | The signs of life |
 | `clot` | RSA, elliptic curves, ML-DSA, JOSE, certificate chains, password hashing, OTP | It seals |
 | `marrow` | Schema, migrations, repositories, leases | It makes the cells |
 | `plasma` | Realm, client, user, role, group and session types | It carries everything else |
@@ -171,6 +203,9 @@ Each package is laid out like a Rust crate: `packages/<name>/package.blood`, `sr
 | `scalpel` | Admin commands: import, export, first administrator, `kcadm` and `kcreg` equivalents, and the copy of a Keycloak database | It operates |
 | `suture` | Configuration as code behind `hemlock apply`, compatible with keycloak-config-cli 6.6.0 | It closes the gap between a file and a realm |
 | `surgeon` | Kubernetes operator | It holds the scalpel |
+| `cannula` | Calls to other servers: HTTP client, proxies, trusted certificates, and the sender of traces | It is a thin tube into another body |
+| `lumen` | One plain or TLS connection with a limit on every wait, below `cannula` and `graft` | It is the inside of a vessel |
+| `spleen` | The vault: secrets that realm settings name as `${vault.key}` | It keeps a reserve until the body needs it |
 | `treadmill` | HTTP load tester behind `scripts/bench.sh` | It puts the heart under stress |
 | `assay` | Comparison with a real Keycloak, behind `scripts/conformance.sh` | It tests a sample against a known one |
 | `mirror` | Developer tools for `skin` and `antigen`: a preview of every page, pages for trying security keys, and the generators of the tables | It shows the skin |

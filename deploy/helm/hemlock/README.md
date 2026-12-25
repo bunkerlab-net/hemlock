@@ -77,6 +77,8 @@ The Secret must contain the complete PostgreSQL connection URL. The chart reject
 | `extraEnvVars` | Additional container environment variables. | `[]` |
 | `extraEnvVarsCM` | ConfigMap to import environment variables from. | `""` |
 | `extraEnvVarsSecret` | Secret to import environment variables from. | `""` |
+| `extraVolumes` | Additional volumes, for a [vault](../../../docs/deployment.md#read-secrets-from-files) or [certificates](../../../docs/deployment.md#reach-other-servers). | `[]` |
+| `extraVolumeMounts` | Where to mount those volumes. | `[]` |
 
 ### Deployment parameters
 

@@ -6,7 +6,7 @@ settings, URLs, keys and cookies, draws its pages, and records what happened.
 ## An endpoint
 
 ```blood
-pub fn answer(visit: aorta.Visit) -> aorta.Reply needs { sql.Db, hilum.Memory, hilum.Trail, std.Log } fails { aorta.Fault } {
+pub fn answer(visit: aorta.Visit) -> aorta.Reply needs { sql.Db, hilum.Memory, hilum.Trail, pulse.Chart, std.Log } fails { aorta.Fault } {
     match visit.route {
         TOKEN => hilum.within(visit, { stay => try issue(stay) })?,
         _ => fail aorta.Fault.not_found(),
@@ -34,6 +34,9 @@ priv fn issue(stay: hilum.Stay) -> aorta.Reply needs { sql.Db, hilum.Memory, hil
 `within` fails with 404 if there is no such realm. A disabled realm is no failure, because Keycloak still tells its
 name and keys: call `refuse_disabled` in endpoints for applications, and show the page `realmNotEnabledMessage` to
 people.
+
+`within` also notes the realm on the chart of the request, so log lines and traces name it. An event notes its client,
+user and session. An endpoint that knows them earlier can note them itself with `pulse.Chart.note`.
 
 ## Realms in memory
 

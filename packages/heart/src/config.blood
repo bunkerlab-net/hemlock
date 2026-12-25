@@ -8,9 +8,6 @@ pub enum Database {
     Postgres(str),
 }
 
-@derive(Copy, Eq, Show)
-pub enum LogFormat { Ecs, Pretty }
-
 /// The HTTPS listener. The files are PEM.
 pub struct Https {
     pub port: u16,
@@ -54,8 +51,11 @@ pub struct Config {
     pub workings: Workings,
     /// What an administrator should know about the settings.
     pub notes: Vec<str>,
-    pub log_format: LogFormat,
-    pub log_level: std.log.Level,
+    pub scroll: Scroll,
+    /// `None` when no traces leave the server.
+    pub tracing: Option<Tracing>,
+    pub outbound: Outbound,
+    pub vault: Option<Strongbox>,
     /// How long to keep serving after readiness fails, so that load balancers stop sending traffic.
     pub shutdown_delay_ms: u64,
     /// How long open requests may take to finish once the public listener closes.
@@ -77,7 +77,7 @@ priv const FEATURE_PREFIX: str = "HEMLOCK_FEATURE_"
 
 /// Every variable that [[Config.from_env]] reads. Any other `HEMLOCK_*` name stops the server.
 pub fn settings() -> Vec<Setting> {
-    [
+    let all: Vec<Setting> = [
         Setting { name: "HEMLOCK_DB_URL", help: "Database: postgres://user:password@host/name, or sqlite:<path> for one replica", fallback: .None, secret: true },
         Setting { name: "HEMLOCK_DB_READ_TIMEOUT_MS", help: "Longest wait for one PostgreSQL reply", fallback: .Some("10000") },
         Setting { name: "HEMLOCK_HOSTNAME", help: "Public host name, or base URL such as https://id.example.com. Required unless HEMLOCK_HOSTNAME_STRICT is false" },
@@ -126,11 +126,12 @@ pub fn settings() -> Vec<Setting> {
         Setting { name: "HEMLOCK_SPI_EVENTS_LISTENER__JBOSS_LOGGING__SANITIZE", help: "Keep each logged event on one line", fallback: .Some("true") },
         Setting { name: "HEMLOCK_SPI_EVENTS_LISTENER__JBOSS_LOGGING__QUOTES", help: "The character around logged values, or none", fallback: .Some("\"") },
         Setting { name: "HEMLOCK_SPI_EVENTS_LISTENER__JBOSS_LOGGING__INCLUDE_REPRESENTATION", help: "Log what administrators send, if the realm keeps it", fallback: .Some("false") },
-        Setting { name: "HEMLOCK_LOG_FORMAT", help: "ecs for JSON, or pretty for people", fallback: .Some("ecs") },
-        Setting { name: "HEMLOCK_LOG_LEVEL", help: "trace, debug, info, warn or error", fallback: .Some("info") },
         Setting { name: "HEMLOCK_SHUTDOWN_DELAY_MS", help: "How long to keep serving after readiness fails", fallback: .Some("5000") },
         Setting { name: "HEMLOCK_SHUTDOWN_TIMEOUT_MS", help: "How long open requests may take to finish at shutdown", fallback: .Some("20000") },
     ]
+    for s in telemetry_settings() { all.push(s.clone()) }
+    for s in outbound_settings() { all.push(s.clone()) }
+    all
 }
 
 /// Why the server could not start or keep serving.
@@ -146,6 +147,12 @@ priv fn is_service_link(name: str, value: str) -> bool {
         || ["_TCP_ADDR", "_TCP_PORT", "_TCP_PROTO", "_UDP_ADDR", "_UDP_PORT", "_UDP_PROTO"].any({ end => name.ends_with(end) })
 }
 
+/// Whether the variable `name` is this setting, or one of the family that the end `<...>` stands for.
+fn Setting.covers(s: Setting, name: str) -> bool {
+    let open = s.name.find("<") ?? return s.name == name
+    name.len() > open && name.starts_with(s.name[..open])
+}
+
 /// Stops the server when a name is misspelled or a value is not text, so that a setting never fails
 /// in silence.
 priv fn refuse_unknown_names() needs { std.sys.Env } fails { Arrest } {
@@ -153,7 +160,7 @@ priv fn refuse_unknown_names() needs { std.sys.Env } fails { Arrest } {
     for entry in std.sys.Env.vars_bytes() {
         let name = std.text.from_utf8_lossy(entry.key)
         if name.starts_with("HEMLOCK_") && (try std.text.from_utf8_slice(entry.value)) is .Err(_) { fail Arrest { message: "$name is not valid UTF-8" } }
-        if !name.starts_with("HEMLOCK_") || name.starts_with(FEATURE_PREFIX) || known.any({ s => s.name == name }) { continue }
+        if !name.starts_with("HEMLOCK_") || known.any({ s => s.covers(name) }) { continue }
         if is_service_link(name, std.text.from_utf8_lossy(entry.value)) { continue }
         let near = nearest(name, known)
         let hint = if near.is_empty() { "`hemlock start --help` lists the settings" } else { "did you mean $near?" }
@@ -360,19 +367,6 @@ pub fn Config.from_env() -> Config needs { std.sys.Env } fails { Arrest } {
 priv fn read_config() -> Config needs { std.sys.Env } fails { Arrest, aorta.Refusal } {
     refuse_unknown_names()?
     let url = text("HEMLOCK_DB_URL") ?? fail Arrest { message: "HEMLOCK_DB_URL is required" }
-    let log_format: LogFormat = match text("HEMLOCK_LOG_FORMAT") ?? "ecs" {
-        "ecs" => .Ecs,
-        "pretty" => .Pretty,
-        _ => fail Arrest { message: "HEMLOCK_LOG_FORMAT must be ecs or pretty" },
-    }
-    let log_level: std.log.Level = match text("HEMLOCK_LOG_LEVEL") ?? "info" {
-        "trace" => .Trace,
-        "debug" => .Debug,
-        "info" => .Info,
-        "warn" => .Warn,
-        "error" => .Error,
-        _ => fail Arrest { message: "HEMLOCK_LOG_LEVEL must be trace, debug, info, warn or error" },
-    }
     let database = parse_database(url)?
     let site = read_site()?
     let https = read_https()?
@@ -406,7 +400,7 @@ priv fn read_config() -> Config needs { std.sys.Env } fails { Arrest, aorta.Refu
     Config {
         database: move database,
         db_read_timeout_ms: read_timeout()?,
-        genotype: move genotype,
+        genotype: genotype.clone(),
         site: move site,
         http_host,
         http_port: if http_enabled { .Some(http_port) } else { .None },
@@ -427,8 +421,10 @@ priv fn read_config() -> Config needs { std.sys.Env } fails { Arrest, aorta.Refu
         hostname_debug: flag("HEMLOCK_HOSTNAME_DEBUG", false)?,
         workings,
         notes,
-        log_format,
-        log_level,
+        scroll: read_scroll(genotype)?,
+        tracing: read_tracing(genotype)?,
+        outbound: read_outbound(genotype)?,
+        vault: read_vault()?,
         shutdown_delay_ms: number("HEMLOCK_SHUTDOWN_DELAY_MS", 5_000, 600_000)?,
         shutdown_timeout_ms: number("HEMLOCK_SHUTDOWN_TIMEOUT_MS", 20_000, 600_000)?,
     }

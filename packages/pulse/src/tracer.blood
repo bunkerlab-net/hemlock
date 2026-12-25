@@ -1,0 +1,131 @@
+/// Traces: which spans to keep, and the buffer from which `cannula` sends them to a collector.
+namespace pulse
+
+/// How many finished spans may wait for the collector. More are lost and counted, so a collector that
+/// is down never costs more memory than this.
+pub const MAX_WAITING_SPANS: u64 = 2_048
+/// How many waiting spans wake the sender.
+pub const SPAN_BATCH: u64 = 512
+/// Longer texts in a span are cut.
+priv const MAX_SPAN_TEXT: u32 = 2_048
+
+pub struct TracerConfig {
+    pub sampler: otel.Sampler,
+    pub resource: otel.Resource,
+    pub version: str,
+    /// Whether database calls get spans.
+    pub database: bool = true,
+}
+
+pub shareable service Tracer default Tracer.Off {
+    fn is_on() -> bool
+    /// Whether database calls get spans.
+    fn sees_database() -> bool
+    /// Starts a span at `start_ns` in Unix time, or now if that is 0. It keeps nothing if the sampler
+    /// does not want the trace.
+    fn start(name: str, kind: otel.SpanKind, parent: otel.SpanContext, start_ns: u64) -> otel.Span
+    /// Ends a span and queues it. Never waits for the collector.
+    fn finish(move span: otel.Span)
+    /// Waits until a batch is full or `limit_ms` passed, and takes everything that is there.
+    fn collect(limit_ms: u64) -> Batch
+    /// The collector took `sent` spans but refused `refused` of them.
+    fn delivered(sent: u64, refused: u64)
+    /// `count` spans could not be sent.
+    fn lost(count: u64)
+    /// Ends all waits, now and later. What is still queued can be collected.
+    fn retire()
+    fn is_retired() -> bool
+    /// Waits for `limit_ms`, or until [[Tracer.retire]].
+    fn rest(limit_ms: u64)
+    /// The metrics about spans in the Prometheus text format.
+    fn scrape() -> str
+}
+
+/// Traces are off.
+pub layer Tracer.Off: Tracer {
+    @inline fn is_on() -> bool { false }
+    @inline fn sees_database() -> bool { false }
+    @inline fn start(_name: str, _kind: otel.SpanKind, _parent: otel.SpanContext, _start_ns: u64) -> otel.Span { otel.Span.non_recording(otel.SpanContext.invalid()) }
+    @inline fn finish(move _span: otel.Span) {}
+    fn collect(_limit_ms: u64) -> Batch { Batch { count: 0, message: [] } }
+    fn delivered(_sent: u64, _refused: u64) {}
+    fn lost(_count: u64) {}
+    fn retire() {}
+    fn is_retired() -> bool { true }
+    fn rest(_limit_ms: u64) {}
+    fn scrape() -> str { "" }
+}
+
+priv fn wall_ns() -> u64 needs { std.sys.Clock } { std.num.max(std.sys.Clock.wall().ns, 0).to_u64() }
+
+priv fn open_tracer(config: TracerConfig) -> std.sync.Mutex<otel.Tracer> needs { std.sys.Random } fails { std.os.Errno } {
+    let tracer = otel.Tracer.new(otel.TracerConfig {
+        scope: otel.Scope.new("hemlock", config.version),
+        sampler: config.sampler,
+        limits: otel.SpanLimits { max_attribute_value_len: MAX_SPAN_TEXT, ..otel.SpanLimits.default() },
+    })?
+    std.sync.Mutex.new(move tracer)
+}
+
+priv fn open_basket(config: TracerConfig) -> std.sync.Mutex<Basket> { std.sync.Mutex.new(Basket.new(config.resource)) }
+
+priv fn close_tracer(move tracer: std.sync.Mutex<otel.Tracer>) { let _ = std.sync.Mutex.into_inner(move tracer) }
+priv fn close_basket(move basket: std.sync.Mutex<Basket>) { let _ = std.sync.Mutex.into_inner(move basket) }
+
+pub layer Tracer.Live(config: TracerConfig): Tracer needs { std.sys.Clock, std.sys.Random } fails { std.os.Errno } {
+    let tracer: std.sync.Mutex<otel.Tracer> = open_tracer(config)?
+    defer close_tracer(move tracer)
+    let basket: std.sync.Mutex<Basket> = open_basket(config)
+    defer close_basket(move basket)
+    // One permit each time a batch is full, so the sender wakes up early when many spans come in.
+    let full: std.sync.Semaphore = std.sync.Semaphore.new(0)
+    let over: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move over)
+
+    fn is_on() -> bool { true }
+
+    fn sees_database() -> bool { config.database }
+
+    fn start(name: str, kind: otel.SpanKind, parent: otel.SpanContext, start_ns: u64) -> otel.Span {
+        let span = tracer.with { mut t => t.start_span(name, kind, parent, start_ns) }
+        if start_ns == 0 && span.is_recording { span.start_time_unix_nano = wall_ns() }
+        span
+    }
+
+    fn finish(move span: otel.Span) {
+        let done = span.finish_now() ?? return
+        if !done.context.is_sampled() { return }
+        let bytes = wrap_span(done)
+        let waiting = basket.with { mut b => b.add(bytes) }
+        if waiting > 0 && waiting % SPAN_BATCH == 0 { full.release(1) }
+    }
+
+    fn collect(limit_ms: u64) -> Batch {
+        if !over.is_set() { let _ = full.acquire_timeout(1, std.time.millis(limit_ms.to_i64())) }
+        basket.with { mut b => b.empty_out() }
+    }
+
+    fn delivered(sent: u64, refused: u64) {
+        basket.with { mut b =>
+            let bad = std.num.min(sent, refused)
+            b.sent += sent - bad
+            b.lost += bad
+        }
+    }
+
+    fn lost(count: u64) { basket.with { mut b => b.lost += count } }
+
+    fn retire() {
+        over.notify_all()
+        full.release(1)
+    }
+
+    fn is_retired() -> bool { over.is_set() }
+
+    fn rest(limit_ms: u64) { let _ = over.wait_timeout(limit_ms * 1_000_000) }
+
+    fn scrape() -> str {
+        let (sent, lost) = basket.with { mut b => (b.sent, b.lost) }
+        "# HELP hemlock_spans_sent_total Spans that the trace collector took\n# TYPE hemlock_spans_sent_total counter\nhemlock_spans_sent_total $sent\n# HELP hemlock_spans_lost_total Spans that never reached the trace collector\n# TYPE hemlock_spans_lost_total counter\nhemlock_spans_lost_total $lost\n"
+    }
+}

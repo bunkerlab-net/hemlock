@@ -104,6 +104,42 @@ Set `HEMLOCK_HTTPS_CERTIFICATE_FILE` and `HEMLOCK_HTTPS_CERTIFICATE_KEY_FILE` to
 
 This port refuses requests with more than 8 KiB or 32 lines of headers, which some browsers with Kerberos tickets send. Port 8080 has the limits of Keycloak.
 
+### Reach other servers
+
+Hemlock calls other servers for identity providers, logout, keys of clients and traces. It trusts the certificate authorities of its image and those of the cluster. The settings start with `HEMLOCK_SPI_CONNECTIONS_HTTP_CLIENT__DEFAULT__`, like the options of Keycloak:
+
+- **Your own certificate authority.** Mount its PEM files with `extraVolumes` and `extraVolumeMounts` of the chart, and set `HEMLOCK_TRUSTSTORE_PATHS` to the files or folders. Key stores such as PKCS12 don't work. Restart Hemlock when the files change, also those of the cluster.
+- **A proxy.** Set `https_proxy` and `no_proxy`, or give `PROXY_MAPPINGS` a list such as `.*\.example\.com;http://proxy:3128,.*;NO_PROXY`. For a URL that a user or client chose, the proxy gets a `CONNECT` with the address that Hemlock checked, in place of the name. It must allow that, also for port 80 if your clients use `http`.
+- **Private addresses.** Users and clients can make Hemlock call a URL of their choice. Such calls can't reach private networks. If your clients run there, set `ALLOWED_PRIVATE_ADDRESSES` to their addresses, for example `10.20.0.0/16`, and never to more than you need. URLs that an administrator sets, such as those of identity providers, have no such limit, but a redirect to another host does. If your cluster uses public addresses for its own services, block them for Hemlock with a network policy.
+- **Limits.** Each call ends after 30 seconds (`TOTAL_TIMEOUT_MILLIS`) and takes at most 10 MB.
+
+### Read secrets from files
+
+Realm settings can name a secret as `${vault.smtp}` and leave the value in Kubernetes. Create a Secret with one key for each: `main_smtp` is the secret `smtp` of the realm `main`, and an underscore inside a name is doubled. Mount it with `extraVolumes` and `extraVolumeMounts`:
+
+```yaml
+extraVolumes:
+  - name: vault
+    secret: {secretName: hemlock-vault}
+extraVolumeMounts:
+  - {name: vault, mountPath: /vault, readOnly: true}
+```
+
+Then set `HEMLOCK_VAULT=file` and `HEMLOCK_VAULT_DIR=/vault`. Hemlock reads the file at each use, so a changed Secret counts without a restart. A line break at the end of a file is part of the secret. The name of a secret can't start with an underscore, and an empty file counts as a missing one.
+
+## Send traces
+
+Set `HEMLOCK_TRACING_ENABLED=true`. That is the only setting that turns traces on: without it, the server refuses to start if any other setting for traces is there, such as an endpoint alone.
+
+`HEMLOCK_TRACING_ENDPOINT` is the URL of the OpenTelemetry collector. It is optional, and the default is `http://localhost:4317`, which fits a collector in the same pod. Hemlock sends spans over gRPC, or over HTTP with `HEMLOCK_TRACING_PROTOCOL=http/protobuf`. For HTTP set the endpoint too, because collectors usually take it on port 4318. A header with a password, such as `HEMLOCK_TRACING_HEADER_AUTHORIZATION`, belongs in the Secret of `extraEnvVarsSecret`.
+
+- Each request has a span with its database calls and its calls to other servers. The spans hold the names of realms and clients and the ids of sessions. They never hold users, addresses, secrets or query strings.
+- By default every trace is kept. `HEMLOCK_TRACING_SAMPLER_RATIO=0.1` keeps every tenth.
+- A caller can send a `traceparent` header, and then Hemlock continues that trace. The ratio decides by the id of the trace, so whoever chooses the id can choose that a request is kept. With a sampler that starts with `parentbased_`, the header decides outright. If your gateway serves the internet and you keep only a part of the traces, let the gateway remove the header or set its own.
+- A slow collector costs spans and never delays a request. `hemlock_spans_lost_total` in the metrics counts the lost ones.
+
+Log lines then have `trace.id` and `span.id`. To add the realm, client and session of the request too, set `HEMLOCK_LOG_MDC_ENABLED=true`. `HEMLOCK_LOG_MDC_KEYS` can also add users and their addresses, which are personal data.
+
 ## Scrape metrics
 
 Discover pods using `prometheus.io/*` annotations, or set `metrics.serviceMonitor.enabled=true` with Prometheus Operator. Use the `prometheus` service account in `monitoring` and label the scraper pod `app.kubernetes.io/name: prometheus`. To change the identity, set `metrics.namespace` and `metrics.serviceAccount`.
@@ -112,7 +148,7 @@ Follow [Istio's STRICT mTLS scrape configuration](https://istio.io/v1.32/docs/op
 
 ### Count logins and other events
 
-Set `HEMLOCK_EVENT_METRICS_USER_ENABLED=true` to count user events in `keycloak_user_events_total`, as Keycloak does. `HEMLOCK_EVENT_METRICS_USER_TAGS` takes the labels `realm`, `idp` and `clientId`, and `HEMLOCK_EVENT_METRICS_USER_EVENTS` limits the events, for example `login,logout`. Each value of a label is a series of its own, so add `clientId` only if you have few clients.
+Set `HEMLOCK_EVENT_METRICS_USER_ENABLED=true` to count user events in `keycloak_user_events_total`, as Keycloak does. `HEMLOCK_EVENT_METRICS_USER_TAGS` takes the labels `realm`, `idp` and `clientId`, and `HEMLOCK_EVENT_METRICS_USER_EVENTS` limits the events, for example `login,logout`. Each combination of labels is a series of its own, so add `clientId` only if you have few clients. A replica keeps at most 10,000 series. After that it counts events with a new combination only in `hemlock_user_events_uncounted_total`. If that number grows, take a label away.
 
 Alert on `hemlock_events_lost_total`. It counts events that the database did not take. Their requests failed, and the log names the events.
 

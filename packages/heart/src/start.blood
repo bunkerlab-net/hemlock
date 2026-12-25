@@ -18,6 +18,9 @@ priv fn warnings(config: Config) -> Vec<str> {
     }
     if config.proxy_protocol { out.push("every client can choose its address with the PROXY protocol, so let only the load balancer reach the public ports") }
     if config.https is .Some(_) { out.push("the TLS code has not been audited, so end TLS at a gateway in production") }
+    if config.outbound.client.allowed is .Some(allowed) && allowed.covers_all() {
+        out.push("clients and users can make this server call every private address, because HEMLOCK_SPI_CONNECTIONS_HTTP_CLIENT__DEFAULT__ALLOWED_PRIVATE_ADDRESSES has all of them")
+    }
     out
 }
 
@@ -31,16 +34,53 @@ priv fn announce(config: Config) needs { std.Log } {
     for note in config.notes { std.Log.warn(note) }
 }
 
+/// Loads the certificates to trust. A mistake in them stops the server, because calls to other servers
+/// would fail much later.
+priv fn load_roots(outbound: Outbound) -> tls.TrustStore needs { std.sys.Fs, std.sys.TlsRoots, std.Log } fails { Arrest } {
+    let optional = if outbound.trusts_kubernetes { cannula.KUBERNETES_ROOTS.to_vec() } else { [] }
+    let roots = cannula.Roots.load(outbound.trust_paths, optional) catch { cannula.Misfit { why } => fail Arrest { message: "HEMLOCK_TRUSTSTORE_PATHS: $why" } }
+    if !roots.has_system { std.Log.warn("the system has no trusted certificates, so only those from HEMLOCK_TRUSTSTORE_PATHS count") }
+    if roots.skipped > 0 { std.Log.warn("some trusted certificates have a kind that is not supported", [.Uint("hemlock.certificates.skipped", roots.skipped)]) }
+    for file in roots.files { std.Log.info("trusts the certificates in a file", [.Str("file.path", file)]) }
+    roots.store
+}
+
+priv fn refuse_missing_vault(dir: str) needs { std.sys.Fs } fails { Arrest } {
+    let _ = std.sys.Fs.list(dir) catch { std.sys.IoError { kind, .. } => fail Arrest { message: "HEMLOCK_VAULT_DIR: could not read $dir: $kind" } }
+}
+
+/// What the server needs from its host once it has a log.
+bundle Organs = {
+    StopRequest, std.Log, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, std.sys.Process, std.os.Libc, marrow.SocketOptions,
+}
+
 /// Serves with the log layer already chosen.
-priv fn serve(config: Config)
-    needs {
-        StopRequest, std.Log, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock,
-        std.sys.Random, std.sys.TlsRoots, std.sys.Process, std.os.Libc, marrow.SocketOptions,
-    }
-    fails { http.WorkerLimitExceeded, metrics.Error, Arrest }
-{
+priv fn serve(config: Config) needs { Organs } fails { http.WorkerLimitExceeded, metrics.Error, Arrest, std.os.Errno } {
     announce(config)
-    provide { pulse.Vitals.Live(config.duration_buckets, config.event_meter), http.SseHub.None, aorta.Genome.Of(config.genotype), hilum.Memory.Live, hilum.Trail.Live(config.event_log, config.event_meter) } {
+    match config.tracing {
+        .Some(tracing) => provide { pulse.Tracer.Live(tracing.tracer) } { serve_traced(config)? },
+        .None => provide { pulse.Tracer.Off } { serve_traced(config)? },
+    }
+}
+
+/// [[serve]] with traces on or off.
+priv fn serve_traced(config: Config) needs { Organs, pulse.Tracer } fails { http.WorkerLimitExceeded, metrics.Error, Arrest } {
+    provide { cannula.Cannula.Live(config.outbound.client, load_roots(config.outbound)?) } {
+        match config.vault {
+            .Some(vault) => {
+                refuse_missing_vault(vault.dir)?
+                provide { spleen.Vault.Files(vault.dir, vault.rules) } { serve_stored(config)? }
+            }
+            .None => provide { spleen.Vault.Empty } { serve_stored(config)? },
+        }
+    }
+}
+
+/// [[serve_traced]] with a vault or an empty one.
+priv fn serve_stored(config: Config) needs { Organs, pulse.Tracer, cannula.Cannula, spleen.Vault } fails { http.WorkerLimitExceeded, metrics.Error, Arrest } {
+    let annals = Annals { style: config.event_log, meter: config.event_meter.clone() }
+    provide { pulse.Vitals.Live(config.duration_buckets, config.event_meter), http.SseHub.None, aorta.Genome.Of(config.genotype), hilum.Memory.Live } {
         match config.database {
             .Sqlite(path) => {
                 std.Log.warn("SQLite supports one replica only, use PostgreSQL for high availability")
@@ -50,13 +90,13 @@ priv fn serve(config: Config)
                 scope {
                     let running = fork { ventricle.run(path) }
                     defer { ventricle.close(); running.join_ok() }
-                    provide { SqliteChamber(ventricle, config.workings) } { circulate(config)? }
+                    provide { SqliteChamber(ventricle, config.workings, annals) } { circulate(config)? }
                 }
             }
             .Postgres(url) => {
                 let pool = open_pool(url)?
                 defer pool.close()
-                provide { PostgresChamber(url, pool, config.db_read_timeout_ms, config.workings) } { circulate(config)? }
+                provide { PostgresChamber(url, pool, config.db_read_timeout_ms, config.workings, annals) } { circulate(config)? }
             }
         }
     }
@@ -64,23 +104,25 @@ priv fn serve(config: Config)
 
 priv fn beat()
     needs { std.sys.Host, std.tasks.Tasks, std.sys.Signals, std.os.Libc, marrow.SocketOptions }
-    fails { std.sys.IoError, http.WorkerLimitExceeded, metrics.Error, Arrest }
+    fails { std.sys.IoError, http.WorkerLimitExceeded, metrics.Error, Arrest, std.os.Errno }
 {
     let config = Config.from_env()?
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer signals.close() ?? ()
-    match config.log_format {
+    match config.scroll.format {
         .Ecs => {
             let ecs = pulse.EcsConfig {
-                service: "hemlock",
+                service: config.scroll.service.clone(),
                 version: VERSION,
                 node: std.sys.Env.var("HOSTNAME") ?? "localhost",
-                min_level: config.log_level,
+                environment: config.scroll.environment.clone(),
+                min_level: .Trace,
             }
-            provide { pulse.Ecs(ecs), StopOnSignals(signals) } { serve(config)? }
+            provide { pulse.Ecs(ecs), pulse.Sieve(config.scroll.levels), StopOnSignals(signals) } { serve(config)? }
         }
         .Pretty => {
-            provide { std.Log.Null, log.Stderr(log.Stderr.Config { format: .Auto, min_level: config.log_level }), StopOnSignals(signals) } { serve(config)? }
+            let format: log.Stderr.Format = match config.scroll.color { .None => .Auto, .Some(true) => .Pretty, .Some(false) => .Text }
+            provide { std.Log.Null, log.Stderr(log.Stderr.Config { format, min_level: .Trace }), pulse.Sieve(config.scroll.levels), StopOnSignals(signals) } { serve(config)? }
         }
     }
 }

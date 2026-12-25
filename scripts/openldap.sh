@@ -1,29 +1,18 @@
 #!/bin/sh
-# Sets up and runs the OpenLDAP that test-graft.sh needs, inside an Alpine container.
+# Runs the OpenLDAP that test-graft.sh needs, inside a container of vegardit/openldap, with a configuration
+# and entries of our own. test-graft.sh puts the certificates into /srv.
 set -eu
-apk add --quiet --no-progress openldap openldap-back-mdb openldap-overlay-ppolicy openssl > /dev/null
 mkdir /srv/db
 cd /srv
-
-# A certificate authority and a server certificate that is valid for `localhost` only.
-openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj "/CN=Graft test CA" \
-    -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign" \
-    -keyout ca.key -out ca.pem
-openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=localhost" \
-    -keyout server.key -out server.csr
-printf '%s\n' 'basicConstraints=critical,CA:FALSE' 'keyUsage=critical,digitalSignature' \
-    'extendedKeyUsage=serverAuth' 'subjectAltName=DNS:localhost' > server.ext
-openssl x509 -req -days 2 -in server.csr -CA ca.pem -CAkey ca.key \
-    -set_serial 2 -extfile server.ext -out server.pem
 
 # `bind_anon_cred` accepts a name with an empty password as an anonymous login, as many servers do.
 # The service account gets at most 50 entries for each search, but any number of pages.
 # Unused connections end after one second, so the tests meet connections that the server dropped.
 cat > slapd.conf << 'EOF'
-include /etc/openldap/schema/core.schema
-include /etc/openldap/schema/cosine.schema
-include /etc/openldap/schema/inetorgperson.schema
-modulepath /usr/lib/openldap
+include /etc/ldap/schema/core.schema
+include /etc/ldap/schema/cosine.schema
+include /etc/ldap/schema/inetorgperson.schema
+modulepath /usr/lib/ldap
 moduleload back_mdb
 moduleload ppolicy
 pidfile /srv/slapd.pid

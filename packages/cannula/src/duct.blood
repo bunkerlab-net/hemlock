@@ -1,0 +1,436 @@
+/// The connections behind [[Cannula]]: a bounded pool, and one HTTP exchange on a connection.
+namespace cannula
+
+/// The largest head of an answer.
+priv const MAX_REPLY_HEAD: u64 = 65_536
+/// How many redirects one call follows.
+priv const MAX_REDIRECTS: u64 = 10
+/// How many `1xx` answers may come before the real one.
+priv const MAX_INTERIM: u64 = 8
+
+/// Two calls can share a connection if all of this is the same. A connection for strangers is one of
+/// its own, because its address was checked.
+priv fn route_of(url: http.Url, via: str, source: Source) -> str { "${http.origin(url)} $via $source" }
+
+priv struct Resting {
+    route: str,
+    line: lumen.Lumen,
+    born_ns: u64,
+    since_ns: u64,
+}
+
+priv struct Ward {
+    /// Connections that nobody uses, the oldest first.
+    resting: Vec<Resting>,
+    /// Connections in use, by route.
+    busy: Map<str, u64>,
+    total: u64,
+    waiting: u64,
+}
+
+struct Duct {
+    lookups: Lookups,
+    priv roots: std.sync.Shared<tls.TrustStore>,
+    priv ward: std.sync.Mutex<Ward>,
+    /// Wakes those who wait for a place.
+    priv freed: std.sync.Semaphore,
+}
+
+fn Duct.open(roots: tls.TrustStore) -> Duct {
+    Duct {
+        lookups: Lookups.new(),
+        roots: std.sync.Shared.new(roots.clone()),
+        ward: std.sync.Mutex.new(Ward { resting: Vec.new_linear<Resting>(), busy: Map.new<str, u64>(), total: 0, waiting: 0 }),
+        freed: std.sync.Semaphore.new(0),
+    }
+}
+
+priv fn put_down(move r: Resting) needs { std.sys.Net, std.sys.Poll } {
+    let Resting { line, .. } = move r
+    line.close()
+}
+
+fn Duct.close(move d: Duct) needs { std.sys.Net, std.sys.Poll } {
+    let Duct { lookups, roots, ward, freed: _ } = move d
+    lookups.close()
+    std.sync.Shared.release(move roots)
+    let Ward { resting, .. } = std.sync.Mutex.into_inner(move ward)
+    Vec.drain_with(move resting) { move r => put_down(move r) }
+}
+
+/// Takes a place for one more connection on `route`, and waits for it if all are taken.
+priv fn Duct.take_place(d: Duct, s: Settings, route: str, deadline: u64) needs { std.sys.Clock } fails { Fault } {
+    let until = std.num.min(deadline, lumen.deadline_in(s.queue_timeout_ms))
+    loop {
+        let taken = d.ward.with { mut w =>
+            let here = w.busy.lookup(route) ?? 0
+            if here < s.max_per_route && w.total < s.max_connections {
+                w.busy.insert(route.clone(), here + 1)
+                w.total += 1
+                true
+            } else {
+                w.waiting += 1
+                false
+            }
+        }
+        if taken { return }
+        let now = lumen.now_ns()
+        let woken = now < until && d.freed.acquire_timeout(1, std.time.nanos(until - now))
+        d.ward.with { mut w => w.waiting -= 1 }
+        if !woken { fail Fault.TimedOut { phase: .Queue } }
+    }
+}
+
+priv fn Duct.leave_place(d: Duct, route: str) {
+    let waiting = d.ward.with { mut w =>
+        let here = w.busy.lookup(route) ?? 1
+        if here <= 1 { let _ = w.busy.remove(route) } else { w.busy.insert(route.clone(), here - 1) }
+        w.total -= 1
+        w.waiting
+    }
+    // The place may suit only one of them, so all look.
+    if waiting > 0 { d.freed.release(waiting) }
+}
+
+priv fn pull(mut resting: Vec<Resting>, at: u64) -> Option<Resting> { try { .Some(resting.remove(at)?) } catch { std.NotFound { .. } => .None } }
+
+/// The connection on `route` that rested least, if it still works.
+priv fn Duct.wake(d: Duct, s: Settings, route: str) -> Option<Resting> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop {
+        let found: Option<Resting> = d.ward.with { mut w =>
+            let at = w.resting.len()
+            while at > 0 && w.resting[at - 1].route != route { at -= 1 }
+            if at == 0 { .None } else { pull(mut w.resting, at - 1) }
+        }
+        let .Some(r) = move found else { return .None }
+        if !is_expired(r, s, lumen.now_ns()) && r.line.is_quiet() { return .Some(move r) }
+        put_down(move r)
+    }
+}
+
+priv fn is_expired(r: Resting, s: Settings, now: u64) -> bool {
+    now.saturating_sub(r.since_ns) >= s.max_idle_ms.saturating_mul(1_000_000)
+        || (s.max_age_ms is .Some(age) && now.saturating_sub(r.born_ns) >= age.saturating_mul(1_000_000))
+}
+
+/// Closes connections that rested for too long, and the oldest ones while there are too many. `leaving`
+/// calls hold a place that they no longer need.
+priv fn Duct.trim(d: Duct, s: Settings, leaving: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop {
+        let now = lumen.now_ns()
+        let old: Option<Resting> = d.ward.with { mut w =>
+            if w.resting.is_empty() { return .None }
+            if is_expired(w.resting[0], s, now) || w.resting.len() + w.total > s.max_connections + leaving { pull(mut w.resting, 0) } else { .None }
+        }
+        match move old { .Some(gone) => put_down(move gone), .None => return }
+    }
+}
+
+/// One call with its redirects.
+fn Duct.call(d: Duct, s: Settings, request: Request) -> Response
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Fault }
+{
+    let deadline = lumen.deadline_in(std.num.min(s.total_timeout_ms, request.limit_ms))
+    let url = http.parse_url(request.url) catch { http.BadUrl { .. } => fail Fault.BadUrl }
+    let current = request.clone()
+    for _ in 0..=MAX_REDIRECTS {
+        let answer = d.persist(s, current, url, deadline)?
+        if !s.follow_redirects || !follows(current, answer.status) { return answer }
+        let target = answer.header("Location") ?? return answer
+        let next = http.resolve_location(url, target) catch { _ => fail Fault.BadRedirect { why: "the target is not a URL" } }
+        if url.scheme is .Https && next.scheme is .Http { fail Fault.BadRedirect { why: "it leads from https to http" } }
+        if !http.same_origin(url, next) { current.headers = harmless(current.headers) }
+        // The server that sent the redirect chose this host, and an administrator chose only that server.
+        if url.host != next.host { current.source = .Stranger }
+        if answer.status == 303 && !(current.method is .Head) {
+            current.method = .Get
+            current.body = []
+            for name in ["Content-Type", "Content-Encoding"] { current.headers.remove(name) }
+        }
+        url = next
+    }
+    fail Fault.BadRedirect { why: "there are too many" }
+}
+
+/// Only reads without a body are repeated at another address. After a 303 every method becomes one.
+priv fn follows(request: Request, status: u16) -> bool {
+    status == 303 || (http.is_redirect(status) && (request.method is .Get || request.method is .Head) && request.body.is_empty())
+}
+
+/// The headers that another server may see. Any other one could hold a secret.
+priv fn harmless(headers: http.ClientHeaders) -> http.ClientHeaders {
+    let out = http.ClientHeaders.new()
+    for name in ["Accept", "Accept-Encoding", "Accept-Language", "User-Agent", "traceparent", "tracestate"] {
+        if headers.get(name) is .Some(value) { out.set(name, value) ?? () }
+    }
+    out
+}
+
+/// Tries again as often as the settings say when a connection breaks. The server may have done its work
+/// before that, so only calls that may safely arrive twice are repeated.
+priv fn Duct.persist(d: Duct, s: Settings, request: Request, url: http.Url, deadline: u64) -> Response
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Fault }
+{
+    let wait_ms = s.retries.first_wait_ms.to_f64()
+    let left = s.retries.max
+    loop {
+        match move try d.exchange(s, request, url, deadline) {
+            .Ok(answer) => return answer,
+            .Err(fault) => if left == 0 || !request.method.is_idempotent() || !(fault is .Dropped { .. }) { fail fault },
+        }
+        left -= 1
+        let chance = 1.0 - s.retries.jitter + 2.0 * s.retries.jitter * fraction()
+        let pause_ns = (wait_ms * chance * 1_000_000.0).to_u64()
+        if lumen.now_ns().saturating_add(pause_ns) >= deadline { fail Fault.TimedOut { phase: .Connect } }
+        std.sys.Clock.sleep(std.time.nanos(pause_ns))
+        wait_ms = wait_ms * s.retries.multiplier
+    }
+}
+
+/// A random number from 0 to 1.
+priv fn fraction() -> f64 needs { std.sys.Random } {
+    let bytes = std.sys.Random.bytes(4) ?? [128, 0, 0, 0]
+    let n: u64 = 0
+    for b in bytes { n = n * 256 + b.to_u64() }
+    n.to_f64() / 4_294_967_296.0
+}
+
+/// Sends the request on a connection and reads the answer.
+priv fn Duct.exchange(d: Duct, s: Settings, request: Request, url: http.Url, deadline: u64) -> Response
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Fault }
+{
+    let proxy: Option<Proxy> = if request.direct { .None } else if s.proxies.route(url.host) is .Some(p) { .Some(p.to_owned()) } else { .None }
+    let route = route_of(url, if proxy is .Some(p) { "${p.host}:${p.port}" } else { "" }, request.source)
+    let message = compose(request, url, proxy, s.reuse)?
+    defer message.zeroize()
+    d.take_place(s, route, deadline)?
+    defer d.leave_place(route)
+    if d.wake(s, route) is .Some(r) {
+        let born_ns = r.born_ns
+        let Resting { line, .. } = move r
+        let seen = false
+        match move try converse(mut line, s, request, message, deadline, mut seen) {
+            .Ok((answer, whole)) => {
+                d.finish(s, route, born_ns, move line, whole)
+                return answer
+            }
+            .Err(fault) => {
+                line.close()
+                // The server may have closed the connection while it rested. Then it never saw the request.
+                if seen || !request.method.is_idempotent() || !(fault is .Dropped { .. }) { fail fault }
+            }
+        }
+    }
+    d.trim(s, 0)
+    let line = d.dial(s, request.source, url, proxy, deadline)?
+    let seen = false
+    let born_ns = lumen.now_ns()
+    match move try converse(mut line, s, request, message, deadline, mut seen) {
+        .Ok((answer, whole)) => {
+            d.finish(s, route, born_ns, move line, whole)
+            answer
+        }
+        .Err(fault) => {
+            line.close()
+            fail fault
+        }
+    }
+}
+
+/// Keeps the connection if it can carry another call.
+priv fn Duct.finish(d: Duct, s: Settings, route: str, born_ns: u64, move line: lumen.Lumen, whole: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if !whole || !s.reuse { return line.close() }
+    d.ward.with { mut w => w.resting.push_linear(Resting { route: route.clone(), line: move line, born_ns, since_ns: lumen.now_ns() }) }
+    d.trim(s, 1)
+}
+
+/// The bytes of the request.
+priv fn compose(request: Request, url: http.Url, proxy: Option<Proxy>, keep: bool) -> std.bytes.Bytes fails { Fault } {
+    let lines = ""
+    for h in request.headers.entries() { lines.push("${h.name}: ${std.text.from_utf8_lossy(h.value)}\r\n") }
+    if request.headers.get("User-Agent") is .None { lines.push("User-Agent: Hemlock\r\n") }
+    // Without this line a server may pack its answer in any way.
+    if request.headers.get("Accept-Encoding") is .None { lines.push("Accept-Encoding: identity\r\n") }
+    let relayed = is_relayed(url, request.source) && proxy is .Some(_)
+    if relayed && proxy is .Some(p) && !p.login.is_empty() { lines.push("Proxy-Authorization: ${p.login}\r\n") }
+    let head = http.format_request_head(request.method, url, "*/*", lines, request.body.len(), keep) catch { http.BadUrl { .. } => fail Fault.BadUrl }
+    std.text.zeroize(mut lines)
+    let out = std.bytes.Bytes.with_capacity(head.len() + request.body.len() + 64)
+    if relayed {
+        // A proxy needs the whole URL in the first line.
+        let verb = request.method.name()
+        out.push_str("$verb ${http.origin(url)}")
+        out.push_str(head[verb.len() + 1..])
+    } else { out.push_str(head) }
+    std.text.zeroize(mut head)
+    out.push_bytes(request.body)
+    out
+}
+
+/// Whether a proxy may look up the host itself. For a stranger it gets the address that was checked.
+priv fn is_relayed(url: http.Url, source: Source) -> bool { url.scheme is .Http && source == .Administrator }
+
+priv fn socket_fault(fault: lumen.Fault, host: str) -> Fault {
+    match fault {
+        .Unreachable { why, .. } => Fault.Unreachable { host: host.clone(), why: why.clone() },
+        .TimedOut { phase } => Fault.TimedOut { phase: match phase { .Connect => .Connect, .Handshake => .Handshake, .Write => .Write, .Read => .Read } },
+        .Untrusted { why } => Fault.Untrusted { host: host.clone(), why: why.clone() },
+        .Tls { why } => Fault.Tls { host: host.clone(), why: why.clone() },
+        .Dropped { why } => Fault.Dropped { why: why.clone() },
+        .NoEntropy => Fault.NoEntropy,
+    }
+}
+
+/// Whether a stranger may name this address.
+priv fn is_public(address: str, s: Settings) -> bool {
+    if http.parse_ip(address) is .Some(_) && !http.is_private(address) { return true }
+    let .Some(allowed) = s.allowed else { return false }
+    match try std.sys.Ipv4Addr.parse(address) { .Ok(ip) => allowed.covers(.V4(ip)), .Err(_) => false }
+}
+
+/// Opens a connection to the server of `url`, through the proxy if there is one.
+priv fn Duct.dial(d: Duct, s: Settings, source: Source, url: http.Url, proxy: Option<Proxy>, deadline: u64) -> lumen.Lumen
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Fault }
+{
+    let connected_by = std.num.min(deadline, lumen.deadline_in(s.connect_timeout_ms))
+    let target = "${url.host}:${url.port}"
+    // The checked addresses are the ones that we connect to, so a second lookup cannot change them.
+    if source == .Stranger {
+        let addresses = d.lookups.find(url.host, source, connected_by)?
+        for a in addresses { if !is_public(a, s) { fail Fault.Private { host: url.host.clone() } } }
+        if proxy is .None { return d.secure(s, d.reach(addresses, url.host, url.port, connected_by)?, url, deadline)? }
+        let first = addresses[0]
+        target = if first.contains(":") { "[$first]:${url.port}" } else { "$first:${url.port}" }
+    }
+    let .Some(p) = proxy else { return d.secure(s, d.reach(d.lookups.find(url.host, source, connected_by)?, url.host, url.port, connected_by)?, url, deadline)? }
+    let line = d.reach(d.lookups.find(p.host, .Administrator, connected_by)?, p.host, p.port, connected_by)?
+    if is_relayed(url, source) { return move line }
+    match try tunnel(mut line, target, p, std.num.min(deadline, lumen.deadline_in(s.socket_timeout_ms))) {
+        .Ok(_) => d.secure(s, move line, url, deadline)?,
+        .Err(fault) => {
+            line.close()
+            fail fault
+        }
+    }
+}
+
+/// Connects to the first address that answers.
+priv fn Duct.reach(_d: Duct, addresses: Vec<str>, host: str, port: u16, deadline: u64) -> lumen.Lumen
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fault }
+{
+    let targets = std.sys.SocketAddr.from_dns(addresses, port) catch { std.Malformed { .. } => fail Fault.NoAddress { host: host.clone() } }
+    let last = Fault.NoAddress { host: host.clone() }
+    for i in 0..targets.len() {
+        // An address that does not answer leaves time for the ones after it.
+        let now = lumen.now_ns()
+        let share = deadline.saturating_sub(now) / (targets.len() - i)
+        match move try lumen.Lumen.open(targets[i], host, now + share) {
+            .Ok(line) => return move line,
+            .Err(fault) => last = socket_fault(fault, host),
+        }
+    }
+    fail last
+}
+
+/// Starts TLS for `https`.
+priv fn Duct.secure(d: Duct, s: Settings, move line: lumen.Lumen, url: http.Url, deadline: u64) -> lumen.Lumen
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Fault }
+{
+    if url.scheme is .Http { return move line }
+    let until = std.num.min(deadline, lumen.deadline_in(s.socket_timeout_ms))
+    line.seal(url.host, d.roots, until) catch { fault => fail socket_fault(fault, url.host) }
+}
+
+/// Asks the proxy for a tunnel to `target`, a host and a port.
+priv fn tunnel(mut line: lumen.Lumen, target: str, p: Proxy, deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fault } {
+    let login = if p.login.is_empty() { "" } else { "Proxy-Authorization: ${p.login}\r\n" }
+    let ask = std.bytes.Bytes.new()
+    ask.push_str("CONNECT $target HTTP/1.1\r\nHost: $target\r\n$login\r\n")
+    line.write(ask, deadline) catch { fault => fail socket_fault(fault, p.host) }
+    ask.zeroize()
+    let rx = std.bytes.Bytes.new()
+    let seen = false
+    let head = read_head(mut line, mut rx, true, deadline, std.u64.MAX, mut seen)?
+    if head.status < 200 || head.status > 299 { fail Fault.ProxyRefused { status: head.status } }
+    // They would count as part of the answer, or as TLS without its protection.
+    if rx.len() > head.body_start { fail Fault.Garbled { why: "the proxy sent data before the server could" } }
+}
+
+/// Reads until the head of the answer is whole. The body starts at `body_start` in `rx`.
+priv fn read_head(mut line: lumen.Lumen, mut rx: std.bytes.Bytes, bodiless: bool, deadline: u64, silence_ms: u64, mut seen: bool) -> http.ReplyHead
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fault }
+{
+    let scanned: u64 = 0
+    let interim: u64 = 0
+    loop {
+        match try http.scan_head(rx.view_of(), mut scanned) {
+            .Ok(end) => {
+                if end > MAX_REPLY_HEAD { fail Fault.Garbled { why: "the head is too large" } }
+                let head = http.parse_reply_head(rx.view_range(0, end), bodiless) catch { http.BadReply { .. } => fail Fault.Garbled { why: "the head is not HTTP" } }
+                if head.status >= 200 { return head }
+                interim += 1
+                if head.status == 101 || interim > MAX_INTERIM { fail Fault.Garbled { why: "the server does not come to an answer" } }
+                rx.consume(end)
+                scanned = 0
+                continue
+            }
+            .Err(_) => if rx.len() > MAX_REPLY_HEAD { fail Fault.Garbled { why: "the head is too large" } },
+        }
+        if !hear(mut line, mut rx, deadline, silence_ms)? { fail Fault.Dropped { why: "the server closed the connection without an answer" } }
+        seen = true
+    }
+}
+
+/// Waits for more bytes. Returns false at the end of the connection.
+priv fn hear(mut line: lumen.Lumen, mut rx: std.bytes.Bytes, deadline: u64, silence_ms: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fault } {
+    line.read(mut rx, std.num.min(deadline, lumen.deadline_in(silence_ms))) catch { fault => fail socket_fault(fault, "") }
+}
+
+/// Sends `message` and reads the answer. The flag tells whether the connection can carry another call.
+/// `seen` becomes true when the server starts to answer.
+priv fn converse(mut line: lumen.Lumen, s: Settings, request: Request, message: std.bytes.Bytes, deadline: u64, mut seen: bool) -> (Response, bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fault }
+{
+    line.write(message, std.num.min(deadline, lumen.deadline_in(s.socket_timeout_ms))) catch { fault => fail socket_fault(fault, "") }
+    let limit = std.num.min(s.max_response, request.max_bytes)
+    let rx = std.bytes.Bytes.new()
+    let head = read_head(mut line, mut rx, request.method is .Head, deadline, s.socket_timeout_ms, mut seen)?
+    let headers = http.from_fetch_headers(head.headers) catch { _ => fail Fault.Garbled { why: "a header is not HTTP" } }
+    if !(head.framing is .Empty) && is_packed(headers) && request.headers.get("Accept-Encoding") is .None { fail Fault.Garbled { why: "the answer is compressed, although nobody asked for that" } }
+    rx.consume(head.body_start)
+    let body = std.bytes.Bytes.new()
+    let whole = match head.framing {
+        .Empty => true,
+        .Sized { len } => {
+            if len > limit { fail Fault.TooLarge { limit } }
+            while rx.len() < len { if !hear(mut line, mut rx, deadline, s.socket_timeout_ms)? { fail Fault.Dropped { why: "the answer is shorter than announced" } } }
+            body.push_bytes(rx.view_range(0, len))
+            rx.consume(len)
+            true
+        }
+        .Chunked => {
+            let decoder = http.ChunkedDecoder.new()
+            loop {
+                let used = decoder.feed_bounded(rx.view_of(), mut body, limit) catch {
+                    http.BadReply { .. } => fail Fault.Garbled { why: "a chunk is not HTTP" },
+                    http.BodyTooLarge { .. } => fail Fault.TooLarge { limit },
+                }
+                rx.consume(used)
+                if decoder.is_done() { break }
+                if !hear(mut line, mut rx, deadline, s.socket_timeout_ms)? { fail Fault.Dropped { why: "the answer ends in the middle" } }
+            }
+            true
+        }
+        .UntilClose => {
+            while hear(mut line, mut rx, deadline, s.socket_timeout_ms)? { if rx.len() > limit { fail Fault.TooLarge { limit } } }
+            if rx.len() > limit { fail Fault.TooLarge { limit } }
+            body.push_bytes(rx.view_of())
+            rx.clear()
+            false
+        }
+    }
+    let closes = head.minor == 0 || headers.get_all("Connection").any({ v => std.text.ascii_lower_str(v).contains("close") })
+    (Response { status: head.status, headers, body: std.bytes.Bytes.into_vec(move body) }, whole && !closes && rx.is_empty())
+}
+
+priv fn is_packed(headers: http.ClientHeaders) -> bool { headers.get_all("Content-Encoding").any({ v => !v.trim().is_empty() && !v.trim().eq_ignore_ascii_case("identity") }) }

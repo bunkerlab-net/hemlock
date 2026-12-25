@@ -1,0 +1,96 @@
+/// The spans of a request and of its database calls.
+namespace heart
+
+/// The trace that the caller named with `traceparent`.
+priv fn caller_trace(req: http.Request) -> otel.SpanContext needs { pulse.Tracer } {
+    if !pulse.Tracer.is_on() { return otel.SpanContext.invalid() }
+    let parent = req.header("traceparent") ?? return otel.SpanContext.invalid()
+    otel.extract_trace_context_from_str(parent, req.header("tracestate") ?? "") ?? otel.SpanContext.invalid()
+}
+
+/// Opens the span of a request that arrived at `start_ns` on the monotonic clock. It has the pattern of
+/// the route and never the path, because a path can hold a code.
+priv fn enter_request(route: aorta.Route, scheme: aorta.Scheme, start_ns: u64) needs { pulse.Chart, pulse.Tracer, std.sys.Clock } {
+    if !pulse.Tracer.is_on() { return }
+    let wall = std.num.max(std.sys.Clock.wall().ns, 0).to_u64()
+    let method = route.method.name()
+    pulse.Chart.enter("$method ${route.pattern}", .Server, wall.saturating_sub(std.sys.Clock.now().saturating_sub(start_ns)))
+    pulse.Chart.describe("http.request.method", method)
+    pulse.Chart.describe("http.route", route.pattern)
+    pulse.Chart.describe("url.scheme", scheme.text())
+}
+
+priv fn leave_request(status: u16) needs { pulse.Chart } {
+    pulse.Chart.describe_number("http.response.status_code", status.to_i64())
+    // A refused request is no failure of the server.
+    if status < 500 { return pulse.Chart.leave(.None) }
+    let problem = "$status"
+    pulse.Chart.leave(.Some(problem))
+}
+
+/// The first word of a statement, such as `SELECT`.
+priv fn verb_of(statement: str) -> str {
+    let text = statement.trim_start()
+    let end: u64 = 0
+    while end < text.len() && std.text.is_ascii_alpha(text.byte(end)) { end += 1 }
+    if end == 0 { "SQL" } else { std.text.ascii_upper_str(text[..end].clone()) }
+}
+
+priv fn enter_call(statement: str, dialect: sql.Dialect) needs { pulse.Chart } {
+    pulse.Chart.enter(verb_of(statement), .Client, 0)
+    pulse.Chart.describe("db.system.name", if dialect is .Postgres { "postgresql" } else { "sqlite" })
+    // The statement has placeholders. The values never get here.
+    pulse.Chart.describe("db.query.text", statement)
+}
+
+priv fn leave_call(failed: bool) needs { pulse.Chart } { pulse.Chart.leave(if failed { .Some("database_error") } else { .None }) }
+
+/// Gives each database call a span.
+priv layer Endoscope: sql.Db needs { sql.Db, pulse.Chart, pulse.Tracer } {
+    fn dialect() -> sql.Dialect { sql.Db.dialect() }
+
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        if !pulse.Tracer.sees_database() { return sql.Db.run(tx, kind, s, params, stmt_id)? }
+        enter_call(s, sql.Db.dialect())
+        let result = try sql.Db.run(tx, kind, s, params, stmt_id)
+        leave_call(result is .Err(_))
+        result?
+    }
+
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } {
+        if !pulse.Tracer.sees_database() || ops.is_empty() { return sql.Db.run_batch(tx, ops)? }
+        enter_call(ops[0].sql, sql.Db.dialect())
+        pulse.Chart.describe_number("db.operation.batch.size", ops.len().to_i64())
+        let result = try sql.Db.run_batch(tx, ops)
+        leave_call(result is .Err(_))
+        result?
+    }
+
+    fn exec_script(s: str) fails { sql.Error } { sql.Db.exec_script(s)? }
+
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } {
+        if !pulse.Tracer.sees_database() { return sql.Db.begin(mode)? }
+        enter_call("BEGIN", sql.Db.dialect())
+        let result = try sql.Db.begin(mode)
+        leave_call(result is .Err(_))
+        result?
+    }
+
+    fn commit(tx_id: u64) fails { sql.Error } {
+        if !pulse.Tracer.sees_database() { return sql.Db.commit(tx_id)? }
+        enter_call("COMMIT", sql.Db.dialect())
+        let result = try sql.Db.commit(tx_id)
+        leave_call(result is .Err(_))
+        result?
+    }
+
+    fn rollback(tx_id: u64) fails { sql.Error } {
+        if !pulse.Tracer.sees_database() { return sql.Db.rollback(tx_id)? }
+        enter_call("ROLLBACK", sql.Db.dialect())
+        let result = try sql.Db.rollback(tx_id)
+        leave_call(result is .Err(_))
+        result?
+    }
+
+    fn run_savepoint(tx_id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } { sql.Db.run_savepoint(tx_id, op, seq)? }
+}

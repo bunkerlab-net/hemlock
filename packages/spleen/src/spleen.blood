@@ -1,0 +1,120 @@
+/// Secrets that realm settings name as `${vault.key}` instead of holding them.
+///
+/// Each secret is one file. Kubernetes replaces the files of a mounted Secret while the server runs,
+/// so nothing is kept in memory and every use reads the file.
+namespace spleen
+
+/// The largest secret. Kubernetes allows no more in one Secret.
+priv const MAX_SECRET: u64 = 1_048_576
+
+/// How often to look again when a file goes away between finding and reading it.
+priv const ATTEMPTS: u64 = 3
+
+/// How the name of a file follows from the realm and the key.
+@derive(Copy, Eq, Show)
+pub enum KeyRule {
+    /// `realm_key`, where an underscore inside either part is doubled.
+    RealmUnderscoreKey,
+    /// The key alone, with doubled underscores. All realms share such secrets.
+    KeyOnly,
+    /// The file `key` in the folder `realm`.
+    RealmFolder,
+}
+
+/// The rule that Keycloak calls `name`.
+pub fn KeyRule.from_name(name: str) -> Option<KeyRule> {
+    match name {
+        "REALM_UNDERSCORE_KEY" => .Some(.RealmUnderscoreKey),
+        "KEY_ONLY" => .Some(.KeyOnly),
+        "REALM_FILESEPARATOR_KEY" => .Some(.RealmFolder),
+        _ => .None,
+    }
+}
+
+pub shareable service Vault default Vault.Empty {
+    /// The secret `key` of the realm named `realm`, if the vault has it.
+    fn secret(realm: str, key: str) -> Option<str>
+}
+
+/// The server has no vault.
+pub layer Vault.Empty: Vault {
+    fn secret(_realm: str, _key: str) -> Option<str> { .None }
+}
+
+/// The key in `${vault.key}`, or `None` for every other text.
+pub fn vault_key(value: str) -> Option<str> {
+    if !value.starts_with("$${vault.") || !value.ends_with("}") || value.len() < 10 { return .None }
+    let key = value[8..value.len() - 1]
+    if key.is_empty() || key.contains("\n") || key.contains("\r") { .None } else { .Some(key.clone()) }
+}
+
+/// What a setting of `realm` really says: the secret for `${vault.key}`, and every other value as it
+/// is. A `${vault.key}` without a secret also stays as it is, so the other side refuses it.
+pub fn Vault.reveal(realm: str, value: str) -> str needs { Vault } {
+    let key = vault_key(value) ?? return value.clone()
+    Vault.secret(realm, key) ?? value.clone()
+}
+
+/// Whether `name` is one plain file or folder name. Kubernetes uses names with two dots at the start for
+/// its own folders in a mounted volume.
+priv fn is_plain(name: str) -> bool {
+    !name.is_empty() && name != "." && !name.starts_with("..") && !name.contains("/") && !name.contains("\\") && !name.contains("\0")
+}
+
+priv fn doubled(name: str) -> str { name.replace("_", "__") }
+
+/// The path below the folder of the vault, or `None` if a name could lead out of it or to the file of
+/// another realm.
+pub fn KeyRule.path(rule: KeyRule, realm: str, key: str) -> Option<str> {
+    match rule {
+        // The key `_b` of the realm `a` would have the same file as the key `b` of the realm `a_`.
+        .RealmUnderscoreKey => if key.starts_with("_") { .None } else { plain("${doubled(realm)}_${doubled(key)}") },
+        .KeyOnly => plain(doubled(key)),
+        .RealmFolder => if is_plain(realm) && is_plain(key) { .Some("$realm/$key") } else { .None },
+    }
+}
+
+priv fn plain(name: str) -> Option<str> { if is_plain(name) { .Some(name.clone()) } else { .None } }
+
+/// Reads `path` in `dir`, following links as long as they stay inside. `None` means that there is no
+/// such file.
+priv fn read_inside(dir: str, path: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let home = std.sys.Fs.resolve(dir)?
+    let file = std.sys.Fs.resolve("$home/$path")?
+    let inside = if home == "/" { home.clone() } else { "$home/" }
+    if !file.starts_with(inside) { fail std.sys.io(.Denied, "the file is outside of the vault") }
+    let bytes = std.sys.Fs.read_regular_bounded(file, MAX_SECRET)?
+    if bytes.is_empty() { fail std.sys.io(.Invalid, "the file is empty") }
+    .Some(std.text.from_utf8_slice(bytes.view_of()) catch { std.Malformed { .. } => fail std.sys.io(.Invalid, "the file is not text in UTF-8") })
+}
+
+/// Reads secrets from files in `dir`. The first rule that finds a file decides.
+pub layer Vault.Files(dir: str, rules: Vec<KeyRule>): Vault needs { std.sys.Fs, std.Log } {
+    fn secret(realm: str, key: str) -> Option<str> {
+        let paths: Vec<str> = []
+        for rule in rules {
+            let .Some(path) = rule.path(realm, key) else {
+                std.Log.log(.Warn, "spleen", "a vault key is not a file name", [.Str("hemlock.vault.key", key), .Str("kc.realmName", realm)])
+                return .None
+            }
+            paths.push(path)
+        }
+        for path in paths {
+            for attempt in 0..ATTEMPTS {
+                match try read_inside(dir, path) {
+                    .Ok(found) => return found,
+                    .Err(fault) => {
+                        if fault.kind is .NotFound && attempt + 1 < ATTEMPTS { continue }
+                        if !(fault.kind is .NotFound) {
+                            let reason = "$fault"
+                            std.Log.log(.Warn, "spleen", "could not read a secret", [.Str("file.name", path), .Str("error.message", reason)])
+                        }
+                        break
+                    }
+                }
+            }
+        }
+        std.Log.log(.Warn, "spleen", "the vault does not have a secret", [.Str("hemlock.vault.key", key), .Str("kc.realmName", realm)])
+        .None
+    }
+}
