@@ -4,23 +4,42 @@ OpenID Connect and OAuth 2.0: which claims a user has for a client, the tokens t
 
 ## Endpoints
 
-`vein.realm` answers what needs no login:
+Addresses are below `/realms/{realm}`, and `…` stands for `protocol/openid-connect`.
 
-| Endpoint | Answer |
-|---|---|
-| `GET /realms/{realm}` | Name, RS256 key and addresses, for old clients |
-| `GET /realms/{realm}/clients/{client_id}/redirect` | Sends a browser to the address of a client |
-| `GET /realms/{realm}/protocol/openid-connect/certs` | The public keys, as a JSON Web Key Set |
+| Namespace | Addresses | Answers |
+|---|---|---|
+| `vein.realm` | the realm itself, `clients/{client_id}/redirect`, `…/certs` | The realm for old clients, the way to a client, the public keys |
+| `vein.doorstep` | `…/auth` | The first page of a login, or the answer to the client |
+| `vein.counter` | `…/token`, `…/token/introspect`, `…/userinfo`, `…/revoke`, `clients-managements/*` | Tokens for codes, refresh tokens and clients themselves, and what is known about a token |
+| `vein.discharge` | `…/logout` with a refresh token, `…/logout/backchannel-logout` | The end of a session |
+| `vein.window` | `…/login-status-iframe.html`, `…/3p-cookies/*`, `…/oauth/oob` | Pages for frames, and the page that shows a code |
+| `vein.signboard` | `.well-known/*` | Discovery |
 
-`vein.doorstep` is the authorization endpoint:
+Start a new endpoint with [`hilum`](../hilum/README.md), and get the `Address` from `vein.realm.address_of(stay)`.
 
-| Endpoint | Answer |
-|---|---|
-| `GET` and `POST /realms/{realm}/protocol/openid-connect/auth` | The first page of a login, or the answer to the client |
+- **A login:** `vein.doorstep` reads the parameters in `read`, where request objects and pushed requests plug in at `check_object`. `vein.Reception` is the part of OpenID Connect in a login: consent, the answer to the client, and what it hears when nobody logs in.
+- **A client:** `vein.borrow_plan(stay, client_id)` returns its plan from memory, for every endpoint.
+- **Which client asks:** `vein.counter.identify(stay, form, report, now)` finds the client and checks its proof in the way that its flow allows. It returns the plan, which the caller releases. An assertion works once across all replicas.
+- **A new grant** needs a row in `GRANTS` of `counter.blood`. Discovery reads that table.
+- **Discovery** names an endpoint if the server has a route for it, and with the login page and the logout page everything that needs them. So it needs no change when a package connects its routes.
 
-It reads the parameters in `read`, where request objects and pushed requests plug in at `check_object`. `vein.Reception` is the part of OpenID Connect in a login: consent, the answer to the client, and what it hears when nobody logs in. `vein.borrow_plan(stay, client_id)` returns the plan of a client from memory, for every endpoint.
+### Addresses of clients
 
-Each endpoint of `vein.realm` needs one database query for a realm in memory, and the redirect one more for the client. Start a new endpoint with [`hilum`](../hilum/README.md), and get the `Address` from `vein.realm.address_of(stay)`.
+`vein.source_of(client)` says who chose the addresses in a client's settings, and every [call](../../docs/architecture.md#calls-to-other-servers) to one of them must pass it on to `cannula`. An administrator made every client so far, so their addresses may lead anywhere. A client that registers itself is a stranger, and dynamic registration has to say so in that function. When a client names a server of its own, in `clients-managements/register-node` or with a request for tokens, only the host in the admin URL is the choice of the administrator. Any other host may be in a private network, but not on this machine.
+
+### Keys of clients
+
+A client can keep its keys at an address (`use.jwks.url`). `vein.keyring.refresh` puts them into the plan. All replicas together ask a client at most once in 10 seconds, also after a failure, and keep its keys for a day. If the client does not answer for that long, it has no keys any more. A key that nobody knows is a reason to ask again. An administrator can change both times. The call takes up to 5 seconds, so never make it in a transaction.
+
+### Notices about a logout
+
+`vein.farewell.end` removes a session and stores the event in one transaction, and hands a notice for each client in the session to `Herald`. Only the request that removed the session does that, so each client hears once. Eight tasks of the server deliver the notices, at most two at the same time to one client, and each may take 5 seconds. Nobody who signs out waits for them.
+
+Notices are kept in memory, at most 4,096 of them and at most 512 for one client. One that waits until its token has expired is not sent. A server that stops spends up to 5 seconds on those that wait, and a server that crashes loses them. The sessions are over in either case, so refresh tokens and introspection fail at once, and an access token lasts until it expires. Each notice that a client did not take is in the log with the reason, and `hemlock_logout_notices_lost_total` counts it. Nothing is sent twice, because the client may have done its work before a connection broke.
+
+### Orders of an administrator
+
+`vein.farewell.order` and `order_all` tell the admin URL of a client that all its sessions are over, that older tokens no longer count, or nothing but a test whether it answers. The order goes to each server that the client registered in time, or else to the URL itself. The administrator waits, so all calls together may take 20 seconds, and the answer has the addresses that took the order and those that did not. Store the new `notBefore` first: then Hemlock refuses the old tokens whatever the client does.
 
 ## What a caller does
 
@@ -63,7 +82,7 @@ The notes of a session carry what the login knew.
 
 When a client is in the session already, a new login overwrites the notes that it sets. The others stay, except `SSO_AUTH`.
 
-A client that encrypts and has `use.jwks.url` on keeps its keys at an address. The caller reads them from there and puts them into `plan.client_keys`.
+A client that encrypts and has `use.jwks.url` on keeps its keys at an address. `vein.keyring.refresh_for_sealing` puts them into the plan before a token is made.
 
 A client with a service account needs the client scope `service_account`. Whoever switches the account on gives it to the client.
 
@@ -86,4 +105,6 @@ A client with a service account needs the client scope `service_account`. Whoeve
 
 ## Cost
 
-With the plan and the keys in memory, for a user with nested groups and roles: a code exchange takes 6 round trips to the database, a refresh 5, with or without rotation, and UserInfo 5. `cost_tests.blood` prints the times and fails if the numbers grow.
+With the plan and the keys in memory, for a user with nested groups and roles: a code exchange takes 6 round trips to the database, a refresh 5, with or without rotation, and UserInfo 5. A whole request for a user without groups takes 4 for a refresh, UserInfo or introspection, and 8 for `client_credentials`. An event that the realm stores adds its own. `cost_tests.blood` prints the numbers and fails if they grow.
+
+Stored events cost the most on SQLite. It has one writer at a time, and after each write the other connections read all table definitions again. Keycloak does not store refreshes, UserInfo and introspection unless the realm names these events, and neither does Hemlock. `treadmill` takes `--form` and `--bearer` to measure these endpoints.

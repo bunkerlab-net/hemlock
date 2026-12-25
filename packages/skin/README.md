@@ -33,8 +33,7 @@ let body = skin.login_page(frame, skin.LoginView { username: "ada", error: tongu
 
 ### Security keys and passkeys
 
-Browsers offer these to scripts only, so their pages load the one script of this package. `Stay.page_with_script` in `hilum`
-does what this takes:
+Browsers offer these to scripts only, so their pages load this script. `Stay.page_with_script` in `hilum` does what this takes:
 
 - Set `script` in the frame to the address of `Asset.script`, which `Asset.for_name` serves. The page then loads it.
 - Send `SCRIPT_SECURITY_POLICY` with the page. It adds `script-src 'self'`, and nothing else has to change.
@@ -62,6 +61,15 @@ challenge was used, so the server has to answer with a new page.
 
 No page is drawn for this yet. `mirror.passkey` has small ones for trying the script.
 
+### Frames and the end of a logout
+
+`Asset.iris()` is the script for pages that work inside or around frames. `iris_page(script, role)` draws a page for a frame
+of an application: the session status of OpenID Connect Session Management, and the two steps of the test for third-party
+cookies. Send `IRIS_SECURITY_POLICY` with it, because any site may show it. `farewell_page` loads the logout page of each
+application in a frame and then goes on. Without the script it has a link.
+
+### Pages
+
 | Page | Keycloak template |
 | --- | --- |
 | `login_page`, `login_username_page`, `login_password_page` | `login`, `login-username`, `login-password` |
@@ -72,6 +80,7 @@ No page is drawn for this yet. `mirror.passkey` has small ones for trying the sc
 | `relay_page` | The page of `form_post` |
 | `info_page`, `error_page`, `code_page`, `CLI_SPLASH` | `info`, `error`, `code`, `cli_splash` |
 | `expired_page`, `logout_page`, `consent_page` | `login-page-expired`, `logout-confirm`, `login-oauth-grant` |
+| `farewell_page` | `frontchannel-logout` |
 
 Not drawn yet, with the unit of [order.md](../../docs/parity/order.md) that needs them:
 
@@ -82,7 +91,6 @@ Not drawn yet, with the unit of [order.md](../../docs/parity/order.md) that need
 | `register`, `login-update-profile`, `terms`, `delete-credential`, `delete-account-confirm` | U21 |
 | `webauthn-authenticate`, `webauthn-register`, `webauthn-error`, `passkeys`, `login-passkeys-conditional-authenticate` | U22 |
 | `login-x509-info` | U26 |
-| `frontchannel-logout` | U27 |
 | `login-oauth2-device-verify-user-code` | U30 |
 | `saml-post-form` | U42 |
 | `idp-review-user-profile`, `login-idp-link-confirm`, `login-idp-link-confirm-override`, `login-idp-link-email`, `link-idp-action` | U43 |

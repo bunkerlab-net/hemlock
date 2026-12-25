@@ -1,0 +1,426 @@
+/// Which client sends a request, and how it proves that: with a secret, a signed assertion or a certificate.
+///
+/// The realm binds a flow with the ways that it allows, and each client has one of them. As in Keycloak, every
+/// way of the flow looks at the request, and the one that belongs to the client decides.
+namespace vein.badge
+
+pub const SECRET: str = "client-secret"
+pub const JWT: str = "client-jwt"
+pub const SECRET_JWT: str = "client-secret-jwt"
+pub const CERTIFICATE: str = "client-x509"
+
+/// The only `client_assertion_type` for clients (RFC 7523).
+pub const JWT_BEARER: str = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
+
+/// How far the clock of a client may be off, in seconds.
+priv const SKEW: i64 = 15
+/// How long an assertion may be valid unless the client says otherwise, in seconds.
+priv const MAX_AGE: i64 = 60
+
+/// What the server knows about client authentication besides the realm.
+pub shareable service Ward {
+    /// Where a proxy puts the certificates of clients.
+    fn desk() -> vein.passport.Desk
+    /// The authorities that the server trusts for certificates of clients.
+    fn roots() -> Vec<clot.Certificate>
+}
+
+pub layer Ward.Of(desk: vein.passport.Desk, roots: Vec<clot.Certificate>): Ward {
+    fn desk() -> vein.passport.Desk { desk.clone() }
+    fn roots() -> Vec<clot.Certificate> { roots.clone() }
+}
+
+/// An assertion that has been read, and not checked.
+priv struct Assertion {
+    text: str,
+    algorithm: str,
+    kid: Option<str>,
+    claims: vein.claim.Claims,
+}
+
+/// What came of one way to prove it. It is a refusal unless the way says `.None` itself: another way may have
+/// found the client before, and then a way that saw nothing must not let it in.
+priv struct Finding {
+    /// The place of the client in the plans of [[identify]].
+    client: Option<u64> = .None,
+    refusal: Option<vein.Refusal> = .Some(unnamed()),
+    /// Why, for the event.
+    detail: str = "",
+}
+
+/// The request does not say which client it is from.
+priv fn unnamed() -> vein.Refusal { bad_assertion("Missing client_id parameter") }
+
+/// A parameter of the request, or `.None` if it has none. Of several, the first one counts.
+pub fn first(form: Vec<(str, str)>, name: str) -> Option<str> {
+    for own in form { if own.0 == name { return .Some(own.1.clone()) } }
+    .None
+}
+
+priv const NOBODY: str = "Invalid client or Invalid client credentials"
+priv const ODD_ALGORITHM: str = "Invalid signature algorithm"
+
+priv fn unknown() -> vein.Refusal { vein.Refusal { status: 401, error: "invalid_client", description: NOBODY, event: plasma.error.CLIENT_NOT_FOUND } }
+
+priv fn disabled() -> vein.Refusal { vein.Refusal { status: 401, error: "invalid_client", description: NOBODY, event: plasma.error.CLIENT_DISABLED } }
+
+/// The client has shown nothing that this way could check.
+priv fn unproven() -> vein.Refusal { vein.Refusal { status: 401, error: "invalid_client", description: NOBODY, event: plasma.error.INVALID_CLIENT_CREDENTIALS } }
+
+priv fn wrong_secret(description: str) -> vein.Refusal {
+    vein.Refusal { status: 401, error: "unauthorized_client", description: description.clone(), event: plasma.error.INVALID_CLIENT_CREDENTIALS }
+}
+
+priv fn bad_assertion(description: str) -> vein.Refusal { vein.refuse("invalid_client", description, plasma.error.INVALID_CLIENT_CREDENTIALS) }
+
+/// The way that belongs to a client. A public client only says its name.
+fn way_of(client: plasma.Client) -> str {
+    if client.public_client ?? false { return SECRET }
+    client.client_authenticator_type.clone() ?? SECRET
+}
+
+/// The user name and password of `Authorization: Basic`, in the form encoding of RFC 6749, section 2.3.1.
+priv fn basic(header: str) -> Option<(str, str)> fails { vein.Refusal } {
+    let at = header.find(" ") ?? return .None
+    let scheme = header[..at].clone()
+    if std.text.ascii_lower_str(scheme) != "basic" { return .None }
+    let bytes = std.enc.base64_decode_vec_with(header[at + 1..].trim(), .Standard, .Lenient) catch { std.Malformed { .. } => return .None }
+    let text = std.text.from_utf8_lossy(bytes)
+    let colon = text.find(":") ?? return .None
+    let name = ""
+    let secret = ""
+    try { std.url.decode_component(text[..colon], mut name)?; std.url.decode_component(text[colon + 1..], mut secret)? } catch {
+        std.Malformed { .. } => fail vein.refuse("unauthorized_client", "Unexpected error when authenticating client", plasma.error.INVALID_CLIENT_CREDENTIALS)
+    }
+    .Some((name, secret))
+}
+
+/// Reads an assertion without checking it.
+priv fn read(text: str) -> Option<Assertion> {
+    let parts = std.text.split(text, ".")
+    if parts.len() != 3 { return .None }
+    let head = std.enc.base64_decode_vec(parts[0], .UrlNoPad) catch { _ => return .None }
+    let payload = std.enc.base64_decode_vec(parts[1], .UrlNoPad) catch { _ => return .None }
+    let .Some(header) = vein.claim.Claim.parse(std.text.from_utf8_lossy(head)) else { return .None }
+    let .Map(entries) = header else { return .None }
+    let claims = vein.claim.Claims.parse(payload) catch { _ => return .None }
+    let kid = vein.claim.text_of(entries.get_cloned("kid"))
+    .Some(Assertion { text: text.clone(), algorithm: vein.claim.text_of(entries.get_cloned("alg")), kid: if kid.is_empty() { .None } else { .Some(kid) }, claims })
+}
+
+/// The bytes are compared through digests, so the time tells nothing about the secret or its length.
+priv fn is_same(given: str, own: str) -> bool { std.crypto.ct_eq(std.crypto.sha256(given), std.crypto.sha256(own)) }
+
+/// Whether the secret of the client has run out (`client.secret.expiration.time`, in seconds since 1970).
+priv fn is_secret_expired(client: plasma.Client, now: i64) -> bool {
+    let end = vein.seconds(client, "client.secret.expiration.time")
+    end > 0 && end < vein.to_seconds(now)
+}
+
+/// A secret in the settings of a client, which can be in the vault. A name that the vault does not know is no
+/// secret, so the answer is `""` then.
+priv fn unlocked(plan: vein.plan.Plan, value: str) -> str needs { spleen.Vault } {
+    let key = spleen.vault_key(value) ?? return value.clone()
+    spleen.Vault.secret(plan.realm.realm ?? "", key) ?? ""
+}
+
+/// The secret from before the last rotation, while it still counts.
+priv fn rotated_secret(plan: vein.plan.Plan, now: i64) -> Option<str> needs { aorta.Genome, spleen.Vault } {
+    if !aorta.Genome.is_on(.ClientSecretRotation) { return .None }
+    let client = plan.client
+    if vein.attribute(client, "client.secret.rotated.creation.time").trim().is_empty() || vein.seconds(client, "client.secret.rotated.expiration.time") < vein.to_seconds(now) { return .None }
+    let old = unlocked(plan, vein.attribute(client, "client.secret.rotated"))
+    if old.trim().is_empty() { .None } else { .Some(old) }
+}
+
+/// Checks a secret that came in the header (`client_secret_basic`) or in the form (`client_secret_post`).
+priv fn check_secret(plan: vein.plan.Plan, given: Option<(str, str)>, mut report: hilum.Report, now: i64) -> Option<vein.Refusal> needs { aorta.Genome, spleen.Vault } {
+    let client = plan.client
+    if client.public_client ?? false { return .None }
+    let wrong = Option.Some(wrong_secret(NOBODY))
+    let .Some((secret, method)) = given else { return wrong }
+    let own = unlocked(plan, client.secret ?? "")
+    if own.is_empty() { return wrong }
+    let wanted = vein.attribute(client, "client.secret.authentication.allowed.method")
+    if !wanted.trim().is_empty() && wanted != method {
+        return .Some(wrong_secret("Invalid method used to get client secret. Client requires method '$wanted' to obtain client secret from the request"))
+    }
+    if is_secret_expired(client, now) { return wrong }
+    if is_same(secret, own) { return .None }
+    let .Some(old) = rotated_secret(plan, now) else { return wrong }
+    if !is_same(secret, old) { return wrong }
+    report.detail(plasma.detail.CLIENT_AUTH_DETAIL, "rotated_secret")
+    .None
+}
+
+/// A key of the client and where it came from.
+priv struct ClientKey {
+    key: clot.Jwk,
+    /// Whether it stands in the client's own settings as a certificate. Then it needs no name in the token.
+    is_certificate: bool = false,
+}
+
+/// The keys with which the client signs.
+priv fn keys_of(plan: vein.plan.Plan) -> Vec<ClientKey> {
+    let client = plan.client
+    if !plan.client_keys.is_empty() {
+        let all = clot.jwks_from_json(plan.client_keys) catch { _ => return [] }
+        // Keys at an address of the client may leave out what they are for.
+        let is_remote = vein.has_flag(client, "use.jwks.url")
+        return [ClientKey { key: key.clone() } for key in all if (key.usage ?? "") == "sig" || (is_remote && key.usage.is_none())]
+    }
+    if vein.has_flag(client, "use.jwks.url") || vein.has_flag(client, "use.jwks.string") { return [] }
+    let certificate = vein.attribute(client, "jwt.credential.certificate")
+    let public = vein.attribute(client, "jwt.credential.public.key")
+    // Nobody could say which one counts.
+    if certificate.is_empty() == public.is_empty() { return [] }
+    let key = try { if public.is_empty() { clot.Certificate.from_pem(certificate)?.key.clone() } else { clot.Platelet.from_pem(public)? } } catch { _ => return [] }
+    let kid = vein.attribute(client, "jwt.credential.kid")
+    if kid.is_empty() { kid = key.key_id() }
+    [ClientKey { key: clot.Jwk { key: move key, kid: .Some(kid), alg: .None, usage: .Some("sig") }, is_certificate: !certificate.is_empty() }]
+}
+
+/// The algorithm that a key without `alg` is taken for.
+priv fn algorithm_of(key: clot.Jwk) -> str {
+    if key.alg is .Some(own) { return own.clone() }
+    match key.key.kind() {
+        .Rsa { .. } => "RS256",
+        .Ec { curve } => match curve.len() { 32 => "ES256", 48 => "ES384", _ => "ES512" },
+        .MlDsa { .. } => "",
+        _ => "EdDSA",
+    }
+}
+
+/// The key that the assertion names. Without a name, the first one for its algorithm.
+priv fn choose(keys: Vec<ClientKey>, assertion: Assertion) -> Option<ClientKey> {
+    for own in keys { if own.key.kid == assertion.kid && own.key.alg == .Some(assertion.algorithm.clone()) { return .Some(own.clone()) } }
+    for own in keys { if own.key.kid == assertion.kid { return .Some(own.clone()) } }
+    if assertion.kid.is_some() { return .None }
+    for own in keys { if algorithm_of(own.key) == assertion.algorithm { return .Some(own.clone()) } }
+    for own in keys { if own.is_certificate { return .Some(own.clone()) } }
+    .None
+}
+
+priv fn is_signed(assertion: Assertion, key: clot.Jwk) -> bool {
+    if key.alg is .Some(only) { if only != assertion.algorithm { return false } }
+    let token = clot.Jws.parse(assertion.text) catch { _ => return false }
+    (try token.verify(key.key, [token.header.seal])).is_ok()
+}
+
+priv fn is_sealed(assertion: Assertion, secret: str) -> bool {
+    let token = clot.Jws.parse(assertion.text) catch { _ => return false }
+    let factor = clot.Factor.new(secret) catch { _ => return false }
+    let is_right = (try token.verify_shared(factor, [token.header.seal])).is_ok()
+    factor.wipe()
+    is_right
+}
+
+/// Checks the signature of an assertion, with the client's key or with its secret.
+priv fn check_signature(way: str, plan: vein.plan.Plan, assertion: Assertion, mut report: hilum.Report, now: i64) -> Option<vein.Refusal> needs { aorta.Genome, spleen.Vault } {
+    let client = plan.client
+    let seal = clot.Seal.from_name(assertion.algorithm)
+    let wanted = vein.attribute(client, "token.endpoint.auth.signing.alg")
+    let is_shared = if seal is .Some(own) { own.is_symmetric() } else { false }
+    let is_odd = seal.is_none() || (way == JWT && is_shared) || (!wanted.is_empty() && wanted != assertion.algorithm)
+    if is_odd { return .Some(bad_assertion(ODD_ALGORITHM)) }
+    if way == JWT {
+        let .Some(key) = choose(keys_of(plan), assertion) else {
+            return .Some(vein.refuse("invalid_client", "Unable to load public key", "client_credentials_setup_required"))
+        }
+        report.detail(plasma.detail.CLIENT_JWT_KID, key.key.kid.clone() ?? "")
+        return if is_signed(assertion, key.key) { .None } else { .Some(bad_assertion("Client authentication with signed JWT failed: Signature on JWT token failed validation")) }
+    }
+    let own = unlocked(plan, client.secret ?? "")
+    if own.is_empty() || is_secret_expired(client, now) { return .Some(unproven()) }
+    if is_shared && is_sealed(assertion, own) { return .None }
+    if is_shared && rotated_secret(plan, now) is .Some(old) && is_sealed(assertion, old) {
+        report.detail(plasma.detail.CLIENT_AUTH_DETAIL, "rotated_secret")
+        return .None
+    }
+    .Some(vein.refuse("unauthorized_client", "Client authentication with client secret signed JWT failed: Signature on JWT token by client secret failed validation", plasma.error.INVALID_CLIENT_CREDENTIALS))
+}
+
+/// Why the times of an assertion do not fit, or the last second in which it counts.
+priv fn check_times(claims: vein.claim.Claims, max_age: i64, seconds: i64) -> Result<i64, str> {
+    let .Some(end) = claims.expires_at else { return .Err("Token exp claim is required") }
+    let start: Option<i64> = if claims.other.get_cloned("nbf") is .Some(.Number(text)) { phenotype.number.parse_long(text) } else { .None }
+    if seconds > end || (start ?? 0) > seconds + SKEW { return .Err("Token is not active") }
+    let last = end
+    if claims.issued_at is .Some(issued) {
+        if issued > seconds + SKEW { return .Err("Token was issued in the future") }
+        if end <= seconds { return .Err("Token is not active") }
+        if seconds > issued.saturating_add(max_age) { return .Err("Token was issued too far in the past to be used now") }
+        last = std.num.min(last, issued.saturating_add(max_age))
+    } else if end.saturating_sub(seconds) > max_age {
+        return .Err("Token expiration is too far in the future and iat claim not present in token")
+    }
+    .Ok(last)
+}
+
+/// The addresses that an assertion may be for.
+priv fn audiences(issuer: str) -> [str; 5] {
+    let base = "$issuer/protocol/openid-connect"
+    [issuer.clone(), "$base/token", "$base/token/introspect", "$base/ext/par/request", "$base/ext/ciba/auth"]
+}
+
+/// Checks what an assertion says, and that no replica has accepted it before.
+priv fn check_claims(way: str, issuer: str, plan: vein.plan.Plan, claims: vein.claim.Claims, now: i64) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let known = audiences(issuer)
+    if !claims.audience.any({ own => known.any({ mine => mine == own }) }) { return .Some("Invalid token audience") }
+    if claims.audience.len() > 1 { return .Some("Multiple audiences not allowed") }
+    let own_age = (phenotype.number.parse_int(vein.attribute(plan.client, "token.endpoint.auth.signing.max.exp")) ?? 0).to_i64()
+    let last = match check_times(claims, if own_age > 0 { own_age } else { MAX_AGE }, vein.to_seconds(now)) { .Ok(until) => until, .Err(why) => return .Some(why.clone()) }
+    let id = claims.id.clone() ?? ""
+    if id.is_empty() { return .Some("Token jti claim is required") }
+    // The id belongs to the client that chose it, so two clients can have the same one. The clock of the database
+    // says when it goes, and that clock can be ahead of ours.
+    let used = plasma.SingleUseObject { key: "assertion:$way:${plan.key()}:$id", notes: std.BTreeMap.new(), expires_at: last.saturating_add(SKEW + 1).saturating_mul(1_000) }
+    if marrow.once.put(plan.realm_id, used)? { .None } else { .Some("Token reuse detected") }
+}
+
+priv fn release(move plans: Vec<std.sync.Shared<vein.plan.Plan>>) { Vec.drain_with(move plans) { move plan => std.sync.Shared.release(move plan) } }
+
+priv fn place(plans: Vec<std.sync.Shared<vein.plan.Plan>>, client_id: Option<str>) -> Option<u64> {
+    let .Some(id) = client_id else { return .None }
+    for i in 0..plans.len() { if std.sync.Shared.with(plans[i], { own => own.client_id() == id }) { return .Some(i) } }
+    .None
+}
+
+/// What the request shows, before any check.
+priv struct Bench {
+    form: Vec<(str, str)>,
+    /// `client_id` of the form, or else the name in the header.
+    named: Option<str>,
+    /// The secret and the method that brought it.
+    secret: Option<(str, str)>,
+    /// `client_id` of the form or the address. Certificates come with it.
+    asked: Option<str>,
+    assertion: Option<Assertion>,
+}
+
+priv fn look(visit: aorta.Visit, form: Vec<(str, str)>) -> Bench fails { vein.Refusal } {
+    let header = basic(visit.header("Authorization") ?? "")?
+    let named = first(form, "client_id")
+    let secret: Option<(str, str)> = if first(form, "client_secret") is .Some(own) { .Some((own, "client_secret_post")) } else if header is .Some(own) { .Some((own.1.clone(), "client_secret_basic")) } else { .None }
+    let asked = if named.is_some() { named.clone() } else { first(visit.query(), "client_id") }
+    if named.is_none() && header is .Some(own) { named = .Some(own.0.clone()) }
+    Bench { form: form.clone(), named, secret, asked, assertion: if first(form, "client_assertion") is .Some(text) { read(text) } else { .None } }
+}
+
+priv fn by_secret(bench: Bench, plans: Vec<std.sync.Shared<vein.plan.Plan>>, mut report: hilum.Report, now: i64) -> Finding needs { aorta.Genome, spleen.Vault } {
+    let .Some(name) = bench.named else { return Finding {} }
+    report.client(name)
+    let .Some(i) = place(plans, bench.named) else { return Finding { refusal: .Some(unknown()) } }
+    Finding { client: .Some(i), refusal: std.sync.Shared.with(plans[i], { plan => judge_secret(plan, bench.secret, mut report, now) }) }
+}
+
+priv fn judge_secret(plan: vein.plan.Plan, secret: Option<(str, str)>, mut report: hilum.Report, now: i64) -> Option<vein.Refusal> needs { aorta.Genome, spleen.Vault } {
+    if !(plan.client.enabled ?? true) { return .Some(disabled()) }
+    if way_of(plan.client) != SECRET { return .Some(unproven()) }
+    check_secret(plan, secret, mut report, now)
+}
+
+priv fn refused(client: Option<u64>, why: str) -> Finding { Finding { client, refusal: .Some(bad_assertion(why)), detail: why.clone() } }
+
+/// An assertion that the client signed with a key of its own, or with its secret.
+priv fn by_assertion(way: str, issuer: str, bench: Bench, plans: Vec<std.sync.Shared<vein.plan.Plan>>, mut report: hilum.Report, now: i64) -> Finding
+    needs { sql.Db, aorta.Genome, spleen.Vault } fails { sql.Error }
+{
+    let sent = first(bench.form, "client_assertion")
+    if sent.is_some() && bench.assertion.is_none() {
+        let what = if way == JWT { "Client authentication with signed JWT failed" } else { "Client authentication with client secret signed JWT failed" }
+        return Finding { refusal: .Some(vein.refuse(if way == JWT { "invalid_client" } else { "unauthorized_client" }, "$what: the assertion is not a signed token", plasma.error.INVALID_CLIENT_CREDENTIALS)) }
+    }
+    if bench.assertion is .Some(own) {
+        report.detail(plasma.detail.CLIENT_ASSERTION_ID, own.claims.id.clone() ?? "")
+        report.detail(plasma.detail.CLIENT_ASSERTION_ISSUER, own.claims.issuer.clone() ?? "")
+        report.detail(plasma.detail.CLIENT_ASSERTION_SUB, own.claims.subject.clone() ?? "")
+        // Somebody else speaks for the client, which is not for this way.
+        if own.claims.issuer != own.claims.subject { return Finding { refusal: .Some(unproven()) } }
+    }
+    let .Some(type) = first(bench.form, "client_assertion_type") else { return refused(.None, "Parameter client_assertion_type is missing") }
+    if type != JWT_BEARER { return refused(.None, "Parameter client_assertion_type has value '$type' but expected is '$JWT_BEARER'") }
+    let .Some(assertion) = bench.assertion else { return refused(.None, "client_assertion parameter missing") }
+    let subject = assertion.claims.subject.clone()
+    if subject.is_none() { return refused(.None, "Token sub claim is required") }
+    let .Some(i) = place(plans, subject) else { return Finding { refusal: .Some(unknown()) } }
+    let named = first(bench.form, "client_id")
+    if named.is_some() && named != subject { return refused(.None, "client_id parameter does not match authenticated client") }
+    report.client(subject ?? "")
+    let judged: Result<Finding, sql.Error> = std.sync.Shared.with(plans[i], { plan => try judge_assertion(way, issuer, plan, i, assertion, mut report, now) })
+    judged?
+}
+
+priv fn judge_assertion(way: str, issuer: str, plan: vein.plan.Plan, i: u64, assertion: Assertion, mut report: hilum.Report, now: i64) -> Finding
+    needs { sql.Db, aorta.Genome, spleen.Vault } fails { sql.Error }
+{
+    if !(plan.client.enabled ?? true) { return Finding { client: .Some(i), refusal: .Some(disabled()) } }
+    // Another way decides about this client, and the assertion stays good for it.
+    if way_of(plan.client) != way { return Finding { client: .Some(i), refusal: .Some(unproven()) } }
+    if check_signature(way, plan, assertion, mut report, now) is .Some(why) {
+        let detail = if why.description == ODD_ALGORITHM { ODD_ALGORITHM.clone() } else { "" }
+        return Finding { client: .Some(i), refusal: .Some(why.clone()), detail }
+    }
+    if check_claims(way, issuer, plan, assertion.claims, now)? is .Some(why) { return refused(.Some(i), why) }
+    Finding { client: .Some(i), refusal: .None }
+}
+
+priv fn by_certificate(visit: aorta.Visit, bench: Bench, plans: Vec<std.sync.Shared<vein.plan.Plan>>, mut report: hilum.Report, now: i64) -> Finding needs { Ward, std.Log } {
+    let .Some(name) = bench.asked else { return Finding {} }
+    let .Some(i) = place(plans, bench.asked) else { return Finding { refusal: .Some(unknown()) } }
+    report.client(name)
+    std.sync.Shared.with(plans[i], { plan =>
+        if !(plan.client.enabled ?? true) { return Finding { client: .Some(i), refusal: .Some(disabled()) } }
+        if way_of(plan.client) != CERTIFICATE { return Finding { client: .Some(i), refusal: .Some(unproven()) } }
+        let chain = vein.passport.certificates(Ward.desk(), visit) catch {
+            problem => {
+                let reason = "$problem"
+                std.Log.warn("the certificate of a client could not be read", [.Str("error.type", reason), .Str("hemlock.client", name), .Str("http.request.id", visit.request_id)])
+                []
+            }
+        }
+        let is_right = vein.passport.fits(plan.client, chain) && (!vein.passport.wants_authority(plan.client) || vein.passport.is_vouched(plan.client, chain, Ward.roots(), now))
+        Finding { client: .Some(i), refusal: if is_right { .None } else { .Some(unproven()) } }
+    })
+}
+
+/// Finds out which client sent the request, and checks that it is the one. The answer is its plan. Release it.
+///
+/// `form` has the fields of the body, and `report` learns about the client. The caller writes the event of a
+/// refusal, and lets every site read the answer, because no client says which ones may.
+pub fn identify(stay: hilum.Stay, form: Vec<(str, str)>, mut report: hilum.Report, now: i64) -> std.sync.Shared<vein.plan.Plan>
+    needs { sql.Db, aorta.Genome, vein.Shelf, Ward, cannula.Cannula, spleen.Vault, std.Log } fails { vein.Refusal, sql.Error }
+{
+    let bench = look(stay.visit, form)?
+    let plans = Vec.new_linear<std.sync.Shared<vein.plan.Plan>>()
+    defer release(move plans)
+    let subject: Option<str> = if bench.assertion is .Some(own) { own.claims.subject.clone() } else { .None }
+    for name in [bench.named.clone(), subject, bench.asked.clone()] {
+        let .Some(id) = name else { continue }
+        if place(plans, name).is_some() { continue }
+        let .Some(plan) = move vein.borrow_plan(stay, id)? else { continue }
+        let signs = bench.assertion.is_some() && std.sync.Shared.with(plan, { own => way_of(own.client) == JWT })
+        let kid: Option<str> = if bench.assertion is .Some(own) { own.kid.clone() } else { .None }
+        plans.push_linear(if signs { move vein.keyring.refresh(stay, move plan, kid, now)? } else { move plan })
+    }
+    // Every plan of the realm has the same steps. Without a client they no longer matter much.
+    let ways: Vec<str> = if plans.is_empty() { [SECRET, JWT, SECRET_JWT, CERTIFICATE] } else { std.sync.Shared.with(plans[0], { own => own.proofs.clone() }) }
+    let current: Option<u64> = .None
+    for way in ways {
+        let finding = if way == SECRET { by_secret(bench, plans, mut report, now) }
+            else if way == JWT || way == SECRET_JWT { by_assertion(way, stay.issuer(), bench, plans, mut report, now)? }
+            else if way == CERTIFICATE { by_certificate(stay.visit, bench, plans, mut report, now) }
+            else { continue }
+        if finding.client.is_some() { current = finding.client }
+        let .Some(i) = current else { continue }
+        if std.sync.Shared.with(plans[i], { own => way_of(own.client) }) != way { continue }
+        report.detail(plasma.detail.CLIENT_AUTH_METHOD, way)
+        if finding.refusal is .Some(why) {
+            report.detail(plasma.detail.AUTHENTICATION_ERROR_DETAIL, finding.detail)
+            fail why.clone()
+        }
+        if std.sync.Shared.with(plans[i], { own => (own.client.protocol ?? vein.PROTOCOL) != vein.PROTOCOL }) { fail vein.refuse("invalid_client", "Wrong client protocol.", "invalid_client") }
+        return std.sync.Shared.share(plans[i])
+    }
+    fail unknown()
+}

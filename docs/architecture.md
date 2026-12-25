@@ -17,7 +17,7 @@ This page describes the target design. It does not report what works today.
 
 ## Databases and availability
 
-PostgreSQL 19 is the production database, and high availability requires it. SQLite is one local file, so it supports exactly one replica and is for development and single-node use. The server keeps its connections to the file open, one for each worker and at most 16, and opens them when a request first needs the database. The connection that was used last is used next, because it still knows the statements.
+PostgreSQL 19 is the production database, and high availability requires it. SQLite is one local file, so it supports exactly one replica and is for development and single-node use. The server keeps its connections to the file open, one for each worker and at most 16, and opens them when a request first needs the database. The connection that was used last is used next, because it still knows the statements. Requests that write wait for each other before they take a connection, so the others stay free for readers.
 
 Replicas may start, stop and fail in any order:
 
@@ -94,7 +94,7 @@ A browser finds its login by a signed cookie, and its session by a signed token 
 
 1. Readiness fails, so Kubernetes stops sending traffic. Liveness still succeeds.
 2. After a short delay for endpoint updates, the public listener closes and open requests finish, up to the drain limit.
-3. The workers stop, this replica releases its job leases, the last spans go to the collector, and the database pool closes. A collector that does not answer holds this up for about 7 seconds: 5 for a call that is under way, and 2 for the rest.
+3. The workers stop, and this replica releases its job leases. Clients that still have to hear of a logout get 5 seconds. Then the last spans go to the collector, and the database pool closes. A collector that does not answer holds this up for about 7 seconds: 5 for a call that is under way, and 2 for the rest.
 4. The management port closes last, and the process exits with status 0.
 
 No wait on a database socket lasts longer than `HEMLOCK_DB_READ_TIMEOUT_MS`, 10 seconds by default, so a frozen database cannot hold a worker or block these steps. If they still take 15 seconds longer than the shutdown delay and drain limit together, the process ends with status 70.

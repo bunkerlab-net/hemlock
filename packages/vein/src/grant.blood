@@ -12,6 +12,16 @@ pub struct Answer {
     pub refresh: Option<vein.claim.Claims>,
 }
 
+/// What a request turned out to be about. It is filled in on the way, so the event of a refusal has it too.
+pub struct Spoor {
+    pub user_id: str = "",
+    pub session: Option<plasma.UserSession> = .None,
+    /// The refresh token that came, once it was read.
+    pub token: Option<vein.claim.Claims> = .None,
+    /// The `reason` of the event, if it differs from the description of the refusal.
+    pub reason: Option<str> = .None,
+}
+
 /// Whether a client may ask the token endpoint and its neighbours for anything. [[issue]],
 /// [[exchange]], [[refresh]] and [[authorize]] check it too.
 pub fn check_client(client: plasma.Client) fails { vein.Refusal } {
@@ -211,11 +221,13 @@ priv fn create_code(plan: vein.plan.Plan, login: vein.mapper.Login, request: Req
 
 /// Gives tokens for a code. A code works once, whichever replica gets it. A second use ends what the
 /// first one led to, because one of the two was not the client.
-pub fn exchange(niche: stem.key.Niche, address: vein.Address, plan: vein.plan.Plan, code: Option<str>, redirect_uri: Option<str>, verifier: Option<str>, now: i64) -> Answer
+pub fn exchange(niche: stem.key.Niche, address: vein.Address, plan: vein.plan.Plan, code: Option<str>, redirect_uri: Option<str>, verifier: Option<str>, now: i64, mut spoor: Spoor) -> Answer
     needs { sql.Db, std.sys.Clock, std.sys.Random } fails { vein.Refusal, sql.Error, clot.Error, stem.Refused }
 {
     check_client(plan.client)?
     let .Some(text) = code else { fail vein.refuse("invalid_request", "Missing parameter: code", "invalid_code") }
+    // As in Keycloak, the event gives no reason until the session is known.
+    spoor.reason = .Some("")
     let id = code_id(text)
     let taken = marrow.once.consume(plan.realm_id, "code:$id")?
     let .Some(record) = taken else {
@@ -229,9 +241,15 @@ pub fn exchange(niche: stem.key.Niche, address: vein.Address, plan: vein.plan.Pl
     let found = marrow.session.find_with_client(plan.realm_id, session_id, false, plan.key(), vein.lifespan.lifetimes(plan, now))?
     let .Some((session, own)) = found else { fail vein.bad_grant("User session not found", "user_session_not_found") }
     let .Some(bearer) = marrow.bearer.find(plan.realm_id, session.user_id)? else { fail vein.bad_grant("User not found", "user_not_found") }
+    spoor.session = .Some(session.clone())
+    spoor.user_id = session.user_id.clone()
     if !(bearer.user.enabled ?? false) { fail vein.bad_grant("User disabled", "user_disabled") }
     let wanted = vein.note(record.notes, "redirectUri")
-    if !wanted.is_empty() && wanted != (redirect_uri ?? "") { fail vein.bad_grant("Incorrect redirect_uri", "invalid_redirect_uri") }
+    if !wanted.is_empty() && wanted != (redirect_uri ?? "") {
+        spoor.reason = .Some("Parameter 'redirect_uri' did not match originally saved redirect URI used in initial OIDC request. Saved redirectUri: $wanted, redirectUri parameter: ${redirect_uri ?? "null"}")
+        fail vein.bad_grant("Incorrect redirect_uri", "invalid_redirect_uri")
+    }
+    spoor.reason = .None
     if owner != plan.key() { fail vein.bad_grant("Auth error: Found different client_id in clientSession", "invalid_client") }
     if !(plan.client.standard_flow_enabled ?? true) { fail vein.bad_grant("Client not allowed to exchange code", "not_allowed") }
     let .Some(client_session) = own else { fail ended() }
@@ -246,14 +264,16 @@ pub fn exchange(niche: stem.key.Niche, address: vein.Address, plan: vein.plan.Pl
 /// Gives new tokens for a refresh token. `scope` can ask for less than the first token had. When the
 /// realm rotates refresh tokens, one token works as often as `refreshTokenMaxReuse` allows, however
 /// many requests bring it at once.
-pub fn refresh(niche: stem.key.Niche, address: vein.Address, plan: vein.plan.Plan, token: Option<str>, scope: Option<str>, now: i64) -> Answer
+pub fn refresh(niche: stem.key.Niche, address: vein.Address, plan: vein.plan.Plan, token: Option<str>, scope: Option<str>, now: i64, mut spoor: Spoor) -> Answer
     needs { sql.Db, std.sys.Clock, std.sys.Random } fails { vein.Refusal, sql.Error, clot.Error, stem.Refused }
 {
     check_client(plan.client)?
     let .Some(text) = token else { fail vein.refuse("invalid_request", "No refresh token", "invalid_token") }
     vein.scope.check(plan, scope)?
     let old = open(niche, address, plan, text, now)?
+    spoor.token = .Some(old.clone())
     let login = login_of(plan, old, now)?
+    spoor.session = .Some(login.session.clone())
     let is_offline = login.session.offline
     if is_offline && !vein.scope.may_be_offline(plan, login.bearer) { fail bad("Offline session invalid because offline access not granted anymore") }
     // Without organizations in the realm, the tokens say nothing about them.
@@ -284,11 +304,19 @@ priv fn bad(description: str) -> vein.Refusal { vein.bad_grant(description, "inv
 priv fn open(niche: stem.key.Niche, address: vein.Address, plan: vein.plan.Plan, text: str, now: i64) -> vein.claim.Claims
     needs { sql.Db, std.sys.Clock, std.sys.Random } fails { vein.Refusal, sql.Error }
 {
+    let claims = open_any_age(niche, address, plan, text)?
+    if !vein.check.is_active(claims, now) { fail bad("Token is not active") }
+    claims
+}
+
+/// [[open]] for a token that may have expired: a client can still sign its user out with it.
+fn open_any_age(niche: stem.key.Niche, address: vein.Address, plan: vein.plan.Plan, text: str) -> vein.claim.Claims
+    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { vein.Refusal, sql.Error }
+{
     let .Some(claims) = vein.check.open(niche, plan.realm_id, plan.version, text)? else { fail bad("Invalid refresh token") }
     if !vein.check.is_refresh(claims) { fail bad("Invalid refresh token") }
     if claims.issuer != .Some(address.issuer.clone()) { fail bad("Invalid token issuer. Expected '${address.issuer}'") }
     if vein.check.is_stale(plan, claims) { fail bad("Stale token") }
-    if !vein.check.is_active(claims, now) { fail bad("Token is not active") }
     if claims.client_id != .Some(plan.client_id()) { fail bad("Invalid refresh token. Token client and authorized client don't match") }
     if vein.check.is_bound(claims) { fail vein.Refusal { status: 401, error: "unauthorized_client", description: vein.check.NO_CERTIFICATE, event: "not_allowed" } }
     claims

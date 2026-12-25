@@ -1,0 +1,94 @@
+/// Pages for the frames of applications, which tell whether the login in the browser is still the same and
+/// whether the browser lets frames keep cookies. And the page that shows a code to somebody who has to copy it.
+namespace vein.window
+
+pub const STATUS: u32 = 1
+pub const STATUS_INIT: u32 = 2
+pub const FIRST_STEP: u32 = 3
+pub const SECOND_STEP: u32 = 4
+pub const OUT_OF_BAND: u32 = 5
+
+priv fn slot(name: str, place: aorta.Place, description: str, required: bool) -> aorta.Parameter {
+    aorta.Parameter { name: name.clone(), place, description: description.clone(), required }
+}
+
+priv fn route(id: u32, path: str, name: str, summary: str, parameters: Vec<aorta.Parameter>, answers: Vec<aorta.Response>) -> aorta.Route {
+    let all: Vec<aorta.Parameter> = [slot("realm", .Path, "The name of the realm", true)]
+    std.Vec.append_move(mut all, parameters.clone())
+    let responses = answers.clone()
+    responses.push(aorta.Response { status: 404, description: "There is no such realm, or no such version of the page", content: [aorta.Content { schema: .Named("Fault") }] })
+    aorta.Route {
+        id, method: .Get, pattern: "/realms/{realm}/protocol/openid-connect/$path",
+        operation: .Some(aorta.Operation { id: name.clone(), tag: "OpenID Connect", summary: summary.clone(), access: .Open, parameters: all, responses }),
+    }
+}
+
+pub fn routes() -> Vec<aorta.Route> {
+    let page: Vec<aorta.Response> = [aorta.Response { description: "The page", content: [aorta.Content { media: "text/html", schema: .Text }] }]
+    let version: Vec<aorta.Parameter> = [slot("version", .Query, "The version of the page. Browsers keep it for a month then", false)]
+    [
+        route(STATUS, "login-status-iframe.html", "getSessionStatusPage", "A frame that says whether the login has changed", version, page),
+        route(STATUS_INIT, "login-status-iframe.html/init", "checkSessionStatusClient", "Whether an application may ask that frame",
+            [slot("client_id", .Query, "The `clientId` of the application", false), slot("origin", .Query, "The origin of its page", false)],
+            [aorta.Response { status: 204, description: "It may" }, aorta.Response { status: 403, description: "It may not" }]),
+        route(FIRST_STEP, "3p-cookies/step1.html", "startCookieTest", "Leaves a cookie from inside a frame", version, page),
+        route(SECOND_STEP, "3p-cookies/step2.html", "finishCookieTest", "Says whether that cookie arrived", version, page),
+        route(OUT_OF_BAND, "oauth/oob", "showCode", "Shows the outcome of a login to somebody who copies it",
+            [slot("code", .Query, "The code", false), slot("error", .Query, "Why there is none", false)], page),
+    ]
+}
+
+pub fn answer(visit: aorta.Visit) -> aorta.Reply needs { sql.Db, hilum.Memory, vein.Shelf, pulse.Chart, std.Log } fails { aorta.Fault } {
+    match visit.route {
+        STATUS => hilum.within(visit, { stay => try framed(stay, .Status, 4) })?,
+        STATUS_INIT => hilum.within(visit, { stay => try init(stay) })?,
+        FIRST_STEP => hilum.within(visit, { stay => try framed(stay, .AskCookies, 5) })?,
+        SECOND_STEP => hilum.within(visit, { stay => try framed(stay, .TellCookies, 5) })?,
+        OUT_OF_BAND => hilum.within(visit, { stay => .Ok(show_code(stay)) })?,
+        _ => fail aorta.Fault.not_found(),
+    }
+}
+
+/// A page for a frame. The script has a relative address, `depth` folders up, so that it comes from the host that
+/// the application chose for the frame.
+priv fn framed(stay: hilum.Stay, role: skin.IrisRole, depth: u64) -> aorta.Reply fails { aorta.Fault } {
+    let version = asked(stay, "version")
+    if version is .Some(own) && own != hilum.RESOURCE_TAG { fail aorta.Fault.not_found() }
+    let address = "${"../".repeat(depth)}resources/${hilum.RESOURCE_TAG}/login/keycloak.v2/${skin.Asset.iris().name}"
+    let script = skin.Url.web(address) ?? skin.Url.nowhere()
+    let shield = stay.estate.shield.clone()
+    let usual = aorta.Shield {}
+    if shield.content_security_policy == usual.content_security_policy { shield.content_security_policy = skin.IRIS_SECURITY_POLICY.clone() }
+    let reply = aorta.Reply.html(200, skin.iris_page(script, role)).with_shield(shield, .Some(aorta.Openings { any_frame_ancestor: true }))
+    reply.with_header("Cache-Control", if version.is_some() { "max-age=2592000" } else { "no-cache, must-revalidate, no-transform, no-store" })
+}
+
+priv fn asked(stay: hilum.Stay, name: str) -> Option<str> {
+    for own in stay.visit.query() { if own.0 == name { return .Some(own.1.clone()) } }
+    .None
+}
+
+/// Whether the page of an application may ask about the session. It has to be on one of the client's origins, or
+/// on our own.
+priv fn init(stay: hilum.Stay) -> aorta.Reply needs { sql.Db, vein.Shelf, std.Log } fails { aorta.Fault } {
+    let origin = asked(stay, "origin") ?? ""
+    let found = move vein.counter.borrow(stay, asked(stay, "client_id") ?? "")?
+    let .Some(plan) = move found else { return stay.guarded(aorta.Reply.empty(403)) }
+    let is_welcome = std.sync.Shared.with(plan, { own =>
+        if !(own.client.enabled ?? true) || origin.is_empty() { return false }
+        let known = vein.redirect.origins(vein.realm.address_of(stay), own.client)
+        known.contains("*") || known.contains(origin) || origin == vein.redirect.origin(stay.visit.caller.base.text())
+    })
+    std.sync.Shared.release(move plan)
+    stay.guarded(aorta.Reply.empty(if is_welcome { 204 } else { 403 }))
+}
+
+priv fn show_code(stay: hilum.Stay) -> aorta.Reply {
+    let code = asked(stay, "code")
+    let error = asked(stay, "error")
+    let outcome: skin.CodeView = if code is .Some(own) { .Success { code: own.clone() } } else if error is .Some(own) { .Failure { error: own.clone() } } else {
+        return stay.failure_page(400, "invalidRequestMessage")
+    }
+    // The page has a code, so nobody may keep it.
+    stay.page(200, skin.TongueWishes {}, { frame => skin.code_page(frame, outcome) }).with_header("Cache-Control", "no-store")
+}

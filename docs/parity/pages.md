@@ -65,9 +65,9 @@ Everything Keycloak shows to people. Templates are FreeMarker files in `themes/s
 | ID | Page | Shows | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | PAGE-OTHER-01 | Welcome page | `/`: create the first admin from localhost, or a link to the console | `themes/src/main/resources/theme/keycloak/welcome/index.ftl` | default | skin | missing |
-| PAGE-OTHER-02 | Status iframe | `login-status-iframe.html`, checks the session cookie | `services/src/main/resources/org/keycloak/protocol/oidc/endpoints/login-status-iframe.ftl` | default | skin | missing |
-| PAGE-OTHER-03 | Third-party cookie check, step 1 | Asks for storage access and sets a test cookie | `services/src/main/resources/org/keycloak/protocol/oidc/endpoints/3p-cookies-step1.html` | default | skin | missing |
-| PAGE-OTHER-04 | Third-party cookie check, step 2 | Reports the result with `postMessage` | `services/src/main/resources/org/keycloak/protocol/oidc/endpoints/3p-cookies-step2.html` | default | skin | missing |
+| PAGE-OTHER-02 | Status iframe | `login-status-iframe.html`, checks the session cookie | `services/src/main/resources/org/keycloak/protocol/oidc/endpoints/login-status-iframe.ftl` | default | skin | done |
+| PAGE-OTHER-03 | Third-party cookie check, step 1 | Asks for storage access and sets a test cookie | `services/src/main/resources/org/keycloak/protocol/oidc/endpoints/3p-cookies-step1.html` | default | skin | done |
+| PAGE-OTHER-04 | Third-party cookie check, step 2 | Reports the result with `postMessage` | `services/src/main/resources/org/keycloak/protocol/oidc/endpoints/3p-cookies-step2.html` | default | skin | done |
 | PAGE-OTHER-05 | `form_post` page | Form that posts the authorization response | `services/src/main/java/org/keycloak/protocol/oidc/utils/OIDCRedirectUriBuilder.java` | default | skin | missing |
 | PAGE-OTHER-06 | API reference | Scalar in place of Swagger UI, at `/openapi/ui` on the management port, if `openapi-ui-enabled` is on | `quarkus/config-api/src/main/java/org/keycloak/config/OpenApiOptions.java` | default | skin | missing |
 

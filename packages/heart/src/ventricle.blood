@@ -7,6 +7,9 @@
 /// Blood lets only one thread use a `sql.Db`. Each connection therefore has a thread of its own, which does what
 /// others ask for, one thing after the other. Whoever needs the database borrows a connection for one statement
 /// or one transaction, as from the pool of PostgreSQL. A request that needs none does not touch the file.
+///
+/// SQLite has one writer at a time, and the others look again and again whether it is done. So writers wait here
+/// for each other first, before they take a connection. Readers always find one then.
 namespace heart
 
 /// How long to wait for a connection, as long as SQLite waits for a lock.
@@ -41,6 +44,8 @@ pub struct Ventricle {
     priv idle: std.sync.Shared<std.sync.Mutex<Vec<u64>>>,
     /// One permit for each number in `idle`. Who waits here sleeps, where a channel would keep a processor busy.
     priv free: std.sync.Shared<std.sync.Semaphore>,
+    /// One permit, for whoever writes. It comes before the connection, so nobody waits for both in circles.
+    priv pen: std.sync.Shared<std.sync.Semaphore>,
 }
 
 pub fn Ventricle.new(count: u64) -> Ventricle {
@@ -50,7 +55,7 @@ pub fn Ventricle.new(count: u64) -> Ventricle {
         lines.push_linear(Line { errands: std.sync.Channel.new<Errand>(1), findings: std.sync.Channel.new<Finding>(1) })
         idle.push(count - 1 - i)
     }
-    Ventricle { lines: move lines, idle: std.sync.Shared.new_mutex(move idle), free: std.sync.Shared.new(std.sync.Semaphore.new(count)) }
+    Ventricle { lines: move lines, idle: std.sync.Shared.new_mutex(move idle), free: std.sync.Shared.new(std.sync.Semaphore.new(count)), pen: std.sync.Shared.new(std.sync.Semaphore.new(1)) }
 }
 
 /// Lets [[Ventricle.run]] return. Call it when nobody needs the database any more.
@@ -59,7 +64,8 @@ pub fn Ventricle.close(v: Ventricle) {
 }
 
 pub fn Ventricle.release(move v: Ventricle) {
-    let Ventricle { lines, idle, free } = move v
+    let Ventricle { lines, idle, free, pen } = move v
+    std.sync.Shared.release(move pen)
     std.sync.Shared.release(move free)
     std.sync.Shared.release_mutex(move idle)
     Vec.drain_with(move lines) { move line =>
@@ -120,20 +126,35 @@ priv fn Errand.perform(e: Errand) -> Finding needs { sql.Db } {
     } catch { problem => .Failed { problem } }
 }
 
-/// The transaction of a request, and the number of its line.
+/// The transaction of a request, the number of its line, and whether it has the pen.
 @derive(Copy)
-priv struct Hold { line: u64, id: u64 }
+priv struct Hold { line: u64, id: u64, writes: bool }
 
-priv fn Ventricle.borrow(v: Ventricle) -> u64 fails { sql.Error } {
-    if !std.sync.Shared.with(v.free, { own => own.acquire_timeout(1, BORROW) }) { fail sql.Error.Busy }
+priv fn Errand.writes(e: Errand) -> bool {
+    match e {
+        .Run { kind, .. } => !(kind is .Query),
+        .Batch { ops, .. } => ops.any({ op => !(op.kind is .Query) }),
+        .Begin { mode } => mode is .Immediate | .Exclusive,
+        .Script { .. } => true,
+        .Commit { .. } | .Rollback { .. } => false,
+    }
+}
+
+priv fn Ventricle.borrow(v: Ventricle, writes: bool) -> u64 fails { sql.Error } {
+    if writes && !std.sync.Shared.with(v.pen, { own => own.acquire_timeout(1, BORROW) }) { fail sql.Error.Busy }
+    if !std.sync.Shared.with(v.free, { own => own.acquire_timeout(1, BORROW) }) {
+        if writes { std.sync.Shared.with(v.pen, { own => own.release(1) }) }
+        fail sql.Error.Busy
+    }
     let last = std.sync.Shared.with_mutex(v.idle, |mut idle: Vec<u64>| -> Option<u64> { (try idle.pop()).ok() })
     let .Some(line) = last else { fail sql.Error.Internal }
     line
 }
 
-priv fn Ventricle.give_back(v: Ventricle, line: u64) {
+priv fn Ventricle.give_back(v: Ventricle, line: u64, writes: bool) {
     std.sync.Shared.with_mutex(v.idle, { mut idle => idle.push(line) })
     std.sync.Shared.with(v.free, { own => own.release(1) })
+    if writes { std.sync.Shared.with(v.pen, { own => own.release(1) }) }
 }
 
 priv fn Ventricle.ask(v: Ventricle, line: u64, move errand: Errand) -> Finding {
@@ -146,9 +167,10 @@ priv fn Ventricle.send(v: Ventricle, held: std.sync.Mutex<Option<Hold>>, tx: sql
     let finding = match tx {
         .In(id) => v.ask(hold_of(held, id)?.line, move errand),
         .Auto => {
-            let line = v.borrow()?
+            let writes = errand.writes()
+            let line = v.borrow(writes)?
             let found = v.ask(line, move errand)
-            v.give_back(line)
+            v.give_back(line, writes)
             found
         }
     }
@@ -164,39 +186,41 @@ priv fn hold_of(held: std.sync.Mutex<Option<Hold>>, id: u64) -> Hold fails { sql
 priv fn Ventricle.begin(v: Ventricle, held: std.sync.Mutex<Option<Hold>>, mode: sql.TxMode) -> u64 fails { sql.Error } {
     // The second one would wait for the first, and the first for whoever asks.
     if held.with({ mut h => h.is_some() }) { fail sql.Error.Busy }
-    let line = v.borrow()?
-    match v.ask(line, .Begin { mode }) {
-        .Began { id } => { held.with { mut h => h = .Some(Hold { line, id }) }; id }
-        .Failed { problem } => { v.give_back(line); fail problem }
-        _ => { v.give_back(line); fail sql.Error.Internal }
+    let errand: Errand = .Begin { mode }
+    let writes = errand.writes()
+    let line = v.borrow(writes)?
+    match v.ask(line, move errand) {
+        .Began { id } => { held.with { mut h => h = .Some(Hold { line, id, writes }) }; id }
+        .Failed { problem } => { v.give_back(line, writes); fail problem }
+        _ => { v.give_back(line, writes); fail sql.Error.Internal }
     }
 }
 
 /// Ends the transaction, and lets others have its line.
-priv fn Ventricle.end(v: Ventricle, held: std.sync.Mutex<Option<Hold>>, line: u64) {
+priv fn Ventricle.end(v: Ventricle, held: std.sync.Mutex<Option<Hold>>, hold: Hold) {
     held.with { mut h => h = .None }
-    v.give_back(line)
+    v.give_back(hold.line, hold.writes)
 }
 
 priv fn Ventricle.commit(v: Ventricle, held: std.sync.Mutex<Option<Hold>>, id: u64) fails { sql.Error } {
-    let line = hold_of(held, id)?.line
+    let hold = hold_of(held, id)?
     // After a failure the caller still has to roll back.
-    if v.ask(line, .Commit { id }) is .Failed { problem } { fail problem }
-    v.end(held, line)
+    if v.ask(hold.line, .Commit { id }) is .Failed { problem } { fail problem }
+    v.end(held, hold)
 }
 
 priv fn Ventricle.rollback(v: Ventricle, held: std.sync.Mutex<Option<Hold>>, id: u64) fails { sql.Error } {
-    let line = hold_of(held, id)?.line
-    let finding = v.ask(line, .Rollback { id })
-    v.end(held, line)
+    let hold = hold_of(held, id)?
+    let finding = v.ask(hold.line, .Rollback { id })
+    v.end(held, hold)
     if finding is .Failed { problem } { fail problem }
 }
 
 /// Ends a transaction that its request left open.
 priv fn end_open(v: Ventricle, move held: std.sync.Mutex<Option<Hold>>) {
-    let .Some(Hold { line, id }) = std.sync.Mutex.into_inner(move held) else { return }
+    let .Some(Hold { line, id, writes }) = std.sync.Mutex.into_inner(move held) else { return }
     let _ = v.ask(line, .Rollback { id })
-    v.give_back(line)
+    v.give_back(line, writes)
 }
 
 /// The database for one request or one task.

@@ -1,0 +1,176 @@
+/// Certificates of clients. A proxy ends TLS and passes the certificate on in a header, and each kind of proxy
+/// does it in its own way. Only a proxy that the server trusts may do so.
+namespace vein.passport
+
+/// The proxies that Keycloak knows (`spi-x509cert-lookup--provider`).
+@derive(Copy, Eq, Show)
+pub enum Proxy { Apache, Envoy, Haproxy, Nginx, Rfc9440, Traefik }
+
+pub fn Proxy.name(p: Proxy) -> str {
+    match p { .Apache => "apache", .Envoy => "envoy", .Haproxy => "haproxy", .Nginx => "nginx", .Rfc9440 => "rfc9440", .Traefik => "traefik" }
+}
+
+pub fn Proxy.from_name(name: str) -> Option<Proxy> {
+    let all: [Proxy; 6] = [.Apache, .Envoy, .Haproxy, .Nginx, .Rfc9440, .Traefik]
+    for own in all { if own.name() == name { return .Some(own) } }
+    .None
+}
+
+/// Where the certificates and keys of clients are. The settings mean the same as those of Keycloak's providers.
+pub struct Desk {
+    /// Without a proxy, no request has a certificate.
+    pub proxy: Option<Proxy> = .None,
+    /// `ssl-client-cert`. `rfc9440` has a default, `envoy` and `traefik` have a fixed name, and the others
+    /// need one.
+    pub header: str = "",
+    /// `ssl-cert-chain-prefix`: the authorities are in this header with `_0`, `_1` and so on.
+    pub chain_prefix: str = "",
+    /// `ssl-cert-chain`: one header for all authorities, of `haproxy` and `rfc9440`.
+    pub chain_header: str = "",
+    /// `certificate-chain-length`: how many authorities to read.
+    pub chain_length: u64 = 1,
+    /// `cert-is-url-encoded` of `nginx`.
+    pub is_url_encoded: bool = true,
+    /// How often a client is asked for its keys.
+    pub pace: vein.keyring.Pace = vein.keyring.Pace {},
+}
+
+/// The value of a header, or `""`. A second line with the same name could come from the client itself, so
+/// then nobody can tell whose certificate it is.
+priv fn only(lines: Vec<(str, str)>, name: str) -> str fails { clot.Error } {
+    let found: Option<str> = .None
+    if name.is_empty() { return "" }
+    let wanted = std.text.ascii_lower_str(name)
+    for line in lines {
+        if std.text.ascii_lower_str(line.0) != wanted { continue }
+        if found.is_some() { fail clot.Error.BadKey { why: "the request has two headers for one certificate" } }
+        found = .Some(line.1.clone())
+    }
+    found ?? ""
+}
+
+priv fn unquoted(text: str) -> str { if text.len() > 1 && text.starts_with("\"") && text.ends_with("\"") { text[1..text.len() - 1].clone() } else { text.clone() } }
+
+priv fn decoded(text: str) -> str fails { clot.Error } {
+    let out = ""
+    std.url.decode_component(text, mut out) catch { std.Malformed { .. } => fail clot.Error.BadKey { why: "the header is not URL-encoded" } }
+    out
+}
+
+/// A byte sequence of RFC 8941: base64 between colons.
+priv fn sequence(text: str) -> clot.Certificate fails { clot.Error } {
+    let own = text.trim()
+    if own.len() < 2 || !own.starts_with(":") || !own.ends_with(":") { fail clot.Error.BadKey { why: "the header is not a byte sequence" } }
+    clot.Certificate.from_pem(own[1..own.len() - 1])?
+}
+
+/// The certificate of the client and then those of its authorities. Empty if there is none, or if the
+/// request did not come through a trusted proxy.
+pub fn certificates(desk: Desk, visit: aorta.Visit) -> Vec<clot.Certificate> fails { clot.Error } {
+    let .Some(proxy) = desk.proxy else { return [] }
+    if !visit.caller.via_proxy { return [] }
+    let lines = visit.headers()
+    match proxy {
+        .Envoy => forwarded(only(lines, "X-Forwarded-Client-Cert")?)?,
+        .Traefik => {
+            let chain: Vec<clot.Certificate> = []
+            for part in only(lines, "X-Forwarded-Tls-Client-Cert")?.split(",") {
+                if chain.len() > desk.chain_length { break }
+                if !part.trim().is_empty() { chain.push(clot.Certificate.from_pem(part)?) }
+            }
+            chain
+        }
+        .Rfc9440 => {
+            let own = only(lines, if desk.header.is_empty() { "Client-Cert" } else { desk.header })?
+            if own.is_empty() { return [] }
+            let chain = [sequence(own)?]
+            for part in only(lines, if desk.chain_header.is_empty() { "Client-Cert-Chain" } else { desk.chain_header })?.split(",") {
+                if chain.len() > desk.chain_length { break }
+                if !part.trim().is_empty() { chain.push(sequence(part)?) }
+            }
+            chain
+        }
+        .Apache | .Haproxy | .Nginx => {
+            let is_encoded = proxy == .Nginx && desk.is_url_encoded
+            let own = unquoted(only(lines, desk.header)?)
+            if own.trim().is_empty() { return [] }
+            let chain = [clot.Certificate.from_pem(if is_encoded { decoded(own)? } else { own })?]
+            if proxy == .Haproxy && !desk.chain_header.is_empty() {
+                let packed = only(lines, desk.chain_header)?
+                if !packed.is_empty() {
+                    let der = std.enc.base64_decode_vec_with(packed, .Standard, .Lenient) catch { std.Malformed { .. } => fail clot.Error.BadKey { why: "it is not valid base64" } }
+                    for next in move clot.Certificate.chain_from_der(der, desk.chain_length)? { chain.push(move next) }
+                }
+            } else if !desk.chain_prefix.is_empty() {
+                for i in 0..desk.chain_length {
+                    let next = unquoted(only(lines, "${desk.chain_prefix}_$i")?)
+                    if !next.trim().is_empty() { chain.push(clot.Certificate.from_pem(if is_encoded { decoded(next)? } else { next })?) }
+                }
+            }
+            chain
+        }
+    }
+}
+
+/// The pairs of one entry in Envoy's header. The client chooses its own subject, which stands there in quotes and
+/// may have any of the signs in it.
+priv fn pairs(header: str) -> Vec<(str, str)> fails { clot.Error } {
+    let out: Vec<(str, str)> = []
+    let bytes: [u8] = header
+    let (start, is_quoted, is_escaped) = (0u64, false, false)
+    for i in 0..=bytes.len {
+        let is_end = i == bytes.len
+        if !is_end {
+            let b = bytes[i]
+            if is_escaped { is_escaped = false; continue }
+            if is_quoted && b == '\\' { is_escaped = true; continue }
+            if b == '"' { is_quoted = !is_quoted; continue }
+            if is_quoted { continue }
+            // Each proxy on the way adds an entry after a comma.
+            if b == ',' { fail clot.Error.BadKey { why: "the header has the certificates of several connections" } }
+            if b != ';' { continue }
+        }
+        let part = header[start..i]
+        start = i + 1
+        let at = part.find("=") ?? continue
+        out.push((part[..at].trim().clone(), part[at + 1..].trim().clone()))
+    }
+    if is_quoted { fail clot.Error.BadKey { why: "the header has a quote without an end" } }
+    out
+}
+
+/// Reads Envoy's `X-Forwarded-Client-Cert`. `Chain` has everything that `Cert` has.
+priv fn forwarded(header: str) -> Vec<clot.Certificate> fails { clot.Error } {
+    let found = ""
+    for own in pairs(header)? {
+        if own.0 == "Chain" { found = own.1.clone(); break }
+        if own.0 == "Cert" { found = own.1.clone() }
+    }
+    if found.is_empty() { return [] }
+    clot.Certificate.chain_from_pem(decoded(unquoted(found))?)?
+}
+
+/// Whether the certificate is the one that belongs to the client. `chain` comes from [[certificates]]. If the
+/// client names an authority, [[is_vouched]] has to agree too.
+pub fn fits(client: plasma.Client, chain: Vec<clot.Certificate>) -> bool {
+    let .Some(own) = chain.get_view(0) else { return false }
+    let subject = vein.attribute(client, "x509.subjectdn")
+    if subject.trim().is_empty() { return false }
+    // As in Keycloak, the subject is a pattern unless the client says otherwise.
+    let is_pattern = vein.attribute(client, "x509.allow.regex.pattern.comparison")
+    let is_subject = if is_pattern.is_empty() || vein.is_true(is_pattern) {
+        let pattern = phenotype.pattern.compile(subject) catch { _ => return false }
+        let parts = clot.name_parts(own.subject_der()) catch { _ => return false }
+        pattern.matches(clot.name_text(parts)) is .Yes
+    } else { clot.is_name(own.subject_der(), subject) }
+    is_subject
+}
+
+/// Whether the client names an authority for its certificate.
+pub fn wants_authority(client: plasma.Client) -> bool { !vein.attribute(client, "x509.casubjectdn").trim().is_empty() }
+
+/// Whether the chain leads to the authority that the client names, and `roots` has it. Those are the
+/// authorities that the server trusts.
+pub fn is_vouched(client: plasma.Client, chain: Vec<clot.Certificate>, roots: Vec<clot.Certificate>, now: i64) -> bool {
+    (try clot.check_client_chain(chain, roots, vein.attribute(client, "x509.casubjectdn"), vein.to_seconds(now))).is_ok()
+}

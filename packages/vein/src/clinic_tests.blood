@@ -1,0 +1,382 @@
+/// Sends the requests that `scripts/record-endpoints.sh` sent to Keycloak, and compares the answers: status,
+/// headers, body and events.
+namespace vein
+
+const CLINIC: str = "clinic"
+
+/// The realm `clinic` as the script made it, except that it signs with ES256.
+fn plant_clinic() needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { sql.Error, clot.Error, stem.Refused, plasma.Rejected, marrow.client.Unsupported, std.sys.IoError, std.Malformed }
+{
+    plant_clinic_with(.Some("ES256"))?
+}
+
+/// The same realm with another algorithm for tokens. `.None` leaves it to the server, as in the recording.
+fn plant_clinic_with(signing: Option<str>) needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { sql.Error, clot.Error, stem.Refused, plasma.Rejected, marrow.client.Unsupported, std.sys.IoError, std.Malformed }
+{
+    let _ = marrow.migrate()?
+    let all = recorded("clinic")?
+    // Quick keys, for the reasons in [[plant_garden_with]].
+    let quick = plasma.Component { name: .Some("quick"), provider_id: .Some("ecdsa-generated") }
+    stem.transplant("master", plasma.Realm { realm: .Some("master") }, stem.Features {}, .None, [quick.clone()])?
+    let own = plasma.decode_stored<plasma.Realm>(all.field("realm").json())?
+    if signing is .Some(name) { own.default_signature_algorithm = .Some(name.clone()) }
+    let keys = [plasma.decode_stored<plasma.Component>(key.json())? for key in all.field("keys").items()]
+    keys.push(quick.clone())
+    for key in mut keys {
+        if key.provider_id != .Some("rsa") { continue }
+        key.provider_id = .Some("rsa-generated")
+        // Without a certificate the realm would make a new key.
+        let config = key.config.clone() ?? std.BTreeMap.new()
+        let pair = clot.Thrombin.from_der(std.enc.base64_decode_vec((config.get_cloned("privateKey") ?? [""])[0], .Standard)?)?
+        let certificate = try clot.Certificate.self_signed(pair, CLINIC)
+        pair.wipe()
+        config.insert("certificate", [certificate?.to_base64()])
+        key.config = .Some(config)
+    }
+    stem.transplant(CLINIC, move own, stem.Features {}, .None, move keys)?
+    let .Some(realm) = marrow.realm.find(CLINIC)? else { fail sql.Error.NotFound }
+    let .Some(role) = marrow.role.find_by_name(CLINIC, .None, "default-roles-clinic")? else { fail sql.Error.NotFound }
+    let scopes = std.BTreeMap.new<str, str>()
+    for scope in marrow.scope.list(CLINIC)? { scopes.insert(scope.name.clone() ?? "", scope.id.clone() ?? "") }
+    let clients = all.field("clients").items()
+    marrow.client.create_all(CLINIC, [plasma.decode_stored<plasma.Client>(client.json())? for client in clients])?
+    // One statement, because hundreds of links would take most of the time of each test.
+    let usual = realm.default_default_client_scopes.clone() ?? []
+    let links: Vec<sql.Query> = []
+    for name in scopes.keys_cloned() {
+        let is_default = usual.contains(name)
+        if !is_default && !(realm.default_optional_client_scopes ?? []).contains(name) { continue }
+        links.push(sql"INSERT INTO client_client_scope (client_id, scope_id, is_default) SELECT id, ${scopes.get_cloned(name) ?? ""}, $is_default FROM client WHERE realm_id = $CLINIC AND id IN (SELECT id FROM client WHERE realm_id = $CLINIC) ON CONFLICT DO NOTHING")
+    }
+    let _ = marrow.run_all(links)?
+    for client in clients {
+        let id = client.field("id").word()
+        if client.field("serviceAccountsEnabled") != .Bool(true) { continue }
+        let user = clot.random_uuid()?
+        marrow.user.create(CLINIC, user, plasma.User { username: .Some("service-account-$id"), enabled: .Some(true) }, 0)?
+        marrow.user.link_service_account(CLINIC, user, id)?
+        marrow.client.add_scope(CLINIC, id, scopes.get_cloned("service_account") ?? "", true)?
+        marrow.user.add_role(CLINIC, user, role.id ?? "")?
+    }
+    for user in all.field("users").items() {
+        let id = user.field("id").word()
+        marrow.user.create(CLINIC, id, plasma.decode_stored<plasma.User>(user.json())?, 0)?
+        // The recorded users came in with a realm file that gives them no role.
+    }
+}
+
+/// The clinic while the recorded steps are taken again.
+struct Round {
+    /// Tokens and codes of earlier steps, such as `access:u`.
+    held: std.BTreeMap<str, str> = std.BTreeMap.new(),
+    /// The session in each browser.
+    browsers: std.BTreeMap<str, str> = std.BTreeMap.new(),
+    all: vein.claim.Claim,
+    /// Whether the realm signs with ES256 where the recorded one signs with RSA.
+    is_quick: bool = true,
+}
+
+fn Round.new() -> Round needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { Round { all: recorded("clinic")? } }
+
+/// A time that the recording gives in seconds from its own moment, as seconds since 1970.
+priv fn at(value: vein.claim.Claim, now: i64) -> vein.claim.Claim { vein.claim.Claim.number(number_of(value) + now / 1_000) }
+
+/// The assertion that a step describes, signed as it says.
+fn Round.sign(r: Round, plan: vein.claim.Claim, now: i64) -> str needs { std.sys.Random } fails { clot.Error, std.Malformed } {
+    let .Map(claims) = plan.field("claims") else { fail clot.Error.BadToken { why: "the step has no claims" } }
+    for name in ["iat", "exp", "nbf"] { if claims.get_cloned(name) is .Some(offset) { claims.insert(name.clone(), at(offset, now)) } }
+    let payload = vein.claim.encode(claims)
+    let algorithm = plan.field("alg").word()
+    let kid: Option<str> = if plan.field("kid") is .Text(own) { .Some(own.clone()) } else { .None }
+    let .Some(seal) = clot.Seal.from_name(algorithm) else {
+        let head = if kid is .Some(own) { "{\"alg\":\"none\",\"typ\":\"JWT\",\"kid\":\"$own\"}" } else { "{\"alg\":\"none\",\"typ\":\"JWT\"}" }
+        return "${encoded(head)}.${encoded(payload)}."
+    }
+    let header = clot.JwsHeader { seal, typ: .Some("JWT"), kid }
+    let name = plan.field("key").word()
+    if seal.is_symmetric() {
+        let factor = clot.Factor.new(name)?
+        let signed = try header.sign_shared(payload, factor)
+        factor.wipe()
+        return signed?
+    }
+    // The key of nobody in particular is the one of the realm.
+    let text = if name == "client" { r.all.field("clientKey").word() } else { r.all.field("keys").items()[0].field("config").field("privateKey").words()[0].clone() }
+    let key = clot.Thrombin.from_der(std.enc.base64_decode_vec(text, .Standard)?)?
+    let signed = try header.sign(payload, key)
+    key.wipe()
+    signed?
+}
+
+/// What a value of the recording stands for.
+fn Round.value(mut r: Round, text: str, now: i64) -> str needs { std.sys.Random } fails { clot.Error, std.Malformed } {
+    if text.starts_with("@jwt:") {
+        let plan = vein.claim.Claim.parse(text[5..].clone()) ?? .Null
+        let name = "jwt:${plan.field("as").word()}"
+        if name != "jwt:" && r.held.get_cloned(name) is .Some(own) { return own.clone() }
+        let token = r.sign(plan, now)?
+        if name != "jwt:" { r.held.insert(name, token.clone()) }
+        return token
+    }
+    if text.starts_with("@cert:") { return ":${r.all.field("certificates").field(text[6..].clone()).word()}:" }
+    if text.starts_with("@") { r.held.get_cloned(text[1..].clone()) ?? "gone" } else { text.clone() }
+}
+
+/// A login in a browser that ends with a code.
+fn Round.enter(mut r: Round, step: vein.claim.Claim, now: i64) needs { sql.Db, hilum.Memory, std.sys.Clock, std.sys.Random } fails { sql.Error, clot.Error, stem.Refused, Refusal } {
+    let .Some(plan) = vein.plan.find(CLINIC, step.field("client").word())? else { fail sql.Error.NotFound }
+    let name = step.field("browser").word()
+    let scope = step.field("scope").word()
+    let known: Option<plasma.UserSession> = if r.browsers.get_cloned(name) is .Some(id) { marrow.session.find(CLINIC, id, false, vein.lifespan.lifetimes(plan, now))? } else { .None }
+    let session = if known is .Some(own) { own.clone() } else {
+        let marks = std.BTreeMap.new<str, str>()
+        marks.insert("AUTH_TIME", "${now / 1_000}")
+        let user = step.field("user").word()
+        let made = plasma.UserSession {
+            id: clot.random_uuid()?, realm_id: CLINIC, user_id: "u-$user", login_username: user, auth_method: PROTOCOL, started_at: now, last_seen_at: now, notes: move marks,
+        }
+        marrow.session.create(made)?
+        made
+    }
+    r.browsers.insert(name, session.id.clone())
+    let notes = std.BTreeMap.new<str, str>()
+    for own in [("iss", "http://vein.example/realms/clinic"), ("scope", scope.clone()), ("nonce", "n"), ("level-of-authentication", if known.is_some() { "0" } else { "1" })] { notes.insert(own.0.clone(), own.1.clone()) }
+    if known.is_some() { notes.insert("SSO_AUTH", "true") }
+    let redirect_uri = "http://app.example/cb"
+    let client_session = vein.session.enter(plan, session, notes, .Some(redirect_uri.clone()), now)?
+    let .Some(bearer) = marrow.bearer.find(CLINIC, session.user_id)? else { fail sql.Error.NotFound }
+    let login = vein.mapper.Login { bearer: bearer.clone(), session, client_session }
+    let request = vein.grant.Request {
+        shape: vein.answer.Shape { kind: vein.answer.Kind { code: true }, mode: .Query }, redirect_uri: redirect_uri.clone(), sent_redirect_uri: .Some(redirect_uri), scope, nonce: .Some("n"),
+    }
+    let niche = hilum.Memory.niche()
+    defer niche.close()
+    let (.Redirect { to }, _) = vein.grant.authorize(niche, clinic_address(), plan, login, request, now)? else { fail sql.Error.NotFound }
+    r.held.insert("code:${step.field("label").word()}", to[(to.find("code=") ?? 0) + 5..].clone())
+}
+
+fn clinic_address() -> Address { Address { issuer: "http://vein.example/realms/clinic", base: "http://vein.example", admin: "http://vein.example" } }
+
+/// What an administrator changed between two requests.
+fn change_clinic(step: vein.claim.Claim) needs { sql.Db, std.sys.Random } fails { sql.Error, clot.Error, plasma.Rejected, marrow.client.Unsupported } {
+    let id = step.field("id").word()
+    let set = step.field("set").json()
+    match step.field("kind").word() {
+        "realm" => {
+            let patch = plasma.decode<plasma.Realm>(set)?
+            if patch.client_authentication_flow is .Some(alias) {
+                let .Some(flow) = marrow.flow.find_by_alias(CLINIC, alias)? else { fail sql.Error.NotFound }
+                marrow.realm.bind_flow(CLINIC, .ClientAuthentication, flow.id ?? "")?
+                return
+            }
+            marrow.realm.update(CLINIC, patch)?
+        }
+        "client" => marrow.client.update(CLINIC, id, plasma.decode<plasma.Client>(set)?)?,
+        "user" => marrow.user.update(CLINIC, id, plasma.decode<plasma.User>(set)?)?,
+        _ => {
+            let flow = clot.random_uuid()?
+            marrow.flow.create(CLINIC, flow, plasma.AuthenticationFlow { alias: .Some("strict clients"), provider_id: .Some("client-flow"), top_level: true })?
+            marrow.flow.add_execution(CLINIC, clot.random_uuid()?, plasma.Execution { parent_flow: .Some(flow.clone()), authenticator: .Some("client-jwt"), requirement: .Some(.Required), priority: .Some(0) })?
+            marrow.realm.bind_flow(CLINIC, .ClientAuthentication, flow)?
+        }
+    }
+}
+
+/// A form as a browser encodes it.
+fn written_form(form: Vec<(str, str)>) -> str {
+    let out = ""
+    for own in form {
+        if !out.is_empty() { out.push("&") }
+        std.url.encode_component(mut out, own.0)
+        out.push("=")
+        std.url.encode_component(mut out, own.1)
+    }
+    out
+}
+
+/// The answer to a request: status, headers and body.
+fn Round.ask(mut r: Round, routes: Vec<aorta.Route>, step: vein.claim.Claim, now: i64, body: |aorta.Visit| -> Result<aorta.Reply, aorta.Fault> from { body }) -> str
+    needs { std.sys.Random } fails { clot.Error, std.Malformed, http.Rejected, aorta.Fault }
+{
+    let method = step.field("method").word()
+    let target = "/realms/clinic${step.field("path").word()}"
+    // A query can name a token.
+    while target.contains("{") {
+        let from = target.find("{") ?? 0
+        let to = target.find("}") ?? target.len()
+        let value = ""
+        std.url.encode_component(mut value, r.value("@${target[from + 1..to]}", now)?)
+        target = "${target[..from]}$value${target[to + 1..]}"
+    }
+    let headers = "Host: vein.example"
+    let has_type = false
+    for line in vein.claim.texts_of(.Some(step.field("headers"))) {
+        let mark = line.find("@") ?? line.len()
+        headers.push("\n${line[..mark]}${if mark < line.len() { r.value(line[mark..].clone(), now)? } else { "" }}")
+        if line.starts_with("Content-Type") { has_type = true }
+    }
+    let form: Vec<(str, str)> = []
+    for pair in step.field("form").items() { let own = pair.words(); form.push((own[0].clone(), r.value(own[1], now)?)) }
+    let text = written_form(form)
+    if !text.is_empty() && !has_type { headers.push("\nContent-Type: application/x-www-form-urlencoded") }
+    headers.push("\nContent-Length: ${text.len()}")
+    let bare = target[..target.find("?") ?? target.len()].clone()
+    let path = bare.split("/")
+    let site = vial.site()
+    site.proxy_headers = .XForwarded
+    for route in routes {
+        let parts = route.pattern.split("/")
+        if route.method.name() != method || parts.len() != path.len() { continue }
+        let is_other = false
+        for i in 0..parts.len() { if !parts[i].starts_with("{") && parts[i] != path[i] { is_other = true } }
+        if is_other { continue }
+        let request = vial.request(method, route.pattern, target, headers, text)?
+        return vial.shown(match body(vial.visit(site, request, route.id)?) { .Ok(reply) => move reply, .Err(fault) => aorta.Reply.of_fault(fault) })
+    }
+    "no route"
+}
+
+/// The headers of an answer that the recording keeps, by their name in lower case.
+fn headers_of(shown: str) -> std.BTreeMap<str, str> {
+    let all = std.BTreeMap.new<str, str>()
+    for line in shown[..shown.find("\n\n") ?? shown.len()].lines() {
+        let colon = line.find(": ") ?? continue
+        let name = line[..colon].clone()
+        all.insert(std.text.ascii_lower_str(name), line[colon + 2..].clone())
+    }
+    all
+}
+
+/// Whether two headers say the same. Lists have no order, and the space before a parameter does not matter.
+priv fn is_same_header(name: str, theirs: str, ours: str) -> bool {
+    if theirs == ours { return true }
+    if name == "content-type" { return std.text.ascii_lower_str(theirs.replace("; ", ";")) == std.text.ascii_lower_str(ours.replace("; ", ";")) }
+    if name != "access-control-allow-headers" && name != "access-control-expose-headers" && name != "access-control-allow-methods" { return false }
+    let (a, b) = ([own.trim().clone() for own in theirs.split(",")], [own.trim().clone() for own in ours.split(",")])
+    a.sort()
+    b.sort()
+    a == b
+}
+
+/// What a sealed token for the client holds.
+priv fn Round.opened(r: Round, text: str) -> str needs { std.sys.Random } fails { clot.Error, std.Malformed } {
+    let token = clot.Jwe.parse(text)?
+    let own = clot.Thrombin.from_der(std.enc.base64_decode_vec(r.all.field("clientKey").word(), .Standard)?)?
+    let plain = try token.decrypt(own, [token.header.wrapping], [token.header.cipher])
+    own.wipe()
+    "{\"wrapping\":\"${token.header.wrapping.name()}\",\"cipher\":\"${token.header.cipher.name()}\",\"kid\":\"${token.header.kid ?? ""}\",\"inside\":${std.text.from_utf8_lossy(plain?)}}"
+}
+
+/// Shows the tokens in a value as their header and claims.
+fn Round.unfolded(r: Round, value: vein.claim.Claim) -> vein.claim.Claim needs { std.sys.Random } {
+    match value {
+        .Text(text) => {
+            if !text.starts_with("eyJ") { return value.clone() }
+            let parts = std.text.split(text, ".").len()
+            if parts == 5 {
+                let shown = r.opened(text) catch { _ => return value.clone() }
+                return vein.claim.Claim.parse(shown) ?? value.clone()
+            }
+            if parts != 3 { return value.clone() }
+            let .Ok(token) = (try clot.Jws.parse(text)) else { return value.clone() }
+            let all = std.BTreeMap.new<str, vein.claim.Claim>()
+            all.insert("header", vein.claim.Claim.parse(std.text.from_utf8_lossy(token.header_json())) ?? .Null)
+            all.insert("claims", vein.claim.Claim.parse(std.text.from_utf8_lossy(token.unverified_payload())) ?? .Null)
+            .Map(all)
+        }
+        .Map(entries) => {
+            let all = std.BTreeMap.new<str, vein.claim.Claim>()
+            for name in entries.keys_cloned() { all.insert(name.clone(), r.unfolded(entries.get_cloned(name) ?? .Null)) }
+            .Map(all)
+        }
+        _ => value.clone(),
+    }
+}
+
+/// The events since the last step, as the recording writes them. The oldest one is first.
+priv fn stored_events() -> Vec<vein.claim.Claim> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<vein.claim.Claim> = []
+    let all = marrow.event.search(CLINIC, marrow.event.Filter { ascending: true }, marrow.Page.all())?
+    marrow.event.clear(CLINIC)?
+    for event in all {
+        let entry = std.BTreeMap.new<str, vein.claim.Claim>()
+        let facts: Vec<(str, Option<str>)> = [("type", event.type.clone()), ("clientId", event.client_id.clone()), ("userId", event.user_id.clone()), ("error", event.error.clone())]
+        for own in facts { if own.1 is .Some(text) { entry.insert(own.0.clone(), .Text(text.clone())) } }
+        entry.insert("hasSession", .Bool(event.session_id.is_some()))
+        let details = std.BTreeMap.new<str, vein.claim.Claim>()
+        if event.details is .Some(known) { for name in known.keys_cloned() { if (known.get_cloned(name) ?? .None) is .Some(text) { details.insert(name.clone(), .Text(text)) } } }
+        if !details.is_empty() { entry.insert("details", .Map(details)) }
+        out.push(.Map(entry))
+    }
+    out
+}
+
+/// Details that only have to be there: they name a session, a moment, or what a Java class said.
+priv fn is_loose(name: str) -> bool { name == "code_id" || name == "reason" || name == "age_of_refresh_token" }
+
+/// The order of two events of one step is that of their errors, because both have the same time.
+priv fn in_order_of_error(events: Vec<vein.claim.Claim>) -> Vec<vein.claim.Claim> {
+    let all = events.clone()
+    all.sort_by { (a: vein.claim.Claim, b: vein.claim.Claim) -> std.Ordering => "${a.field("error").word()} ${a.json()}".cmp("${b.field("error").word()} ${b.json()}") }
+    all
+}
+
+/// Where our events differ from Keycloak's. Ours may name the client, the session and a reason where
+/// Keycloak's do not.
+fn differ_in_events(their_events: Vec<vein.claim.Claim>, our_events: Vec<vein.claim.Claim>, is_quick: bool) -> Vec<str> {
+    let (theirs, ours) = (in_order_of_error(their_events), in_order_of_error(our_events))
+    if theirs.len() != ours.len() { return ["Keycloak has the events ${vein.claim.Claim.List(theirs.clone()).json()}, we have ${vein.claim.Claim.List(ours.clone()).json()}"] }
+    let out: Vec<str> = []
+    for i in 0..theirs.len() {
+        for name in ["type", "clientId", "userId", "error", "hasSession"] {
+            let (a, b) = (theirs[i].field(name), ours[i].field(name))
+            // The accounts of clients have ids of their own.
+            if name == "userId" && a is .Text(id) && !id.starts_with("u-") && b is .Text(_) { continue }
+            if (name == "clientId" && a is .Null) || (name == "hasSession" && a == .Bool(false)) { continue }
+            if a != b { out.push("Keycloak has the event ${theirs[i].json()}, we have ${ours[i].json()}") }
+        }
+        let (a, b) = (theirs[i].field("details"), ours[i].field("details"))
+        let names = a.names()
+        for name in b.names() { if !names.contains(name) { names.push(name.clone()) } }
+        for name in names {
+            let (x, y) = (a.field(name), b.field(name))
+            if is_loose(name) && !(y is .Null) { continue }
+            if differ("event/$name", x, y, (0, 0), is_quick) is .Some(why) { out.push(why.clone()) }
+        }
+    }
+    out
+}
+
+/// Every difference between our answer to a step and the recorded one. `shown` comes from [[Round.ask]].
+fn Round.judge(mut r: Round, step: vein.claim.Claim, shown: str) -> Vec<str> needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let status = phenotype.number.parse_long(shown[..shown.find("\n") ?? shown.len()].clone()) ?? 0
+    let split = shown.find("\n\n") ?? shown.len()
+    let text = if split + 2 <= shown.len() { shown[split + 2..].clone() } else { "" }
+    let body = if text.is_empty() { vein.claim.Claim.Null } else { vein.claim.Claim.parse(text) ?? .Text(text.clone()) }
+    let label = step.field("label").word()
+    for kind in ["access", "id", "refresh"] {
+        let _ = r.held.remove("$kind:$label")
+        if body.field("${kind}_token") is .Text(token) { r.held.insert("$kind:$label", token.clone()) }
+    }
+    let events = stored_events()?
+    if status != number_of(step.field("status")) { return ["Keycloak answers ${step.field("status").json()} ${step.field("body").json()}, we answer $status $text"] }
+    let out: Vec<str> = []
+    let ours = headers_of(shown)
+    let known: Vec<str> = []
+    for pair in step.field("kept").items() {
+        let own = pair.words()
+        known.push(own[0].clone())
+        let mine = ours.get_cloned(own[0]) ?? ""
+        if !is_same_header(own[0], own[1], mine) { out.push("Keycloak has the header ${own[0]}: ${own[1]}, we have $mine") }
+    }
+    for name in ours.keys_cloned() {
+        let is_kept = name.starts_with("access-control-") || ["cache-control", "pragma", "www-authenticate", "location", "allow"].any({ own => own == name })
+        if is_kept && !known.contains(name) { out.push("we have the header $name: ${ours.get_cloned(name) ?? ""}, which Keycloak has not") }
+    }
+    let theirs = r.unfolded(step.field("body"))
+    if !(theirs == .Text("") && text.is_empty()) { if differ("", theirs, r.unfolded(body), (0, 0), r.is_quick) is .Some(why) { out.push(why.clone()) } }
+    std.Vec.append_move(mut out, differ_in_events(step.field("events").items(), events, r.is_quick))
+    out
+}

@@ -1,0 +1,93 @@
+/// The settings for the certificates of clients, which a proxy passes on in headers, and for their keys.
+namespace heart
+
+const LOOKUP: str = "HEMLOCK_SPI_X509CERT_LOOKUP__"
+priv const KEYS: str = "HEMLOCK_SPI_PUBLIC_KEY_STORAGE__INFINISPAN__"
+
+/// What each proxy lets an administrator choose, as in Keycloak.
+priv fn lookup_keys(proxy: vein.passport.Proxy) -> Vec<str> {
+    let keys: [str] = match proxy {
+        .Apache => ["SSL_CLIENT_CERT", "SSL_CERT_CHAIN_PREFIX", "CERTIFICATE_CHAIN_LENGTH"],
+        .Haproxy => ["SSL_CLIENT_CERT", "SSL_CERT_CHAIN_PREFIX", "SSL_CERT_CHAIN", "CERTIFICATE_CHAIN_LENGTH"],
+        .Nginx => ["SSL_CLIENT_CERT", "SSL_CERT_CHAIN_PREFIX", "CERTIFICATE_CHAIN_LENGTH", "TRUST_PROXY_VERIFICATION", "CERT_IS_URL_ENCODED"],
+        .Rfc9440 => ["SSL_CLIENT_CERT", "SSL_CERT_CHAIN", "CERTIFICATE_CHAIN_LENGTH"],
+        .Traefik => ["CERTIFICATE_CHAIN_LENGTH"],
+        .Envoy => [],
+    }
+    [own.clone() for own in keys]
+}
+
+priv fn lookup_name(proxy: vein.passport.Proxy, key: str) -> str { "$LOOKUP${std.text.ascii_upper_str(proxy.name())}__$key" }
+
+priv const LOOKUP_PROXIES: [vein.passport.Proxy; 6] = [.Apache, .Envoy, .Haproxy, .Nginx, .Rfc9440, .Traefik]
+
+/// Whether a name is that of a setting for certificates.
+fn is_lookup_name(name: str) -> bool {
+    if name == "${LOOKUP}PROVIDER" { return true }
+    for proxy in LOOKUP_PROXIES { for key in lookup_keys(proxy) { if lookup_name(proxy, key) == name { return true } } }
+    false
+}
+
+/// The settings of all proxies, for the help.
+fn lookup_settings() -> Vec<Setting> {
+    [
+        Setting { name: "${LOOKUP}PROVIDER", help: "The proxy that passes certificates of clients on: apache, envoy, haproxy, nginx, rfc9440 or traefik", fallback: .Some("default") },
+        Setting { name: "$LOOKUP<PROXY>__SSL_CLIENT_CERT", help: "Header with the certificate of the client. Required for apache, haproxy and nginx", fallback: .Some("Client-Cert for rfc9440") },
+        Setting { name: "$LOOKUP<PROXY>__SSL_CERT_CHAIN_PREFIX", help: "Start of the names of the headers with its authorities, for apache, haproxy and nginx" },
+        Setting { name: "$LOOKUP<PROXY>__SSL_CERT_CHAIN", help: "One header with all authorities, for haproxy and rfc9440", fallback: .Some("Client-Cert-Chain for rfc9440") },
+        Setting { name: "$LOOKUP<PROXY>__CERTIFICATE_CHAIN_LENGTH", help: "How many authorities to read, for all except envoy", fallback: .Some("1") },
+        Setting { name: "${LOOKUP}NGINX__TRUST_PROXY_VERIFICATION", help: "Accepted and without effect, because Hemlock checks the authority that a client names", fallback: .Some("false") },
+        Setting { name: "${LOOKUP}NGINX__CERT_IS_URL_ENCODED", help: "Whether nginx sends the certificate URL-encoded", fallback: .Some("true") },
+        Setting { name: "${KEYS}MIN_TIME_BETWEEN_REQUESTS", help: "Seconds before a client is asked for its keys again", fallback: .Some("10") },
+        Setting { name: "${KEYS}MAX_CACHE_TIME", help: "Seconds for which the keys of a client count without asking again", fallback: .Some("86400") },
+    ]
+}
+
+/// Header names, or empty.
+priv fn header_name(name: str) -> str needs { std.sys.Env } fails { Arrest } {
+    let value = text(name) ?? ""
+    for i in 0..value.len() { if !http.is_tchar(value.byte(i)) { fail Arrest { message: "$name must be a header name" } } }
+    value
+}
+
+/// How often clients are asked for their keys. A client that nobody may ask twice in a while cannot be flooded,
+/// so the shortest wait is a second.
+priv fn read_pace() -> vein.keyring.Pace needs { std.sys.Env } fails { Arrest } {
+    let rest = positive("${KEYS}MIN_TIME_BETWEEN_REQUESTS", 10, 86_400)?
+    let age = positive("${KEYS}MAX_CACHE_TIME", 86_400, 31_536_000)?
+    if age < rest { fail Arrest { message: "${KEYS}MAX_CACHE_TIME must not be shorter than ${KEYS}MIN_TIME_BETWEEN_REQUESTS" } }
+    vein.keyring.Pace { rest_ms: rest.to_i64() * 1_000, max_age_ms: age.to_i64() * 1_000 }
+}
+
+/// Where the certificates of clients come from. They count only if a trusted proxy sent them, so the proxy
+/// settings have to be there too.
+priv fn read_desk(site: aorta.Site) -> vein.passport.Desk needs { std.sys.Env } fails { Arrest } {
+    let chosen = text("${LOOKUP}PROVIDER") ?? "default"
+    let proxy = vein.passport.Proxy.from_name(chosen)
+    if proxy.is_none() && chosen != "default" {
+        fail Arrest { message: "${LOOKUP}PROVIDER must be default, apache, envoy, haproxy, nginx, rfc9440 or traefik" }
+    }
+    for other in LOOKUP_PROXIES {
+        if proxy == .Some(other) { continue }
+        for key in lookup_keys(other) {
+            let name = lookup_name(other, key)
+            if text(name) is .Some(_) { fail Arrest { message: "$name has no effect without ${LOOKUP}PROVIDER=${other.name()}" } }
+        }
+    }
+    let pace = read_pace()?
+    let .Some(own) = proxy else { return vein.passport.Desk { pace } }
+    if site.proxy_headers == .Ignore { fail Arrest { message: "${LOOKUP}PROVIDER has no effect without HEMLOCK_PROXY_HEADERS" } }
+    let desk = vein.passport.Desk {
+        proxy: .Some(own),
+        header: header_name(lookup_name(own, "SSL_CLIENT_CERT"))?,
+        chain_prefix: header_name(lookup_name(own, "SSL_CERT_CHAIN_PREFIX"))?,
+        chain_header: header_name(lookup_name(own, "SSL_CERT_CHAIN"))?,
+        chain_length: number(lookup_name(own, "CERTIFICATE_CHAIN_LENGTH"), 1, 16)?,
+        is_url_encoded: flag(lookup_name(own, "CERT_IS_URL_ENCODED"), true)?,
+        pace,
+    }
+    let _ = flag(lookup_name(own, "TRUST_PROXY_VERIFICATION"), false)?
+    let needs_header = own == .Apache || own == .Haproxy || own == .Nginx
+    if needs_header && desk.header.is_empty() { fail Arrest { message: "${lookup_name(own, "SSL_CLIENT_CERT")} is required" } }
+    desk
+}

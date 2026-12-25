@@ -1,0 +1,218 @@
+/// The end of a session, and what the applications in it hear about that.
+///
+/// The request that removes the session makes the notices, so each application hears once, whichever replica
+/// it was. [[Herald]] delivers them later. Nobody who signs out waits for an application.
+namespace vein.farewell
+
+/// Stands for the server that a user is on, in the URL of a client with several.
+priv const SESSION_HOST: str = "$${application.session.host}"
+/// The notes in which a client session keeps what the client said about its own session and server.
+const CLIENT_SESSION: str = "client_session_state"
+const CLIENT_HOST: str = "client_session_host"
+
+priv const LOGOUT_EVENT: str = "http://schemas.openid.net/event/backchannel-logout"
+/// How long a logout token counts, in seconds. OpenID Connect Back-Channel Logout says two minutes at most.
+priv const LOGOUT_TOKEN_LIFE: i64 = 120
+const ACTION_LIFE: i64 = 30
+
+/// The host in `host` or `host:port`, without the brackets of an IPv6 address.
+fn bare(host: str) -> str {
+    let own = host.trim()
+    if own.starts_with("[") { return own[1..own.find("]") ?? own.len()].clone() }
+    let colon = own.find(":") ?? return own.clone()
+    if own[colon + 1..].contains(":") { own.clone() } else { own[..colon].clone() }
+}
+
+/// The host as a URL needs it.
+fn in_url(host: str) -> str { if !host.starts_with("[") && bare(host) == host && host.contains(":") { "[$host]" } else { host.clone() } }
+
+/// The host in what a client says about its server: a name or an address, and perhaps a port. `.None` if there
+/// is anything else in it, because the rest of the URL belongs to the administrator.
+priv fn named_host(text: str) -> Option<str> {
+    let host = bare(text)
+    if host.is_empty() { return .None }
+    let is_v6 = host.contains(":")
+    let bytes: [u8] = host
+    for b in bytes {
+        let is_word = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if !is_word && b != '.' && (is_v6 || (b != '-' && b != '_')) && (!is_v6 || b != ':') { return .None }
+    }
+    if text == host { return .Some(std.text.ascii_lower_str(host)) }
+    let start = if text.starts_with("[") { "[$host]" } else { host.clone() }
+    if text != start {
+        if !text.starts_with("$start:") { return .None }
+        let port: [u8] = text[start.len() + 1..]
+        if port.is_empty() || port.len > 5 || port.any({ b => b < '0' || b > '9' }) { return .None }
+    }
+    .Some(std.text.ascii_lower_str(host))
+}
+
+/// The host in the admin URL of a client.
+priv fn admin_host(address: vein.Address, client: plasma.Client) -> str {
+    let admin = client.admin_url.clone() ?? ""
+    if admin.is_empty() { return "" }
+    let parsed = phenotype.uri.parse(vein.redirect.absolute(address, client, admin)) catch { _ => return "" }
+    std.text.ascii_lower_str(bare(parsed.host ?? ""))
+}
+
+/// Whether the client runs on this host: it registered the server, or an administrator gave it that URL. A
+/// host that anybody may choose would let this server call any address.
+fn runs_on(address: vein.Address, client: plasma.Client, host: str) -> bool {
+    let .Some(wanted) = named_host(host) else { return false }
+    if client.registered_nodes is .Some(nodes) { for own in nodes.keys_cloned() { if std.text.ascii_lower_str(own) == wanted { return true } } }
+    admin_host(address, client) == wanted
+}
+
+/// Who chose a host for a call to a client. A server that the client registered itself is not the choice of an
+/// administrator, who only chose the client.
+fn source_at(address: vein.Address, client: plasma.Client, host: str) -> cannula.Source {
+    let own = vein.source_of(client)
+    if own == .Administrator && named_host(host) != .Some(admin_host(address, client)) { .Neighbour } else { own }
+}
+
+/// Why a client cannot hear of the logout.
+priv struct Stuck { why: str }
+
+priv fn place(address: vein.Address, client: plasma.Client, url: str, visit: plasma.ClientSession) -> (str, cannula.Source) fails { Stuck } {
+    let target = vein.redirect.absolute(address, client, url)
+    if !target.contains(SESSION_HOST) { return (target, vein.source_of(client)) }
+    let host = vein.note(visit.notes, CLIENT_HOST)
+    if !runs_on(address, client, host) { fail Stuck { why: "the client did not say on which of its servers the user is" } }
+    (target.replace(SESSION_HOST, in_url(host)), source_at(address, client, host))
+}
+
+/// Tells one client by a logout token (OpenID Connect Back-Channel Logout 1.0).
+priv fn token_notice(niche: stem.key.Niche, address: vein.Address, plan: vein.plan.Plan, session: plasma.UserSession, visit: plasma.ClientSession, now: i64) -> str
+    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { vein.Refusal, sql.Error, clot.Error, stem.Refused }
+{
+    let events = std.BTreeMap.new<str, vein.claim.Claim>()
+    events.insert(LOGOUT_EVENT.clone(), .Map(std.BTreeMap.new()))
+    if vein.has_flag(plan.client, "backchannel.logout.revoke.offline.tokens") { events.insert("revoke_offline_access", .Bool(true)) }
+    let other = std.BTreeMap.new<str, vein.claim.Claim>()
+    other.insert("events", .Map(move events))
+    let issuer = vein.note(visit.notes, "iss")
+    let claims = vein.claim.Claims {
+        id: .Some(clot.random_uuid()?), type: .Some("Logout"), issuer: .Some(if issuer.is_empty() { address.issuer.clone() } else { issuer }), audience: [plan.client_id()],
+        subject: .Some(vein.mapper.pairwise_subject(plan, session.user_id)? ?? session.user_id.clone()), issued_at: .Some(vein.to_seconds(now)),
+        expires_at: .Some(vein.to_seconds(now) + LOGOUT_TOKEN_LIFE), other: move other,
+        session_id: if vein.has_flag(plan.client, "backchannel.logout.session.required") { .Some(session.id.clone()) } else { .None },
+    }
+    "logout_token=${vein.token.sign(niche, plan, vein.token.algorithm(plan, "id.token.signed.response.alg"), "logout+jwt", claims, vein.token.Bound {})?}"
+}
+
+/// What the admin URL of a client hears, as Keycloak's adapters understand it.
+pub enum Action {
+    /// The sessions with these ids at the client are over. Without any, all from before `not_before` are.
+    Logout { sessions: Vec<str>, own_sessions: Vec<str>, not_before: i64 },
+    /// Tokens from before this time no longer count.
+    PushNotBefore { not_before: i64 },
+    /// Nothing to do: the administrator wants to know whether the server answers.
+    Knock,
+}
+
+fn Action.path(a: Action) -> str { match a { .Logout { .. } => "k_logout", .PushNotBefore { .. } => "k_push_not_before", .Knock => "k_test_available" } }
+
+/// An order to a client, signed with the realm's key.
+fn action_token(niche: stem.key.Niche, plan: vein.plan.Plan, action: Action, now: i64) -> str
+    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, clot.Error, stem.Refused }
+{
+    let all = std.BTreeMap.new<str, vein.claim.Claim>()
+    all.insert("id", .Text("${clot.random_uuid()?}-$now"))
+    all.insert("expiration", vein.claim.Claim.number(vein.to_seconds(now) + ACTION_LIFE))
+    all.insert("resource", .Text(plan.client_id()))
+    match action {
+        .Logout { sessions, own_sessions, not_before } => {
+            all.insert("action", .Text("LOGOUT"))
+            all.insert("notBefore", vein.claim.Claim.number(not_before))
+            if !sessions.is_empty() { all.insert("adapterSessionIds", vein.claim.Claim.texts(sessions)) }
+            if !own_sessions.is_empty() { all.insert("keycloakSessionIds", vein.claim.Claim.texts(own_sessions)) }
+        }
+        .PushNotBefore { not_before } => {
+            all.insert("action", .Text("PUSH_NOT_BEFORE"))
+            all.insert("notBefore", vein.claim.Claim.number(not_before))
+        }
+        .Knock => all.insert("action", .Text("TEST_AVAILABILITY")),
+    }
+    vein.token.sign(niche, plan, vein.token.algorithm(plan, ""), "JWT", vein.claim.Claims { other: move all }, vein.token.Bound {})?
+}
+
+fn below(url: str, path: str) -> str { if url.ends_with("/") { "$url$path" } else { "$url/$path" } }
+
+/// The notice for one client in a session, or `.None` if it wants none.
+priv fn notice_for(niche: stem.key.Niche, address: vein.Address, plan: vein.plan.Plan, session: plasma.UserSession, visit: plasma.ClientSession, now: i64) -> Option<Notice>
+    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { Stuck, vein.Refusal, sql.Error, clot.Error, stem.Refused }
+{
+    let client = plan.client
+    // A client with a page for the logout hears in the browser, if there is one.
+    let is_silent = (client.frontchannel_logout ?? false) || !(client.enabled ?? true) || visit.action == .Some("LOGGED_OUT") || visit.protocol != vein.PROTOCOL
+    if is_silent { return .None }
+    let (client_id, realm) = (plan.client_id(), plan.realm.realm.clone() ?? "")
+    let url = vein.attribute(client, "backchannel.logout.url")
+    if !url.is_empty() {
+        let (target, source) = place(address, client, url, visit)?
+        let body = token_notice(niche, address, plan, session, visit, now)?
+        return .Some(Notice { client_id, realm, url: target, media: "application/x-www-form-urlencoded", body, source, expires_at: vein.to_seconds(now) + LOGOUT_TOKEN_LIFE })
+    }
+    let (admin, own_session) = (client.admin_url.clone() ?? "", vein.note(visit.notes, CLIENT_SESSION))
+    if admin.is_empty() || own_session.is_empty() { return .None }
+    let (base, source) = place(address, client, admin, visit)?
+    let order = Action.Logout { sessions: [own_session], own_sessions: [session.id.clone()], not_before: 0 }
+    .Some(Notice { client_id, realm, url: below(base, "k_logout"), media: "text/plain", body: action_token(niche, plan, order, now)?, source, expires_at: vein.to_seconds(now) + ACTION_LIFE })
+}
+
+/// [[notice_for]], or in words why it cannot be made.
+priv fn try_notice(niche: stem.key.Niche, address: vein.Address, plan: vein.plan.Plan, session: plasma.UserSession, visit: plasma.ClientSession, now: i64) -> Result<Option<Notice>, str>
+    needs { sql.Db, std.sys.Clock, std.sys.Random }
+{
+    try { .Ok(notice_for(niche, address, plan, session, visit, now)?) } catch {
+        Stuck { why } => .Err(why),
+        vein.Refusal { description, .. } => .Err(description),
+        _ => .Err("the notice could not be made"),
+    }
+}
+
+/// Notices for the clients of a session that is over already.
+fn notices(stay: hilum.Stay, session: plasma.UserSession, visits: Vec<plasma.ClientSession>, now: i64) -> Vec<Notice>
+    needs { sql.Db, hilum.Memory, vein.Shelf, pulse.Vitals, std.Log, std.sys.Clock, std.sys.Random }
+{
+    let niche = hilum.Memory.niche()
+    defer niche.close()
+    let address = vein.realm.address_of(stay)
+    let realm = stay.estate.name.clone()
+    let out: Vec<Notice> = []
+    for visit in visits {
+        let found = (try marrow.client.find(stay.estate.id, visit.client_id)).ok()
+        let .Some(known) = found else { lament(realm, visit.client_id, "the client could not be read"); continue }
+        let .Some(client) = known else { continue }
+        let name = client.client_id.clone() ?? ""
+        let .Ok(lent) = move (try vein.borrow_plan(stay, name)) else { lament(realm, name, "the client could not be read"); continue }
+        let .Some(plan) = move lent else { continue }
+        let made = std.sync.Shared.with(plan, { own => try_notice(niche, address, own, session, visit, now) })
+        std.sync.Shared.release(move plan)
+        match made { .Ok(.Some(notice)) => out.push(notice.clone()), .Ok(.None) => {}, .Err(why) => lament(realm, name, why) }
+    }
+    out
+}
+
+/// Ends the session in one transaction with the event about it.
+priv fn close(stay: hilum.Stay, session: plasma.UserSession, report: hilum.Report) -> Option<Vec<plasma.ClientSession>>
+    needs { sql.Db, hilum.Trail, std.Log } fails { aorta.Fault }
+{
+    stay.transact { mut diary =>
+        let visits = provide { sql.InTx(diary.tx()) } { marrow.session.end(session) catch { problem => fail hilum.trouble(stay.visit, problem) } }
+        if visits.is_some() { diary.record(stay, report) }
+        visits
+    }?
+}
+
+/// Ends a session, and its online part too if it is an offline one. Returns whether this request did it. Only
+/// then `report` is stored, together with the change. The clients in the session hear from [[Herald]].
+pub fn end(stay: hilum.Stay, session: plasma.UserSession, mut report: hilum.Report, now: i64) -> bool
+    needs { sql.Db, hilum.Memory, hilum.Trail, vein.Shelf, Herald, pulse.Vitals, std.Log, std.sys.Clock, std.sys.Random } fails { aorta.Fault }
+{
+    report.user(session.user_id)
+    report.session(session)
+    let .Some(visits) = close(stay, session, report)? else { return false }
+    for notice in notices(stay, session, visits, now) { if !Herald.tell(notice) { lament(notice.realm, notice.client_id, "too many notices wait already") } }
+    true
+}

@@ -72,6 +72,19 @@ pub fn stranger(claims: Option<vein.claim.Claims>) -> vein.Refusal { if claims.i
 pub fn accept(address: vein.Address, plan: vein.plan.Plan, claims: vein.claim.Claims, now: i64) -> vein.mapper.Login
     needs { sql.Db, std.sys.Random } fails { vein.Refusal, sql.Error, clot.Error }
 {
+    let login = recognise(address, plan, claims, now)?
+    check_user(login, claims)?
+    login
+}
+
+priv fn check_user(login: vein.mapper.Login, claims: vein.claim.Claims) fails { vein.Refusal } {
+    if vein.session.check_user(login, claims) is .Some(why) { fail no_token(if why == "user_disabled" { "User disabled" } else { "User not valid" }, why) }
+}
+
+/// [[accept]] without the check of the user.
+priv fn recognise(address: vein.Address, plan: vein.plan.Plan, claims: vein.claim.Claims, now: i64) -> vein.mapper.Login
+    needs { sql.Db, std.sys.Random } fails { vein.Refusal, sql.Error, clot.Error }
+{
     let failed = no_token("Token verification failed", "invalid_token")
     if !is_access(claims) || !is_active(claims, now) { fail failed }
     if claims.client_id != .Some(plan.client_id()) { fail no_token("Client not found", "client_not_found") }
@@ -80,10 +93,7 @@ pub fn accept(address: vein.Address, plan: vein.plan.Plan, claims: vein.claim.Cl
     if !(plan.client.enabled ?? true) { fail no_token("Client disabled", "client_disabled") }
     if vein.has_flag(plan.client, "dpop.bound.access.tokens") { fail failed }
     if is_bound(claims) || vein.has_flag(plan.client, "tls.client.certificate.bound.access.tokens") { fail no_token(NO_CERTIFICATE, "not_allowed") }
-    let login = vein.session.of_access(address, plan, claims, now)?
-    let problem = vein.session.check_user(login, claims)
-    if problem is .Some(why) { fail no_token(if why == "user_disabled" { "User disabled" } else { "User not valid" }, why) }
-    login
+    vein.session.of_access(address, plan, claims, now)?
 }
 
 /// The scope that lets a client use the admin API.
@@ -103,13 +113,15 @@ pub fn accept_admin(address: vein.Address, plan: vein.plan.Plan, claims: vein.cl
 pub struct UserInfo { pub content_type: str, pub body: str }
 
 /// What the user's access token may show about the user. The body is JSON, or a token when the
-/// client asks for one. Send refusals with [[vein.Refusal.challenge]].
-pub fn user_info(niche: stem.key.Niche, address: vein.Address, plan: vein.plan.Plan, claims: vein.claim.Claims, now: i64) -> UserInfo
+/// client asks for one. Send refusals with [[vein.Refusal.challenge]]. `who` gets the login, for the event.
+pub fn user_info(niche: stem.key.Niche, address: vein.Address, plan: vein.plan.Plan, claims: vein.claim.Claims, now: i64, mut who: Option<vein.mapper.Login>) -> UserInfo
     needs { sql.Db, std.sys.Clock, std.sys.Random } fails { vein.Refusal, sql.Error, clot.Error, stem.Refused }
 {
     let scope = claims.scope ?? ""
     if is_access(claims) && is_active(claims, now) && !vein.is_oidc(scope) { fail refuse(403, "insufficient_scope", "Missing openid scope", "access_denied") }
-    let login = accept(address, plan, claims, now)?
+    let login = recognise(address, plan, claims, now)?
+    who = .Some(login.clone())
+    check_user(login, claims)?
     let (_, is_light) = vein.token.read_id(claims.id ?? "")
     if is_light && !vein.has_flag(plan.client, "allow.userinfo.with.lightweight.access.token") { fail no_token("Lightweight access token not allowed for userinfo endpoint", "invalid_token") }
     let draft = vein.mapper.draft(plan, login, scope, false, .None)?
@@ -149,22 +161,41 @@ pub fn introspection_token(caller: plasma.Client, token: Option<str>, hint: Opti
 /// What introspection says about a token that does not count.
 pub fn inactive() -> str { "{\"active\":false}" }
 
+/// What introspection finds out, for the event.
+pub struct Inquiry {
+    pub who: Option<vein.mapper.Login> = .None,
+    /// Why the token does not count: the error and the reason of the event.
+    pub event: str = "",
+    pub reason: str = "",
+}
+
+priv fn Inquiry.silence(mut q: Inquiry, event: str, reason: str) -> str {
+    q.event = event.clone()
+    q.reason = reason.clone()
+    inactive()
+}
+
 /// Tells `caller` about a token (RFC 7662). `claims` comes from [[read]], and `plan` is that of its
 /// `azp`; answer [[inactive]] when there is no such client. `hint` is the parameter
 /// `token_type_hint`. `wants_jwt` says that the request accepts `application/jwt`.
-pub fn introspect(niche: stem.key.Niche, address: vein.Address, plan: vein.plan.Plan, claims: vein.claim.Claims, caller: plasma.Client, hint: Option<str>, wants_jwt: bool, now: i64) -> str
+pub fn introspect(niche: stem.key.Niche, address: vein.Address, plan: vein.plan.Plan, claims: vein.claim.Claims, caller: plasma.Client, hint: Option<str>, wants_jwt: bool, now: i64, mut found: Inquiry) -> str
     needs { sql.Db, std.sys.Clock, std.sys.Random } fails { vein.Refusal, sql.Error, clot.Error, stem.Refused }
 {
     // An ID token speaks to the client about a login. Nobody may take it for access.
-    if !(is_refresh(claims) || (is_access(claims) && hint != .Some("refresh_token"))) { return inactive() }
-    if claims.client_id != .Some(plan.client_id()) || !(plan.client.enabled ?? true) { return inactive() }
-    if is_stale(plan, claims) || !is_active(claims, now) || is_revoked(plan, claims)? { return inactive() }
-    let login = login_of(address, plan, claims, now) catch { vein.Refusal { .. } => return inactive(), e => fail e }
-    if vein.session.check_user(login, claims).is_some() { return inactive() }
-    if login.session.offline && !vein.scope.may_be_offline(plan, login.bearer) { return inactive() }
-    if is_refresh(claims) && (plan.realm.revoke_refresh_token ?? false) && vein.rotation.problem(plan, login.client_session, claims).is_some() { return inactive() }
+    if !(is_refresh(claims) || (is_access(claims) && hint != .Some("refresh_token"))) { return found.silence("invalid_token", "Access token JWT check failed") }
+    let owner = plan.client_id()
+    if claims.client_id != .Some(owner.clone()) { return found.silence("client_not_found", "Could not find client for ${claims.client_id ?? ""}") }
+    if !(plan.client.enabled ?? true) { return found.silence("client_disabled", "Client with clientId $owner is disabled") }
+    if is_stale(plan, claims) || !is_active(claims, now) || is_revoked(plan, claims)? { return found.silence("invalid_token", "Introspection access token for $owner client: JWT check failed") }
+    let login = login_of(address, plan, claims, now) catch { vein.Refusal { event, .. } => return found.silence(event, "Introspection access token for $owner client: $event"), e => fail e }
+    found.who = .Some(login.clone())
+    if vein.session.check_user(login, claims).is_some() { return found.silence("user_disabled", "Could not find valid user from user session ${login.session.id}") }
+    if login.session.offline && !vein.scope.may_be_offline(plan, login.bearer) { return found.silence("session_expired", "Offline session invalid because offline access not granted anymore") }
+    if is_refresh(claims) && (plan.realm.revoke_refresh_token ?? false) && vein.rotation.problem(plan, login.client_session, claims).is_some() {
+        return found.silence("invalid_token", "Realm revoke refresh token, token type is ${claims.type ?? ""} and token is not eligible for introspection")
+    }
     let draft = vein.mapper.draft(plan, login, claims.scope ?? "", false, .Some(caller))?
-    if !draft.choose(claims) { return inactive() }
+    if !draft.choose(claims) { return found.silence("invalid_token", "Invalid organization") }
     let shown = vein.claim.Claims {
         has_roles: true, id: claims.id.clone(), type: claims.type.clone(), subject: claims.subject.clone(), issued_at: claims.issued_at, expires_at: claims.expires_at,
         client_id: claims.client_id.clone(), issuer: claims.issuer.clone(), nonce: claims.nonce.clone(), scope: claims.scope.clone(), session_id: claims.session_id.clone(), audience: claims.audience.clone(),
@@ -172,7 +203,10 @@ pub fn introspect(niche: stem.key.Niche, address: vein.Address, plan: vein.plan.
     if claims.other.get_cloned("cnf") is .Some(proof) { shown.other.insert("cnf", proof.clone()) }
     draft.fill(address, plan, login, .Introspection, now, mut shown)?
     if claims.other.get_cloned("act") is .Some(act) { shown.other.insert("act", act.clone()) }
-    if !may_ask(claims, shown, caller) { return inactive() }
+    if !may_ask(claims, shown, caller) {
+        let asker = caller.client_id ?? ""
+        return found.silence("invalid_token", if is_refresh(claims) { "Client '$asker' is not the client the token was issued for" } else { "Client '$asker' is not in the token audience" })
+    }
     if (shown.scope ?? "").trim().is_empty() { shown.scope = .None }
     let body = shown.entries()
     body.insert("client_id", .Text(shown.client_id.clone() ?? ""))
@@ -210,8 +244,8 @@ priv fn may_ask(claims: vein.claim.Claims, shown: vein.claim.Claims, caller: pla
 
 /// Takes back a token (RFC 7009). `claims` comes from [[read]], and `plan` is that of the client that
 /// asks. A refresh token takes the client's session with it. The status of a refusal can be 200, as
-/// for a token that is not valid anyway.
-pub fn revoke(address: vein.Address, plan: vein.plan.Plan, token: Option<str>, claims: Option<vein.claim.Claims>, now: i64)
+/// for a token that is not valid anyway. `who` gets the login.
+pub fn revoke(address: vein.Address, plan: vein.plan.Plan, token: Option<str>, claims: Option<vein.claim.Claims>, now: i64, mut who: Option<vein.mapper.Login>)
     needs { sql.Db, std.sys.Random } fails { vein.Refusal, sql.Error, clot.Error }
 {
     if token.is_none() { fail vein.refuse("invalid_request", "Token not provided", "invalid_request") }
@@ -220,7 +254,7 @@ pub fn revoke(address: vein.Address, plan: vein.plan.Plan, token: Option<str>, c
     if !is_access(own) && !is_refresh(own) { fail vein.refuse("unsupported_token_type", "Unsupported token type", "invalid_token_type") }
     if own.client_id.is_none() { fail invalid }
     if own.client_id != .Some(plan.client_id()) { fail vein.refuse("invalid_request", "Unmatching clients", "invalid_request") }
-    let _ = login_of(address, plan, own, now) catch { vein.Refusal { event, .. } => fail refuse(200, "invalid_token", "Invalid token", event), e => fail e }
+    who = .Some(login_of(address, plan, own, now) catch { vein.Refusal { event, .. } => fail refuse(200, "invalid_token", "Invalid token", event), e => fail e })
     if is_access(own) {
         let left = std.num.max((own.expires_at ?? 0).saturating_sub(vein.to_seconds(now)).saturating_add(1), 10)
         let _ = marrow.once.put(plan.realm_id, plasma.SingleUseObject { key: revoked_name(own), notes: std.BTreeMap.new(), expires_at: now.saturating_add(left.saturating_mul(1_000)) })?

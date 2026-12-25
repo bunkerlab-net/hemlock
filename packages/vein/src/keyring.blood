@@ -1,0 +1,151 @@
+/// The keys that a client keeps at an address of its own (`jwks.url`).
+///
+/// The plan of the client holds them in memory, and a row in the database passes them on to other replicas.
+/// All replicas together ask a client at most once in [[Pace.rest_ms]], also after a failure, so nobody can
+/// use this server to flood it. A change in the realm drops the plan, and a new address has a new row.
+namespace vein.keyring
+
+/// How often a client is asked, as in Keycloak.
+pub struct Pace {
+    /// `spi-public-key-storage--infinispan--min-time-between-requests`
+    pub rest_ms: i64 = 10_000,
+    /// `spi-public-key-storage--infinispan--max-cache-time`: how long keys count without asking again.
+    pub max_age_ms: i64 = 86_400_000,
+}
+
+/// The time that a client has to show its keys.
+const FETCH_LIMIT_MS: u64 = 5_000
+/// The largest answer. A key set has a few keys of a few hundred bytes.
+priv const MAX_KEYS: u64 = 262_144
+/// How often a request looks for keys that another one fetches. All pauses together are longer than the fetch.
+const GLANCES: u64 = 30
+
+/// The pause after one look, longer each time up to a quarter of a second.
+fn glance_ms(i: u64) -> u64 { std.num.min(25 * (i + 1), 250) }
+
+/// Keys, and when they came.
+struct Kept { keys: str, at: i64 }
+
+/// What it takes to ask a client.
+priv struct Errand {
+    client_id: str,
+    /// Names the client and its address in the database.
+    name: str,
+    url: str,
+    source: cannula.Source,
+    has: Kept,
+}
+
+/// Whether `kept` will do. A token that names its key needs that one. Without a name nobody can tell whether
+/// a key is still in use, so the keys must be recent, as in Keycloak.
+fn will_do(kept: Kept, kid: Option<str>, pace: Pace, now: i64) -> bool {
+    let age = now - kept.at
+    if kept.at == 0 || age >= pace.max_age_ms { return false }
+    if age < pace.rest_ms { return true }
+    let .Some(wanted) = kid else { return false }
+    let keys = clot.jwks_from_json(kept.keys) catch { _ => return false }
+    keys.any({ own => own.kid == .Some(wanted.clone()) })
+}
+
+priv fn read_kept(realm_id: str, name: str) -> Kept needs { sql.Db } fails { sql.Error } {
+    let .Some(row) = marrow.once.peek(realm_id, "jwks:$name")? else { return Kept { keys: "", at: 0 } }
+    Kept { keys: vein.note(row.notes, "keys"), at: phenotype.number.parse_long(vein.note(row.notes, "at")) ?? 0 }
+}
+
+priv fn keep(realm_id: str, name: str, kept: Kept, pace: Pace) needs { sql.Db } fails { sql.Error } {
+    let notes = std.BTreeMap.new<str, str>()
+    notes.insert("keys", kept.keys.clone())
+    notes.insert("at", "${kept.at}")
+    if marrow.once.replace(realm_id, "jwks:$name", notes)? { return }
+    let _ = marrow.once.put(realm_id, plasma.SingleUseObject { key: "jwks:$name", notes, expires_at: kept.at + pace.max_age_ms })?
+}
+
+/// Why a client has not shown its keys.
+priv struct Hidden { why: str }
+
+priv fn fetch(errand: Errand) -> str needs { cannula.Cannula } fails { Hidden } {
+    let request = cannula.Request.get(errand.url)
+    request.source = errand.source
+    let answer = cannula.Cannula.send(request.at_most(MAX_KEYS).within(FETCH_LIMIT_MS)) catch { fault => fail Hidden { why: fault.name() } }
+    if !answer.is_ok() { fail Hidden { why: "the client answered with ${answer.status}" } }
+    let text = answer.text() catch { _ => fail Hidden { why: "the answer is not text" } }
+    let _ = clot.jwks_from_json(text) catch { _ => fail Hidden { why: "the answer is not a key set" } }
+    text
+}
+
+priv fn pause(ms: u64) {
+    let never = std.sync.WaitFlag.new()
+    let _ = never.wait_timeout(ms * 1_000_000)
+    std.sync.WaitFlag.close(move never)
+}
+
+/// The newest keys there are. Of all requests that need them, one asks the client and the others wait for it.
+priv fn look_up(realm_id: str, errand: Errand, kid: Option<str>, pace: Pace, now: i64) -> Kept
+    needs { sql.Db, cannula.Cannula, std.Log } fails { sql.Error }
+{
+    let kept = read_kept(realm_id, errand.name)?
+    if will_do(kept, kid, pace, now) { return kept }
+    let turn = "jwks-turn:${errand.name}"
+    if marrow.once.put(realm_id, plasma.SingleUseObject { key: turn.clone(), notes: std.BTreeMap.new(), expires_at: now + pace.rest_ms })? {
+        match try fetch(errand) {
+            .Ok(keys) => { kept = Kept { keys: keys.clone(), at: now }; keep(realm_id, errand.name, kept, pace)? }
+            .Err(hidden) => std.Log.warn("the keys of a client could not be read", [.Str("error.message", hidden.why), .Str("hemlock.client", errand.client_id)]),
+        }
+        let notes = std.BTreeMap.new<str, str>()
+        notes.insert("done", "true")
+        let _ = marrow.once.replace(realm_id, turn, notes)?
+        return kept
+    }
+    for i in 0..GLANCES {
+        let .Some(row) = marrow.once.peek(realm_id, turn)? else { break }
+        if row.notes.contains("done") { break }
+        pause(glance_ms(i))
+    }
+    read_kept(realm_id, errand.name)?
+}
+
+/// The keys that count from now on: the newer ones, or none if the client has not answered for too long.
+fn settle(has: Kept, found: Kept, pace: Pace, now: i64) -> Kept {
+    let last = if found.at > has.at { found } else { has }
+    if now - last.at >= pace.max_age_ms { Kept { keys: "", at: 0 } } else { last.clone() }
+}
+
+/// The plan with the keys of the client, if it keeps them at an address. `kid` names the wanted key.
+///
+/// It may call the client, so never use it in a transaction. If the client does not answer, its last keys
+/// stay for [[Pace.max_age_ms]].
+fn refresh(stay: hilum.Stay, move plan: std.sync.Shared<vein.plan.Plan>, kid: Option<str>, now: i64) -> std.sync.Shared<vein.plan.Plan>
+    needs { sql.Db, vein.Shelf, vein.badge.Ward, cannula.Cannula, std.Log } fails { sql.Error }
+{
+    errdefer std.sync.Shared.release(move plan)
+    let pace = vein.badge.Ward.desk().pace
+    let wanted: Option<Errand> = std.sync.Shared.with(plan, { own =>
+        if !vein.has_flag(own.client, "use.jwks.url") { return .None }
+        let has = Kept { keys: own.client_keys.clone(), at: own.keys_at }
+        if will_do(has, kid, pace, now) { return .None }
+        let url = vein.redirect.absolute(vein.realm.address_of(stay), own.client, vein.attribute(own.client, "jwks.url"))
+        .Some(Errand { client_id: own.client_id(), name: "${own.key()}:$url", url, source: vein.source_of(own.client), has })
+    })
+    let .Some(errand) = wanted else { return move plan }
+    let kept = settle(errand.has, look_up(stay.estate.id, errand, kid, pace, now)?, pace, now)
+    if kept.at == errand.has.at { return move plan }
+    let fresh = std.sync.Shared.with(plan, { own =>
+        let copy = own.clone()
+        copy.client_keys = kept.keys.clone()
+        copy.keys_at = kept.at
+        std.sync.Shared.new(move copy)
+    })
+    std.sync.Shared.release(move plan)
+    vein.Shelf.shelve(std.sync.Shared.share(fresh))
+    move fresh
+}
+
+/// [[refresh]] for a client that gets something encrypted.
+fn refresh_for_sealing(stay: hilum.Stay, move plan: std.sync.Shared<vein.plan.Plan>, now: i64) -> std.sync.Shared<vein.plan.Plan>
+    needs { sql.Db, vein.Shelf, vein.badge.Ward, cannula.Cannula, std.Log } fails { sql.Error }
+{
+    let is_sealed = std.sync.Shared.with(plan, { own =>
+        ["id.token", "user.info", "authorization"].any({ kind => !vein.attribute(own.client, "$kind.encrypted.response.alg").is_empty() })
+    })
+    if is_sealed { move refresh(stay, move plan, .None, now)? } else { move plan }
+}

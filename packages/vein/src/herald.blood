@@ -1,0 +1,190 @@
+/// Delivers what [[end]] has to tell, beside the requests.
+namespace vein.farewell
+
+/// Something that the server of an application has to hear.
+pub struct Notice {
+    /// The `clientId`, for the log.
+    pub client_id: str,
+    pub realm: str,
+    pub url: str,
+    pub media: str,
+    /// It has a token, so never log it.
+    pub body: str,
+    /// Who chose the address.
+    pub source: cannula.Source = .Stranger,
+    /// When its token runs out, in seconds since 1970. After that no client would believe it.
+    pub expires_at: i64,
+}
+
+/// How many notices one replica keeps for later. A replica with more than that has lost touch with the
+/// applications, and more waiting would not help.
+const MAX_NOTICES: u64 = 4_096
+/// How many of them may be for one client, so that a slow one leaves room for the others.
+const MAX_WAITING_PER_CLIENT: u64 = 512
+/// How many notices are on their way to one client at the same time. The others leave room for its neighbours.
+const MAX_PER_CLIENT: u64 = 2
+/// The time that a client has to take a notice.
+const NOTICE_LIMIT_MS: u64 = 5_000
+/// The largest answer to a notice. Nobody reads it.
+priv const MAX_THANKS: u64 = 65_536
+
+/// Takes notices from requests, and hands them to the tasks that deliver them.
+pub shareable service Herald default Herald.Mute {
+    /// Takes a notice without waiting. Returns whether there was room.
+    fn tell(notice: Notice) -> bool
+    /// The next notice whose client has fewer than [[MAX_PER_CLIENT]] on their way. It waits for one, and
+    /// returns `.None` after [[Herald.dismiss]] once all are taken. Call [[Herald.finish]] for each.
+    fn next() -> Option<Notice>
+    fn finish(notice: Notice)
+    /// How long the delivery of a notice may take now, in milliseconds.
+    fn left_ms() -> u64
+    /// The server stops: what waits has `limit_ms` left for all of it.
+    fn dismiss(limit_ms: u64)
+}
+
+/// Delivers nothing.
+pub layer Herald.Mute: Herald {
+    fn tell(_notice: Notice) -> bool { false }
+    fn next() -> Option<Notice> { .None }
+    fn finish(_notice: Notice) {}
+    fn left_ms() -> u64 { 0 }
+    fn dismiss(_limit_ms: u64) {}
+}
+
+/// What waits for one client, the oldest first.
+priv struct Queue {
+    waiting: std.VecDeque<Notice>,
+    /// How many are on their way to the client.
+    busy: u64 = 0,
+    /// Whether the client stands in [[Line.ready]].
+    is_ready: bool = false,
+}
+
+priv struct Line {
+    /// The clients with a notice that waits or is on its way.
+    clients: Map<str, Queue>,
+    /// Those that can take one now, each once. They take turns.
+    ready: std.VecDeque<str>,
+    /// How many notices wait.
+    count: u64 = 0,
+    /// The moment after which nothing goes out any more, or 0. From [[Herald.dismiss]] on, a client gets all
+    /// its notices at once.
+    end_ns: u64 = 0,
+}
+
+priv fn Notice.recipient(n: Notice) -> str { "${n.realm}/${n.client_id}" }
+
+/// Lets the client have its turn if it can take a notice.
+priv fn Line.line_up(mut l: Line, name: str, mut queue: Queue) {
+    if queue.is_ready || queue.waiting.is_empty() || (queue.busy >= MAX_PER_CLIENT && l.end_ns == 0) { return }
+    queue.is_ready = true
+    l.ready.push_back(name.clone())
+}
+
+priv fn Line.add(mut l: Line, notice: Notice) -> bool {
+    let name = notice.recipient()
+    let queue = l.clients.remove(name) ?? Queue { waiting: std.VecDeque.new<Notice>() }
+    let has_room = l.count < MAX_NOTICES && queue.waiting.len() < MAX_WAITING_PER_CLIENT
+    if has_room {
+        queue.waiting.push_back(notice.clone())
+        l.count += 1
+        l.line_up(name, mut queue)
+    }
+    if has_room || queue.busy > 0 || !queue.waiting.is_empty() { l.clients.insert(name, move queue) }
+    has_room
+}
+
+priv fn Line.take(mut l: Line) -> Option<Notice> {
+    let name = l.ready.pop_front() ?? return .None
+    let queue = l.clients.remove(name) ?? return .None
+    queue.is_ready = false
+    let found = queue.waiting.pop_front()
+    if found.is_some() {
+        queue.busy += 1
+        l.count -= 1
+    }
+    l.line_up(name, mut queue)
+    l.clients.insert(name, move queue)
+    found
+}
+
+/// Notes that one is through, and returns whether another waits for the same client.
+priv fn Line.leave(mut l: Line, notice: Notice) -> bool {
+    let name = notice.recipient()
+    let queue = l.clients.remove(name) ?? return false
+    queue.busy = queue.busy.saturating_sub(1)
+    let has_more = !queue.waiting.is_empty()
+    l.line_up(name, mut queue)
+    if has_more || queue.busy > 0 { l.clients.insert(name, move queue) }
+    has_more
+}
+
+priv fn Line.close(mut l: Line, end_ns: u64) {
+    l.end_ns = end_ns
+    for name in l.clients.keys() {
+        let queue = l.clients.remove(name) ?? continue
+        l.line_up(name, mut queue)
+        l.clients.insert(name.clone(), move queue)
+    }
+}
+
+priv fn new_line() -> std.sync.Mutex<Line> { std.sync.Mutex.new(Line { clients: Map.new<str, Queue>(), ready: std.VecDeque.new<str>() }) }
+priv fn take_down(move bell: std.sync.Channel<()>) { std.sync.Channel.release(move bell) }
+
+pub layer Herald.Live: Herald needs { std.sys.Clock } {
+    let line: std.sync.Mutex<Line> = new_line()
+    // It rings when a notice may have become free to go.
+    let bell: std.sync.Channel<()> = std.sync.Channel.new<()>(0)
+    defer take_down(move bell)
+
+    fn tell(notice: Notice) -> bool {
+        let has_room = line.with { mut l => l.add(notice) }
+        if has_room { let _ = bell.try_send(()) }
+        has_room
+    }
+    fn next() -> Option<Notice> {
+        loop {
+            let is_over = (try bell.recv()).is_err()
+            let found = line.with { mut l => l.take() }
+            if found.is_some() || is_over { return found }
+        }
+    }
+    fn finish(notice: Notice) { if line.with({ mut l => l.leave(notice) }) { let _ = bell.try_send(()) } }
+    fn left_ms() -> u64 {
+        let end = line.with { mut l => l.end_ns }
+        if end == 0 { return NOTICE_LIMIT_MS }
+        std.num.min(end.saturating_sub(std.sys.Clock.now()) / 1_000_000, NOTICE_LIMIT_MS)
+    }
+    fn dismiss(limit_ms: u64) {
+        let end_ns = std.sys.Clock.now() + limit_ms * 1_000_000
+        line.with { mut l => l.close(end_ns) }
+        bell.close()
+    }
+}
+
+/// Notes that a client will not hear of a logout. The user is signed out all the same.
+fn lament(realm: str, client_id: str, why: str) needs { std.Log, pulse.Vitals } {
+    pulse.Vitals.notice_lost()
+    std.Log.warn("a client was not told about a logout", [.Str("error.message", why), .Str("hemlock.client", client_id), .Str("hemlock.realm", realm)])
+}
+
+/// Why a client did not take a notice.
+struct Unheard { why: str }
+
+fn send(notice: Notice, limit_ms: u64) needs { cannula.Cannula, std.sys.Clock } fails { Unheard } {
+    if limit_ms == 0 { fail Unheard { why: "the server stops" } }
+    if vein.to_seconds(stem.key.wall_ms()) >= notice.expires_at { fail Unheard { why: "the notice waited for too long" } }
+    let request = cannula.Request.post(notice.url, notice.media, std.bytes.of_str(notice.body)) catch { _ => fail Unheard { why: "bad_request" } }
+    request.source = notice.source
+    let answer = cannula.Cannula.send(request.at_most(MAX_THANKS).within(limit_ms)) catch { fault => fail Unheard { why: fault.name() } }
+    if answer.status != 200 && answer.status != 204 { fail Unheard { why: "the client answered with ${answer.status}" } }
+}
+
+/// Delivers notices until [[Herald.dismiss]], and then what still waits. The server runs this in several
+/// tasks. A client hears each notice once, because it may have done its work before a connection broke.
+pub fn deliver() needs { Herald, cannula.Cannula, pulse.Vitals, std.Log, std.sys.Clock } {
+    while Herald.next() is .Some(notice) {
+        if (try send(notice, Herald.left_ms())) is .Err(unheard) { lament(notice.realm, notice.client_id, unheard.why) }
+        Herald.finish(notice)
+    }
+}

@@ -104,6 +104,13 @@ The chart does this for you. Hemlock trusts only `127.0.0.6`, the address from w
 
 The gateway must know the address of the client itself. Behind another load balancer, set `numTrustedProxies` in Istio's [gateway topology](https://istio.io/v1.32/docs/ops/configuration/traffic-management/network-topologies/). Otherwise all users seem to have the address of that load balancer, and one attacker can lock out everyone.
 
+### Let clients prove who they are with a certificate
+
+A client can use a TLS certificate in place of a secret. The proxy that ends TLS checks it and passes it on in a header. Choose the proxy with `HEMLOCK_SPI_X509CERT_LOOKUP__PROVIDER`: `rfc9440`, `envoy`, `traefik`, `haproxy`, `apache` or `nginx`. The last three also need the name of the header, for example `HEMLOCK_SPI_X509CERT_LOOKUP__NGINX__SSL_CLIENT_CERT`.
+
+- **Whoever can send this header can be any client.** Hemlock starts with these settings only if `HEMLOCK_PROXY_HEADERS` is set too, and reads the header only from `HEMLOCK_PROXY_TRUSTED_ADDRESSES`. Your proxy must remove the header from every request that comes in. Hemlock refuses a request with two of them.
+- A client that names an authority (`x509.casubjectdn`) needs a certificate below an authority from `HEMLOCK_TRUSTSTORE_PATHS`. The authorities of the system don't count here.
+
 ### Serve HTTPS without a gateway
 
 Set `HEMLOCK_HTTPS_CERTIFICATE_FILE` and `HEMLOCK_HTTPS_CERTIFICATE_KEY_FILE` to open port 8443 with TLS 1.3. The first certificate must be the one of the server, and not of a certificate authority. Restart Hemlock when the certificate changes. The TLS code hasn't been audited, so prefer a gateway.
@@ -116,7 +123,7 @@ Hemlock calls other servers for identity providers, logout, keys of clients and 
 
 - **Your own certificate authority.** Mount its PEM files with `extraVolumes` and `extraVolumeMounts` of the chart, and set `HEMLOCK_TRUSTSTORE_PATHS` to the files or folders. Key stores such as PKCS12 don't work. Restart Hemlock when the files change, also those of the cluster.
 - **A proxy.** Set `https_proxy` and `no_proxy`, or give `PROXY_MAPPINGS` a list such as `.*\.example\.com;http://proxy:3128,.*;NO_PROXY`. For a URL that a user or client chose, the proxy gets a `CONNECT` with the address that Hemlock checked, in place of the name. It must allow that, also for port 80 if your clients use `http`.
-- **Private addresses.** Users and clients can make Hemlock call a URL of their choice. Such calls can't reach private networks. If your clients run there, set `ALLOWED_PRIVATE_ADDRESSES` to their addresses, for example `10.20.0.0/16`, and never to more than you need. URLs that an administrator sets, such as those of identity providers, have no such limit, but a redirect to another host does. If your cluster uses public addresses for its own services, block them for Hemlock with a network policy.
+- **Private addresses.** Users and clients can make Hemlock call a URL of their choice. Such calls can't reach private networks. If your clients run there, set `ALLOWED_PRIVATE_ADDRESSES` to their addresses, for example `10.20.0.0/16`, and never to more than you need. URLs that an administrator sets, such as those of identity providers and the logout and key addresses of a client, have no such limit, but a redirect to another host does. A server that a client registers itself (`clients-managements/register-node`) may be in a private network, but not on the machine of Hemlock or at a link-local address, unless the setting allows that address. If your cluster uses public addresses for its own services, block them for Hemlock with a network policy.
 - **Limits.** Each call ends after 30 seconds (`TOTAL_TIMEOUT_MILLIS`) and takes at most 10 MB.
 
 ### Read secrets from files
@@ -157,6 +164,8 @@ Follow [Istio's STRICT mTLS scrape configuration](https://istio.io/v1.32/docs/op
 Set `HEMLOCK_EVENT_METRICS_USER_ENABLED=true` to count user events in `keycloak_user_events_total`, as Keycloak does. `HEMLOCK_EVENT_METRICS_USER_TAGS` takes the labels `realm`, `idp` and `clientId`, and `HEMLOCK_EVENT_METRICS_USER_EVENTS` limits the events, for example `login,logout`. Each combination of labels is a series of its own, so add `clientId` only if you have few clients. A replica keeps at most 10,000 series. After that it counts events with a new combination only in `hemlock_user_events_uncounted_total`. If that number grows, take a label away.
 
 Alert on `hemlock_events_lost_total`. It counts events that the database did not take. Their requests failed, and the log names the events.
+
+Alert on `hemlock_logout_notices_lost_total` too. It counts clients that did not hear that a user signed out, because they were down or took longer than 5 seconds. The log names each of them. Their users may still be signed in there until the access token expires.
 
 Failed events are in the log as warnings, from the logger `org.keycloak.events` and with the text of Keycloak. Set `HEMLOCK_SPI_EVENTS_LISTENER__JBOSS_LOGGING__SUCCESS_LEVEL=info` to log the others too.
 

@@ -117,12 +117,12 @@ Each provider reads the certificate of the client from another place. See [confl
 |---|---|---|---|---|---|---|
 | PRV-X509-01 | `quarkus` | TLS connection | `quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/integration/web/VertxClientCertificateLookupFactory.java` | default | heart | missing |
 | PRV-X509-02 | `default` | TLS connection, older variant | `services/src/main/java/org/keycloak/services/x509/DefaultClientCertificateLookupFactory.java` | default | heart | missing |
-| PRV-X509-03 | `haproxy` | Certificate and chain headers; the configuration must give the names | `services/src/main/java/org/keycloak/services/x509/HaProxySslClientCertificateLookupFactory.java` | default | heart | missing |
-| PRV-X509-04 | `apache` | As `haproxy`, but with the PEM form that Apache sends | `services/src/main/java/org/keycloak/services/x509/ApacheProxySslClientCertificateLookupFactory.java` | default | heart | missing |
+| PRV-X509-03 | `haproxy` | Certificate and chain headers; the configuration must give the names | `services/src/main/java/org/keycloak/services/x509/HaProxySslClientCertificateLookupFactory.java` | default | heart | done |
+| PRV-X509-04 | `apache` | As `haproxy`, but with the PEM form that Apache sends | `services/src/main/java/org/keycloak/services/x509/ApacheProxySslClientCertificateLookupFactory.java` | default | heart | done |
 | PRV-X509-05 | `nginx` | `ssl-client-cert`, URL-encoded PEM; builds the chain from the trust store | `services/src/main/java/org/keycloak/services/x509/NginxProxySslClientCertificateLookupFactory.java` | default | heart | missing |
-| PRV-X509-06 | `traefik` | `X-Forwarded-Tls-Client-Cert` | `services/src/main/java/org/keycloak/services/x509/TraefikProxySslClientCertificateLookupFactory.java` | default | heart | missing |
-| PRV-X509-07 | `envoy` | `X-Forwarded-Client-Cert`; this is the Istio format | `services/src/main/java/org/keycloak/services/x509/EnvoyProxySslClientCertificateLookupFactory.java` | default | heart | missing |
-| PRV-X509-08 | `rfc9440` | `Client-Cert` and `Client-Cert-Chain` | `services/src/main/java/org/keycloak/services/x509/Rfc9440ClientCertificateLookupFactory.java` | default | heart | missing |
+| PRV-X509-06 | `traefik` | `X-Forwarded-Tls-Client-Cert` | `services/src/main/java/org/keycloak/services/x509/TraefikProxySslClientCertificateLookupFactory.java` | default | heart | done |
+| PRV-X509-07 | `envoy` | `X-Forwarded-Client-Cert`; this is the Istio format | `services/src/main/java/org/keycloak/services/x509/EnvoyProxySslClientCertificateLookupFactory.java` | default | heart | done |
+| PRV-X509-08 | `rfc9440` | `Client-Cert` and `Client-Cert-Chain` | `services/src/main/java/org/keycloak/services/x509/Rfc9440ClientCertificateLookupFactory.java` | default | heart | done |
 
 ## Server services
 

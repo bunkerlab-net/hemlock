@@ -1,0 +1,124 @@
+namespace vein.farewell
+
+priv fn all_of(lines: std.sync.Shared<std.sync.Mutex<Vec<str>>>) -> Vec<str> { std.sync.Shared.with_mutex(lines, { mut all => all.clone() }) }
+
+/// The servers of clients. `slow` takes a call and does not answer before the test opens the gate.
+priv layer Town(gate: std.sync.Shared<std.sync.WaitFlag>, heard: std.sync.Shared<std.sync.Mutex<Vec<str>>>): cannula.Cannula {
+    fn send(request: cannula.Request) -> cannula.Response fails { cannula.Fault } {
+        std.sync.Shared.with_mutex(heard, { mut all => all.push(request.url.clone()) })
+        if request.url.contains("//slow") {
+            let _ = std.sync.Shared.with(gate, { flag => flag.wait_timeout(10_000_000_000) })
+            fail cannula.Fault.TimedOut { phase: .Read }
+        }
+        if request.url.contains("//dead") { fail cannula.Fault.Unreachable { host: "dead", why: "refused" } }
+        let status: u16 = if request.url.contains("//hop") { 302 } else { 200 }
+        cannula.Response { status, headers: http.ClientHeaders.new(), body: [] }
+    }
+    fn find(_host: str, _limit_ms: u64) -> Vec<str> fails { cannula.Fault } { fail cannula.Fault.Off }
+    fn roots() -> tls.TrustStore { tls.TrustStore.new() }
+    fn attend() {}
+    fn dismiss() {}
+}
+
+/// Keeps the message and the text fields of each line.
+priv layer Scribe(lines: std.sync.Shared<std.sync.Mutex<Vec<str>>>): std.Log {
+    fn enabled(_level: std.log.Level, _target: str) -> bool { true }
+    fn emit(_level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let line = msg.clone()
+        for f in fields { if f is .Str(name, value) { line.push(" $name=$value") } }
+        std.sync.Shared.with_mutex(lines, { mut all => all.push(line) })
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = std.log.SpanOpen.into_parts(move open) }
+}
+
+priv fn notice(client: str, i: u64) -> Notice { Notice { client_id: client.clone(), realm: "clinic", url: "http://$client/out/$i", media: "text/plain", body: "secret-token", expires_at: std.i64.MAX } }
+
+/// Whether there are `count` lines within 5 seconds.
+priv fn wait_for(lines: std.sync.Shared<std.sync.Mutex<Vec<str>>>, count: u64) -> bool {
+    for _ in 0..5_000u64 {
+        if all_of(lines).len() >= count { return true }
+        let never = std.sync.WaitFlag.new()
+        let _ = never.wait_timeout(1_000_000)
+        std.sync.WaitFlag.close(move never)
+    }
+    false
+}
+
+test "a slow client delays nobody else, and each client hears a notice once" {
+    let heard: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    defer std.sync.Shared.release_mutex(move heard)
+    let lines: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    defer std.sync.Shared.release_mutex(move lines)
+    let gate = std.sync.Shared.new(std.sync.WaitFlag.new())
+    defer std.sync.Shared.release(move gate)
+    provide { std.sys.Host, std.tasks.PoolTasks, Scribe(lines), pulse.Vitals.Live([], pulse.EventMeter {}), Town(gate, heard) } {
+        provide { Herald.Live } {
+            scope {
+                let telling = fork { deliver() }
+                let helping = fork { deliver() }
+                let also = fork { deliver() }
+                for i in 0..6u64 { assert Herald.tell(notice("slow", i)) }
+                for i in 0..20u64 { assert Herald.tell(notice("quick", i)) }
+                // Two for the slow client, and all for the other one.
+                assert wait_for(heard, 22)
+                assert [own.clone() for own in all_of(heard) if own.contains("//slow")].len() == MAX_PER_CLIENT
+                std.sync.Shared.with(gate, { flag => flag.notify_all() })
+                Herald.dismiss(5_000)
+                telling.join_ok()
+                helping.join_ok()
+                also.join_ok()
+            }
+            let all = all_of(heard)
+            all.sort()
+            all.dedup()
+            assert all.len() == 26 && all_of(heard).len() == 26
+            assert pulse.Vitals.scrape().contains("hemlock_logout_notices_lost_total 6\n")
+        }
+    }
+}
+
+test "the log and the metric say which clients did not hear, and never show a token" {
+    let heard: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    defer std.sync.Shared.release_mutex(move heard)
+    let lines: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    defer std.sync.Shared.release_mutex(move lines)
+    let gate = std.sync.Shared.new(std.sync.WaitFlag.new())
+    defer std.sync.Shared.release(move gate)
+    provide { std.sys.Host, Scribe(lines), pulse.Vitals.Live([], pulse.EventMeter {}), Town(gate, heard) } {
+        provide { Herald.Live } {
+            assert Herald.tell(notice("dead", 1)) && Herald.tell(notice("hop", 1))
+            let old = notice("late", 0)
+            old.expires_at = 1
+            assert Herald.tell(old)
+            Herald.dismiss(5_000)
+            deliver()
+        }
+        // The time is over before the first one goes out.
+        provide { Herald.Live } {
+            assert Herald.tell(notice("late", 1))
+            Herald.dismiss(0)
+            deliver()
+        }
+        assert all_of(lines) == [
+            "a client was not told about a logout error.message=unreachable hemlock.client=dead hemlock.realm=clinic",
+            "a client was not told about a logout error.message=the client answered with 302 hemlock.client=hop hemlock.realm=clinic",
+            "a client was not told about a logout error.message=the notice waited for too long hemlock.client=late hemlock.realm=clinic",
+            "a client was not told about a logout error.message=the server stops hemlock.client=late hemlock.realm=clinic",
+        ]
+        assert !all_of(heard).any({ own => own.contains("//late") })
+        assert pulse.Vitals.scrape().contains("hemlock_logout_notices_lost_total 4\n")
+    }
+}
+
+test "a replica keeps a limited number of notices" {
+    provide { std.sys.Host } {
+        provide { Herald.Live } {
+            // One client cannot take the places of all others.
+            for i in 0..MAX_WAITING_PER_CLIENT { assert Herald.tell(notice("slow", i)) }
+            assert !Herald.tell(notice("slow", 0)) && Herald.tell(notice("quick", 0))
+            for i in MAX_WAITING_PER_CLIENT + 1..MAX_NOTICES { assert Herald.tell(notice("quick-${i / MAX_WAITING_PER_CLIENT}", i)) }
+            assert !Herald.tell(notice("other", 0))
+        }
+    }
+}

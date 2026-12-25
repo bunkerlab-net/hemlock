@@ -8,7 +8,7 @@ The endpoints are in [http-endpoints.md](http-endpoints.md), group HTTP-OIDC. Th
 | ID | `grant_type` | Does | Client switch | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|
 | OIDC-GRANT-01 | `authorization_code` | Exchange a code; checks PKCE, redirect URI, DPoP key and certificate binding; a reused code ends the session | `standardFlowEnabled` | `services/src/main/java/org/keycloak/protocol/oidc/grants/AuthorizationCodeGrantTypeFactory.java` | default | vein | missing |
-| OIDC-GRANT-02 | `client_credentials` | Token for the client's service account user; no refresh token by default | `serviceAccountsEnabled` | `services/src/main/java/org/keycloak/protocol/oidc/grants/ClientCredentialsGrantTypeFactory.java` | default | vein | missing |
+| OIDC-GRANT-02 | `client_credentials` | Token for the client's service account user; no refresh token by default | `serviceAccountsEnabled` | `services/src/main/java/org/keycloak/protocol/oidc/grants/ClientCredentialsGrantTypeFactory.java` | default | vein | done |
 | OIDC-GRANT-03 | `urn:ietf:params:oauth:grant-type:uma-ticket` | Requesting party token from a UMA ticket or a list of permissions; `response_mode` `decision` or `permissions` | authorization services | `services/src/main/java/org/keycloak/protocol/oidc/grants/PermissionGrantTypeFactory.java` | default | lymph | missing |
 | OIDC-GRANT-04 | `refresh_token` | New tokens; optional rotation with a reuse limit; offline sessions | always | `services/src/main/java/org/keycloak/protocol/oidc/grants/RefreshTokenGrantTypeFactory.java` | default | vein | missing |
 | OIDC-GRANT-05 | `password` | Direct grant; runs the direct grant flow | `directAccessGrantsEnabled` | `services/src/main/java/org/keycloak/protocol/oidc/grants/ResourceOwnerPasswordCredentialsGrantTypeFactory.java` | default | vein | missing |
@@ -32,10 +32,10 @@ The implicit flow has no grant type. It is a response type with the client switc
 
 | ID | Provider id | Method | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|
-| OIDC-CAUTH-01 | `client-secret` | `client_secret_basic`, `client_secret_post` | Secret in the header or the form; supports a rotated secret; `client.secret.authentication.allowed.method` limits the method | `services/src/main/java/org/keycloak/authentication/authenticators/client/ClientIdAndSecretAuthenticator.java` | default | vein | missing |
-| OIDC-CAUTH-02 | `client-jwt` | `private_key_jwt` | Assertion signed with the client's key from a certificate, JWKS or JWKS URL; single use of `jti`; audience is the issuer | `services/src/main/java/org/keycloak/authentication/authenticators/client/JWTClientAuthenticator.java` | default | vein | missing |
-| OIDC-CAUTH-03 | `client-secret-jwt` | `client_secret_jwt` | Assertion signed with HMAC and the client secret | `services/src/main/java/org/keycloak/authentication/authenticators/client/JWTClientSecretAuthenticator.java` | default | vein | missing |
-| OIDC-CAUTH-04 | `client-x509` | `tls_client_auth` | TLS client certificate, matched by subject DN as text, regular expression or RFC 4514 | `services/src/main/java/org/keycloak/authentication/authenticators/client/X509ClientAuthenticator.java` | default | vein | missing |
+| OIDC-CAUTH-01 | `client-secret` | `client_secret_basic`, `client_secret_post` | Secret in the header or the form; supports a rotated secret; `client.secret.authentication.allowed.method` limits the method | `services/src/main/java/org/keycloak/authentication/authenticators/client/ClientIdAndSecretAuthenticator.java` | default | vein | done |
+| OIDC-CAUTH-02 | `client-jwt` | `private_key_jwt` | Assertion signed with the client's key from a certificate, JWKS or JWKS URL; single use of `jti`; audience is the issuer | `services/src/main/java/org/keycloak/authentication/authenticators/client/JWTClientAuthenticator.java` | default | vein | done |
+| OIDC-CAUTH-03 | `client-secret-jwt` | `client_secret_jwt` | Assertion signed with HMAC and the client secret | `services/src/main/java/org/keycloak/authentication/authenticators/client/JWTClientSecretAuthenticator.java` | default | vein | done |
+| OIDC-CAUTH-04 | `client-x509` | `tls_client_auth` | TLS client certificate, matched by subject DN as text, regular expression or RFC 4514 | `services/src/main/java/org/keycloak/authentication/authenticators/client/X509ClientAuthenticator.java` | default | vein | done |
 | OIDC-CAUTH-05 | `federated-jwt` | `private_key_jwt` | Assertion from an identity provider, a Kubernetes service account or SPIFFE | `services/src/main/java/org/keycloak/authentication/authenticators/client/FederatedJWTClientAuthenticator.java` | default | vein | missing |
 | OIDC-CAUTH-06 | `attestation-based` | `attest_jwt_client_auth` | Client attestation JWT and proof of possession JWT headers | `services/src/main/java/org/keycloak/authentication/authenticators/client/AttestationBasedClientAuthenticator.java` | experimental | vein | missing |
 
@@ -173,56 +173,56 @@ Fields of `/.well-known/openid-configuration` in the order of the Java class. UR
 
 | ID | Field | Value | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
-| OIDC-DISC-01 | `issuer` | F `{base}/realms/{realm}` | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | missing |
+| OIDC-DISC-01 | `issuer` | F `{base}/realms/{realm}` | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | done |
 | OIDC-DISC-02 | `authorization_endpoint` | F `/protocol/openid-connect/auth` | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | missing |
-| OIDC-DISC-03 | `token_endpoint` | `/protocol/openid-connect/token` | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | missing |
-| OIDC-DISC-04 | `introspection_endpoint` | `/protocol/openid-connect/token/introspect` | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | missing |
-| OIDC-DISC-05 | `userinfo_endpoint` | `/protocol/openid-connect/userinfo` | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | missing |
+| OIDC-DISC-03 | `token_endpoint` | `/protocol/openid-connect/token` | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | done |
+| OIDC-DISC-04 | `introspection_endpoint` | `/protocol/openid-connect/token/introspect` | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | done |
+| OIDC-DISC-05 | `userinfo_endpoint` | `/protocol/openid-connect/userinfo` | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | done |
 | OIDC-DISC-06 | `end_session_endpoint` | F `/protocol/openid-connect/logout` | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | missing |
 | OIDC-DISC-07 | `frontchannel_logout_session_supported` | `true` | `core/src/main/java/org/keycloak/protocol/oidc/representations/OIDCConfigurationRepresentation.java` | default | vein | missing |
 | OIDC-DISC-08 | `frontchannel_logout_supported` | `true` | `core/src/main/java/org/keycloak/protocol/oidc/representations/OIDCConfigurationRepresentation.java` | default | vein | missing |
-| OIDC-DISC-09 | `jwks_uri` | `/protocol/openid-connect/certs` | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | missing |
-| OIDC-DISC-10 | `check_session_iframe` | F `/protocol/openid-connect/login-status-iframe.html` | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | missing |
+| OIDC-DISC-09 | `jwks_uri` | `/protocol/openid-connect/certs` | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | done |
+| OIDC-DISC-10 | `check_session_iframe` | F `/protocol/openid-connect/login-status-iframe.html` | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | done |
 | OIDC-DISC-11 | `grant_types_supported` | Ids of the enabled grant providers, and `implicit` | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | missing |
-| OIDC-DISC-12 | `acr_values_supported` | Keys of the realm's `acr.loa.map`, then the levels configured in the browser flow | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | missing |
+| OIDC-DISC-12 | `acr_values_supported` | Keys of the realm's `acr.loa.map`, then the levels configured in the browser flow | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | done |
 | OIDC-DISC-13 | `response_types_supported` | The eight types above | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | missing |
-| OIDC-DISC-14 | `subject_types_supported` | `public`, `pairwise` | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | missing |
+| OIDC-DISC-14 | `subject_types_supported` | `public`, `pairwise` | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | done |
 | OIDC-DISC-15 | `prompt_values_supported` | `none`, `login`, `consent`, and `create` if registration is on | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | missing |
-| OIDC-DISC-16 | `id_token_signing_alg_values_supported` | Signature providers, without `none` | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | missing |
-| OIDC-DISC-17 | `id_token_encryption_alg_values_supported` | Key management providers | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | missing |
-| OIDC-DISC-18 | `id_token_encryption_enc_values_supported` | Content encryption providers | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | missing |
-| OIDC-DISC-19 | `userinfo_signing_alg_values_supported` | Signature providers and `none` | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | missing |
-| OIDC-DISC-20 | `userinfo_encryption_alg_values_supported` | Key management providers | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | missing |
-| OIDC-DISC-21 | `userinfo_encryption_enc_values_supported` | Content encryption providers | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | missing |
+| OIDC-DISC-16 | `id_token_signing_alg_values_supported` | Signature providers, without `none` | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | done |
+| OIDC-DISC-17 | `id_token_encryption_alg_values_supported` | Key management providers | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | done |
+| OIDC-DISC-18 | `id_token_encryption_enc_values_supported` | Content encryption providers | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | done |
+| OIDC-DISC-19 | `userinfo_signing_alg_values_supported` | Signature providers and `none` | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | done |
+| OIDC-DISC-20 | `userinfo_encryption_alg_values_supported` | Key management providers | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | done |
+| OIDC-DISC-21 | `userinfo_encryption_enc_values_supported` | Content encryption providers | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | done |
 | OIDC-DISC-22 | `request_object_signing_alg_values_supported` | Client signature providers and `none` | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | missing |
 | OIDC-DISC-23 | `request_object_encryption_alg_values_supported` | Key management providers | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | missing |
 | OIDC-DISC-24 | `request_object_encryption_enc_values_supported` | Content encryption providers | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | missing |
 | OIDC-DISC-25 | `response_modes_supported` | The seven modes above | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | missing |
 | OIDC-DISC-26 | `registration_endpoint` | `/clients-registrations/openid-connect` | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | missing |
-| OIDC-DISC-27 | `token_endpoint_auth_methods_supported` | Methods of the client authenticators | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | missing |
-| OIDC-DISC-28 | `token_endpoint_auth_signing_alg_values_supported` | Client signature providers | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | missing |
+| OIDC-DISC-27 | `token_endpoint_auth_methods_supported` | Methods of the client authenticators | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | done |
+| OIDC-DISC-28 | `token_endpoint_auth_signing_alg_values_supported` | Client signature providers | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | done |
 | OIDC-DISC-29 | `client_attestation_signing_alg_values_supported` | Signature providers; only with `client-auth-abca` | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | experimental | vein | missing |
 | OIDC-DISC-30 | `client_attestation_pop_signing_alg_values_supported` | Signature providers; only with `client-auth-abca` | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | experimental | vein | missing |
-| OIDC-DISC-31 | `introspection_endpoint_auth_methods_supported` | As for the token endpoint | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | missing |
-| OIDC-DISC-32 | `introspection_endpoint_auth_signing_alg_values_supported` | As for the token endpoint | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | missing |
+| OIDC-DISC-31 | `introspection_endpoint_auth_methods_supported` | As for the token endpoint | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | done |
+| OIDC-DISC-32 | `introspection_endpoint_auth_signing_alg_values_supported` | As for the token endpoint | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | done |
 | OIDC-DISC-33 | `authorization_signing_alg_values_supported` | JARM signature algorithms | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | missing |
 | OIDC-DISC-34 | `authorization_encryption_alg_values_supported` | JARM key management algorithms | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | missing |
 | OIDC-DISC-35 | `authorization_encryption_enc_values_supported` | JARM content encryption algorithms | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | missing |
-| OIDC-DISC-36 | `claims_supported` | `iss`, `sub`, `aud`, `exp`, `iat`, `auth_time`, `name`, `given_name`, `family_name`, `preferred_username`, `email`, `acr`, `azp`, `nonce` | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | missing |
-| OIDC-DISC-37 | `claim_types_supported` | `normal` | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | missing |
+| OIDC-DISC-36 | `claims_supported` | `iss`, `sub`, `aud`, `exp`, `iat`, `auth_time`, `name`, `given_name`, `family_name`, `preferred_username`, `email`, `acr`, `azp`, `nonce` | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | done |
+| OIDC-DISC-37 | `claim_types_supported` | `normal` | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | done |
 | OIDC-DISC-38 | `claims_parameter_supported` | `true` | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | missing |
-| OIDC-DISC-39 | `scopes_supported` | `openid` and the client scopes with `include.in.openid.provider.metadata` | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | missing |
+| OIDC-DISC-39 | `scopes_supported` | `openid` and the client scopes with `include.in.openid.provider.metadata` | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | done |
 | OIDC-DISC-40 | `request_parameter_supported` | `true` | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | missing |
 | OIDC-DISC-41 | `request_uri_parameter_supported` | `true` | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | missing |
 | OIDC-DISC-42 | `require_request_uri_registration` | `true` | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | missing |
 | OIDC-DISC-43 | `code_challenge_methods_supported` | `plain`, `S256` | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | missing |
 | OIDC-DISC-44 | `tls_client_certificate_bound_access_tokens` | `true` | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | missing |
 | OIDC-DISC-45 | `dpop_signing_alg_values_supported` | DPoP algorithms | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | missing |
-| OIDC-DISC-46 | `revocation_endpoint` | `/protocol/openid-connect/revoke` | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | missing |
-| OIDC-DISC-47 | `revocation_endpoint_auth_methods_supported` | As for the token endpoint | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | missing |
-| OIDC-DISC-48 | `revocation_endpoint_auth_signing_alg_values_supported` | As for the token endpoint | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | missing |
-| OIDC-DISC-49 | `backchannel_logout_supported` | `true` | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | missing |
-| OIDC-DISC-50 | `backchannel_logout_session_supported` | `true` | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | missing |
+| OIDC-DISC-46 | `revocation_endpoint` | `/protocol/openid-connect/revoke` | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | done |
+| OIDC-DISC-47 | `revocation_endpoint_auth_methods_supported` | As for the token endpoint | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | done |
+| OIDC-DISC-48 | `revocation_endpoint_auth_signing_alg_values_supported` | As for the token endpoint | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | done |
+| OIDC-DISC-49 | `backchannel_logout_supported` | `true` | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | done |
+| OIDC-DISC-50 | `backchannel_logout_session_supported` | `true` | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | done |
 | OIDC-DISC-51 | `device_authorization_endpoint` | F `/protocol/openid-connect/auth/device` | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | missing |
 | OIDC-DISC-52 | `backchannel_token_delivery_modes_supported` | `poll`, `ping` | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | missing |
 | OIDC-DISC-53 | `backchannel_authentication_endpoint` | `/protocol/openid-connect/ext/ciba/auth` | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | missing |
@@ -242,12 +242,12 @@ A file named by the provider option `openid-configuration-override` can replace 
 | ID | Variant | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | OIDC-LOGOUT-01 | RP-initiated logout | `id_token_hint` or `client_id`, `post_logout_redirect_uri`, `state`, `ui_locales`; a confirm page without a hint | `services/src/main/java/org/keycloak/protocol/oidc/endpoints/LogoutEndpoint.java` | default | vein | missing |
-| OIDC-LOGOUT-02 | Legacy refresh token logout | POST with `client_id`, client credentials and `refresh_token`; answers 204 | `services/src/main/java/org/keycloak/protocol/oidc/endpoints/LogoutEndpoint.java` | default | vein | missing |
-| OIDC-LOGOUT-03 | Back-channel logout, sent | Signed logout token to `backchannel.logout.url` of every client in the session, with optional `sid` and revoked offline tokens | `services/src/main/java/org/keycloak/services/managers/ResourceAdminManager.java` | default | vein | missing |
+| OIDC-LOGOUT-02 | Legacy refresh token logout | POST with `client_id`, client credentials and `refresh_token`; answers 204 | `services/src/main/java/org/keycloak/protocol/oidc/endpoints/LogoutEndpoint.java` | default | vein | done |
+| OIDC-LOGOUT-03 | Back-channel logout, sent | Signed logout token to `backchannel.logout.url` of every client in the session, with optional `sid` and revoked offline tokens | `services/src/main/java/org/keycloak/services/managers/ResourceAdminManager.java` | default | vein | done |
 | OIDC-LOGOUT-04 | Back-channel logout, received | Logout token from an upstream provider ends the matching sessions | `services/src/main/java/org/keycloak/protocol/oidc/endpoints/LogoutEndpoint.java` | default | graft | missing |
 | OIDC-LOGOUT-05 | Front-channel logout | One page with a hidden iframe for every client's `frontchannel.logout.url`, with `iss` and `sid` | `services/src/main/java/org/keycloak/protocol/oidc/FrontChannelLogoutHandler.java` | default | vein | missing |
 | OIDC-LOGOUT-06 | Admin URL logout | Older Keycloak adapters: `POST {adminUrl}/k_logout`, `k_push_not_before`, `k_test_available` | `services/src/main/java/org/keycloak/services/managers/ResourceAdminManager.java` | deprecated | vein | missing |
-| OIDC-LOGOUT-07 | Session status iframe | OIDC Session Management; see [conflicts.md](conflicts.md) | `services/src/main/java/org/keycloak/protocol/oidc/endpoints/LoginStatusIframeEndpoint.java` | default | vein | missing |
+| OIDC-LOGOUT-07 | Session status iframe | OIDC Session Management; see [conflicts.md](conflicts.md) | `services/src/main/java/org/keycloak/protocol/oidc/endpoints/LoginStatusIframeEndpoint.java` | default | vein | done |
 | OIDC-LOGOUT-08 | Logout at the broker | After local logout, also log out at the upstream identity provider; `initiating_idp` can stop this | `services/src/main/java/org/keycloak/services/managers/AuthenticationManager.java` | default | graft | missing |
 
 ## Device flow and CIBA
