@@ -19,7 +19,7 @@ Logins at other servers. A user goes to an identity provider, and comes back wit
 | ID token | Its signature fits a key of the provider, unless `validateSignature` is off. A shared secret never signs for a provider |
 | Its claims | Issuer, audience, `azp`, times, `nonce`, and `at_hash` if it is there |
 | UserInfo | It speaks about the same `sub` as the ID token |
-| Address of an email | A user gets it as verified only if `trustEmail` is on and the provider does not deny it. What somebody types on the page with the profile never counts. The step `idp-auto-link` takes the word of the provider or `trustEmail` |
+| Address of an email | A user gets it as verified only if `trustEmail` is on and the provider does not deny it. What somebody types on the page with the profile never counts. The step `idp-auto-link` takes the word of the provider or `trustEmail`, and never an address that the provider itself calls unchecked |
 
 A call to a provider has 10 seconds and takes 1 MiB. Its keys come from `vein.keyring`, which asks again when a token names a new key.
 
@@ -31,7 +31,7 @@ A call to a provider has 10 seconds and takes 1 MiB. Its keys come from `vein.ke
 | `keycloak-oidc` | The access token is a JWT and is checked too, so mappers can read its claims and roles |
 | `oauth2` | There is no ID token. The answer of `userInfoUrl` says who it is, and the settings name its claims |
 
-Mappers run twice: before anybody looks for the user, and in the transaction that stores the login. `FORCE` follows the provider at each login, `IMPORT` only fills a new user, and `LEGACY` takes roles away without giving any. A role or group with rights over the realm needs `allowAdminRoleMapping`. A mapper cannot give a user the name of somebody else: the old name stays, and the log says so. If a mapper takes the address from another claim, the provider's word that it has checked an address does not count for it.
+Mappers run twice: before anybody looks for the user, and in the transaction that stores the login. `FORCE` follows the provider at each login, `IMPORT` only fills a new user, and `LEGACY` takes roles away without giving any. A role or group with rights over the realm needs `allowAdminRoleMapping`. A mapper cannot give a user the name or the address of somebody else: the old one stays, and the log says so. If a mapper sets another address, the provider's word that it has checked an address does not count for it.
 
 ## To add a provider
 
@@ -52,4 +52,4 @@ Add its kind to `graft.broker.Kind`, and say in `graft.broker.voyage` where the 
 
 ## Tests
 
-`packages/heart/src/graft_tests.blood` has a provider that says whatever a test wants. The walks `graft`, `guest`, `kinship` and `heirloom` come from a real Keycloak, with one realm as the provider of another: see `scripts/walks-grafts.sh`.
+`packages/heart/src/graft_tests.blood` has a provider that says whatever a test wants. `graft_address_tests.blood` is about addresses, and `graft_seal_tests.blood` about `clientAuthMethod` and new keys. The walks `graft`, `guest`, `kinship` and `heirloom` come from a real Keycloak, with one realm as the provider of another: see `scripts/walks-grafts.sh`.
