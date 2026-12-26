@@ -1,0 +1,137 @@
+/// Tokens that an identity provider signed: its keys, and what a token must say.
+namespace graft.broker.token
+
+/// A token whose signature is right, if the provider has to sign.
+pub struct Opened {
+    /// The payload as it came.
+    pub text: str,
+    pub claims: vein.claim.Claims,
+    priv seal: Option<clot.Seal> = .None,
+    priv kind: Option<clot.KeyKind> = .None,
+}
+
+/// What a call to a provider may use.
+pub bundle Tools = { sql.Db, hilum.Memory, vein.badge.Ward, cannula.Cannula, spleen.Vault, std.Log, std.sys.Clock, std.sys.Random }
+
+/// The keys with which the provider signs, by its settings. A key may leave out what it is for only if it comes from the
+/// provider itself.
+priv fn keys_of(stay: hilum.Stay, provider: plasma.IdentityProvider, kid: Option<str>, now: i64) -> Vec<clot.Jwk> needs { sql.Db, vein.badge.Ward, cannula.Cannula, std.Log } fails { sql.Error } {
+    if graft.broker.is_on(provider, "useJwksUrl") {
+        let url = graft.broker.setting(provider, "jwksUrl")
+        if plasma.java.is_blank(url) { return [] }
+        let text = vein.keyring.keys_at(stay.estate.id, "provider ${provider.internal_id ?? ""}", url, kid, now)?
+        if text.is_empty() { return [] }
+        return [own.clone() for own in clot.jwks_from_json(text) ?? [] if (own.usage ?? "sig") == "sig"]
+    }
+    let own = graft.broker.setting(provider, "publicKeySignatureVerifier").trim().clone()
+    if own.is_empty() { return [] }
+    if own.starts_with("{") { return [key.clone() for key in clot.jwks_from_json(own) ?? [] if key.usage == .Some("sig")] }
+    let key = clot.Platelet.from_pem(own) catch { _ => return [] }
+    let named = graft.broker.setting(provider, "publicKeySignatureVerifierKeyId").trim().clone()
+    [clot.Jwk { key: move key, kid: if named.is_empty() { kid.clone() } else { .Some(named) }, alg: .None, usage: .Some("sig") }]
+}
+
+/// Checks the signature of the provider, and returns the payload with the kind of key that signed it. A shared secret
+/// never signs for a provider, so a token with one fails here, whatever its key.
+pub fn verify(stay: hilum.Stay, provider: plasma.IdentityProvider, text: str, now: i64) -> (str, clot.Seal, clot.KeyKind)
+    needs { sql.Db, vein.badge.Ward, cannula.Cannula, std.Log } fails { graft.broker.Refusal, sql.Error }
+{
+    let token = clot.Jws.parse(text) catch { _ => fail graft.broker.refuse("a token has no signature that this server can check") }
+    let seal = token.header.seal
+    if seal.is_symmetric() { fail graft.broker.refuse("a token is signed with a shared secret") }
+    for own in keys_of(stay, provider, token.header.kid, now)? {
+        if token.header.kid.is_some() && own.kid != token.header.kid { continue }
+        if own.alg is .Some(only) { if only != seal.name() { continue } }
+        if (try token.verify(own.key, [seal])) is .Ok(bytes) { return (std.text.from_utf8_lossy(bytes), seal, own.key.kind()) }
+    }
+    fail graft.broker.refuse("the signature of a token is wrong, or its key is unknown")
+}
+
+/// Opens a token that the provider sealed for this realm.
+priv fn unsealed(stay: hilum.Stay, text: str, now: i64) -> str needs { sql.Db, hilum.Memory, std.Log, std.sys.Random } fails { graft.broker.Refusal, aorta.Fault } {
+    let token = clot.Jwe.parse(text) catch { _ => fail graft.broker.refuse("a token cannot be read") }
+    let ring = stay.ring()?
+    defer ring.release()
+    let plain = ring.with { keys => unwrap(keys, token, now) }
+    let .Some(bytes) = plain else { fail graft.broker.refuse("a token is not sealed with a key of the realm") }
+    std.text.from_utf8_lossy(bytes)
+}
+
+priv fn unwrap(keys: stem.key.Keyring, token: clot.Jwe, now: i64) -> Option<Vec<u8>> needs { std.sys.Random } {
+    let name = token.header.wrapping.name()
+    let key = if token.header.kid is .Some(kid) { keys.find(kid, .Enc, name) } else { keys.active(.Enc, name, now) }
+    let .Some(own) = key else { return .None }
+    let .Some(pair) = own.pair() else { return .None }
+    let plain = try token.decrypt(pair, [token.header.wrapping], [token.header.cipher])
+    pair.wipe()
+    plain.ok()
+}
+
+/// The payload of a token without a look at its signature.
+priv fn payload_of(text: str) -> Option<str> {
+    let parts = std.text.split(text, ".")
+    if parts.len() != 3 { return .None }
+    let bytes = std.enc.base64_decode_vec(parts[1], .UrlNoPad) catch { _ => return .None }
+    .Some(std.text.from_utf8_lossy(bytes))
+}
+
+/// Reads a token, sealed or not. `needs_signature` is off for what may be sealed alone, such as the answer of UserInfo.
+/// A provider without `validateSignature` is trusted because of the connection to it.
+pub fn open(stay: hilum.Stay, provider: plasma.IdentityProvider, text: str, needs_signature: bool, now: i64) -> Opened needs { Tools } fails { graft.broker.Refusal, sql.Error, aorta.Fault } {
+    let own = text.clone()
+    if std.text.split(text, ".").len() == 5 {
+        own = unsealed(stay, text, now)?
+        if std.text.split(own, ".").len() != 3 || own.trim().starts_with("{") {
+            if needs_signature { fail graft.broker.refuse("a sealed token has no signature") }
+            return Opened { claims: claims_of(own)?, text: own }
+        }
+    }
+    if graft.broker.is_on(provider, "validateSignature") {
+        let (payload, seal, kind) = verify(stay, provider, own, now)?
+        return Opened { claims: claims_of(payload)?, text: payload, seal: .Some(seal), kind: .Some(kind) }
+    }
+    let .Some(payload) = payload_of(own) else { fail graft.broker.refuse("a token cannot be read") }
+    let header: Option<clot.Seal> = if (try clot.Jws.parse(own)) is .Ok(token) { .Some(token.header.seal) } else { .None }
+    Opened { claims: claims_of(payload)?, text: payload, seal: header }
+}
+
+priv fn claims_of(text: str) -> vein.claim.Claims fails { graft.broker.Refusal } { vein.claim.Claims.parse(text) catch { _ => fail graft.broker.refuse("a token has no claims that can be read") } }
+
+/// How far the clock of the provider may be off, in seconds.
+fn skew_of(provider: plasma.IdentityProvider) -> i64 { std.num.clamp((try graft.broker.setting(provider, "allowedClockSkew").parse_i64()).ok() ?? 0, 0, 2_147_483_647) }
+
+/// Whether a token counts now. As in Keycloak, one without an end counts, and an end of 0 is none.
+fn is_active(claims: vein.claim.Claims, skew: i64, now: i64) -> bool {
+    let seconds = now / 1_000
+    if claims.expires_at is .Some(end) { if end != 0 && seconds.saturating_sub(skew) > end { return false } }
+    if claims.other.get_cloned("nbf") is .Some(.Number(text)) { if (phenotype.number.parse_long(text) ?? std.i64.MAX) > seconds.saturating_add(skew) { return false } }
+    true
+}
+
+/// Whether the settings name this issuer. Without any, everybody is fine, as in Keycloak.
+fn is_trusted_issuer(provider: plasma.IdentityProvider, issuer: Option<str>) -> bool {
+    let wanted = graft.broker.setting(provider, "issuer")
+    if wanted.is_empty() { return true }
+    let .Some(own) = issuer else { return false }
+    std.text.split(wanted, ",").any({ one => one.trim() == own })
+}
+
+/// Checks the time and the issuer of a token, and whom it is for unless `is_for_others`.
+pub fn check(provider: plasma.IdentityProvider, claims: vein.claim.Claims, is_for_others: bool, now: i64) fails { graft.broker.Refusal } {
+    if !is_active(claims, skew_of(provider), now) { fail graft.broker.refuse("a token is too old or not valid yet") }
+    let client_id = graft.broker.setting(provider, "clientId")
+    if !is_for_others {
+        if !claims.audience.contains(client_id) { fail graft.broker.refuse("a token is for another audience") }
+        if claims.client_id is .Some(party) { if party != client_id { fail graft.broker.refuse("a token was issued to another client") } }
+    }
+    if !is_trusted_issuer(provider, claims.issuer) { fail graft.broker.refuse("a token has another issuer") }
+}
+
+/// Whether `at_hash` fits the access token. A provider may leave it out.
+pub fn check_companion(opened: Opened, access: str) fails { graft.broker.Refusal } {
+    let .Some(claim) = opened.claims.other.get_cloned("at_hash") else { return }
+    let .Some(seal) = opened.seal else { return }
+    // `EdDSA` alone does not say which hash it is.
+    if seal.name() == "EdDSA" && opened.kind.is_none() { return }
+    if vein.claim.text_of(.Some(claim)) != seal.half_hash(opened.kind, access) { fail graft.broker.refuse("the access token does not belong to the ID token") }
+}

@@ -87,6 +87,7 @@ application in a frame and then goes on. Without the script it has a link.
 | `ticketless_page` | The page for a browser without a Kerberos ticket |
 | `info_page`, `error_page`, `code_page`, `CLI_SPLASH` | `info`, `error`, `code`, `cli_splash` |
 | `expired_page`, `logout_page`, `consent_page` | `login-page-expired`, `logout-confirm`, `login-oauth-grant` |
+| `review_profile_page`, `confirm_link_page`, `confirm_override_page`, `link_mail_page` | `idp-review-user-profile`, `login-idp-link-confirm`, `login-idp-link-confirm-override`, `login-idp-link-email` |
 | `device_code_page` | `login-oauth2-device-verify-user-code` |
 | `farewell_page` | `frontchannel-logout` |
 
@@ -96,7 +97,7 @@ Not drawn yet, with the unit of [order.md](../../docs/parity/order.md) that need
 | --- | --- |
 | `login-x509-info` | U26 |
 | `saml-post-form` | U42 |
-| `idp-review-user-profile`, `login-idp-link-confirm`, `login-idp-link-confirm-override`, `login-idp-link-email`, `link-idp-action` | U43 |
+| `link-idp-action` | U43 |
 | `select-organization` | U52 |
 | `oid4vc-credential-offer` | U59 |
 | `login-oid4vp` | U60 |

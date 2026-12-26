@@ -1,0 +1,205 @@
+/// Who a guest is in this realm, and what the realm keeps about their account at the provider.
+///
+/// An account belongs to the user who is linked to it, and to nobody else. Only [[after_first]] makes a new link, for the
+/// user whom the flow for a first login has proved.
+namespace graft.broker.reception
+
+/// Takes somebody whose provider has just vouched for them: a user who is linked to the account goes on, and anybody else
+/// begins the flow for a first login. The code of the login is used up already.
+pub fn receive(d: antigen.desk.Desk, mut t: antigen.desk.Tray, client: plasma.Client, tab: plasma.AuthenticationSession, provider: plasma.IdentityProvider, guest: antigen.guest.Guest) -> aorta.Reply
+    needs { antigen.duty.Tools } fails { sql.Error, clot.Error, aorta.Fault }
+{
+    let realm_id = d.stay.estate.id
+    t.event.detail("redirect_uri", tab.state.redirect_uri ?? "")
+    t.tell_guest(guest)
+    let found = marrow.user.find_by_identity(realm_id, guest.alias, guest.id)?
+    if provider.link_only ?? false {
+        t.report("not_allowed")
+        return d.failure(400, "couldNotSendAuthenticationRequestMessage")
+    }
+    // Somebody in the middle of a first login can prove who they are with an account at another provider.
+    let first = antigen.guest.read(tab, antigen.guest.FIRST)
+    let .Some(user) = found else {
+        if first is .Some(_) { return d.stay_with(mut t, client, tab, guest)? }
+        let own = guest.clone()
+        own.set("username", name_for(d.stay.realm(), guest))
+        return d.greet(mut t, client, tab, own)?
+    }
+    if refusal_of(d, user)? is .Some(error) {
+        t.report(error)
+        return d.stop_page(client, .Some(tab), skin.TongueWishes {}, 400, "accountDisabledMessage")
+    }
+    let fresh = d.stay.transact({ mut diary => provide { sql.InTx(diary.tx()) } { refresh(d, tab, provider, guest, user.id ?? "")? } })?
+    if first is .Some(earlier) { return after_first(d, mut t, client, antigen.desk.vouched(tab, user.id ?? "", earlier))? }
+    d.admit(mut t, client, tab, fresh, guest, later_of(provider), false)?
+}
+
+/// The flow that the provider wants behind a login.
+priv fn later_of(provider: plasma.IdentityProvider) -> Option<str> { let own = provider.post_broker_login_flow_alias.clone() ?? ""; if own.is_empty() { .None } else { .Some(own) } }
+
+/// The name of a new user.
+priv fn name_for(realm: plasma.Realm, guest: antigen.guest.Guest) -> str {
+    let own = guest.first("username")
+    let email = guest.first("email") ?? ""
+    let name = if own is .Some(mapped) { mapped.clone() } else if (realm.registration_email_as_username ?? false) && !plasma.java.is_blank(email) { email } else if guest.name.is_empty() { "${guest.alias}.${guest.id}" } else { guest.name.clone() }
+    plasma.java.trim(name).to_owned()
+}
+
+/// Why the user may not log in, as the name of the error.
+priv fn refusal_of(d: antigen.desk.Desk, user: plasma.User) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    if !(user.enabled ?? false) { return .Some("user_disabled") }
+    if !(antigen.guard.lock_of(d.stay.realm(), user, d.now)? is .Open) { return .Some("user_temporarily_disabled") }
+    .None
+}
+
+/// Brings what the realm keeps up to date after a login, in the transaction of the caller. Returns the user.
+priv fn refresh(d: antigen.desk.Desk, tab: plasma.AuthenticationSession, provider: plasma.IdentityProvider, guest: antigen.guest.Guest, user_id: str) -> plasma.User
+    needs { sql.Db } fails { sql.Error, aorta.Fault }
+{
+    let realm_id = d.stay.estate.id
+    let .Some(user) = marrow.user.lock(realm_id, user_id)? else { fail aorta.Fault.internal() }
+    let is_forced = graft.broker.setting(provider, "syncMode") == "FORCE"
+    if is_forced {
+        let patch = plasma.User {}
+        let (first, last) = (guest.first("firstName"), guest.first("lastName"))
+        if first.is_some() && first != .Some(user.first_name.clone() ?? "") { patch.first_name = first }
+        if last.is_some() && last != .Some(user.last_name.clone() ?? "") { patch.last_name = last }
+        if patch.first_name.is_some() || patch.last_name.is_some() { marrow.user.update(realm_id, user_id, patch)? }
+        marrow.credential.rename_identity(realm_id, user_id, guest.alias, if guest.name.is_empty() { .None } else { .Some(guest.name.clone()) })?
+    }
+    keep_token(realm_id, user_id, provider, guest)?
+    settle_address(realm_id, user, tab, provider, guest, false, is_forced)?
+    marrow.user.find(realm_id, user_id)? ?? user
+}
+
+/// Stores the token of the account for a realm that keeps it. A refresh token that the provider does not repeat stays.
+priv fn keep_token(realm_id: str, user_id: str, provider: plasma.IdentityProvider, guest: antigen.guest.Guest) needs { sql.Db } fails { sql.Error } {
+    let .Some(fresh) = guest.token else { return }
+    if !(provider.store_token ?? false) { return }
+    let old = marrow.credential.identity_token(realm_id, user_id, guest.alias)?
+    if old == .Some(fresh.clone()) { return }
+    let own = if old is .Some(text) { with_old_refresh(fresh, text) } else { fresh.clone() }
+    marrow.credential.set_identity_token(realm_id, user_id, guest.alias, own)?
+}
+
+fn with_old_refresh(fresh: str, old: str) -> str {
+    let .Some(.Map(new)) = vein.claim.Claim.parse(fresh) else { return fresh.clone() }
+    let .Some(.Map(before)) = vein.claim.Claim.parse(old) else { return fresh.clone() }
+    if new.contains("refresh_token") { return fresh.clone() }
+    let own = new.clone()
+    for name in ["refresh_token", "refresh_expires_in"] { if before.get_cloned(name) is .Some(value) { own.insert(name.clone(), value) } }
+    vein.claim.encode(own)
+}
+
+/// Gives the user the address from the provider, if they are new or the settings say `FORCE`. It counts as theirs only
+/// if the administrator trusts the provider with that (`trustEmail`), the provider does not deny it, and nobody has typed
+/// another one here.
+priv fn settle_address(realm_id: str, user: plasma.User, tab: plasma.AuthenticationSession, provider: plasma.IdentityProvider, guest: antigen.guest.Guest, is_new: bool, is_forced: bool) needs { sql.Db } fails { sql.Error } {
+    let .Some(email) = guest.first("email") else { return }
+    if !is_new && !is_forced { return }
+    let is_same = std.text.lower(user.email ?? "") == std.text.lower(email)
+    let is_trusted = provider.trust_email ?? false
+    let was_typed = antigen.pathway.is_true(tab.state.auth_notes.get_cloned(antigen.guest.ADDRESS_CHANGED))
+    let verified: Option<bool> = if was_typed { .Some(false) } else if is_trusted && guest.email_verified.is_some() { guest.email_verified } else if is_new || !is_same { .Some(is_trusted) } else { .None }
+    marrow.user.update(realm_id, user.id ?? "", plasma.User { email: .Some(email), email_verified: verified })?
+}
+
+/// `/broker/after-first-broker-login`: links the account to the user whom the flow has proved, and lets them in.
+pub fn after_first(d: antigen.desk.Desk, mut t: antigen.desk.Tray, client: plasma.Client, tab: plasma.AuthenticationSession) -> aorta.Reply
+    needs { antigen.duty.Tools } fails { sql.Error, clot.Error, aorta.Fault }
+{
+    t.event.detail("code_id", tab.root_id)
+    let .Some(welcome) = antigen.desk.welcome_of(tab, antigen.guest.FIRST) else { return stray(d, mut t, client, "no flow for a first login has ended here") }
+    let guest = welcome.guest
+    let .Some(provider) = provider_of(d, guest)? else { return stray(d, mut t, client, "the identity provider is off or gone") }
+    let .Some(user) = marrow.user.find(d.stay.estate.id, welcome.user_id)? else { return stray(d, mut t, client, "the user is gone") }
+    t.event.user_id = welcome.user_id.clone()
+    t.event.detail("identity_provider", guest.alias)
+    t.event.detail("identity_provider_identity", guest.name)
+    t.event.detail("username", user.username ?? "")
+    if refusal_of(d, user)? is .Some(error) {
+        t.report(error)
+        return d.stop_page(client, .Some(tab), skin.TongueWishes {}, 400, "accountDisabledMessage")
+    }
+    let is_new = antigen.pathway.is_true(tab.state.auth_notes.get_cloned(antigen.guest.IS_NEW))
+    let event = t.event.clone()
+    let fresh = d.stay.transact({ mut diary =>
+        let tx = diary.tx()
+        let replaced = provide { sql.InTx(tx) } { give_way(d, tab, guest, user)? }
+        let made = provide { sql.InTx(tx) } { join(d, tab, provider, guest, user, is_new)? }
+        event.type = if is_new { "REGISTER" } else { "FEDERATED_IDENTITY_LINK" }
+        if is_new { event.detail("register_method", "broker"); event.detail("email", made.email ?? "") }
+        antigen.desk.write(mut diary, d.stay, event)
+        if replaced is .Some(name) {
+            event.type = "FEDERATED_IDENTITY_OVERRIDE_LINK"
+            event.detail("previous_identity_provider_identity", name)
+            antigen.desk.write(mut diary, d.stay, event)
+        }
+        made
+    }) catch {
+        // Somebody else has linked the account in the meantime, or the user has another one there.
+        sql.Error.UniqueViolation => {
+            t.event.detail("reason", "identityProviderAlreadyLinkedToCurrentUserMessage")
+            t.report("identity_provider_error")
+            return d.failure_for(.Some(client.clone()), 409, "identityProviderAlreadyLinkedToCurrentUserMessage", graft.broker.title_of(provider))
+        }
+        _ => ?
+    }
+    d.admit(mut t, client, tab, fresh, guest, later_of(provider), true)?
+}
+
+/// Takes away the account that the user has at this provider, if they have said that the new one takes its place. Returns
+/// the name of the old one.
+priv fn give_way(d: antigen.desk.Desk, tab: plasma.AuthenticationSession, guest: antigen.guest.Guest, user: plasma.User) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    if !antigen.pathway.is_true(tab.state.auth_notes.get_cloned(antigen.step.guest.REPLACES)) { return .None }
+    let (realm_id, user_id) = (d.stay.estate.id.clone(), user.id.clone() ?? "")
+    for own in marrow.credential.identities(realm_id, user_id)? {
+        if own.identity_provider != .Some(guest.alias.clone()) { continue }
+        let _ = marrow.credential.unlink_identity(realm_id, user_id, guest.alias)?
+        return .Some(own.user_name.clone() ?? "")
+    }
+    .None
+}
+
+/// Makes the link, in the transaction of the caller.
+priv fn join(d: antigen.desk.Desk, tab: plasma.AuthenticationSession, provider: plasma.IdentityProvider, guest: antigen.guest.Guest, user: plasma.User, is_new: bool) -> plasma.User
+    needs { sql.Db } fails { sql.Error, aorta.Fault }
+{
+    let realm_id = d.stay.estate.id
+    let user_id = user.id.clone() ?? ""
+    let .Some(own) = marrow.user.lock(realm_id, user_id)? else { fail aorta.Fault.internal() }
+    // Somebody may have ended this login while the transaction waited.
+    if !marrow.login.is_open(realm_id, tab.root_id, d.now)? || !(own.enabled ?? false) { fail aorta.Fault.internal() }
+    if provider.add_read_token_role_on_create ?? false {
+        if marrow.client.find_by_client_id(realm_id, "broker")? is .Some(broker) {
+            if marrow.role.find_by_name(realm_id, broker.id.clone(), "read-token")? is .Some(role) { marrow.user.add_role(realm_id, user_id, role.id ?? "")? }
+        }
+    }
+    let link = plasma.FederatedIdentity { identity_provider: .Some(guest.alias.clone()), user_id: .Some(guest.id.clone()), user_name: if guest.name.is_empty() { .None } else { .Some(guest.name.clone()) } }
+    marrow.credential.link_identity(realm_id, user_id, link, if provider.store_token ?? false { guest.token.clone() } else { .None })?
+    if !is_new { return refresh(d, tab, provider, guest, user_id)? }
+    settle_address(realm_id, own, tab, provider, guest, true, false)?
+    marrow.user.find(realm_id, user_id)? ?? own
+}
+
+/// `/broker/after-post-broker-login`: the flow behind the login has ended well too.
+pub fn after_later(d: antigen.desk.Desk, mut t: antigen.desk.Tray, client: plasma.Client, tab: plasma.AuthenticationSession) -> aorta.Reply
+    needs { antigen.duty.Tools } fails { sql.Error, clot.Error, aorta.Fault }
+{
+    let .Some(welcome) = antigen.desk.welcome_of(tab, antigen.guest.LATER) else { return stray(d, mut t, client, "no flow behind a login has ended here") }
+    if provider_of(d, welcome.guest)?.is_none() { return stray(d, mut t, client, "the identity provider is off or gone") }
+    d.let_in(mut t, client, tab, welcome)?
+}
+
+/// The provider of a guest, if it still counts.
+priv fn provider_of(d: antigen.desk.Desk, guest: antigen.guest.Guest) -> Option<plasma.IdentityProvider> needs { sql.Db } fails { sql.Error } {
+    let found = marrow.broker.find(d.stay.estate.id, guest.provider)?
+    if found is .Some(own) && own.enabled { .Some(own.clone()) } else { .None }
+}
+
+/// The page when the login is not where the address says.
+priv fn stray(d: antigen.desk.Desk, mut t: antigen.desk.Tray, client: plasma.Client, reason: str) -> aorta.Reply needs { antigen.Protocol } {
+    t.event.detail("reason", reason)
+    t.report("identity_provider_error")
+    d.failure_for(.Some(client.clone()), 400, "identityProviderUnexpectedErrorMessage", "")
+}

@@ -1,0 +1,212 @@
+/// The way of a browser to an identity provider, and what comes back from there.
+///
+/// Everything that ties the answer to the question is in the login, which only this browser can name: the provider, the
+/// `nonce` and the PKCE verifier. [[land]] takes them out before it asks the provider anything.
+namespace graft.broker.voyage
+
+/// Notes of the login. Keycloak has other names for some of them, and nobody else reads any.
+const PROVIDER: str = "hemlock.provider"
+priv const NONCE: str = "BROKER_NONCE"
+priv const VERIFIER: str = "BROKER_CODE_CHALLENGE"
+
+/// What the login remembered when the browser left.
+pub struct Ticket { nonce: str = "", verifier: str = "" }
+
+/// Takes what the login remembered out of it. `.None` if it did not send the browser to this provider.
+pub fn take_ticket(mut tab: plasma.AuthenticationSession, provider: plasma.IdentityProvider) -> Option<Ticket> {
+    let notes = std.mem.take(mut tab.state.auth_notes)
+    let went_to = notes.remove(PROVIDER)
+    let ticket = Ticket { nonce: notes.remove(NONCE) ?? "", verifier: notes.remove(VERIFIER) ?? "" }
+    tab.state.auth_notes = move notes
+    if went_to.is_none() || went_to != provider.internal_id { .None } else { .Some(ticket) }
+}
+
+/// A parameter that the client sent, for a provider that wants it too (`forwardParameters`).
+priv fn forwarded(tab: plasma.AuthenticationSession, name: str) -> str {
+    let notes = tab.state.client_notes
+    notes.get_cloned("client_request_param_$name") ?? notes.get_cloned(name) ?? ""
+}
+
+/// Where the browser goes, which is up to the administrator. What the login has to remember goes into `tab`, and the
+/// caller stores it before the browser leaves. `tongue` is the language of the pages here.
+pub fn depart(stay: hilum.Stay, provider: plasma.IdentityProvider, client: plasma.Client, mut tab: plasma.AuthenticationSession, tongue: str) -> str
+    needs { std.sys.Random } fails { graft.broker.Refusal, clot.Error }
+{
+    let address = graft.broker.setting(provider, "authorizationUrl")
+    if skin.Url.web(address).is_none() { fail graft.broker.refuse("the authorization URL is not one of the web") }
+    let code = antigen.passage.code_of(mut tab)?
+    let scope = graft.broker.setting(provider, "defaultScope")
+    if !std.text.split(scope, " ").contains("openid") { scope = "openid $scope".trim().clone() }
+    let query: Vec<(str, str)> = [
+        ("scope", scope), ("state", graft.broker.state.seal(client, tab, code, graft.broker.is_on(provider, "requiresShortStateParameter"))), ("response_type", "code"),
+        ("client_id", graft.broker.setting(provider, "clientId")), ("redirect_uri", graft.broker.landing(stay, provider)),
+    ]
+    let notes = tab.state.client_notes.clone()
+    if graft.broker.is_on(provider, "loginHint") { if notes.get_cloned("login_hint") is .Some(hint) { query.push(("login_hint", hint)) } }
+    if graft.broker.is_on(provider, "uiLocales") { query.push(("ui_locales", tongue.clone())) }
+    let prompt = graft.broker.setting(provider, "prompt")
+    if prompt.is_empty() { prompt = notes.get_cloned("prompt") ?? "" }
+    if !prompt.is_empty() { query.push(("prompt", prompt)) }
+    if graft.broker.is_on(provider, "pkceEnabled") {
+        let verifier = clot.random_token(32)?
+        let is_plain = graft.broker.setting(provider, "pkceMethod") == "plain"
+        query.push(("code_challenge", if is_plain { verifier.clone() } else { std.enc.base64_str(std.crypto.sha256(verifier), .UrlNoPad) }))
+        query.push(("code_challenge_method", if is_plain { "plain" } else { "S256" }))
+        tab.state.auth_notes.insert(VERIFIER.clone(), verifier)
+    } else { let _ = tab.state.auth_notes.remove(VERIFIER) }
+    let names = graft.broker.setting(provider, "forwardParameters")
+    if plasma.entry(provider.config, "forwardParameters").is_none() { names = "acr_values" }
+    for name in std.text.split(names, ",") {
+        let own = name.trim().clone()
+        let value = if own.is_empty() { "" } else { forwarded(tab, own) }
+        if !value.is_empty() { query.push((own, value)) }
+    }
+    if graft.broker.is_on(provider, "disableNonce") { let _ = tab.state.auth_notes.remove(NONCE) } else {
+        let nonce = clot.random_token(16)?
+        query.push(("nonce", nonce.clone()))
+        tab.state.auth_notes.insert(NONCE.clone(), nonce)
+    }
+    if graft.broker.is_on(provider, "passMaxAge") { if notes.get_cloned("max_age") is .Some(age) { query.push(("max_age", age)) } }
+    tab.state.auth_notes.insert(PROVIDER.clone(), provider.internal_id.clone() ?? "")
+    graft.broker.with_query(address, query)
+}
+
+/// Asks the provider who came back with this code. Nothing of the answer counts before all of it is checked.
+pub fn land(stay: hilum.Stay, provider: plasma.IdentityProvider, tab: plasma.AuthenticationSession, ticket: Ticket, code: str, now: i64) -> antigen.guest.Guest
+    needs { graft.broker.token.Tools } fails { graft.broker.Refusal, sql.Error, clot.Error, stem.Refused, aorta.Fault }
+{
+    let form: Vec<(str, str)> = [("code", code.clone()), ("redirect_uri", graft.broker.landing(stay, provider)), ("grant_type", "authorization_code")]
+    if !ticket.verifier.is_empty() { form.push(("code_verifier", ticket.verifier.clone())) }
+    let answer = graft.broker.seal.send(stay, provider, graft.broker.setting(provider, "tokenUrl"), form, now)?
+    if answer.status < 200 || answer.status >= 400 { fail graft.broker.refuse("the token endpoint answered with ${answer.status}") }
+    let text = answer.text() catch { _ => fail graft.broker.refuse("the answer of the token endpoint is not text") }
+    let .Some(.Map(tokens)) = vein.claim.Claim.parse(text) else { fail graft.broker.refuse("the answer of the token endpoint is not JSON") }
+    let access = vein.claim.text_of(tokens.get_cloned("access_token"))
+    if access.is_empty() { fail graft.broker.refuse("the token endpoint gave no access token") }
+    let identity = vein.claim.text_of(tokens.get_cloned("id_token"))
+    if identity.is_empty() { fail graft.broker.refuse("the token endpoint gave no ID token") }
+
+    let opened = graft.broker.token.open(stay, provider, identity, true, now)?
+    let claims = opened.claims.clone()
+    graft.broker.token.check(provider, claims, false, now)?
+    graft.broker.token.check_companion(opened, access)?
+    if !graft.broker.is_on(provider, "disableNonce") {
+        if ticket.nonce.is_empty() || !std.crypto.ct_eq(claims.nonce ?? "", ticket.nonce) { fail graft.broker.refuse("the ID token has another nonce") }
+    }
+    let .Some(subject) = claims.subject else { fail graft.broker.refuse("the ID token says nothing about who it is") }
+    if subject.is_empty() { fail graft.broker.refuse("the ID token says nothing about who it is") }
+    let guest = antigen.guest.Guest {
+        provider: provider.internal_id.clone() ?? "", alias: provider.alias.clone() ?? "", title: graft.broker.title_of(provider), id: subject.clone(), identity: opened.text.clone(),
+    }
+    if graft.broker.is_on(provider, "passMaxAge") { guest.auth_time = proven_at(tab, claims, now)? }
+    if graft.broker.is_on(provider, "isAccessTokenJWT") {
+        let own = graft.broker.token.open(stay, provider, access, true, now)?
+        graft.broker.token.check(provider, own.claims, true, now)?
+        guest.access = own.text.clone()
+    }
+    guest.profile = ask_about(stay, provider, access, subject, now)?
+    describe(mut guest, provider)
+    check_filter(provider, opened.text)?
+
+    let there = claims.session_id.clone() ?? vein.claim.text_of(tokens.get_cloned("session_state"))
+    if !there.is_empty() { guest.session = "${guest.alias}.$there" }
+    keep_tokens(mut guest, provider, move tokens, text, now)
+    guest
+}
+
+/// When the user logged in there, if that is not longer ago than the client wants.
+priv fn proven_at(tab: plasma.AuthenticationSession, claims: vein.claim.Claims, now: i64) -> Option<i64> fails { graft.broker.Refusal } {
+    if antigen.level.number(tab.state.client_notes.get_cloned("max_age")) is .Some(max) {
+        if (claims.auth_time ?? 0).saturating_add(max) < now / 1_000 { fail graft.broker.refuse("the user has not logged in again at the provider") }
+    }
+    claims.auth_time
+}
+
+/// The answer of UserInfo as JSON, or empty if nobody has to ask. It must be about the user of the ID token.
+priv fn ask_about(stay: hilum.Stay, provider: plasma.IdentityProvider, access: str, subject: str, now: i64) -> str
+    needs { graft.broker.token.Tools } fails { graft.broker.Refusal, sql.Error, aorta.Fault }
+{
+    let url = graft.broker.setting(provider, "userInfoUrl")
+    if url.is_empty() || graft.broker.is_on(provider, "disableUserInfo") { return "" }
+    let request = cannula.Request.get(url).with_header("Authorization", "Bearer $access") catch { _ => fail graft.broker.refuse("the access token has a character that no header can hold") }
+    let answer = graft.broker.seal.ask(request)?
+    if answer.status != 200 { fail graft.broker.refuse("UserInfo answered with ${answer.status}") }
+    let text = answer.text() catch { _ => fail graft.broker.refuse("the answer of UserInfo is not text") }
+    let media = std.text.ascii_lower_str(std.text.split(answer.header("Content-Type") ?? "", ";")[0].trim())
+    let found = match media {
+        "application/json" => text,
+        "application/jwt" => graft.broker.token.open(stay, provider, text, false, now)?.text,
+        _ => fail graft.broker.refuse("the answer of UserInfo has a type that nobody knows"),
+    }
+    let .Some(own) = vein.claim.Claim.parse(found) else { fail graft.broker.refuse("the answer of UserInfo is not JSON") }
+    if own.field("sub").word() != subject { fail graft.broker.refuse("UserInfo speaks about somebody else than the ID token") }
+    found
+}
+
+/// A claim as Keycloak reads it into a field: its text, or nothing.
+priv fn word_in(claims: vein.claim.Claim, name: str) -> Option<str> {
+    match claims.field(name) {
+        .Text(text) => if text.is_empty() { .None } else { .Some(text.clone()) },
+        .Number(text) => .Some(text.clone()),
+        .Bool(yes) => .Some(if yes { "true" } else { "false" }),
+        _ => .None,
+    }
+}
+
+priv fn flag_in(claims: vein.claim.Claim, name: str) -> Option<bool> { if word_in(claims, name) is .Some(text) { .Some(std.text.ascii_lower_str(text) == "true") } else { .None } }
+
+/// Puts what the provider says about the person where the login needs it. UserInfo counts more than the ID token.
+priv fn describe(mut guest: antigen.guest.Guest, provider: plasma.IdentityProvider) {
+    let token = vein.claim.Claim.parse(guest.identity) ?? .Null
+    let has_profile = !guest.profile.is_empty()
+    let best = if has_profile { vein.claim.Claim.parse(guest.profile) ?? .Null } else { token.clone() }
+    let (email, verified) = (word_in(token, "email"), flag_in(token, "email_verified"))
+    if has_profile {
+        if word_in(best, "email") is .Some(newer) {
+            // What the ID token says about another address is no word about this one.
+            let is_same = email.is_none() || std.text.lower(email ?? "") == std.text.lower(newer)
+            let own = flag_in(best, "email_verified")
+            verified = if own.is_some() { own } else if is_same { verified } else { .None }
+            email = .Some(newer)
+        }
+    }
+    guest.email_verified = verified
+    let (given, family) = (word_in(best, "given_name"), word_in(best, "family_name"))
+    if given.is_none() && family.is_none() {
+        if word_in(best, "name") is .Some(whole) {
+            if (try whole.rfind(" ")).ok() is .Some(at) { given = .Some(whole[..at].clone()); family = .Some(whole[at + 1..].clone()) } else { given = .Some(whole) }
+        }
+    }
+    if given is .Some(own) { guest.set("firstName", own) }
+    if family is .Some(own) { guest.set("lastName", own) }
+    if email is .Some(own) { guest.set("email", own) }
+    let name = word_in(best, "preferred_username") ?? email ?? guest.id
+    guest.name = if graft.broker.is_on(provider, "caseSensitiveOriginalUsername") { name } else { plasma.java.lower(name) }
+}
+
+/// Refuses who does not have the claim that the administrator asks for (`filteredByClaim`).
+fn check_filter(provider: plasma.IdentityProvider, claims: str) fails { graft.broker.Refusal } {
+    if !graft.broker.is_on(provider, "filteredByClaim") { return }
+    let refusal = graft.broker.Refusal { key: "federatedIdentityUnmatchedEssentialClaimMessage", why: "the ID token does not have the claim that the settings ask for" }
+    let own = (vein.claim.Claim.parse(claims) ?? .Null).field(graft.broker.setting(provider, "claimFilterName"))
+    let values: Vec<str> = match own { .Null => fail refusal, .List(items) => [item.text() for item in items], one => [one.text()] }
+    let pattern = phenotype.pattern.compile(graft.broker.setting(provider, "claimFilterValue")) catch { _ => fail refusal }
+    if !values.any({ value => pattern.matches(value) is .Yes }) { fail refusal }
+}
+
+/// Keeps the tokens where the settings say: in the session of the user, and with the account.
+priv fn keep_tokens(mut guest: antigen.guest.Guest, provider: plasma.IdentityProvider, move tokens: std.BTreeMap<str, vein.claim.Claim>, text: str, now: i64) {
+    let lasts = if tokens.get_cloned("expires_in") is .Some(own) { antigen.level.number(.Some(own.text())) ?? 0 } else { 0 }
+    let until = if lasts > 0 { (now / 1_000).saturating_add(lasts) } else { 0 }
+    let alias = guest.alias.clone()
+    guest.notes.insert("FEDERATED_ACCESS_TOKEN:$alias", vein.claim.text_of(tokens.get_cloned("access_token")))
+    guest.notes.insert("FEDERATED_TOKEN_EXPIRATION:$alias", "$until")
+    let again = vein.claim.text_of(tokens.get_cloned("refresh_token"))
+    if !again.is_empty() { guest.notes.insert("FEDERATED_REFRESH_TOKEN:$alias", again) }
+    guest.notes.insert("FEDERATED_ID_TOKEN:$alias", vein.claim.text_of(tokens.get_cloned("id_token")))
+    if !(provider.store_token ?? false) { return }
+    if until == 0 { guest.token = .Some(text.clone()); return }
+    let own = tokens
+    own.insert("accessTokenExpiration", vein.claim.Claim.number(until))
+    guest.token = .Some(vein.claim.encode(own))
+}

@@ -1,0 +1,87 @@
+/// How this realm proves who it is when it asks an identity provider: `clientAuthMethod`.
+namespace graft.broker.seal
+
+const JWT_BEARER: str = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
+
+/// The secret of the realm at the provider, which can be in the vault.
+priv fn secret_of(stay: hilum.Stay, provider: plasma.IdentityProvider) -> str needs { spleen.Vault } { spleen.Vault.reveal(stay.estate.name, graft.broker.setting(provider, "clientSecret")) }
+
+/// Sends `pairs` to an endpoint of the provider with the proof of who asks, and returns what it said.
+pub fn send(stay: hilum.Stay, provider: plasma.IdentityProvider, url: str, pairs: Vec<(str, str)>, now: i64) -> cannula.Response
+    needs { graft.broker.token.Tools } fails { graft.broker.Refusal, sql.Error, clot.Error, stem.Refused }
+{
+    let form = pairs.clone()
+    let client_id = graft.broker.setting(provider, "clientId")
+    let header: Option<str> = .None
+    match graft.broker.setting(provider, "clientAuthMethod") {
+        "client_secret_basic" => { header = .Some("Basic ${std.enc.base64_str("${graft.broker.escaped(client_id)}:${graft.broker.escaped(secret_of(stay, provider))}", .Standard)}") }
+        "client_secret_basic_unencoded" => { header = .Some("Basic ${std.enc.base64_str("$client_id:${secret_of(stay, provider)}", .Standard)}") }
+        "client_secret_jwt" | "private_key_jwt" => {
+            form.push(("client_assertion_type", JWT_BEARER.clone()))
+            form.push(("client_assertion", assertion(stay, provider, now)?))
+            form.push(("client_id", client_id))
+        }
+        _ => {
+            form.push(("client_id", client_id))
+            form.push(("client_secret", secret_of(stay, provider)))
+        }
+    }
+    let request = try {
+        let plain = cannula.Request.post(url, "application/x-www-form-urlencoded", std.slice.to_vec(std.bytes.of_str(graft.broker.form_of(form))))?.with_header("Accept", "application/json")?
+        if header is .Some(own) { plain.with_header("Authorization", own)? } else { plain }
+    } catch { _ => fail graft.broker.refuse("the client id or the secret has a character that no header can hold") }
+    ask(request)?
+}
+
+/// Asks the provider at an address that an administrator set.
+fn ask(move request: cannula.Request) -> cannula.Response needs { cannula.Cannula } fails { graft.broker.Refusal } {
+    cannula.Cannula.send(request.from_administrator().at_most(MAX_ANSWER).within(LIMIT_MS)) catch { fault => fail graft.broker.refuse("the provider cannot be asked: ${fault.name()}") }
+}
+
+/// The largest answer of a provider, and the time that it has for one.
+pub const MAX_ANSWER: u64 = 1_048_576
+pub const LIMIT_MS: u64 = 10_000
+
+/// A token in which the realm says who it is (RFC 7523).
+priv fn assertion(stay: hilum.Stay, provider: plasma.IdentityProvider, now: i64) -> str
+    needs { sql.Db, hilum.Memory, spleen.Vault, std.sys.Clock, std.sys.Random } fails { graft.broker.Refusal, sql.Error, clot.Error, stem.Refused }
+{
+    let client_id = graft.broker.setting(provider, "clientId")
+    let audience = graft.broker.setting(provider, "clientAssertionAudience")
+    if plasma.java.is_blank(audience) { audience = graft.broker.setting(provider, "tokenUrl") }
+    let id = clot.random_uuid()?
+    let out = std.json.Writer.new()
+    out.object { mut o =>
+        o.field_i64("exp", now / 1_000 + (stay.realm().access_code_lifespan ?? 60).to_i64())
+        o.field_i64("iat", now / 1_000)
+        o.field_str("jti", id)
+        o.field_str("iss", client_id)
+        o.field_str("aud", audience)
+        o.field_str("sub", client_id)
+        o.field_str("typ", "JWT")
+    }
+    let payload = out.finish()
+    let wanted = graft.broker.setting(provider, "clientAssertionSigningAlg")
+    if graft.broker.setting(provider, "clientAuthMethod") == "client_secret_jwt" {
+        let seal = clot.Seal.from_name(if wanted.is_empty() { "HS256" } else { wanted }) ?? { fail graft.broker.refuse("the algorithm for the assertion is unknown") }
+        if !seal.is_symmetric() { fail graft.broker.refuse("a secret cannot sign with this algorithm") }
+        let secret = clot.Factor.new(secret_of(stay, provider))?
+        defer secret.wipe()
+        return clot.JwsHeader { seal, typ: .Some("JWT") }.sign_shared(payload, secret)?
+    }
+    let algorithm = if wanted.is_empty() { "RS256" } else { wanted }
+    let niche = hilum.Memory.niche()
+    defer niche.close()
+    let ring = niche.ring_for(stay.estate.id, .Sig, algorithm)?
+    let shows_certificate = graft.broker.is_on(provider, "jwtX509HeadersEnabled")
+    let token = ring.with { keys => try sign(keys, algorithm, shows_certificate, payload) }
+    ring.release()
+    token? ?? { fail graft.broker.refuse("the realm has no key for the assertion") }
+}
+
+priv fn sign(keys: stem.key.Keyring, algorithm: str, shows_certificate: bool, payload: str) -> Option<str> needs { std.sys.Clock, std.sys.Random } fails { clot.Error } {
+    let .Some(key) = keys.active(.Sig, algorithm, stem.key.wall_ms()) else { return .None }
+    let .Some(seal) = key.seal() else { return .None }
+    let x5t: Option<str> = if shows_certificate && key.certificate is .Some(own) { .Some(own.x5t()) } else { .None }
+    .Some(key.sign(clot.JwsHeader { seal, typ: .Some("JWT"), x5t }, payload)?)
+}

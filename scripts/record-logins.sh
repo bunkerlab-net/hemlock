@@ -102,10 +102,15 @@ begin() {
     case $wanted in "  " | *" $walk "*) ;; *) return 1 ;; esac
     realm=$walk
     settings=$(jq '{enabled: true, sslRequired: "none", eventsEnabled: true, eventsListeners: [], accessTokenLifespan: 300} + .' <<< "$2")
+    peer=
+    if jq --exit-status .peer <<< "$settings" > /dev/null; then
+        peer=$walk-idp
+        admin POST "" "$(jq --arg realm "$peer" --argjson usual "$usual" '{enabled: true, sslRequired: "none", requiredActions: $usual.requiredActions} + .peer + {realm: $realm}' <<< "$settings")"
+    fi
     : > "$work/steps"
     rm -f "$work"/jar-* "$work"/tab-* "$work"/letter-*
     jq "$flows_of"' $usual[0] as $usual
-        | . as $own | ($own.flows // []) as $flows | ($own.actions // {}) as $actions | del(.flows, .actions, .profile)
+        | . as $own | ($own.flows // []) as $flows | ($own.actions // {}) as $actions | del(.flows, .actions, .profile, .peer)
         | . + {realm: $realm, requiredActions: [$usual.requiredActions[] | . + ($actions[.alias] // {})],
                authenticationFlows: ($usual.authenticationFlows + [$flows[] | .top = true | parts]),
                authenticatorConfig: ($usual.authenticatorConfig + [$flows[] | settings])}
@@ -130,7 +135,11 @@ begin() {
         admin GET "/$realm/authentication/flows/$(jq --null-input --raw-output --arg alias "$alias" '$alias | @uri')/executions"
         jq --raw-output '.[] | select(.providerId) | "s/\(.id)/\(.providerId)/g"' <<< "$answer" >> "$work/names"
         cp "$work/admin" "$work/flow-$alias"
-    done < <(jq --raw-output '"browser", "reset credentials", "registration", (.flows[]?.alias)' <<< "$settings")
+    done < <(jq --raw-output '"browser", "reset credentials", "registration", (if .peer then "first broker login" else empty end), (.flows[]?.alias)' <<< "$settings")
+    if [ -n "$peer" ]; then
+        admin GET "/$peer/authentication/flows/browser/executions"
+        jq --raw-output '.[] | select(.providerId) | "s/\(.id)/\(.providerId)/g"' <<< "$answer" >> "$work/names"
+    fi
     admin GET "/$realm/users?max=100"
     local id
     for id in $(jq --raw-output '.[].id' <<< "$answer"); do
@@ -145,6 +154,7 @@ finish() {
         jq --compact-output '"{\"realm\":" + (.realm | tojson) + ",\"steps\":[", (.steps | to_entries[] | (if .key > 0 then "," else "" end) + (.value | tojson)), "]}"' |
         jq --raw-output . > "$out/$walk.json"
     admin DELETE "/$realm"
+    [ -z "$peer" ] || admin DELETE "/$peer"
     echo "$walk: $(wc -l < "$work/steps") steps"
 }
 
@@ -152,6 +162,9 @@ finish() {
 learn_names() {
     admin GET "/$realm/users?max=100"
     jq --raw-output '.[] | "s/\(.id)/id-\(.username | gsub("[^a-z0-9]"; "-"))/g"' <<< "$answer" >> "$work/names"
+    [ -n "$peer" ] || return 0
+    admin GET "/$peer/users?max=100"
+    jq --raw-output '.[] | "s/\(.id)/peer-\(.username | gsub("[^a-z0-9]"; "-"))/g"' <<< "$answer" >> "$work/names"
 }
 
 # ---------------------------------------------------------------- what came back
@@ -167,8 +180,12 @@ def client_data: try (gsub("-"; "+") | gsub("_"; "/") | @base64d | fromjson | to
 def claims: try (split(".")[1] | gsub("-"; "+") | gsub("_"; "/") | @base64d | fromjson
     | . + {life: ((.exp - .iat + 30) / 60 | floor)} | del(.exp, .iat, .jti, .nonce, .compoundOriginalAuthenticationSessionId) | if .asid then .asid = "*" else . end | if .oasid then .oasid = "*" else . end
     | to_entries | sort_by(.key) | from_entries | tojson) catch "?";
+# What a server sends to an identity provider: a state with what the client asked for in it, the id of a session, and values
+# that nobody can guess.
+def sent: if test("^[\\w-]+[.][\\w-]+[.][\\w-]+[.][\\w-]+$") then "*.*.*.\(split(".")[3] | client_data)" elif test("^[\\w-]{20,}$") then "*" else . end;
 def pairs: [split("&")[] | select(. != "") | . as $pair | (index("=") // length) as $at | [($pair[:$at] | gsub("\\+"; " ") | @urid), ($pair[$at + 1:] // "" | gsub("\\+"; " ") | @urid)]
-    | .[0] as $name | if (hidden | index($name)) then [$name, "*"] elif $name == "client_data" then [$name, (.[1] | client_data)] elif $name == "key" then [$name, (.[1] | claims)] else . end];
+    | .[0] as $name | if (hidden | index($name)) then [$name, "*"] elif $name == "client_data" then [$name, (.[1] | client_data)] elif $name == "key" then [$name, (.[1] | claims)]
+      elif (["state", "nonce", "code_challenge", "id_token_hint"] | index($name)) then [$name, (.[1] | sent)] else . end];
 def address: . as $all | (index("#") // length) as $hash | .[:$hash] as $start | ($start | index("?") // length) as $ask
     | {to: ($start[:$ask] | ltrimstr("http://localhost:8080"))}
       + (if $ask < ($start | length) then {query: ($start[$ask + 1:] | pairs)} else {} end)
@@ -225,7 +242,7 @@ note() {
             asks: ($head | [scan("(?i)www-authenticate: ([^\r]*)")] | .[0][0]? // ""),
             body: (if ($body | contains("<html")) or $body == "" then null else $body end),
             events: ($events | map({type, error, client: .clientId, user: .userId, session: (if .sessionId then "*" else null end),
-                details: (.details // {} | with_entries(if .key == "code_id" or .key == "token_id" then .value = "*" else . end))} | with_entries(select(.value != null and .value != {}))) | sort_by(.type, .error))
+                details: (.details // {} | with_entries(if .key == "code_id" or .key == "token_id" then .value = "*" elif .key == "identity_provider_broker_session_id" then .value |= sub("[.].*"; ".*") else . end))} | with_entries(select(.value != null and .value != {}))) | sort_by(.type, .error))
         } | with_entries(select(.value != null and .value != "" and .value != []))' \
         --arg do "$1" --arg tab "$2" --argjson with "$3" --argjson status "$status" --arg location "$location" \
         --rawfile head "$work/head" --rawfile body "$work/body" --argjson events "$events" | sed --file "$work/names" >> "$work/steps"
@@ -246,6 +263,7 @@ fetch() {
         shift
         set -- "$host$address" "$@"
     fi
+    printf '%s' "$1" > "$work/tab-$tab-last"
     browse --cookie "$work/jar-${tab:0:1}" --cookie-jar "$work/jar-${tab:0:1}" --header 'Accept: text/html' --header 'Accept-Language: en' \
         --dump-header "$work/head" --output "$work/body" "$@"
     # The page for browsers without a ticket has its tags in capital letters.
@@ -378,6 +396,19 @@ enroll() {
     fetch "$tab" "$(< "$work/tab-$tab-sent")" "${fields[@]}"
     note enroll "$tab" "$(pairs "key=$id" "$@")"
 }
+# answer TAB NAME=VALUE... Answers in the place of the identity provider to which the last answer pointed, with its `state`.
+answer() {
+    local tab=$1 next to state
+    shift
+    next=$(< "$work/tab-$tab-next")
+    to=$(printf '%s' "$next" | tr '?&' '\n' | sed -n 's/^redirect_uri=//p' | jq --raw-input --raw-output @urid)
+    state=$(printf '%s' "$next" | tr '?&' '\n' | sed -n 's/^state=//p')
+    fields_of "$@"
+    fetch "$tab" "$to?state=$state" --get "${fields[@]}"
+    note answer "$tab" "$(pairs "$@")"
+}
+# redo TAB               Opens the last address once more.
+redo() { fetch "$1" "$(< "$work/tab-$1-last")"; note redo "$1" '[]'; }
 # follow TAB             Goes where the last answer pointed.
 follow() { fetch "$1" "$(< "$work/tab-$1-next")"; note follow "$1" '[]'; }
 # reload TAB             Loads the page again, which Keycloak's pages do without the code of the form.
@@ -440,6 +471,8 @@ nap() { sleep "$1"; did --argjson seconds "$1" '{do: "nap", seconds: $seconds}';
 change() {
     case $1 in
         realm) admin PUT "/$realm" "$3" ;;
+        provider) admin GET "/$realm/identity-provider/instances/$2"; admin PUT "/$realm/identity-provider/instances/$2" "$(jq --argjson set "$3" '. * $set' <<< "$answer")" ;;
+        peer) admin GET "/$peer/users?exact=true&username=$2"; admin PUT "/$peer/users/$(jq --raw-output '.[0].id' <<< "$answer")" "$(jq --argjson set "$3" '.[0] + $set' <<< "$answer")" ;;
         user) admin GET "/$realm/users?exact=true&username=$2"; admin PUT "/$realm/users/$(jq --raw-output '.[0].id' <<< "$answer")" "$(jq --argjson set "$3" '.[0] + $set' <<< "$answer")" ;;
         client) admin GET "/$realm/clients?clientId=$2"; admin PUT "/$realm/clients/$(jq --raw-output '.[0].id' <<< "$answer")" "$(jq --argjson set "$3" '.[0] + $set' <<< "$answer")" ;;
         action) admin GET "/$realm/authentication/required-actions/$2"; admin PUT "/$realm/authentication/required-actions/$2" "$(jq --argjson set "$3" '. + $set' <<< "$answer")" ;;
@@ -462,6 +495,23 @@ state() {
         sessions: ($sessions | map({username, rememberMe, clients: (.clients | [.[]] | sort)}) | sort_by(.clients)),
         failures: $lock.numFailures, lockouts: $lock.numTemporaryLockouts, secondary: $lock.numSecondaryAuthFailures, locked: $lock.disabled}
         | with_entries(select(.value != null and .value != []))'
+}
+# ties NAME. The accounts at identity providers that belong to a user, and the roles and groups that came from there.
+ties() {
+    admin GET "/$realm/users?exact=true&username=$1"
+    local id links roles
+    id=$(jq --raw-output '.[0].id' <<< "$answer")
+    if [ "$id" = null ]; then did --arg name "$1" '{do: "ties", name: $name}'; return; fi
+    admin GET "/$realm/users/$id/federated-identity"
+    links=$answer
+    admin GET "/$realm/users/$id/role-mappings"
+    roles=$answer
+    admin GET "/$realm/users/$id/groups"
+    did --arg name "$1" --argjson links "$links" --argjson roles "$roles" --argjson groups "$answer" '{do: "ties", name: $name,
+        links: ($links | map("\(.identityProvider) \(.userId) \(.userName)") | sort),
+        roles: ([($roles.realmMappings // [])[].name] + [($roles.clientMappings // {}) | to_entries[] | .key as $client | .value.mappings[] | "\($client).\(.name)"] | sort),
+        groups: ($groups | map(.path) | sort)}'
+    sed -i --file "$work/names" "$work/steps"
 }
 # look NAME. What is stored about a user.
 look() {
@@ -1158,3 +1208,5 @@ fi
 . scripts/walks-rites.sh
 # shellcheck disable=SC1091 # So is this one.
 . scripts/walks-sigils.sh
+# shellcheck disable=SC1091 # And this one.
+. scripts/walks-grafts.sh

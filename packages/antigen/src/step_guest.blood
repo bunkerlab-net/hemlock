@@ -1,0 +1,365 @@
+/// The steps for somebody who comes from an identity provider for the first time (`idp-...`).
+///
+/// They find out whose account in this realm it is. An account that exists already belongs to somebody, so the guest
+/// has to prove that they are the same person: with the password, with a link in a mail to the address of the account, or
+/// because the administrator trusts the provider with that (`idp-auto-link`). What the guest has typed here is no
+/// word of the provider. Everything that depends on the word of the provider looks at [[has_typed]] first.
+namespace antigen.step.guest
+
+/// The user who has the name or the address of the guest.
+const EXISTING: str = "EXISTING_USER_INFO"
+/// The page with the profile comes, whatever the settings say.
+const SHOWS_PROFILE: str = "ENFORCE_UPDATE_PROFILE"
+/// The user wants the new account in the place of the one that they have at this provider.
+pub const REPLACES: str = "OVERRIDE_LINK"
+/// The address to which the mail went, and the proof that came with its link.
+priv const SENT: str = "IDP_LINK_CONFIRMATION_EMAIL_KEY"
+const PROOF: str = "VERIFY_ACCOUNT_IDP_USERNAME"
+/// The link was opened in another browser.
+const FROM_AFAR: str = "VERIFY_ACCOUNT_IDP_CROSS_BROWSER"
+
+/// Who has the name already, and what is the same.
+@derive(plasma.Transfuse)
+pub struct Namesake {
+    pub existing_user_id: str = "",
+    /// `email` or `username`, and its value.
+    pub duplicate_attribute_name: str = "",
+    pub duplicate_attribute_value: str = "",
+}
+
+fn namesake_of(tab: plasma.AuthenticationSession) -> Option<Namesake> {
+    let .Some(text) = tab.state.auth_notes.get_cloned(EXISTING) else { return .None }
+    (try plasma.decode_stored<Namesake>(std.bytes.of_str(text))).ok()
+}
+
+/// Whether the guest has changed what the provider says about them.
+fn has_typed(p: antigen.passage.Passage) -> bool { p.has_flag(antigen.guest.ADDRESS_CHANGED) || p.has_flag(antigen.guest.NAME_CHANGED) }
+
+/// The guest of this flow. Without one, the step stands in a flow where nobody comes from a provider.
+priv fn guest_of(p: antigen.passage.Passage) -> antigen.guest.Guest fails { antigen.passage.Stop } {
+    let .Some(own) = p.guest else { fail antigen.passage.broken("a step for the first login at an identity provider is in another flow") }
+    own.clone()
+}
+
+/// The user whom an earlier step has found.
+priv fn existing(mut p: antigen.passage.Passage) -> plasma.User needs { sql.Db } fails { sql.Error, antigen.passage.Stop } {
+    let .Some(own) = namesake_of(p.tab) else { fail antigen.passage.stop(.Nothing) }
+    let .Some(user) = marrow.user.find(p.rules.realm_id, own.existing_user_id)? else { fail antigen.passage.stop(.InvalidUser) }
+    p.validate(user)?
+    user
+}
+
+/// The guest has proved to be this user.
+priv fn become(mut p: antigen.passage.Passage, user: plasma.User) -> antigen.step.Verdict fails { antigen.passage.Stop } {
+    p.set_user(user)?
+    p.prove()
+    antigen.step.done()
+}
+
+// The profile.
+
+/// The guest as a user who does not exist yet.
+priv fn draft_of(guest: antigen.guest.Guest) -> plasma.User {
+    let more = guest.attributes.clone()
+    for name in [phenotype.USERNAME, phenotype.EMAIL, "firstName", "lastName"] { let _ = more.remove(name) }
+    plasma.User { username: guest.first(phenotype.USERNAME), email: guest.first(phenotype.EMAIL), first_name: guest.first("firstName"), last_name: guest.first("lastName"), attributes: .Some(more) }
+}
+
+priv fn request_of(p: antigen.passage.Passage, guest: antigen.guest.Guest) -> phenotype.Request needs { sql.Db } fails { sql.Error } {
+    phenotype.Request { broker_alias: .Some(guest.alias.clone()), ..antigen.duty.request_of(p, .IdpReview)? }
+}
+
+priv fn profile_page(p: antigen.passage.Passage, guest: antigen.guest.Guest, typed: Vec<(str, str)>, faults: Vec<antigen.screen.Fault>) -> antigen.step.Verdict needs { sql.Db } fails { sql.Error } {
+    let rows = antigen.sheet.rows(p.profile, request_of(p, guest)?, .Some(draft_of(guest)), typed)
+    .Ask { screen: antigen.screen.page(.Review { rows }).with_faults(faults) }
+}
+
+/// What `phenotype` says about the data: the changes, or what is wrong.
+priv fn weigh(p: antigen.passage.Passage, guest: antigen.guest.Guest, given: phenotype.profile.Given) -> Result<Vec<phenotype.profile.Change>, phenotype.Refused> needs { sql.Db } fails { sql.Error } {
+    let changes = phenotype.person.review(p.profile, request_of(p, guest)?, .Some(draft_of(guest)), given) catch {
+        phenotype.Refused.Invalid { violations } => return .Err(.Invalid { violations }),
+        phenotype.Refused.Duplicate => return .Err(.Duplicate),
+        phenotype.Refused.Unstorable { is_new } => return .Err(.Unstorable { is_new }),
+        phenotype.Refused.Damaged { message } => return .Err(.Damaged { message }),
+        _ => ?
+    }
+    .Ok(changes)
+}
+
+/// `idp-review-profile`: the guest sees what the provider says about them, and completes it.
+fn review(mut p: antigen.passage.Passage, step: antigen.pathway.Step) -> antigen.step.Verdict needs { sql.Db } fails { sql.Error, antigen.passage.Stop } {
+    let guest = guest_of(p)?
+    let is_wanted = p.has_flag(SHOWS_PROFILE) || match p.ways.setting(step, "update.profile.on.first.login") ?? "missing" {
+        "on" => true,
+        "missing" => weigh(p, guest, phenotype.profile.Given.of_user(draft_of(guest)))? is .Err(_),
+        _ => false,
+    }
+    if is_wanted { profile_page(p, guest, [], [])? } else { antigen.step.done() }
+}
+
+fn send_review(mut p: antigen.passage.Passage) -> antigen.step.Verdict needs { sql.Db } fails { sql.Error, antigen.passage.Stop } {
+    let guest = guest_of(p)?
+    p.event.type = "UPDATE_PROFILE"
+    p.event.detail("context", "IDP_REVIEW")
+    let fields = antigen.duty.profile.fields_of(p.request.form)
+    let draft = draft_of(guest)
+    let changes = match weigh(p, guest, phenotype.person.Edit.of_form(fields).given)? {
+        .Ok(own) => own.clone(),
+        .Err(refused) => {
+            if refused is .Damaged { .. } { fail antigen.passage.broken("the user profile cannot be read") }
+            return profile_page(p, guest, fields, antigen.step.register.first_of_each(antigen.step.register.faults_of(refused)))?
+        }
+    }
+    for own in changes {
+        let (before, after) = (std.text.join(own.before, "::"), std.text.join(own.after, "::"))
+        if own.name == phenotype.USERNAME {
+            p.set_note(antigen.guest.NAME_CHANGED, "true")
+            let told = p.event.clone()
+            told.detail("previous_username", before)
+            told.detail("updated_username", after)
+            p.events.push(told)
+        } else if own.name == phenotype.EMAIL && std.text.lower(before) != after {
+            p.set_note(antigen.guest.ADDRESS_CHANGED, "true")
+            let told = p.event.clone()
+            told.type = "UPDATE_EMAIL"
+            told.detail("previous_email", before)
+            told.detail("updated_email", after)
+            p.events.push(told)
+        }
+    }
+    let fresh = phenotype.person.apply(draft, changes)
+    let own = guest.clone()
+    own.attributes = fresh.attributes.clone() ?? std.BTreeMap.new()
+    for (name, value) in [(phenotype.USERNAME.clone(), fresh.username.clone()), (phenotype.EMAIL.clone(), fresh.email.clone()), ("firstName", fresh.first_name.clone()), ("lastName", fresh.last_name.clone())] {
+        if value is .Some(text) { own.set(name, text) }
+    }
+    antigen.guest.write(mut p.tab, antigen.guest.FIRST, own)
+    p.guest = .Some(own)
+    p.event.detail("updated_email", fresh.email ?? "")
+    p.set_note(SHOWS_PROFILE, "true")
+    antigen.step.done()
+}
+
+// Who it is here.
+
+priv fn found(user: plasma.User, field: str) -> Namesake {
+    let value = if field == "email" { user.email.clone() } else { user.username.clone() }
+    Namesake { existing_user_id: user.id.clone() ?? "", duplicate_attribute_name: field.clone(), duplicate_attribute_value: value ?? "" }
+}
+
+/// The user with the address or the name of the guest.
+priv fn find_namesake(p: antigen.passage.Passage, name: str, address: str) -> Option<Namesake> needs { sql.Db } fails { sql.Error } {
+    let realm_id = p.rules.realm_id
+    let takes_addresses = p.realm.login_with_email_allowed ?? false
+    if !address.is_empty() && !(p.realm.duplicate_emails_allowed ?? false) {
+        let all = marrow.user.find_by_email(realm_id, address)?
+        if !all.is_empty() { return .Some(found(all[0], "email")) }
+        // Whoever logs in with an address could not tell the two users apart.
+        if takes_addresses { if marrow.user.find_by_username(realm_id, address)? is .Some(user) { return .Some(found(user, "username")) } }
+    }
+    if marrow.user.find_by_username(realm_id, name)? is .Some(user) { return .Some(found(user, "username")) }
+    if takes_addresses && (name.find("@") ?? 0) > 0 {
+        let all = marrow.user.find_by_email(realm_id, name)?
+        if !all.is_empty() { return .Some(found(all[0], "email")) }
+    }
+    .None
+}
+
+/// The name that a new user would get.
+priv fn name_of(p: antigen.passage.Passage, guest: antigen.guest.Guest) -> str { guest.first(if p.realm.registration_email_as_username ?? false { phenotype.EMAIL } else { phenotype.USERNAME }) ?? "" }
+
+/// Without a name that can be stored, the guest has to give one.
+priv fn check_name(name: str) fails { antigen.passage.Stop } { if plasma.java.is_blank(name) || plasma.java.length(name) > antigen.passage.MAX_USERNAME { fail antigen.passage.stop(.NameMissing) } }
+
+/// `idp-create-user-if-unique`: a new user, if nobody has the name or the address.
+fn create(mut p: antigen.passage.Passage, step: antigen.pathway.Step) -> antigen.step.Verdict needs { sql.Db, std.sys.Random } fails { sql.Error, clot.Error, antigen.passage.Stop } {
+    let guest = guest_of(p)?
+    if p.note(EXISTING).is_some() { return .Passed }
+    let name = name_of(p, guest)
+    check_name(name)?
+    if find_namesake(p, name, guest.first(phenotype.EMAIL) ?? "")? is .Some(own) {
+        // They have opened the link in the mail in another browser, and begin again here.
+        if marrow.user.find(p.rules.realm_id, own.existing_user_id)? is .Some(user) { if take_proof(p, user, guest)? { return become(mut p, user)? } }
+        p.set_note(EXISTING, plasma.encode(own))
+        if !step.is_required() { return .Passed }
+        for detail in ["auth_method", "auth_type"] { let _ = p.event.details.remove(detail) }
+        p.event.user_id = own.existing_user_id.clone()
+        p.event.detail("existing_${own.duplicate_attribute_name}", own.duplicate_attribute_value)
+        p.report("federated_identity_account_exists")
+        return .Ask { screen: antigen.screen.failure_with(409, "federatedIdentityExistsMessage", words_of(own)) }
+    }
+    // This browser belongs to somebody who is in the realm already.
+    let holder: Option<plasma.User> = if p.known is .Some(other) { .Some(other.user.clone()) } else { .None }
+    if holder is .Some(other) {
+        p.event.detail("existing_user", other.id.clone() ?? "")
+        p.report("different_user_authenticated")
+        return .Failed { screen: antigen.screen.failure_with(400, "differentUserAuthenticated", [.Text { text: other.username.clone() ?? "" }]) }
+    }
+    let user = draft_of(guest)
+    user.id = .Some(clot.random_uuid()?)
+    user.username = .Some(plasma.java.lower(name))
+    user.enabled = .Some(true)
+    p.deeds.push(.Admit { user: user.clone(), needs_password: p.ways.setting(step, "require.password.update.after.registration") == .Some("true") })
+    p.set_note(antigen.guest.IS_NEW, "true")
+    become(mut p, user)?
+}
+
+priv fn words_of(own: Namesake) -> Vec<antigen.Word> { [.Text { text: own.duplicate_attribute_name.clone() }, .Text { text: own.duplicate_attribute_value.clone() }] }
+
+/// `idp-detect-existing-broker-user`: goes on only if the user is there.
+fn detect(mut p: antigen.passage.Passage) -> antigen.step.Verdict needs { sql.Db } fails { sql.Error, antigen.passage.Stop } {
+    let guest = guest_of(p)?
+    if p.note(EXISTING).is_some() { return .Passed }
+    let name = name_of(p, guest)
+    check_name(name)?
+    if find_namesake(p, name, guest.first(phenotype.EMAIL) ?? "")? is .Some(own) {
+        p.set_note(EXISTING, plasma.encode(own))
+        return antigen.step.done()
+    }
+    p.event.detail("authenticator", "DetectExistingBrokerUser")
+    for detail in ["auth_method", "auth_type"] { let _ = p.event.details.remove(detail) }
+    p.report("user_not_found")
+    .Ask { screen: antigen.screen.failure_with(401, "federatedIdentityUnavailableMessage", [.Text { text: name }, .Text { text: guest.alias.clone() }]) }
+}
+
+/// `idp-confirm-link`: whether the guest wants to add the account to the user who exists.
+fn confirm(mut p: antigen.passage.Passage) -> antigen.step.Verdict fails { antigen.passage.Stop } {
+    let _ = guest_of(p)?
+    let .Some(own) = namesake_of(p.tab) else { return .Passed }
+    let can_review = p.ways.of_kind(p.flow, "idp-review-profile").any({ step => p.status(step.id) == .Some(.Success) })
+    let screen = antigen.screen.page(.ConfirmLink { can_review })
+    screen.notice = .Some("federatedIdentityConfirmLinkMessage")
+    screen.notice_words = words_of(own)
+    screen.is_reason = true
+    .Ask { screen }
+}
+
+fn send_confirm(p: antigen.passage.Passage) -> antigen.step.Verdict fails { antigen.passage.Stop } {
+    match p.request.field("submitAction") ?? "" {
+        "linkAccount" => antigen.step.done(),
+        "updateProfile" => fail antigen.passage.stop(.NameMissing),
+        _ => fail antigen.passage.stop(.Nothing),
+    }
+}
+
+/// `idp-confirm-override-link`: whether the new account takes the place of the one that the user has there.
+fn confirm_override(mut p: antigen.passage.Passage) -> antigen.step.Verdict needs { sql.Db } fails { sql.Error, antigen.passage.Stop } {
+    let guest = guest_of(p)?
+    let user = existing(mut p)?
+    for own in marrow.credential.identities(p.rules.realm_id, user.id ?? "")? {
+        if own.identity_provider != .Some(guest.alias.clone()) { continue }
+        let screen = antigen.screen.page(.ConfirmOverride)
+        screen.notice = .Some("federatedIdentityConfirmOverrideMessage")
+        screen.notice_words = [
+            antigen.Word.Text { text: text.clone() } for text in [user.username.clone() ?? "", guest.alias.clone(), guest.name.clone(), guest.alias.clone(), own.user_name.clone() ?? ""]
+        ]
+        screen.is_reason = true
+        return .Ask { screen }
+    }
+    antigen.step.done()
+}
+
+fn send_override(mut p: antigen.passage.Passage) -> antigen.step.Verdict fails { antigen.passage.Stop } {
+    if p.request.field("submitAction") != .Some("confirmOverride") { fail antigen.passage.stop(.Nothing) }
+    p.set_note(REPLACES, "true")
+    antigen.step.done()
+}
+
+/// `idp-auto-link`: takes the word of the provider. An address counts only if the provider has checked it, or if the
+/// administrator trusts the provider with all of them.
+fn auto_link(mut p: antigen.passage.Passage) -> antigen.step.Verdict needs { sql.Db } fails { sql.Error, antigen.passage.Stop } {
+    let guest = guest_of(p)?
+    if has_typed(p) { return .Passed }
+    if namesake_of(p.tab) is .Some(own) && own.duplicate_attribute_name == "email" {
+        let address = guest.first(phenotype.EMAIL) ?? ""
+        if address.is_empty() || std.text.lower(address) != std.text.lower(own.duplicate_attribute_value) { return .Passed }
+        if !guest.email_trusted && guest.email_verified != .Some(true) { return .Passed }
+    }
+    become(mut p, existing(mut p)?)?
+}
+
+/// `idp-username-password-form`: the password of the user who exists.
+fn ask_password(mut p: antigen.passage.Passage) -> antigen.step.Verdict needs { sql.Db } fails { sql.Error, antigen.passage.Stop } {
+    let guest = guest_of(p)?
+    p.drop_note(antigen.passage.USER_CAME_FIRST)
+    let name = name_here(p)?
+    .Ask { screen: with_reason(antigen.screen.page(.Login { form: antigen.screen.Filled { username: name } }), guest) }
+}
+
+fn send_password(mut p: antigen.passage.Passage) -> antigen.step.Verdict
+    needs { sql.Db, antigen.Hemostat, std.sys.Random, std.sys.Clock } fails { sql.Error, clot.Error, antigen.Busy, antigen.passage.Stop }
+{
+    let guest = guest_of(p)?
+    match antigen.step.form.send(.GuestPassword, mut p)? {
+        .Ask { screen } => .Ask { screen: with_reason(named(screen, name_here(p)?), guest) },
+        .AskAgain { screen } => .AskAgain { screen: with_reason(named(screen, name_here(p)?), guest) },
+        own => own.clone(),
+    }
+}
+
+/// The name of the user who exists.
+priv fn name_here(p: antigen.passage.Passage) -> str needs { sql.Db } fails { sql.Error } {
+    let .Some(own) = namesake_of(p.tab) else { return "" }
+    let user = marrow.user.find(p.rules.realm_id, own.existing_user_id)?
+    if user is .Some(known) { known.username.clone() ?? "" } else { "" }
+}
+
+/// The form with this name in it, whatever somebody typed.
+priv fn named(screen: antigen.screen.Screen, name: str) -> antigen.screen.Screen {
+    let own = screen.clone()
+    if screen.kind is .Login { form } && !name.is_empty() { own.kind = .Login { form: antigen.screen.Filled { username: name.clone(), ..form.clone() } } }
+    own
+}
+
+priv fn with_reason(screen: antigen.screen.Screen, guest: antigen.guest.Guest) -> antigen.screen.Screen {
+    let own = screen.clone()
+    own.notice = .Some("federatedIdentityConfirmReauthenticateMessage")
+    own.notice_words = [.Text { text: guest.title.clone() }]
+    own
+}
+
+// The link in a mail.
+
+/// What the link in a mail proves: this account at the provider belongs to this user.
+fn proof_of(user_id: str, alias: str, external_id: str) -> str { "$user_id $alias $external_id" }
+
+/// Whether the user has opened the link in another browser. That counts once.
+priv fn take_proof(p: antigen.passage.Passage, user: plasma.User, guest: antigen.guest.Guest) -> bool needs { sql.Db } fails { sql.Error } {
+    marrow.once.consume(p.rules.realm_id, marrow.credential.link_proof(user.id ?? "", guest.alias, guest.id))?.is_some()
+}
+
+/// A mail that `Desk` sends after the flow, because a mail server takes its time.
+pub struct Errand { pub user: plasma.User, pub address: str }
+
+/// `idp-email-verification`: a mail to the user who exists. Whoever can open its link is that user.
+fn mail(mut p: antigen.passage.Passage) -> antigen.step.Verdict needs { sql.Db } fails { sql.Error, antigen.passage.Stop } {
+    let guest = guest_of(p)?
+    let can_send = if p.realm.smtp_server is .Some(own) { !own.is_empty() } else { false }
+    if !can_send { return .Passed }
+    if has_typed(p) { return .Passed }
+    let user = existing(mut p)?
+    if p.note(PROOF) == .Some(proof_of(user.id ?? "", guest.alias, guest.id)) {
+        if p.has_flag(FROM_AFAR) && !take_proof(p, user, guest)? { return .Failed { screen: antigen.screen.failure(400, "staleCodeMessage") } }
+        return become(mut p, user)?
+    }
+    let address = user.email.clone() ?? ""
+    if address.is_empty() { return .Passed }
+    if p.note(SENT) != .Some(address.clone()) {
+        p.set_note(SENT, address)
+        p.link_errand = .Some(Errand { user: user.clone(), address })
+    }
+    let screen = antigen.screen.page(.LinkMail { provider: guest.title.clone(), username: guest.name.clone(), realm: p.realm.display_name.clone() ?? p.realm.realm.clone() ?? "" })
+    screen.notice = .Some("linkIdpMessage")
+    screen.notice_words = [.Text { text: guest.title.clone() }]
+    screen.is_reason = true
+    .Ask { screen }
+}
+
+/// The mail did not leave, so the next look at the page tries again.
+fn forget_mail(mut p: antigen.passage.Passage) { p.drop_note(SENT) }
+
+/// The guest wants another mail.
+fn mail_again(mut p: antigen.passage.Passage) -> antigen.step.Verdict needs { sql.Db } fails { sql.Error, antigen.passage.Stop } {
+    p.drop_note(SENT)
+    mail(mut p)?
+}

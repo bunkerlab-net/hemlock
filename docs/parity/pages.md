@@ -18,14 +18,14 @@ Everything Keycloak shows to people. Templates are FreeMarker files in `themes/s
 | PAGE-LOGIN-10 | `login-reset-otp.ftl` | Choose the OTP device to replace | `themes/src/main/resources/theme/base/login/login-reset-otp.ftl` | default | skin | done |
 | PAGE-LOGIN-11 | `login-update-password.ftl` | New password, with "sign out from other devices" | `themes/src/main/resources/theme/base/login/login-update-password.ftl` | default | skin | done |
 | PAGE-LOGIN-12 | `login-update-profile.ftl` | Profile form of the required action | `themes/src/main/resources/theme/base/login/login-update-profile.ftl` | default | skin | done |
-| PAGE-LOGIN-13 | `idp-review-user-profile.ftl` | Profile form at the first broker login | `themes/src/main/resources/theme/base/login/idp-review-user-profile.ftl` | default | skin | missing |
+| PAGE-LOGIN-13 | `idp-review-user-profile.ftl` | Profile form at the first broker login | `themes/src/main/resources/theme/base/login/idp-review-user-profile.ftl` | default | skin | done |
 | PAGE-LOGIN-14 | `update-email.ftl` | New email address | `themes/src/main/resources/theme/base/login/update-email.ftl` | default | skin | done |
 | PAGE-LOGIN-15 | `register.ftl` | Registration form | `themes/src/main/resources/theme/base/login/register.ftl` | default | skin | done |
 | PAGE-LOGIN-16 | `terms.ftl` | Terms and conditions | `themes/src/main/resources/theme/base/login/terms.ftl` | default | skin | done |
 | PAGE-LOGIN-17 | `login-verify-email.ftl` | Email was sent, with a link to send again | `themes/src/main/resources/theme/base/login/login-verify-email.ftl` | default | skin | done |
-| PAGE-LOGIN-18 | `login-idp-link-confirm.ftl` | Account exists: review the profile or link | `themes/src/main/resources/theme/base/login/login-idp-link-confirm.ftl` | default | skin | missing |
-| PAGE-LOGIN-19 | `login-idp-link-confirm-override.ftl` | Replace the existing link | `themes/src/main/resources/theme/base/login/login-idp-link-confirm-override.ftl` | default | skin | missing |
-| PAGE-LOGIN-20 | `login-idp-link-email.ftl` | Email for the link was sent | `themes/src/main/resources/theme/base/login/login-idp-link-email.ftl` | default | skin | missing |
+| PAGE-LOGIN-18 | `login-idp-link-confirm.ftl` | Account exists: review the profile or link | `themes/src/main/resources/theme/base/login/login-idp-link-confirm.ftl` | default | skin | done |
+| PAGE-LOGIN-19 | `login-idp-link-confirm-override.ftl` | Replace the existing link | `themes/src/main/resources/theme/base/login/login-idp-link-confirm-override.ftl` | default | skin | done |
+| PAGE-LOGIN-20 | `login-idp-link-email.ftl` | Email for the link was sent | `themes/src/main/resources/theme/base/login/login-idp-link-email.ftl` | default | skin | done |
 | PAGE-LOGIN-21 | `link-idp-action.ftl` | Confirm a link to an identity provider | `themes/src/main/resources/theme/base/login/link-idp-action.ftl` | default | skin | missing |
 | PAGE-LOGIN-22 | `login-oauth-grant.ftl` | Consent page with scopes | `themes/src/main/resources/theme/base/login/login-oauth-grant.ftl` | default | skin | done |
 | PAGE-LOGIN-23 | `login-oauth2-device-verify-user-code.ftl` | Enter the device code | `themes/src/main/resources/theme/base/login/login-oauth2-device-verify-user-code.ftl` | default | skin | done |

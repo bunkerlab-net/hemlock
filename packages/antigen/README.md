@@ -44,8 +44,8 @@ What the next units add, and where:
 | Unit | Place |
 | --- | --- |
 | Users from Kerberos and LDAP | `Porter.user_of`: the user of a provider for a principal whose ticket was right |
-| Organizations | The step `organization` lets everybody pass until then. An invitation is one more kind of link, and `counter.register` gets it in `token` |
-| Identity providers | The screen `Broker` sends the browser to `/realms/{realm}/broker/{alias}/login` |
+| Organizations | The step `organization` lets everybody pass until then, and `idp-add-organization-member` makes nobody a member. An invitation is one more kind of link, and `counter.register` gets it in `token` |
+| Identity providers | The screen `Broker` sends the browser to `/realms/{realm}/broker/{alias}/login`. `graft` comes back with an `antigen.guest.Guest`, and calls `Desk.admit` or `Desk.greet` |
 | Another protocol | A layer for `antigen.Protocol` |
 
 Rules for steps:
