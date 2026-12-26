@@ -19,7 +19,7 @@ Logins at other servers. A user goes to an identity provider, and comes back wit
 | ID token | Its signature fits a key of the provider, unless `validateSignature` is off. A shared secret never signs for a provider |
 | Its claims | Issuer, audience, `azp`, times, `nonce`, and `at_hash` if it is there |
 | UserInfo | It speaks about the same `sub` as the ID token |
-| Address of an email | A user gets it as verified only if `trustEmail` is on and the provider does not deny it. What somebody types on the page with the profile never counts. The step `idp-auto-link` takes the word of the provider or `trustEmail`, and never an address that the provider itself calls unchecked |
+| Address of an email | A user gets it as verified only if `trustEmail` is on and the provider does not deny it. What somebody types on the page with the profile never counts. The step `idp-auto-link` takes the word of the provider or `trustEmail`, and never an address that the provider itself calls unchecked. In a realm where people register themselves, the account must have verified the address too |
 
 A call to a provider has 10 seconds and takes 1 MiB. Its keys come from `vein.keyring`, which asks again when a token names a new key.
 
