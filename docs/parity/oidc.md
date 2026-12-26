@@ -16,7 +16,7 @@ The endpoints are in [http-endpoints.md](http-endpoints.md), group HTTP-OIDC. Th
 | OIDC-GRANT-07 | `urn:openid:params:grant-type:ciba` | Poll for the result of a CIBA request | `oidc.ciba.grant.enabled` | `services/src/main/java/org/keycloak/protocol/oidc/grants/ciba/CibaGrantTypeFactory.java` | default | vein | done |
 | OIDC-GRANT-08 | `urn:ietf:params:oauth:grant-type:device_code` | Poll for the result of a device request | `oauth2.device.authorization.grant.enabled` | `services/src/main/java/org/keycloak/protocol/oidc/grants/device/DeviceGrantTypeFactory.java` | default | vein | done |
 | OIDC-GRANT-09 | `urn:ietf:params:oauth:grant-type:pre-authorized_code` | Token for an OID4VCI credential offer, with an optional `tx_code` | feature `oid4vc-vci-preauth-code` | `services/src/main/java/org/keycloak/protocol/oidc/grants/PreAuthorizedCodeGrantTypeFactory.java` | experimental | capillary | missing |
-| OIDC-GRANT-10 | `urn:ietf:params:oauth:grant-type:jwt-bearer` | Token for an assertion from a trusted issuer (RFC 7523); also the identity assertion JWT profile | `oauth2.jwt.authorization.grant.enabled` | `services/src/main/java/org/keycloak/protocol/oidc/grants/JWTAuthorizationGrantTypeFactory.java` | default | vein | missing |
+| OIDC-GRANT-10 | `urn:ietf:params:oauth:grant-type:jwt-bearer` | Token for an assertion from a trusted issuer (RFC 7523); also the identity assertion JWT profile | `oauth2.jwt.authorization.grant.enabled` | `services/src/main/java/org/keycloak/protocol/oidc/grants/JWTAuthorizationGrantTypeFactory.java` | default | vein | done |
 
 The implicit flow has no grant type. It is a response type with the client switch `implicitFlowEnabled`.
 

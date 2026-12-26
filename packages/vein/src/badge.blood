@@ -8,6 +8,8 @@ pub const SECRET: str = "client-secret"
 pub const JWT: str = "client-jwt"
 pub const SECRET_JWT: str = "client-secret-jwt"
 pub const CERTIFICATE: str = "client-x509"
+/// An assertion about the client that an identity provider of the realm signed.
+pub const FEDERATED: str = "federated-jwt"
 
 /// The only `client_assertion_type` for clients (RFC 7523).
 pub const JWT_BEARER: str = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
@@ -399,6 +401,63 @@ priv fn by_certificate(visit: aorta.Visit, bench: Bench, plans: Vec<std.sync.Sha
     })
 }
 
+/// A client for which a provider speaks.
+priv struct Proxy { provider: plasma.IdentityProvider, client_id: str }
+
+/// The client that an identity provider means with its assertion: `jwt.credential.issuer` has the alias of the provider,
+/// and `jwt.credential.sub` its name for the client. `.None` if the assertion is not of this kind.
+priv fn spoken_for(realm_id: str, bench: Bench) -> Option<Proxy> needs { sql.Db, aorta.Genome } fails { vein.Refusal, sql.Error } {
+    if !aorta.Genome.is_on(.ClientAuthFederated) || first(bench.form, "client_assertion_type") != .Some(JWT_BEARER) { return .None }
+    let .Some(assertion) = bench.assertion else { return .None }
+    // Whoever speaks for itself is for the other ways.
+    if assertion.claims.issuer == assertion.claims.subject { return .None }
+    let (.Some(issuer), .Some(subject)) = (assertion.claims.issuer.clone(), assertion.claims.subject.clone()) else { return .None }
+    let named = vein.witness.by_issuer(realm_id, issuer, .Clients) catch {
+        vein.witness.Unsound { .. } => fail unproven(),
+        problem => fail problem,
+    }
+    let .Some(provider) = named else { return .None }
+    let alias = provider.alias.clone() ?? ""
+    let found: Vec<str> = []
+    for own in marrow.client.search_by_attributes(realm_id, [("jwt.credential.sub", subject.clone()), ("jwt.credential.issuer", alias.clone())], marrow.Page.all())? {
+        if (own.enabled ?? false) && vein.attribute(own, "jwt.credential.sub") == subject && vein.attribute(own, "jwt.credential.issuer") == alias { found.push(own.client_id.clone() ?? "") }
+    }
+    // Nobody can say which one of several is meant.
+    if found.len() > 1 { fail unproven() }
+    if found.is_empty() { .None } else { .Some(Proxy { provider: provider.clone(), client_id: found[0].clone() }) }
+}
+
+/// How long the assertion of a provider may last unless it says otherwise, in seconds.
+priv const MAX_FEDERATED_AGE: i64 = 300
+
+/// An assertion that an identity provider signed for the client.
+priv fn by_provider(realm_id: str, issuer: str, proxy: Option<Proxy>, bench: Bench, plans: Vec<std.sync.Shared<vein.plan.Plan>>, mut report: hilum.Report, now: i64) -> Finding
+    needs { sql.Db, Ward, cannula.Cannula, std.Log } fails { sql.Error }
+{
+    let .Some(own) = proxy else { return Finding {} }
+    let .Some(assertion) = bench.assertion else { return Finding {} }
+    let .Some(i) = place(plans, .Some(own.client_id.clone())) else { return Finding {} }
+    if std.sync.Shared.with(plans[i], { plan => way_of(plan.client) }) != FEDERATED { return Finding { client: .Some(i), refusal: .Some(unproven()) } }
+    let named = first(bench.form, "client_id")
+    if named.is_some() && named != .Some(own.client_id.clone()) { return refused(.Some(i), "client_id parameter does not match authenticated client") }
+    report.client(own.client_id)
+    if !vein.witness.is_fit(assertion.text, "") { return refused(.Some(i), ODD_ALGORITHM) }
+    let _ = vein.witness.verify(realm_id, own.provider, assertion.text, now) catch {
+        vein.witness.Unsound { .. } => return Finding { client: .Some(i), refusal: .Some(unproven()) },
+        problem => fail problem,
+    }
+    let miss = vein.witness.misses(assertion.claims, [vein.witness.own_audience(own.provider) ?? issuer.clone()])
+    if !miss.is_empty() { return refused(.Some(i), miss) }
+    let skew = vein.witness.count(own.provider, "allowedClockSkew", 0)
+    let longest = vein.witness.count(own.provider, "fedClientAssertionMaxExp", 0)
+    let last = match vein.witness.last_second(assertion.claims, skew, if longest == 0 { MAX_FEDERATED_AGE } else { longest }, vein.to_seconds(now)) { .Ok(second) => second, .Err(why) => return refused(.Some(i), why) }
+    if !vein.witness.is_on(own.provider, "supportsClientAssertionReuse") {
+        let why = vein.witness.use_up(realm_id, own.provider, FEDERATED, assertion.claims, last, skew)?
+        if !why.is_empty() { return refused(.Some(i), why) }
+    }
+    Finding { client: .Some(i), refusal: .None }
+}
+
 /// Finds out which client sent the request, and checks that it is the one. The answer is its plan. Release it.
 ///
 /// `form` has the fields of the body, and `report` learns about the client. The caller writes the event of a
@@ -410,7 +469,9 @@ pub fn identify(stay: hilum.Stay, form: Vec<(str, str)>, mut report: hilum.Repor
     let plans = Vec.new_linear<std.sync.Shared<vein.plan.Plan>>()
     defer release(move plans)
     let subject: Option<str> = if bench.assertion is .Some(own) { own.claims.subject.clone() } else { .None }
-    for name in [bench.named.clone(), subject, bench.asked.clone()] {
+    let proxy = spoken_for(stay.estate.id, bench)?
+    let meant: Option<str> = if proxy is .Some(own) { .Some(own.client_id.clone()) } else { .None }
+    for name in [bench.named.clone(), subject, bench.asked.clone(), meant] {
         let .Some(id) = name else { continue }
         if place(plans, name).is_some() { continue }
         let .Some(plan) = move vein.borrow_plan(stay, id)? else { continue }
@@ -419,12 +480,13 @@ pub fn identify(stay: hilum.Stay, form: Vec<(str, str)>, mut report: hilum.Repor
         plans.push_linear(if signs { move vein.keyring.refresh(stay, move plan, kid, now)? } else { move plan })
     }
     // Every plan of the realm has the same steps. Without a client they no longer matter much.
-    let ways: Vec<str> = if plans.is_empty() { [SECRET, JWT, SECRET_JWT, CERTIFICATE] } else { std.sync.Shared.with(plans[0], { own => own.proofs.clone() }) }
+    let ways: Vec<str> = if plans.is_empty() { [SECRET, JWT, SECRET_JWT, CERTIFICATE, FEDERATED] } else { std.sync.Shared.with(plans[0], { own => own.proofs.clone() }) }
     let current: Option<u64> = .None
     for way in ways {
         let finding = if way == SECRET { by_secret(bench, plans, mut report, now) }
             else if way == JWT || way == SECRET_JWT { by_assertion(way, stay.issuer(), bench, plans, mut report, now)? }
             else if way == CERTIFICATE { by_certificate(stay.visit, bench, plans, mut report, now) }
+            else if way == FEDERATED { by_provider(stay.estate.id, stay.issuer(), proxy, bench, plans, mut report, now)? }
             else { continue }
         if finding.client.is_some() { current = finding.client }
         let .Some(i) = current else { continue }

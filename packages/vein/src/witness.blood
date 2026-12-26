@@ -1,0 +1,143 @@
+/// What an identity provider of the realm signed: tokens for a login, for the end of one, and assertions about a client or
+/// a user. `graft` asks for the first two. `vein.badge` and `vein.trade` ask for assertions.
+namespace vein.witness
+
+/// Why a token of a provider does not count.
+pub struct Unsound { pub why: str }
+
+/// A token whose signature is right.
+pub struct Word { pub text: str, pub seal: clot.Seal, pub kind: clot.KeyKind }
+
+/// A setting of a provider, or `usual` if nobody has set it.
+pub fn setting(provider: plasma.IdentityProvider, name: str, usual: str = "") -> str { if plasma.entry(provider.config, name) is .Some(text) { text.to_owned() } else { usual.clone() } }
+
+/// Java's `Boolean.parseBoolean` of a setting.
+pub fn is_on(provider: plasma.IdentityProvider, name: str, usual: str = "false") -> bool { std.text.ascii_lower_str(setting(provider, name, usual)) == "true" }
+
+// Keys and signatures.
+
+/// The keys with which the provider signs, by its settings. A key may leave out what it is for only if it comes from the
+/// provider itself.
+priv fn keys_of(realm_id: str, provider: plasma.IdentityProvider, kid: Option<str>, now: i64) -> Vec<clot.Jwk> needs { sql.Db, vein.badge.Ward, cannula.Cannula, std.Log } fails { sql.Error } {
+    if is_on(provider, "useJwksUrl") {
+        let url = setting(provider, "jwksUrl")
+        if plasma.java.is_blank(url) { return [] }
+        let text = vein.keyring.keys_at(realm_id, "provider ${provider.internal_id ?? ""}", url, kid, now)?
+        if text.is_empty() { return [] }
+        return [own.clone() for own in clot.jwks_from_json(text) ?? [] if (own.usage ?? "sig") == "sig"]
+    }
+    let own = setting(provider, "publicKeySignatureVerifier").trim().clone()
+    if own.is_empty() { return [] }
+    if own.starts_with("{") { return [key.clone() for key in clot.jwks_from_json(own) ?? [] if key.usage == .Some("sig")] }
+    let key = clot.Platelet.from_pem(own) catch { _ => return [] }
+    let named = setting(provider, "publicKeySignatureVerifierKeyId").trim().clone()
+    [clot.Jwk { key: move key, kid: if named.is_empty() { kid.clone() } else { .Some(named) }, alg: .None, usage: .Some("sig") }]
+}
+
+/// Checks the signature of the provider. A shared secret never signs for one, so a token with one fails here, whatever its
+/// key. It may ask the provider for its keys, so never use it in a transaction.
+pub fn verify(realm_id: str, provider: plasma.IdentityProvider, text: str, now: i64) -> Word needs { sql.Db, vein.badge.Ward, cannula.Cannula, std.Log } fails { Unsound, sql.Error } {
+    let token = clot.Jws.parse(text) catch { _ => fail Unsound { why: "a token has no signature that this server can check" } }
+    let seal = token.header.seal
+    if seal.is_symmetric() { fail Unsound { why: "a token is signed with a shared secret" } }
+    for own in keys_of(realm_id, provider, token.header.kid, now)? {
+        if token.header.kid.is_some() && own.kid != token.header.kid { continue }
+        if own.alg is .Some(only) { if only != seal.name() { continue } }
+        if (try token.verify(own.key, [seal])) is .Ok(bytes) { return Word { text: std.text.from_utf8_lossy(bytes), seal, kind: own.key.kind() } }
+    }
+    fail Unsound { why: "the signature of a token is wrong, or its key is unknown" }
+}
+
+// Assertions.
+
+/// What a provider can vouch for besides logins.
+@derive(Copy, Eq, Show)
+enum Office { Clients, Users }
+
+priv fn holds(provider: plasma.IdentityProvider, office: Office) -> bool {
+    match provider.provider_id ?? "" {
+        "oidc" | "keycloak-oidc" => is_on(provider, if office is .Clients { "supportsClientAssertions" } else { "jwtAuthorizationGrantEnabled" }),
+        "jwt-authorization-grant" => office is .Users,
+        _ => false,
+    }
+}
+
+/// The provider with this issuer that vouches for clients or users. If several do, nobody can say which one is meant.
+fn by_issuer(realm_id: str, issuer: str, office: Office) -> Option<plasma.IdentityProvider> needs { sql.Db } fails { Unsound, sql.Error } {
+    let found: Vec<plasma.IdentityProvider> = []
+    for own in marrow.broker.list(realm_id, "", marrow.Page.all())? { if own.enabled && holds(own, office) && setting(own, "issuer") == issuer { found.push(own.clone()) } }
+    if found.len() > 1 { fail Unsound { why: "Multiple IDPs match the same issuer: [${std.text.join([own.alias.clone() ?? "" for own in found], ", ")}]" } }
+    if found.is_empty() { .None } else { .Some(found[0].clone()) }
+}
+
+/// Whether the settings of a provider that logs people in let its client id be the audience of assertions.
+fn own_audience(provider: plasma.IdentityProvider) -> Option<str> {
+    let client_id = setting(provider, "clientId")
+    if provider.provider_id != .Some("jwt-authorization-grant") && is_on(provider, "allowClientIdAsAudience") && !client_id.is_empty() { .Some(client_id) } else { .None }
+}
+
+/// A setting with a number, or `usual`.
+fn count(provider: plasma.IdentityProvider, name: str, usual: i64) -> i64 { if phenotype.number.parse_int(setting(provider, name)) is .Some(own) { own.to_i64() } else { usual } }
+
+/// Whether the algorithm of an assertion can be right: a private key signs it, with `wanted` if that is set.
+fn is_fit(text: str, wanted: str) -> bool {
+    let token = clot.Jws.parse(text) catch { _ => return false }
+    !token.header.seal.is_symmetric() && (plasma.java.is_blank(wanted) || token.header.seal.name() == wanted)
+}
+
+/// The last second in which an assertion counts, or why it does not count now. `skew` is how far the clock of the provider
+/// may be off, and `longest` how long an assertion may last, both in seconds.
+fn last_second(claims: vein.claim.Claims, skew: i64, longest: i64, seconds: i64) -> Result<i64, str> {
+    let .Some(end) = claims.expires_at else { return .Err("Token exp claim is required") }
+    let start: Option<i64> = if claims.other.get_cloned("nbf") is .Some(.Number(text)) { phenotype.number.parse_long(text) } else { .None }
+    if seconds.saturating_sub(skew) > end || (start ?? 0) > seconds.saturating_add(skew) { return .Err("Token is not active") }
+    let left = end.saturating_sub(seconds)
+    let .Some(issued) = claims.issued_at else {
+        return if left > longest { .Err("Token expiration is too far in the future and iat claim not present in token") } else { .Ok(end) }
+    }
+    if issued.saturating_sub(skew) > seconds { return .Err("Token was issued in the future") }
+    if std.num.min(left, longest) <= 0 { return .Err("Token is not active") }
+    if seconds > issued.saturating_add(longest) { return .Err("Token was issued too far in the past to be used now") }
+    .Ok(std.num.min(end, issued.saturating_add(longest)))
+}
+
+/// Uses an assertion up. Returns why it cannot be used, or empty. The id belongs to the provider that chose it.
+fn use_up(realm_id: str, provider: plasma.IdentityProvider, what: str, claims: vein.claim.Claims, last: i64, skew: i64) -> str needs { sql.Db } fails { sql.Error } {
+    let id = claims.id.clone() ?? ""
+    if id.is_empty() { return "Token jti claim is required" }
+    // The clock of the database says when it goes, and that clock can be ahead of ours.
+    let until = last.saturating_add(std.num.max(skew, 0)).saturating_add(16).saturating_mul(1_000)
+    let used = plasma.SingleUseObject { key: "assertion:$what:${provider.internal_id ?? ""}:$id", notes: std.BTreeMap.new(), expires_at: until }
+    if marrow.once.put(realm_id, used)? { "" } else { "Token reuse detected" }
+}
+
+/// Why an assertion is not for this server, or empty.
+fn misses(claims: vein.claim.Claims, audiences: Vec<str>) -> str {
+    if !claims.audience.any({ own => audiences.contains(own) }) { return "Invalid token audience" }
+    if claims.audience.len() > 1 { "Multiple audiences not allowed" } else { "" }
+}
+
+// The claim that the administrator asks for.
+
+/// Whether a claim, or one entry of it, matches a pattern as a whole. A pattern that cannot be read matches nothing, and
+/// neither do the entries after one budget of work.
+pub fn matches(pattern: str, value: vein.claim.Claim) -> bool {
+    let compiled = phenotype.pattern.compile(pattern) catch { _ => return false }
+    let effort = phenotype.validator.Effort.new()
+    matches_with(mut effort, compiled, value)
+}
+
+priv fn matches_with(mut effort: phenotype.validator.Effort, pattern: phenotype.pattern.Pattern, value: vein.claim.Claim) -> bool {
+    let .List(items) = value else { return effort.matches(pattern, value.text()) }
+    for own in items { if matches_with(mut effort, pattern, own) { return true } }
+    false
+}
+
+/// Why the provider lets this person not in (`filteredByClaim`), or empty.
+pub fn shuts_out(provider: plasma.IdentityProvider, claims: vein.claim.Claim) -> str {
+    if !is_on(provider, "filteredByClaim") { return "" }
+    let name = setting(provider, "claimFilterName")
+    let own = claims.field(name)
+    if own is .Null { return "Claim $name not found" }
+    if matches(setting(provider, "claimFilterValue"), own) { "" } else { "Unmatched claim value for $name." }
+}

@@ -51,7 +51,10 @@ A client with `standard.token.exchange.enabled` brings an access token of which 
 
 A client that is not in the session stays a guest: `Login.is_guest` is on, the id of its token starts with `nt` or `ft`, and only the session has to be alive for the token to count. A refresh token puts the client into the session. The note `token_exchange_subject_client…` in its part names the client that had the first token. Whoever takes a token of that client back, or ends its part of the session, ends this one too.
 
-`vein.trade.read_assertion` reads an assertion of another issuer (RFC 7523) as far as that needs no identity provider, and refuses each one with the reason. No realm has a provider that vouches for assertions yet, so the feature `jwt-authorization-grant` stays off and nobody gets that far.
+An identity provider of the realm can vouch for others with a signed assertion (RFC 7523). `vein.witness` finds the provider by its issuer, and checks the signature, the times, and that nobody has used the assertion before.
+
+- **For a client** (`federated-jwt`, in `vein.badge`): the provider has `supportsClientAssertions`. The client names the provider in `jwt.credential.issuer`, and what it is called there in `jwt.credential.sub`.
+- **For a user** (`vein.trade.vouched`): the provider has `jwtAuthorizationGrantEnabled` or is of the kind `jwt-authorization-grant`, and the client has `oauth2.jwt.authorization.grant.enabled` and names it. The user must be linked to the account at the provider. There is no refresh token, and nothing about the login is stored.
 
 ### Users who agree elsewhere
 

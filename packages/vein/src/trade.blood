@@ -199,17 +199,74 @@ priv fn part(text: str) -> Option<vein.claim.Claim> {
 
 priv fn useless(why: str) -> vein.Refusal { vein.refuse("invalid_grant", why, "invalid_request") }
 
-/// Reads the assertion of another issuer, which can stand for a login of its subject (RFC 7523). An issuer is an
-/// identity provider of the realm. This server has none that vouches for assertions yet, so each one is refused.
-fn read_assertion(plan: vein.plan.Plan, assertion: Option<str>, mut report: hilum.Report) -> vein.grant.Answer fails { vein.Refusal } {
-    let .Some(text) = assertion else { fail useless("Missing parameter:assertion") }
+/// The clients say which providers may vouch for users, and the entries stand between these.
+priv const BETWEEN: str = "##"
+
+/// The audiences that the client wants in the assertions of a provider, or `.None` if it does not say.
+priv fn wanted_audiences(client: plasma.Client, alias: str) -> Option<Vec<str>> {
+    let .Some(.List(items)) = vein.claim.Claim.parse(vein.attribute(client, "oauth2.jwt.authorization.grant.audience")) else { return .None }
+    let own = [item.field("value").word() for item in items if item.field("key").word() == alias]
+    if own.is_empty() { .None } else { .Some(own) }
+}
+
+/// Makes tokens for the user that an identity provider of the realm names in its assertion (RFC 7523). The user must be
+/// linked to the account there, and nobody is made here.
+fn vouched(stay: hilum.Stay, niche: stem.key.Niche, plan: vein.plan.Plan, form: Vec<(str, str)>, mut report: hilum.Report, now: i64, mut spoor: vein.grant.Spoor, proof: vein.proof.Proof) -> vein.grant.Answer
+    needs { sql.Db, vein.badge.Ward, cannula.Cannula, std.Log, std.sys.Clock, std.sys.Random } fails { vein.Refusal, sql.Error, clot.Error, stem.Refused }
+{
+    let .Some(text) = vein.badge.first(form, "assertion") else { fail useless("Missing parameter:assertion") }
     let parts = std.text.split(text, ".")
-    let claims: Option<vein.claim.Claim> = if parts.len() == 3 && part(parts[0]).is_some() { part(parts[1]) } else { .None }
-    let .Some(own) = claims else { fail useless("The provided assertion is not a valid JWT") }
-    report.detail(plasma.detail.IDENTITY_PROVIDER_ISSUER, own.field("iss").word())
-    report.detail(plasma.detail.IDENTITY_PROVIDER_USER_ID, own.field("sub").word())
+    let read: Option<vein.claim.Claim> = if parts.len() == 3 && part(parts[0]).is_some() { part(parts[1]) } else { .None }
+    let .Some(own) = read else { fail useless("The provided assertion is not a valid JWT") }
+    let (issuer, subject) = (own.field("iss").word(), own.field("sub").word())
+    report.detail(plasma.detail.IDENTITY_PROVIDER_ISSUER, issuer)
+    report.detail(plasma.detail.IDENTITY_PROVIDER_USER_ID, subject)
     if plan.client.public_client ?? false { fail useless("Public client not allowed to use authorization grant") }
     if !vein.has_flag(plan.client, "oauth2.jwt.authorization.grant.enabled") { fail useless("JWT Authorization Grant is not supported for the requested client") }
     for name in ["iss", "sub"] { if own.field(name) is .Null { fail useless("Missing claim: $name") } }
-    fail useless("No Identity Provider for provided issuer")
+
+    let named = vein.witness.by_issuer(plan.realm_id, issuer, .Users) catch {
+        vein.witness.Unsound { why } => fail useless(why),
+        problem => fail problem,
+    }
+    let .Some(provider) = named else { fail useless("No Identity Provider for provided issuer") }
+    let alias = provider.alias.clone() ?? ""
+    report.detail("identity_provider", alias)
+    if provider.link_only ?? false { fail useless("Identity Provider is not allowed to perform a login") }
+    if !std.text.split(vein.attribute(plan.client, "oauth2.jwt.authorization.grant.idp"), BETWEEN).contains(alias) { fail useless("Identity Provider is not allowed for the client") }
+    if !vein.witness.is_fit(text, vein.witness.setting(provider, "jwtAuthorizationGrantAssertionSignatureAlg")) { fail useless("Invalid signature algorithm") }
+    let word = vein.witness.verify(plan.realm_id, provider, text, now) catch {
+        vein.witness.Unsound { .. } => fail useless("Invalid signature"),
+        problem => fail problem,
+    }
+    let claims = vein.claim.Claims.parse(word.text) catch { _ => fail useless("The provided assertion is not a valid JWT") }
+    let is_login = provider.provider_id != .Some("jwt-authorization-grant")
+    if is_login { let why = vein.witness.shuts_out(provider, own); if !why.is_empty() { fail useless(why) } }
+    let skew = vein.witness.count(provider, if is_login { "allowedClockSkew" } else { "jwtAuthorizationGrantAllowedClockSkew" }, 0)
+    let longest = vein.witness.count(provider, "jwtAuthorizationGrantMaxAllowedAssertionExpiration", 300)
+    let last = match vein.witness.last_second(claims, skew, longest, vein.to_seconds(now)) { .Ok(second) => second, .Err(why) => fail useless(why) }
+    if !vein.witness.is_on(provider, "jwtAuthorizationGrantAssertionReuseAllowed") {
+        let why = vein.witness.use_up(plan.realm_id, provider, "grant", claims, last, skew)?
+        if !why.is_empty() { fail useless(why) }
+    }
+
+    let known = marrow.user.find_by_identity(plan.realm_id, alias, subject)?
+    let .Some(user) = known else { fail useless("User not found") }
+    if !(user.enabled ?? false) { fail useless("User is not enabled") }
+    if !(user.required_actions ?? []).is_empty() { fail useless("Account is not fully set up") }
+    let .Some(bearer) = marrow.bearer.find(plan.realm_id, user.id ?? "")? else { fail useless("User not found") }
+    spoor.user_id = user.id.clone() ?? ""
+    report.detail(plasma.detail.USERNAME, user.username ?? "")
+    let wish = vein.badge.first(form, "scope")
+    vein.scope.check(plan, wish)?
+    let scope = wish ?? ""
+    if !vein.scope.to_consent(plan, user.id ?? "", "", scope)?.is_empty() { fail vein.refuse("invalid_scope", "Missing consents for the client ${plan.client_id()}", "consent_denied") }
+    let address = vein.realm.address_of(stay)
+    let meant = wanted_audiences(plan.client, alias) ?? if vein.witness.own_audience(provider) is .Some(client_id) { [client_id] } else { [address.issuer.clone(), "${address.issuer}/protocol/openid-connect/token"] }
+    let miss = vein.witness.misses(claims, meant)
+    if !miss.is_empty() { fail useless(miss) }
+
+    let login = vein.session.fleeting(address, plan, bearer, scope, stay.visit.caller.address, "authorization-grant", now)?
+    let until: Option<i64> = if vein.witness.is_on(provider, "jwtAuthorizationGrantLimitAccessTokenExp") { claims.expires_at } else { .None }
+    vein.grant.issue(niche, address, plan, login, .Assertion, scope, now, proof, .None, until)?
 }

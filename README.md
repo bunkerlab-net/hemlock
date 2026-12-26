@@ -16,7 +16,7 @@ Hemlock is at an early stage and is not ready for production. There is no releas
 |---|---|---|
 | Login | Passwords, one-time codes, recovery codes, security keys, passkeys, OpenID Connect and OAuth 2.0 identity providers | SAML and social identity providers |
 | Self-service | Registration, password reset, required actions | Account console |
-| OpenID Connect | Code flow, refresh tokens, client credentials, password grant, logout, DPoP, PAR, device flow, CIBA, token exchange | Client registration, assertions of identity providers as a grant |
+| OpenID Connect | Code flow, refresh tokens, client credentials, password grant, logout, DPoP, PAR, device flow, CIBA, token exchange, assertions of identity providers | Client registration |
 | SAML | Nothing | All of it |
 | Administration | Admin REST API for realms, users, groups, clients, client scopes, roles, authentication flows and required actions | Admin console, API for identity providers |
 | Realm files | `hemlock import`, `hemlock export` and `start --import-realm` for whole realms, also from older Keycloak versions. `hemlock apply` with files for keycloak-config-cli, for the objects that the admin API covers | Logins with imported SAML and social identity providers, and with user stores |
