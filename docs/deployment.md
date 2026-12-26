@@ -102,7 +102,7 @@ hemlock export --dir backup --realm shop --users different_files --users-per-fil
 - A folder needs less memory than one file: 100,000 users took 90 MB from a folder and 620 MB from one file.
 - An export contains password hashes, client secrets and private keys. Keep it as safe as the database. Only its owner can read the files.
 - The files of an export take their places when all of them are whole. Until then their names end in `.part`. If the command is killed, delete those files: they have secrets too.
-- A text of a realm that looks like `${NAME}` takes the value of the environment variable `NAME` when the file comes in, as in Keycloak. Import files of others without secrets in the environment.
+- A text of a realm that looks like `${NAME}` takes the value of the environment variable `NAME` when the file comes in, as in Keycloak. Names that start with `HEMLOCK_` stay as they are, so no realm file can read the settings of the server. Keep other secrets out of the environment when you import files of others.
 
 `hemlock start --import-realm`, or `HEMLOCK_IMPORT_REALM=true`, imports the files in `HEMLOCK_IMPORT_DIR` (`data/import`) at the start and skips realms that exist. In these files `${NAME:default}` takes the value of the environment variable `NAME`.
 
