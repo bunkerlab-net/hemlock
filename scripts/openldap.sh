@@ -1,6 +1,6 @@
 #!/bin/sh
-# Runs the OpenLDAP that test-graft.sh needs, inside a container of vegardit/openldap, with a configuration
-# and entries of our own. test-graft.sh puts the certificates into /srv.
+# Runs the OpenLDAP that test-trocar.sh needs, inside a container of vegardit/openldap, with a configuration
+# and entries of our own. test-trocar.sh puts the certificates into /srv.
 set -eu
 mkdir /srv/db
 cd /srv

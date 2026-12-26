@@ -17,8 +17,8 @@ match move valve.greet(options, settings, authorization, memory, takes_ticket)? 
     .Refused { reason } => { /* log the reason and go on with the next way to log in */ }
 }
 
-// A password. One clamp for the whole replica, shared with `graft` and `antigen`.
-provide { graft.Clamp.Live(places, graft.share_of_one(options.places())) } {
+// A password. One clamp for the whole replica, shared with `trocar` and `antigen`.
+provide { trocar.Clamp.Live(places, trocar.share_of_one(options.places())) } {
     match valve.check_password(options, settings, username, password)? {
         .Match { principal } => { /* the password is right */ }
         .Mismatch { reason } => { /* the same answer for every reason, and log it */ }
@@ -40,7 +40,7 @@ provide { graft.Clamp.Live(places, graft.share_of_one(options.places())) } {
 - **Keep `memory` in the authentication session,** and delete it after `Welcome` and `Refused`.
 - **Greet once for each token.** The second time it is `Replayed`. If a user storage provider does not find the user, give the `principal` to the next provider and not the token.
 - **Call `greet` outside of a transaction.** If the transaction around it fails, the token is forgotten and works again.
-- **Give one answer for every `Mismatch`** and count it as a wrong password. `Error` and `graft.Busy` say nothing about the user, so do not count them. Answer `Busy` with status 503.
+- **Give one answer for every `Mismatch`** and count it as a wrong password. `Error` and `trocar.Busy` say nothing about the user, so do not count them. Answer `Busy` with status 503.
 - **Protect `delegated`.** It is as good as the user's password for the life of the ticket. Set `takes_ticket` only if a client of the realm has the mapper `gss_delegation_credential`. Never log the value.
 - **Pass the user's `KERBEROS_PRINCIPAL` to `check_password`,** or the username if there is none.
 - **Keep realms apart when you create a user.** The provider `kerberos` finds users by `KERBEROS_PRINCIPAL`. A new user from another realm than `kerberosRealm` gets the username `john@other.org`, as in Keycloak, and never `john`.
@@ -122,7 +122,7 @@ The addresses that a ticket can name are left out of the object, because that cl
 | `delegate.blood` | The ticket that a user passes on |
 | `message.blood` | The messages of Kerberos |
 
-The encryption is in `clot`, the ASN.1 code in `graft`, and the socket in `lumen`.
+The encryption is in `clot`, the ASN.1 code in `trocar`, and the socket in `lumen`.
 
 ## Tests
 

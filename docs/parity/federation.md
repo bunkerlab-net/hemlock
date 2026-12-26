@@ -134,11 +134,11 @@ Two ways to use users from elsewhere. An identity provider sends the user to ano
 
 | ID | Feature | Settings | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
-| FED-LDAP-01 | Connection | `connectionUrl`, `startTls`, `useTruststoreSpi`, `connectionTimeout`, `readTimeout`, `connectionPooling`, `referral` | `federation/ldap/src/main/java/org/keycloak/storage/ldap/LDAPStorageProviderFactory.java` | default | graft | missing |
-| FED-LDAP-02 | Bind | `authType` `simple` or `none`, `bindDn`, `bindCredential` with vault values | `federation/ldap/src/main/java/org/keycloak/storage/ldap/LDAPStorageProviderFactory.java` | default | graft | missing |
-| FED-LDAP-03 | Vendor defaults | `vendor`: `ad`, `rhds`, `tivoli`, `edirectory`, `other` | `server-spi-private/src/main/java/org/keycloak/models/LDAPConstants.java` | default | graft | missing |
+| FED-LDAP-01 | Connection | `connectionUrl`, `startTls`, `useTruststoreSpi`, `connectionTimeout`, `readTimeout`, `connectionPooling`, `referral` | `federation/ldap/src/main/java/org/keycloak/storage/ldap/LDAPStorageProviderFactory.java` | default | trocar | missing |
+| FED-LDAP-02 | Bind | `authType` `simple` or `none`, `bindDn`, `bindCredential` with vault values | `federation/ldap/src/main/java/org/keycloak/storage/ldap/LDAPStorageProviderFactory.java` | default | trocar | missing |
+| FED-LDAP-03 | Vendor defaults | `vendor`: `ad`, `rhds`, `tivoli`, `edirectory`, `other` | `server-spi-private/src/main/java/org/keycloak/models/LDAPConstants.java` | default | trocar | missing |
 | FED-LDAP-04 | User search | `usersDn`, `relativeCreateDn`, `searchScope`, `userObjectClasses`, `customUserSearchFilter`, `usernameLDAPAttribute`, `rdnLDAPAttribute`, `uuidLDAPAttribute` | `federation/ldap/src/main/java/org/keycloak/storage/ldap/LDAPStorageProviderFactory.java` | default | graft | missing |
-| FED-LDAP-05 | Paging | `pagination` with the simple paged results control; `maxConditions` limits a filter | `federation/ldap/src/main/java/org/keycloak/storage/ldap/LDAPStorageProviderFactory.java` | default | graft | missing |
+| FED-LDAP-05 | Paging | `pagination` with the simple paged results control; `maxConditions` limits a filter | `federation/ldap/src/main/java/org/keycloak/storage/ldap/LDAPStorageProviderFactory.java` | default | trocar | missing |
 | FED-LDAP-06 | Edit mode | `READ_ONLY`, `WRITABLE`, `UNSYNCED` | `model/storage/src/main/java/org/keycloak/storage/UserStorageProvider.java` | default | graft | missing |
 | FED-LDAP-07 | New users | `syncRegistrations` creates them in the directory | `federation/ldap/src/main/java/org/keycloak/storage/ldap/LDAPStorageProvider.java` | default | graft | missing |
 | FED-LDAP-08 | Password check | LDAP bind; `validatePasswordPolicy` applies the realm policy to changes | `federation/ldap/src/main/java/org/keycloak/storage/ldap/idm/store/ldap/LDAPIdentityStore.java` | default | graft | missing |
@@ -148,7 +148,7 @@ Two ways to use users from elsewhere. An identity provider sends the user to ano
 | FED-LDAP-12 | Trust | `trustEmail` marks the email address as verified | `federation/ldap/src/main/java/org/keycloak/storage/ldap/LDAPStorageProviderFactory.java` | default | graft | missing |
 | FED-LDAP-13 | Test calls | Connection, bind and server capability tests (HTTP-IDP-25 to HTTP-IDP-27) | `federation/ldap/src/main/java/org/keycloak/services/managers/LDAPServerCapabilitiesManager.java` | default | graft | missing |
 | FED-LDAP-14 | Kerberos with LDAP | `allowKerberosAuthentication` and the Kerberos settings below | `federation/ldap/src/main/java/org/keycloak/storage/ldap/LDAPStorageProvider.java` | default | graft | missing |
-| FED-LDAP-15 | Metrics | LDAP request metrics | `federation/ldap/src/main/java/org/keycloak/storage/ldap/idm/store/ldap/LDAPContextManager.java` | experimental | graft | missing |
+| FED-LDAP-15 | Metrics | LDAP request metrics | `federation/ldap/src/main/java/org/keycloak/storage/ldap/idm/store/ldap/LDAPContextManager.java` | experimental | trocar | missing |
 
 
 | ID | LDAP mapper id | Does | Java source | Level | Package | Status |

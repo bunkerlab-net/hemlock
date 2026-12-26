@@ -1,6 +1,6 @@
-# graft
+# trocar
 
-The LDAP client of Hemlock, and the rules by which Keycloak reads and writes a directory. It does not store or import users yet. Kerberos is in [`valve`](../valve/README.md).
+The LDAP client of Hemlock, and the rules by which Keycloak reads and writes a directory. It knows no users of a realm: `graft` will store and import them with it. Kerberos is in [`valve`](../valve/README.md), which uses the ASN.1 code of this package.
 
 ## Names
 
@@ -38,7 +38,7 @@ The LDAP client of Hemlock, and the rules by which Keycloak reads and writes a d
 
 ```blood
 fn serve(options: antigen.HemostatOptions, places: std.sync.Semaphore) {
-    provide { antigen.Hemostat.Live(options, places), graft.Clamp.Live(places, graft.share_of_one(options.places())) } { ... }
+    provide { antigen.Hemostat.Live(options, places), trocar.Clamp.Live(places, trocar.share_of_one(options.places())) } { ... }
 }
 
 let options = antigen.HemostatOptions.fit(processors, workers)
@@ -59,8 +59,8 @@ serve(options, std.sync.Semaphore.new(options.places()))
 ## Tests
 
 ```sh
-blood test packages/graft
-scripts/test-graft.sh
+blood test packages/trocar
+scripts/test-trocar.sh
 ```
 
 The script also runs the client against OpenLDAP in Docker. Active Directory and the other vendors are tested only by their rules, not on real servers.

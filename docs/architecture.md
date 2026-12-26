@@ -227,7 +227,8 @@ Each package is laid out like a Rust crate: `packages/<name>/package.blood`, `sr
 | `suture` | Configuration as code behind `hemlock apply`, compatible with keycloak-config-cli 6.6.0 | It closes the gap between a file and a realm |
 | `surgeon` | Kubernetes operator | It holds the scalpel |
 | `cannula` | Calls to other servers: HTTP client, proxies, trusted certificates, and the sender of traces | It is a thin tube into another body |
-| `lumen` | One plain or TLS connection with a limit on every wait, below `cannula` and `graft` | It is the inside of a vessel |
+| `trocar` | LDAP client and the rules by which Keycloak reads and writes a directory, below `valve` and `graft` | It opens the way into another body |
+| `lumen` | One plain or TLS connection with a limit on every wait, below `cannula` and `trocar` | It is the inside of a vessel |
 | `spleen` | The vault: secrets that realm settings name as `${vault.key}` | It keeps a reserve until the body needs it |
 | `treadmill` | HTTP load tester behind `scripts/bench.sh`, and the measurement of large authorization services behind `scripts/bench-lymph.sh` | It puts the heart under stress |
 | `assay` | Comparison with a real Keycloak, behind `scripts/conformance.sh` | It tests a sample against a known one |
