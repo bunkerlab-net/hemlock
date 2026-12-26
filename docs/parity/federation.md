@@ -76,7 +76,7 @@ Two ways to use users from elsewhere. An identity provider sends the user to ano
 | FED-BRK-03 | Token retrieval | Read the stored external token (HTTP-BROKER-06 and HTTP-BROKER-07) | `services/src/main/java/org/keycloak/services/resources/IdentityBrokerService.java` | default | graft | missing |
 | FED-BRK-04 | Organization providers | A provider can belong to an organization with email domains and automatic membership | `services/src/main/java/org/keycloak/organization/authentication/authenticators/broker/IdpOrganizationAuthenticatorFactory.java` | default | graft | missing |
 | FED-BRK-05 | Configuration import and export | Import from OIDC discovery or SAML metadata; export SP metadata | `services/src/main/java/org/keycloak/services/resources/admin/IdentityProvidersResource.java` | default | serum | missing |
-| FED-BRK-06 | Vault values | `${vault.name}` in secrets | `services/src/main/java/org/keycloak/broker/oidc/OAuth2IdentityProviderConfig.java` | default | graft | missing |
+| FED-BRK-06 | Vault values | `${vault.name}` in secrets | `services/src/main/java/org/keycloak/broker/oidc/OAuth2IdentityProviderConfig.java` | default | graft | done |
 
 ## Identity provider mappers
 
