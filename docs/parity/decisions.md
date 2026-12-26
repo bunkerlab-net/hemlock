@@ -105,6 +105,7 @@ The tests take 31 recorded walks through a login of Keycloak 26.8.4, with its re
 | What an import cannot use yet | It is stored where there is a place for it. The log names what is not used and what was left out. |
 | `${NAME}` in a realm file | It takes the value of an environment variable, but never of one that starts with `HEMLOCK_`. |
 | `partialImport` | Whoever may not give a role, or let somebody into a group, cannot do it with a file either: 403. Replacing a user, a client or a group takes the right to delete it. An overwritten default role changes in place, so nobody loses it. Roles of the clients that every realm has stay as they are and count as skipped. A client keeps its secret when the file has a mask. |
+| Identity providers with `allowAdminRoleMapping` in `partialImport` | Such a provider, and a mapper of it, takes every right in the realm (`realm-admin`): 403 for everybody else. |
 | Dates of consents in an import | They stay as in the file. |
 | Exports into a folder | The files can be read by their owner only. They take their places when all of them are whole, and then files with users from an earlier export of the same realm go away. |
 | A realm file with masks | A mask is no secret. The setting stays empty, a client or a key gets a new one, and the log names each of them. |
