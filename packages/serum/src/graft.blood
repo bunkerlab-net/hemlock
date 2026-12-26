@@ -35,6 +35,8 @@ priv struct Graft {
     /// The roles that somebody gets, or that come into another role, and the groups that somebody joins.
     given: std.BTreeSet<str> = std.BTreeSet.new(),
     joined: std.BTreeSet<str> = std.BTreeSet.new(),
+    /// The roles among them that come into the default role, and so to everybody.
+    common: Vec<str> = [],
 }
 
 /// Refuses what is there already, if the caller wants that. Returns whether it stays as it is.
@@ -43,9 +45,9 @@ priv fn Graft.skips(g: Graft, exists: bool, message: str) -> bool fails { Refusa
     exists && g.policy == .Skip
 }
 
-/// Notes what became of something, with its event.
-priv fn Graft.note<T: plasma.Redact + plasma.Transfuse>(mut g: Graft, t: Turn, kind: str, place: str, name: str, id: str, existed: bool, move sent: T) {
-    let action = if !existed { "ADDED" } else if g.policy == .Skip { "SKIPPED" } else { "OVERWRITTEN" }
+/// Notes what became of something, with its event. What `stays` is skipped whatever the policy says.
+priv fn Graft.note<T: plasma.Redact + plasma.Transfuse>(mut g: Graft, t: Turn, kind: str, place: str, name: str, id: str, existed: bool, move sent: T, stays: bool = false) {
+    let action = if !existed { "ADDED" } else if stays || g.policy == .Skip { "SKIPPED" } else { "OVERWRITTEN" }
     match action { "ADDED" => { g.out.added += 1 }, "SKIPPED" => { g.out.skipped += 1 }, _ => { g.out.overwritten += 1 } }
     g.out.results.push(PartialImportResult { action: action.clone(), resource_type: kind.clone(), resource_name: .Some(name.clone()), id: .Some(id.clone()) })
     if action == "SKIPPED" { return }
@@ -116,11 +118,12 @@ fn partial_import(mut t: Turn) -> aorta.Reply needs { Tools } fails { Refusal, s
     for i in 0..users.len() { let _ = g.skips(old_users[i].is_some(), "User with user name ${user_label(users[i])} already exists.")? }
 
     let settlement = Settlement.new(move bed, t.realm())?
-    graft_clients(mut t, mut g, mut settlement.bed, clients)?
+    let planted = graft_clients(mut t, mut g, mut settlement.bed, clients)?
     graft_roles(mut t, mut g, mut settlement.bed, roles, old_roles)?
     graft_providers(t, mut g, mut settlement.bed, sent, old_mappers)?
     graft_groups(mut t, mut g, mut settlement.bed, sent.groups ?? [])?
     graft_users(mut t, mut g, mut settlement, users, old_users)?
+    settlement.add_accounts(planted)?
     for own in clients {
         let is_kept = policy == .Skip && old_clients.contains(own.client_id ?? "")
         if guarded(own, mut settlement.notes) is .Some(settings) && !is_kept {
@@ -132,7 +135,7 @@ fn partial_import(mut t: Turn) -> aorta.Reply needs { Tools } fails { Refusal, s
         }
     }
     // Nobody gives away more than he has.
-    if !t.ward.may_hand_out(g.given.to_vec_cloned(), g.joined.to_vec_cloned())? { fail forbidden() }
+    if !t.ward.may_hand_out(g.given.to_vec_cloned(), g.joined.to_vec_cloned(), g.common)? { fail forbidden() }
 
     for note in notes { std.Log.warn(note, [.Str("keycloak.realm.name", t.stay.estate.name)]) }
     for note in settlement.notes { std.Log.warn(note, [.Str("keycloak.realm.name", t.stay.estate.name)]) }
@@ -149,18 +152,21 @@ priv fn is_internal(client_id: str) -> bool {
     client_id.ends_with("-realm")
 }
 
-priv fn graft_clients(mut t: Turn, mut g: Graft, mut bed: stem.Directory, clients: Vec<plasma.Client>) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { Refusal, sql.Error, clot.Error, lymph.Undecided, std.os.Errno } {
+/// Adds clients, and returns them. Their service accounts come after the users, who can have some of them.
+priv fn graft_clients(mut t: Turn, mut g: Graft, mut bed: stem.Directory, clients: Vec<plasma.Client>) -> Vec<plasma.Client> needs { sql.Db, std.sys.Clock, std.sys.Random } fails { Refusal, sql.Error, clot.Error, lymph.Undecided, std.os.Errno } {
     let realm_id = t.realm_id()
+    let planted: Vec<plasma.Client> = []
     for sent in clients {
         let name = sent.client_id.clone() ?? ""
         let old = bed.clients.get_cloned(name)
+        let own = sent.clone()
         if old is .Some(id) {
             if g.policy == .Skip { g.note(t, "CLIENT", "clients", name, id, true, sent.clone()); continue }
             if !t.ward.may_delete_client(id)? { fail forbidden() }
+            if own.secret == .Some(plasma.MASK.clone()) { own.secret = (marrow.client.find(realm_id, id)? ?? plasma.Client {}).secret }
             let _ = marrow.client.delete(realm_id, id)?
-            bed.roles.insert(name.clone(), std.BTreeMap.new())
-        } else { bed.roles.insert(name.clone(), std.BTreeMap.new()) }
-        let own = sent.clone()
+        }
+        bed.roles.insert(name.clone(), std.BTreeMap.new())
         own.id = .None
         let mappers = own.protocol_mappers.take() ?? []
         for mapper in mut mappers { mapper.id = .None }
@@ -175,12 +181,13 @@ priv fn graft_clients(mut t: Turn, mut g: Graft, mut bed: stem.Directory, client
             sql.Error.UniqueViolation => fail taken("Client id '$name' already exists"),
             problem => fail problem,
         }
-        if client.service_accounts_enabled == .Some(true) { add_account(realm_id, id, name)? }
+        planted.push(client.clone())
         bed.clients.insert(name.clone(), id.clone())
         let report = sent.clone()
         report.id = .Some(id.clone())
         g.note(t, "CLIENT", "clients", name, id, old.is_some(), report)
     }
+    planted
 }
 
 // Roles
@@ -209,6 +216,10 @@ priv fn known_roles(g: Graft, bed: stem.Directory, roles: plasma.Roles, clients:
 
 priv fn has_role(bed: stem.Directory, owner: str, name: str) -> bool { (bed.roles.get_cloned(owner) ?? std.BTreeMap.new()).contains(name) }
 
+/// Whether a role that is there stays as it is. Those of the clients of the realm itself do, because the rights of its
+/// administrators hang on them.
+priv fn Graft.spares(g: Graft, owner: str, exists: bool) -> bool { exists && (g.policy == .Skip || is_internal(owner)) }
+
 /// Adds roles. One that is overwritten loses what was inside it and who had it, except for the default role:
 /// everybody keeps that, and only what it says changes.
 priv fn graft_roles(mut t: Turn, mut g: Graft, mut bed: stem.Directory, roles: plasma.Roles, old: std.BTreeSet<str>) needs { sql.Db, std.sys.Random } fails { Refusal, sql.Error, clot.Error, lymph.Undecided, std.os.Errno } {
@@ -224,7 +235,7 @@ priv fn graft_roles(mut t: Turn, mut g: Graft, mut bed: stem.Directory, roles: p
             let name = sent.name.clone() ?? ""
             let ids = bed.roles.remove(owner) ?? std.BTreeMap.new()
             let existing = ids.get_cloned(name)
-            if old.contains("$owner/$name") && g.policy == .Skip { bed.roles.insert(owner.clone(), move ids); continue }
+            if g.spares(owner, old.contains("$owner/$name")) { bed.roles.insert(owner.clone(), move ids); continue }
             let role = sent.clone()
             role.id = .Some(plasma.new_id()?)
             if existing is .Some(id) {
@@ -258,18 +269,19 @@ priv fn graft_roles(mut t: Turn, mut g: Graft, mut bed: stem.Directory, roles: p
     if default_role is .Some(role) {
         for part in parts_named(bed, role)? {
             marrow.role.add_child(realm_id, role.id ?? "", part)?
-            let _ = g.given.insert(part.clone())
+            g.common.push(part.clone())
         }
     }
     for owner in all.keys_cloned() {
         for sent in all.get_cloned(owner) ?? [] {
             let name = sent.name.clone() ?? ""
             let is_old = old.contains("$owner/$name")
+            let stays = g.spares(owner, is_old)
             let role = sent.clone()
             role.id = (bed.roles.get_cloned(owner) ?? std.BTreeMap.new()).get_cloned(name)
-            if !(is_old && g.policy == .Skip) { for part in parts_named(bed, role)? { let _ = g.given.insert(part.clone()) } }
+            if !stays { for part in parts_named(bed, role)? { let _ = g.given.insert(part.clone()) } }
             if owner.is_empty() { g.note(t, "REALM_ROLE", "realms", name, role.id.clone() ?? "", is_old, role) }
-                else { g.note(t, "CLIENT_ROLE", "clients", "$owner-->$name", bed.clients.get_cloned(owner) ?? "", is_old, role) }
+                else { g.note(t, "CLIENT_ROLE", "clients", "$owner-->$name", bed.clients.get_cloned(owner) ?? "", is_old, role, stays) }
         }
     }
 }
@@ -298,11 +310,14 @@ priv fn graft_providers(t: Turn, mut g: Graft, mut bed: stem.Directory, sent: Pa
     for own in sent.identity_providers ?? [] {
         let alias = own.alias.clone() ?? ""
         let old = bed.providers.get_cloned(alias)
+        let provider = own.clone()
+        let before: Option<std.BTreeMap<str, Option<str>>> = .None
         if old is .Some(id) {
             if g.policy == .Skip { g.note(t, "IDP", "identity-provider-settings", alias, id, true, own.clone()); continue }
+            before = (marrow.broker.find(realm_id, id)? ?? plasma.IdentityProvider {}).config
             let _ = marrow.broker.delete(realm_id, id)?
         }
-        let provider = own.clone()
+        let _ = unmask(mut provider.config, before)
         provider.internal_id = .Some(plasma.new_id()?)
         plant_providers(mut bed, [provider.clone()], [])?
         g.note(t, "IDP", "identity-provider-settings", alias, provider.internal_id.clone() ?? "", old.is_some(), provider)
@@ -373,10 +388,12 @@ priv fn known_users(t: Turn, users: Vec<plasma.User>) -> Vec<Option<str>> needs 
 priv fn graft_users(mut t: Turn, mut g: Graft, mut settlement: Settlement, users: Vec<plasma.User>, old: Vec<Option<str>>) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { Refusal, sql.Error, clot.Error, lymph.Undecided, std.os.Errno } {
     let realm_id = t.realm_id()
     let fresh: Vec<plasma.User> = []
-    let kept: Vec<u64> = []
+    // Whoever replaces somebody has to be allowed to delete him.
+    let doomed = [id.clone() for own in old if own is .Some(id) && g.policy == .Overwrite]
+    if !doomed.is_empty() && !t.ward.users(doomed)?.all({ rights => rights.manage }) { fail forbidden() }
     for i in 0..users.len() {
         if old[i] is .Some(id) {
-            if g.policy == .Skip { kept.push(i); continue }
+            if g.policy == .Skip { continue }
             let _ = marrow.user.delete(realm_id, id)?
         }
         let own = users[i].clone()
@@ -386,7 +403,7 @@ priv fn graft_users(mut t: Turn, mut g: Graft, mut settlement: Settlement, users
     settlement.add(fresh)?
     let at: u64 = 0
     for i in 0..users.len() {
-        if kept.contains(i) { g.note(t, "USER", "users", user_label(users[i]), old[i].clone() ?? "", true, users[i].clone()); continue }
+        if old[i] is .Some(id) && g.policy == .Skip { g.note(t, "USER", "users", user_label(users[i]), id, true, users[i].clone()); continue }
         let own = fresh[at].clone()
         at += 1
         for role in parts_named(settlement.bed, plasma.Role { composites: .Some(plasma.Composites { realm: own.realm_roles.clone(), client: own.client_roles.clone() }) })? { let _ = g.given.insert(role.clone()) }

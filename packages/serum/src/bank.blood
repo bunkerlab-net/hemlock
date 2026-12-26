@@ -110,6 +110,13 @@ priv fn files_in(folder: str) -> Vec<str> needs { std.sys.Fs } fails { Contamina
     names
 }
 
+/// The files with users of a realm. The realm `a` and the realm `a-federated` can both mean `a-federated-users-0.json`,
+/// which belongs to the second one if that has a file.
+priv fn user_files(names: Vec<str>, realm: str) -> Vec<str> {
+    let is_shared = names.contains("$realm-federated$REALM_ENDING")
+    [name.clone() for name in names if is_part(name, realm, "-users-") || (!is_shared && is_part(name, realm, "-federated-users-"))]
+}
+
 /// The realms with a file of their own in a folder, the master realm first.
 priv fn realms_in(names: Vec<str>) -> Vec<str> {
     let out: Vec<str> = []
@@ -145,7 +152,7 @@ pub fn import_realms(shelf: Shelf, existing: Existing, is_fresh: bool)
                 let path = "$folder/$realm$REALM_ENDING"
                 let whole: plasma.Realm = decoded(path, read_file(path)?)?
                 if whole.realm != .Some(realm.clone()) { fail spoiled("The file $path has the realm '${whole.realm ?? ""}', so its name has to be '${whole.realm ?? ""}$REALM_ENDING'") }
-                let parts = ["$folder/$name" for name in names if is_part(name, realm, "-users-") || is_part(name, realm, "-federated-users-")]
+                let parts = ["$folder/$name" for name in user_files(names, realm)]
                 import_one(move whole, existing, is_fresh, parts)?
             }
         }
@@ -190,7 +197,14 @@ priv fn import_one(move sent: plasma.Realm, existing: Existing, is_fresh: bool, 
         std.Log.info("imported the realm", label)
     } catch {
         Refusal.Thrown(fault) => fail spoiled("The realm '$name' was not imported: ${why(Refusal.Thrown(fault.clone()))}"),
-        Refusal.Told { status, body } => fail spoiled("The realm '$name' was not imported: ${why(Refusal.Told { status, body: body.clone() })}"),
+        Refusal.Told { status, body } => {
+            // The other server was done while this one waited.
+            if status == 409 && !may_replace && marrow.realm.mark(name)?.is_some() {
+                std.Log.info("another server imported the realm at the same moment", label)
+                return
+            }
+            fail spoiled("The realm '$name' was not imported: ${why(Refusal.Told { status, body: body.clone() })}")
+        }
         stem.Refused { message } => fail spoiled("The realm '$name' was not imported: $message"),
         Contaminated { message } => fail spoiled(message),
         std.os.Errno { .. } | clot.Error.NoEntropy | clot.Error.Fault | clot.Error.BadKey { .. } | clot.Error.BadSignature | clot.Error.BadToken { .. }
@@ -228,10 +242,38 @@ priv fn add_part(mut settlement: Settlement, realm: plasma.Realm, name: str, pat
 
 priv fn lost(path: str, problem: std.sys.IoError) -> Contaminated { spoiled("Could not write the file $path: ${problem.kind.message()}") }
 
-/// Opens a file that only its owner may read, because an export has every secret of a realm.
-priv fn open_file(path: str) -> std.os.Fd needs { std.sys.Fs } fails { Contaminated } {
-    std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 0o600) catch { problem => fail lost(path, problem) }
+/// The files of an export. Each is written beside its place, for its owner alone, because an export has every secret
+/// of a realm. They take their places when all of them are whole, so a failure leaves an older export as it was.
+priv struct Draft { files: Vec<(str, str)> = [] }
+
+priv fn Draft.open(mut d: Draft, path: str) -> std.os.Fd needs { std.sys.Fs } fails { Contaminated } {
+    // A pipe or a device keeps its place.
+    let place = std.path.OsPath.from_str(path)
+    if (try std.sys.Fs.stat_follow_os(place)) is .Ok(found) && !(found.kind is .File) { return std.sys.Fs.open_mode_os(place, .Truncate, 0o600) catch { problem => fail lost(path, problem) } }
+    let (pid, seed) = std.sys.Fs.temp_seed(path)
+    let part = "$path.$pid-$seed.part"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(part), .CreateNew, 0o600) catch { problem => fail lost(path, problem) }
+    d.files.push((part, path.clone()))
+    fd
 }
+
+/// Brings a file to the disk before it takes its place.
+priv fn Draft.seal(d: Draft, fd: std.os.Fd, path: str) needs { std.sys.Fs } fails { Contaminated } {
+    if d.files.any({ own => own.1 == path }) { std.sys.Fs.sync(fd, .Stable) catch { problem => fail lost(path, problem) } }
+}
+
+/// Puts every file in its place, and removes the `old` ones that no new one replaces.
+priv fn Draft.publish(mut d: Draft, old: Vec<str>) needs { std.sys.Fs } fails { Contaminated } {
+    let places = [own.1.clone() for own in d.files]
+    while !d.files.is_empty() {
+        let (part, path) = d.files[d.files.len() - 1].clone()
+        std.sys.Fs.rename(part, path) catch { problem => fail lost(path, problem) }
+        let _ = try d.files.pop()
+    }
+    for path in old { if !places.contains(path) { std.sys.Fs.remove(path) catch { problem => fail lost(path, problem) } } }
+}
+
+priv fn Draft.discard(d: Draft) needs { std.sys.Fs } { for own in d.files { std.sys.Fs.remove(own.0) ?? () } }
 
 priv fn put(fd: std.os.Fd, path: str, text: str) needs { std.sys.Fs } fails { Contaminated } { std.sys.Fs.write_all(fd, text) catch { problem => fail lost(path, problem) } }
 
@@ -277,14 +319,14 @@ priv fn put_realm(fd: std.os.Fd, path: str, realm_id: str, with_users: bool) nee
 }
 
 /// Writes the users of a realm into files with at most `count` each, or into one if `count` is 0.
-priv fn put_parts(folder: str, name: str, realm_id: str, count: u64) needs { sql.Db, std.sys.Fs, std.Log } fails { Contaminated, sql.Error } {
+priv fn put_parts(mut draft: Draft, folder: str, name: str, realm_id: str, count: u64) needs { sql.Db, std.sys.Fs, std.Log } fails { Contaminated, sql.Error } {
     let queue = Queue { realm_id: realm_id.clone(), names: stem.labels(realm_id)? }
     let n: u64 = 0
     loop {
         let first = queue.next(if count == 0 { CROWD } else { count })?
         if first.is_empty() { return }
         let path = "$folder/$name-users-$n.json"
-        let fd = open_file(path)?
+        let fd = draft.open(path)?
         defer std.sys.Fs.close(move fd) ?? ()
         put(fd, path, "{\n\"realm\": ${std.json.encode(name)},\n")?
         if count == 0 { put_users(fd, path, mut queue, move first)? } else {
@@ -292,6 +334,7 @@ priv fn put_parts(folder: str, name: str, realm_id: str, count: u64) needs { sql
             put(fd, path, first)?
             put(fd, path, "\n]\n}")?
         }
+        draft.seal(fd, path)?
         std.Log.info("exported users", [.Str("file.path", path)])
         n += 1
     }
@@ -301,6 +344,9 @@ priv fn put_parts(folder: str, name: str, realm_id: str, count: u64) needs { sql
 /// each file with [[UsersGo.IntoFiles]]. One file always has the users in the realm.
 pub fn export_realms(shelf: Shelf, only: Option<str>, go: UsersGo, per_file: u64) needs { sql.Db, std.sys.Fs, std.Log } fails { Contaminated, sql.Error } {
     if per_file == 0 { fail spoiled("There has to be at least 1 user in each file") }
+    let draft = Draft {}
+    defer draft.discard()
+    let old: Vec<str> = []
     // Everything in the export is from the same moment.
     sql.tx_with(.ReadOnly, |mut tx: sql.Tx| -> () { provide { sql.InTx(tx.id()) } {
         marrow.stand_still()?
@@ -308,7 +354,7 @@ pub fn export_realms(shelf: Shelf, only: Option<str>, go: UsersGo, per_file: u64
         if realms.is_empty() { fail spoiled("There is no realm '${only ?? ""}'") }
         match shelf {
             .File(path) => {
-                let fd = open_file(path)?
+                let fd = draft.open(path)?
                 defer std.sys.Fs.close(move fd) ?? ()
                 if only.is_none() { put(fd, path, "[\n")? }
                 for i in 0..realms.len() {
@@ -317,21 +363,25 @@ pub fn export_realms(shelf: Shelf, only: Option<str>, go: UsersGo, per_file: u64
                     std.Log.info("exported the realm", [.Str("keycloak.realm.name", realms[i].1), .Str("file.path", path)])
                 }
                 if only.is_none() { put(fd, path, "\n]")? }
+                draft.seal(fd, path)?
             }
             .Folder(folder) => {
                 std.sys.Fs.make_dir_all(folder) catch { problem => fail lost(folder, problem) }
+                let names = files_in(folder)?
                 for own in realms {
                     // The users of an earlier export would come in with this one.
-                    for name in files_in(folder)? { if is_part(name, own.1, "-users-") || is_part(name, own.1, "-federated-users-") { std.sys.Fs.remove("$folder/$name") catch { problem => fail lost("$folder/$name", problem) } } }
+                    for name in user_files(names, own.1) { old.push("$folder/$name") }
                     let path = "$folder/${own.1}$REALM_ENDING"
-                    let fd = open_file(path)?
+                    let fd = draft.open(path)?
                     defer std.sys.Fs.close(move fd) ?? ()
                     put_realm(fd, path, own.0, go == .IntoRealm)?
+                    draft.seal(fd, path)?
                     std.Log.info("exported the realm", [.Str("keycloak.realm.name", own.1), .Str("file.path", path)])
-                    if go == .IntoOneFile { put_parts(folder, own.1, own.0, 0)? }
-                    if go == .IntoFiles { put_parts(folder, own.1, own.0, per_file)? }
+                    if go == .IntoOneFile { put_parts(mut draft, folder, own.1, own.0, 0)? }
+                    if go == .IntoFiles { put_parts(mut draft, folder, own.1, own.0, per_file)? }
                 }
             }
         }
     } })?
+    draft.publish(old)?
 }
