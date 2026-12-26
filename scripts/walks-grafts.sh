@@ -425,3 +425,42 @@ if begin heirloom "$(realm_of "[$app]" "$(list \
     ties kin.ann
     finish
 fi
+
+# A logout that goes on to the provider: with the browser for `front`, and from server to server for `back`.
+if begin severance "$(realm_of "[$app]" "$(list "$(person ann "{\"federatedIdentities\":[{\"identityProvider\":\"front\",\"userId\":\"$ann\",\"userName\":\"ann\"},{\"identityProvider\":\"back\",\"userId\":\"$ann\",\"userName\":\"ann\"}]}")")" "$(plus \
+    "{\"peer\":$(peer severance "$(list "$(person ann "{\"id\":\"$ann\"}")")" '{"clients":[{"clientId":"hemlock","secret":"s3cret","redirectUris":["http://localhost:8080/realms/severance/broker/*"],"attributes":{"post.logout.redirect.uris":"+"}}]}')}" \
+    "{\"identityProviders\":$(list "$(donor severance front)" "$(donor severance back '{"config":{"backchannelSupported":"true"}}')")}")")"; then
+    leaving=(protocol/openid-connect/logout client_id=app post_logout_redirect_uri=http://app.example/cb state=s9)
+    go a1 "${want[@]}" kc_idp_hint=front
+    follow a1
+    follow a1
+    fill a1 username=ann password=pw
+    follow a1
+    state ann
+    get a1 "${leaving[@]}"
+    vote a1 confirmLogout=Yes
+    follow a1
+    follow a1
+    state ann
+    # Nobody is known here or there now.
+    go a2 "${want[@]}" kc_idp_hint=front
+    follow a2
+    follow a2
+    go b1 "${want[@]}" kc_idp_hint=back
+    follow b1
+    follow b1
+    fill b1 username=ann password=pw
+    follow b1
+    get b1 "${leaving[@]}"
+    vote b1 confirmLogout=Yes
+    state ann
+    go b2 "${want[@]}" kc_idp_hint=back
+    follow b2
+    follow b2
+    # Addresses without a logout.
+    get c1 broker/front/endpoint/logout_response
+    get c1 broker/front/endpoint/logout_response state=x
+    get c1 broker/none/endpoint/logout_response state=x
+    get c1 broker/front/link client_id=app nonce=n hash=h
+    finish
+fi

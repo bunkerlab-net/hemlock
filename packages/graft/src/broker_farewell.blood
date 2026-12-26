@@ -1,0 +1,137 @@
+/// Logouts that begin at an identity provider. It says that a session there is over, and every session here that came
+/// from that one ends too. The clients in it hear of that, and the provider does not hear its own word again.
+namespace graft.broker.farewell
+
+priv const EVENT: str = "http://schemas.openid.net/event/backchannel-logout"
+
+/// What a logout token says, and the aliases of the providers that vouch for it.
+priv struct Order { aliases: Vec<str>, subject: Option<str>, session_id: Option<str>, ends_offline: bool }
+
+/// Why a logout token does not count, in the words of Keycloak.
+priv struct Unfit { why: str }
+
+/// Too many calls wait for other servers.
+priv struct Crowded {}
+
+/// Whether the provider signed this token, for this realm. A signature is needed here whatever the settings say,
+/// because the token comes from anybody.
+priv fn vouches(stay: hilum.Stay, provider: plasma.IdentityProvider, text: str, now: i64) -> bool needs { graft.broker.counter.Tools } fails { Crowded, sql.Error } {
+    let server = "provider ${provider.internal_id ?? ""}"
+    // The keys may have to be fetched.
+    trocar.Clamp.enter(server) catch { trocar.Busy {} => fail Crowded {} }
+    defer trocar.Clamp.leave(server)
+    try {
+        let (payload, _, _) = graft.broker.token.verify(stay, provider, text, now)?
+        let claims = vein.claim.Claims.parse(payload) catch { _ => return false }
+        graft.broker.token.check(provider, claims, false, now)?
+        true
+    } catch {
+        graft.broker.Refusal { .. } => false,
+        problem => fail problem,
+    }
+}
+
+/// The providers of the realm with this issuer.
+priv fn issued_by(realm_id: str, issuer: str) -> Vec<plasma.IdentityProvider> needs { sql.Db } fails { sql.Error } {
+    if issuer.is_empty() { return [] }
+    let found: Vec<plasma.IdentityProvider> = []
+    for own in marrow.broker.list(realm_id, "", marrow.Page.all())? {
+        let kind = graft.broker.Kind.of(own.provider_id ?? "")
+        if own.enabled && (kind == .Some(.Oidc) || kind == .Some(.KeycloakOidc)) && graft.broker.setting(own, "issuer") == issuer { found.push(own.clone()) }
+    }
+    found
+}
+
+priv fn read(stay: hilum.Stay, text: str, now: i64) -> Order needs { graft.broker.counter.Tools } fails { Unfit, Crowded, sql.Error } {
+    let token = clot.Jws.parse(text) catch { _ => fail Unfit { why: "The decode of the logoutToken failed" } }
+    let claims = vein.claim.Claims.parse(std.text.from_utf8_lossy(token.unverified_payload())) catch { _ => fail Unfit { why: "The decode of the logoutToken failed" } }
+    let providers = issued_by(stay.estate.id, claims.issuer ?? "")?
+    if providers.is_empty() { fail Unfit { why: "No Identity Provider has been found" } }
+    let aliases: Vec<str> = []
+    for own in providers { if vouches(stay, own, text, now)? { aliases.push(own.alias.clone() ?? "") } }
+    if aliases.is_empty() { fail Unfit { why: "LogoutToken verification with identity provider failed" } }
+    if claims.subject.is_none() && claims.session_id.is_none() { fail Unfit { why: "Missing sid or sub claim" } }
+    let events = claims.other.get_cloned("events") ?? vein.claim.Claim.Null
+    let has_event = if events is .Map(all) { all.contains(EVENT) } else { false }
+    if !has_event { fail Unfit { why: "The LogoutToken event claim is not as expected" } }
+    if claims.nonce.is_some() { fail Unfit { why: "The LogoutToken contains a nonce claim which is not allowed" } }
+    if claims.id.is_none() { fail Unfit { why: "The logoutToken jti is missing" } }
+    if claims.issued_at.is_none() { fail Unfit { why: "The LogoutToken doesn't contain an iat claim" } }
+    Order { aliases, subject: claims.subject.clone(), session_id: claims.session_id.clone(), ends_offline: std.text.ascii_lower_str(events.field("revoke_offline_access").text()) == "true" }
+}
+
+priv fn life_of(stay: hilum.Stay, now: i64) -> marrow.session.Lifetimes { marrow.session.Lifetimes { limits: stay.realm().session_limits(), now } }
+
+/// Whether a session came from this provider. The ids in it are glued to the alias, and an alias can have dots.
+priv fn is_from(session: plasma.UserSession, alias: str) -> bool { session.notes.get_cloned("identity_provider") == .Some(alias.clone()) }
+
+/// Ends the sessions here that came from one session there, or without `session_id` from all of the user.
+priv fn end_all(stay: hilum.Stay, order: Order, alias: str, now: i64) needs { graft.broker.counter.Tools } fails { sql.Error, aorta.Fault } {
+    let realm_id = stay.estate.id
+    let life = life_of(stay, now)
+    let user = if order.subject is .Some(own) { "$alias.$own" } else { "" }
+    let online = if order.session_id is .Some(id) { marrow.session.of_broker(realm_id, "$alias.$id", false, life)? } else { marrow.session.of_broker_user(realm_id, user, false, life)? }
+    for own in online { if is_from(own, alias) { let report = stay.event(.Logout); let _ = vein.farewell.end(stay, own, mut report, now, true)? } }
+    if !order.ends_offline || user.is_empty() { return }
+    for own in marrow.session.of_broker_user(realm_id, user, true, life)? {
+        if !is_from(own, alias) { continue }
+        if order.session_id is .Some(id) { if own.broker_session_id != .Some("$alias.$id") { continue } }
+        let _ = marrow.session.delete(realm_id, own.id, true)?
+    }
+}
+
+/// `/protocol/openid-connect/logout/backchannel-logout`: OpenID Connect Back-Channel Logout 1.0, as a client of the provider.
+pub fn take_token(stay: hilum.Stay) -> aorta.Reply needs { graft.broker.counter.Tools } fails { aorta.Fault } {
+    let form = vein.counter.read_form(stay.visit)?
+    let report = stay.event(.Logout)
+    let now = stem.key.wall_ms()
+    try {
+        let .Some(text) = vein.badge.first(form, "logout_token") else { fail Unfit { why: "No logout token" } }
+        let order = read(stay, text, now)?
+        for alias in order.aliases { end_all(stay, order, alias, now)? }
+        let reply = aorta.Reply.empty(200)
+        reply.media = "application/json"
+        stay.guarded(move reply)
+    } catch {
+        Unfit { why } => vein.counter.refused(stay, mut report, vein.refuse("invalid_request", why, "invalid_token"), .Some(why), vein.counter.closed_cors())?,
+        Crowded {} => fail aorta.Fault.of_status(503),
+        aorta.Fault { status, error, description } => fail aorta.Fault { status, error, description },
+        problem => fail hilum.trouble(stay.visit, problem),
+    }
+}
+
+/// `/broker/{alias}/endpoint/k_logout`: the same from a Keycloak that knows the realm as a client with an admin URL. The body
+/// is the token.
+pub fn take_order(stay: hilum.Stay, alias: str) -> aorta.Reply needs { graft.broker.counter.Tools } fails { aorta.Fault } {
+    let now = stem.key.wall_ms()
+    let status: u16 = try {
+        let found = graft.broker.find(stay.estate.id, alias)?
+        let .Some(provider) = found else { fail aorta.Fault.not_found() }
+        if graft.broker.Kind.of(provider.provider_id ?? "") != .Some(.KeycloakOidc) { fail aorta.Fault.not_found() }
+        let text = std.text.from_utf8_lossy(stay.visit.request.body_bytes()).trim().clone()
+        if follow(stay, provider, alias, text, now)? { 200 } else { 400 }
+    } catch {
+        Crowded {} => fail aorta.Fault.of_status(503),
+        aorta.Fault { status, error, description } => fail aorta.Fault { status, error, description },
+        problem => fail hilum.trouble(stay.visit, problem),
+    }
+    stay.guarded(aorta.Reply.empty(status))
+}
+
+/// Does what the order says, and returns whether it counts.
+priv fn follow(stay: hilum.Stay, provider: plasma.IdentityProvider, alias: str, text: str, now: i64) -> bool needs { graft.broker.counter.Tools } fails { Crowded, sql.Error, aorta.Fault } {
+    let server = "provider ${provider.internal_id ?? ""}"
+    trocar.Clamp.enter(server) catch { trocar.Busy {} => fail Crowded {} }
+    defer trocar.Clamp.leave(server)
+    let (payload, _, _) = graft.broker.token.verify(stay, provider, text, now) catch {
+        graft.broker.Refusal { .. } => return false,
+        problem => fail problem,
+    }
+    let .Some(order) = vein.claim.Claim.parse(payload) else { return false }
+    let ends = (try order.field("expiration").text().parse_i64()).ok() ?? 0
+    if order.field("id").word().is_empty() || order.field("action").word() != "LOGOUT" || ends < now / 1_000 || order.field("resource").word() != graft.broker.setting(provider, "clientId") { return false }
+    if order.field("keycloakSessionIds") is .List(ids) {
+        for own in ids { end_all(stay, Order { aliases: [], subject: .None, session_id: .Some(own.word()), ends_offline: false }, alias, now)? }
+    }
+    true
+}

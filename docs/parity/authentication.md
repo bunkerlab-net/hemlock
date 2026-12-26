@@ -104,7 +104,7 @@ The defaults in a new realm are in [defaults.md](defaults.md). "AIA" means that 
 | AUTH-REQ-11 | `VERIFY_PROFILE` | Ask for missing or invalid profile attributes | no |  | `services/src/main/java/org/keycloak/authentication/requiredactions/VerifyUserProfile.java` | default | antigen | done |
 | AUTH-REQ-12 | `CONFIGURE_RECOVERY_AUTHN_CODES` | Create recovery codes | yes | `warning_threshold` | `services/src/main/java/org/keycloak/authentication/requiredactions/RecoveryAuthnCodesAction.java` | default | antigen | done |
 | AUTH-REQ-13 | `UPDATE_EMAIL` | Change the email address and verify the new one | yes | `verifyEmail`, `emailResendCooldownSeconds` | `services/src/main/java/org/keycloak/authentication/requiredactions/UpdateEmail.java` | default | antigen | done |
-| AUTH-REQ-14 | `idp_link` | Link an identity provider, named as `idp_link:<alias>` | yes |  | `services/src/main/java/org/keycloak/broker/provider/IdpLinkAction.java` | default | graft | missing |
+| AUTH-REQ-14 | `idp_link` | Link an identity provider, named as `idp_link:<alias>` | yes |  | `services/src/main/java/org/keycloak/broker/provider/IdpLinkAction.java` | default | graft | done |
 | AUTH-REQ-15 | `verifiable_credential_offer` | Show a credential offer for a wallet | yes |  | `services/src/main/java/org/keycloak/protocol/oid4vc/issuance/requiredactions/VerifiableCredentialOfferAction.java` | preview | capillary | missing |
 
 ## Action tokens

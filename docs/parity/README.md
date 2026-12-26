@@ -34,7 +34,7 @@ Three more files plan the work:
   - `disabled`: supported, but off until someone turns it on.
   - `deprecated`: still works, but Keycloak plans to remove it.
 - **Package** is the owner in Hemlock.
-- **Status** starts as `missing` for every row that Hemlock has to do. It becomes `done` when the item works like Keycloak and has a test. 142 rows have `n/a`: 133 options and commands, 6 providers, 2 theme rows and 1 request rule that have no meaning in Hemlock. Each of these rows gives its reason. The customer can change that.
+- **Status** starts as `missing` for every row that Hemlock has to do. It becomes `done` when the item works like Keycloak and has a test. 143 rows have `n/a`: 133 options and commands, 6 providers, 2 theme rows, 1 setting of identity providers and 1 request rule that have no meaning in Hemlock. Each of these rows gives its reason. The customer can change that.
 
 A row that says `missing` tells nothing about the current code. Someone may have written it already without comparing it with the row. Some rows stay `missing` because Blood cannot do them today. They say why.
 

@@ -92,7 +92,7 @@ How Keycloak decides what is on:
 | FEAT-76 | `twitter-broker:v1` | `TWITTER_BROKER` | Twitter Identity Broker. Also marked deprecated. | DEFAULT | 1 | on |  | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | deprecated | graft | missing |
 | FEAT-77 | `scim-api:v1` | `SCIM_API` | Exposes a SCIM API for managing realm resources on a per-realm basis. | DEFAULT | 1 | on |  | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | default | capillary | missing |
 | FEAT-78 | `resource-indicators:v1` | `RESOURCE_INDICATORS` | Resource Indicators for OAuth 2.0. | EXPERIMENTAL | 1 | off |  | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | experimental | vein | missing |
-| FEAT-79 | `identity-brokering-api:v1` | `IDENTITY_BROKERING_API_V1` | Identity Brokering API V1. Also marked deprecated. | DEFAULT | 1 | on |  | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | deprecated | graft | missing |
+| FEAT-79 | `identity-brokering-api:v1` | `IDENTITY_BROKERING_API_V1` | Identity Brokering API V1. Also marked deprecated. | DEFAULT | 1 | on |  | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | deprecated | graft | done |
 | FEAT-80 | `identity-brokering-api:v2` | `IDENTITY_BROKERING_API_V2` | Identity Brokering API V2. | DISABLED_BY_DEFAULT | 2 | off |  | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | disabled | graft | missing |
 
 ## Count

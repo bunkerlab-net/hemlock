@@ -26,7 +26,7 @@ Everything Keycloak shows to people. Templates are FreeMarker files in `themes/s
 | PAGE-LOGIN-18 | `login-idp-link-confirm.ftl` | Account exists: review the profile or link | `themes/src/main/resources/theme/base/login/login-idp-link-confirm.ftl` | default | skin | done |
 | PAGE-LOGIN-19 | `login-idp-link-confirm-override.ftl` | Replace the existing link | `themes/src/main/resources/theme/base/login/login-idp-link-confirm-override.ftl` | default | skin | done |
 | PAGE-LOGIN-20 | `login-idp-link-email.ftl` | Email for the link was sent | `themes/src/main/resources/theme/base/login/login-idp-link-email.ftl` | default | skin | done |
-| PAGE-LOGIN-21 | `link-idp-action.ftl` | Confirm a link to an identity provider | `themes/src/main/resources/theme/base/login/link-idp-action.ftl` | default | skin | missing |
+| PAGE-LOGIN-21 | `link-idp-action.ftl` | Confirm a link to an identity provider | `themes/src/main/resources/theme/base/login/link-idp-action.ftl` | default | skin | done |
 | PAGE-LOGIN-22 | `login-oauth-grant.ftl` | Consent page with scopes | `themes/src/main/resources/theme/base/login/login-oauth-grant.ftl` | default | skin | done |
 | PAGE-LOGIN-23 | `login-oauth2-device-verify-user-code.ftl` | Enter the device code | `themes/src/main/resources/theme/base/login/login-oauth2-device-verify-user-code.ftl` | default | skin | done |
 | PAGE-LOGIN-24 | `login-page-expired.ftl` | Restart or continue the login | `themes/src/main/resources/theme/base/login/login-page-expired.ftl` | default | skin | done |

@@ -80,7 +80,7 @@ application in a frame and then goes on. Without the script it has a link.
 | `update_password_page` | `login-update-password` |
 | `register_page`, `update_profile_page`, `update_email_page` | `register`, `login-update-profile`, `update-email` |
 | `forgotten_page`, `otp_reset_page`, `confirm_address_page` | `login-reset-password`, `login-reset-otp`, `login-verify-email` |
-| `terms_page`, `delete_credential_page`, `delete_account_page` | `terms`, `delete-credential`, `delete-account-confirm` |
+| `terms_page`, `delete_credential_page`, `delete_account_page`, `link_provider_page` | `terms`, `delete-credential`, `delete-account-confirm`, `link-idp-action` |
 | `key_page`, `passkey_page` | `webauthn-authenticate`, `login-passkeys-conditional-authenticate` |
 | `key_register_page`, `key_problem_page` | `webauthn-register`, `webauthn-error` |
 | `relay_page` | The page of `form_post` |

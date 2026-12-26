@@ -1,0 +1,123 @@
+/// The tokens of a provider that the realm keeps with an account (`storeToken`). A client reads them with the access token of
+/// the user, who needs the role `read-token` of the client `broker`.
+namespace graft.broker.stash
+
+/// Why a client gets no token. `event` is the error of the event, and `reason` says more there than the client hears.
+priv struct Denied { status: u16, message: str, event: str = "identity_provider_error", reason: str = "" }
+
+priv fn deny(status: u16, message: str) -> Denied { Denied { status, message: message.clone() } }
+
+pub fn preflight(stay: hilum.Stay) -> aorta.Reply { stay.guarded(stay.visit.preflight(aorta.Cors { credentials: true, methods: ["GET", "HEAD", "OPTIONS"] })) }
+
+/// `/broker/{alias}/token`
+pub fn answer(stay: hilum.Stay, alias: str) -> aorta.Reply needs { graft.broker.counter.Tools } fails { aorta.Fault } {
+    let report = stay.event(.IdentityProviderRetrieveToken)
+    report.detail("identity_provider", alias)
+    let cors = vein.counter.closed_cors()
+    let text = give(stay, alias, mut report, mut cors) catch {
+        Denied { status, message, event, reason } => {
+            report.detail("reason", if reason.is_empty() { message.clone() } else { reason })
+            stay.record_error(report, event)?
+            let reply = aorta.Reply.empty(status)
+            reply.media = "application/json"
+            reply.body = .Text("{\"errorMessage\":${std.json.encode(message)}}")
+            return stay.visit.with_cors(stay.guarded(move reply), cors)
+        }
+        aorta.Fault { status, error, description } => fail aorta.Fault { status, error, description },
+        clot.Error.NoEntropy | clot.Error.BadKey { .. } | clot.Error.BadSignature | clot.Error.BadToken { .. } | clot.Error.Undecryptable | clot.Error.Unsupported { .. }
+            | clot.Error.BadCredential { .. } | clot.Error.Fault => fail antigen.desk.unsealed(stay, "a key does not work"),
+        problem => fail hilum.trouble(stay.visit, problem),
+    }
+    stay.record(report)?
+    let reply = aorta.Reply.empty(200)
+    reply.media = "application/json"
+    reply.body = .Text(text)
+    stay.visit.with_cors(stay.guarded(move reply), cors).with_header("Cache-Control", "no-cache")
+}
+
+/// Who asks: the id of the user, if the token lets its client read.
+priv fn recognize(stay: hilum.Stay, mut report: hilum.Report, mut cors: aorta.Cors) -> str needs { graft.broker.counter.Tools } fails { Denied, sql.Error, clot.Error, aorta.Fault } {
+    let stranger = deny(400, "Invalid token")
+    let .Some(brought) = vein.proof.brought_by(stay.visit) else { fail stranger }
+    let niche = hilum.Memory.niche()
+    defer niche.close()
+    let address = vein.realm.address_of(stay)
+    let .Some(claims) = vein.check.read(niche, address, stay.estate.id, stay.estate.version, brought.token)? else { fail stranger }
+    let .Some(plan) = move vein.borrow_plan(stay, claims.client_id ?? "")? else { fail stranger }
+    defer std.sync.Shared.release(move plan)
+    let now = stem.key.wall_ms()
+    let found: Result<(vein.mapper.Login, aorta.Cors), Denied> = std.sync.Shared.with(plan, { own => try examine(stay, address, own, claims, brought, now) })
+    let (login, open) = found?
+    report.client(claims.client_id ?? "")
+    report.user(login.session.user_id)
+    cors = open.clone()
+    if !(claims.client_roles.get_cloned("broker") ?? []).contains("read-token") {
+        fail Denied { status: 403, message: "Client not authorized to retrieve tokens from identity provider", event: "unauthorized_client", reason: "Client not authorized to retrieve tokens for provider" }
+    }
+    login.session.user_id.clone()
+}
+
+priv fn examine(stay: hilum.Stay, address: vein.Address, plan: vein.plan.Plan, claims: vein.claim.Claims, brought: vein.proof.Brought, now: i64) -> (vein.mapper.Login, aorta.Cors)
+    needs { graft.broker.counter.Tools } fails { Denied }
+{
+    let login = try {
+        let proof = vein.proof.of_token(stay, plan.client, claims, brought, now)?
+        vein.check.accept(address, plan, claims, now, proof)?
+    } catch { _ => fail deny(400, "Invalid token") }
+    (login, vein.counter.cors_for(stay, plan.client))
+}
+
+priv fn give(stay: hilum.Stay, alias: str, mut report: hilum.Report, mut cors: aorta.Cors) -> str needs { graft.broker.counter.Tools } fails { Denied, sql.Error, clot.Error, aorta.Fault } {
+    if !aorta.Genome.is_on(.IdentityBrokeringApiV1) { fail deny(400, "Identity Brokering API feature not enabled") }
+    let user_id = recognize(stay, mut report, mut cors)?
+    stay.visit.check_origin(cors)?
+    let .Some(provider) = graft.broker.find(stay.estate.id, alias)? else { fail deny(502, "Identity Provider [$alias] not found.") }
+    if !(provider.store_token ?? false) { fail deny(400, "Identity provider does not support this operation") }
+    if !marrow.credential.identities(stay.estate.id, user_id)?.any({ own => own.identity_provider == .Some(alias.clone()) }) { fail deny(400, "User is not associated with identity provider") }
+    let .Some(kept) = marrow.credential.identity_token(stay.estate.id, user_id, alias)? else { fail deny(404, "No token stored for user with associated identity provider") }
+    fresh(stay, provider, user_id, kept)?
+}
+
+/// How long a token must still count, in seconds, unless `minValidityToken` says otherwise.
+priv const MIN_VALIDITY: i64 = 5
+
+/// The kept tokens, or new ones if they have run out and there is a refresh token.
+priv fn fresh(stay: hilum.Stay, provider: plasma.IdentityProvider, user_id: str, kept: str) -> str needs { graft.broker.counter.Tools } fails { Denied, sql.Error, clot.Error } {
+    let .Some(.Map(old)) = vein.claim.Claim.parse(kept) else { return kept.clone() }
+    let now = stem.key.wall_ms()
+    let ends = if old.get_cloned("accessTokenExpiration") is .Some(own) { antigen.level.number(.Some(own.text())) ?? 0 } else { 0 }
+    let min = antigen.level.number(.Some(graft.broker.setting(provider, "minValidityToken"))) ?? MIN_VALIDITY
+    let renewal = vein.claim.text_of(old.get_cloned("refresh_token"))
+    if ends == 0 || ends >= (now / 1_000).saturating_add(min) || renewal.is_empty() { return kept.clone() }
+    let alias = provider.alias.clone() ?? ""
+    let made = try renew(stay, provider, renewal, kept, now)
+    if made is .Ok(text) {
+        // Of two requests at once, the tokens of the first one stay. Those of the other count as well.
+        let _ = marrow.credential.renew_identity_token(stay.estate.id, user_id, alias, kept, text)?
+        return text.clone()
+    }
+    let why: str = if made is .Err(refusal) { refusal.why.clone() } else { "" }
+    // Another request may have used the refresh token up, and keeps what it got for it.
+    let there = marrow.credential.identity_token(stay.estate.id, user_id, alias)?
+    if there is .Some(own) && own != kept { return own.clone() }
+    std.Log.warn("the tokens of an identity provider cannot be renewed", [.Str("hemlock.realm", stay.estate.name), .Str("hemlock.identity_provider", alias), .Str("error.message", why)])
+    fail deny(502, "Unable to refresh token")
+}
+
+priv fn renew(stay: hilum.Stay, provider: plasma.IdentityProvider, renewal: str, kept: str, now: i64) -> str needs { graft.broker.counter.Tools } fails { graft.broker.Refusal } {
+    let server = "provider ${provider.internal_id ?? ""}"
+    trocar.Clamp.enter(server) catch { trocar.Busy {} => fail graft.broker.refuse("too many logins wait for other servers") }
+    defer trocar.Clamp.leave(server)
+    let answer = graft.broker.seal.send(stay, provider, graft.broker.setting(provider, "tokenUrl"), [("refresh_token", renewal.clone()), ("grant_type", "refresh_token")], now) catch {
+        graft.broker.Refusal { status, key, why } => fail graft.broker.Refusal { status, key, why },
+        _ => fail graft.broker.refuse("the realm cannot say who it is"),
+    }
+    if answer.status < 200 || answer.status >= 300 { fail graft.broker.refuse("the token endpoint answered with ${answer.status}") }
+    let text = answer.text() catch { _ => fail graft.broker.refuse("the answer of the token endpoint is not text") }
+    let .Some(.Map(new)) = vein.claim.Claim.parse(text) else { fail graft.broker.refuse("the answer of the token endpoint is not JSON") }
+    if new.contains("error") || vein.claim.text_of(new.get_cloned("access_token")).is_empty() { fail graft.broker.refuse("the token endpoint gave no access token") }
+    let own = new
+    let lasts = if own.get_cloned("expires_in") is .Some(count) { antigen.level.number(.Some(count.text())) ?? 0 } else { 0 }
+    if lasts > 0 { own.insert("accessTokenExpiration", vein.claim.Claim.number((now / 1_000).saturating_add(lasts))) }
+    graft.broker.reception.with_old_refresh(vein.claim.encode(own), kept)
+}

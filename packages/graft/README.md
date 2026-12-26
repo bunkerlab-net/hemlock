@@ -35,6 +35,15 @@ A login that waits for a provider holds a worker, so it takes a place of `trocar
 
 Mappers run twice: before anybody looks for the user, and in the transaction that stores the login. `FORCE` follows the provider at each login, `IMPORT` only fills a new user, and `LEGACY` takes roles away without giving any. A role or group with rights over the realm needs `allowAdminRoleMapping`. A mapper cannot give a user the name or the address of somebody else: the old one stays, and the log says so. If a mapper sets another address, the provider's word that it has checked an address does not count for it.
 
+## After the login
+
+| What | How it goes |
+|---|---|
+| Logout here | The session ends first. Then the provider hears of it: from this server with `backchannelSupported`, and otherwise from the browser on its way. A provider that does not answer holds nobody up. The way back, `/broker/{alias}/endpoint/logout_response`, carries what the client asked for, sealed in `state` |
+| Logout at the provider | A logout token at `/protocol/openid-connect/logout/backchannel-logout`, or `k_logout` from a Keycloak, ends the sessions that came from there. The signature always counts, also without `validateSignature` |
+| Kept tokens | `/broker/{alias}/token` gives them to a client whose access token has the role `read-token` of the client `broker`. It renews them `minValidityToken` seconds before they run out. Of two renewals at once, one is kept |
+| Links | `kc_action=idp_link:ALIAS` asks the user, goes to the provider, and links the account that comes back, unless somebody else has it. The older address `/broker/{alias}/link` is off, as in a new Keycloak |
+
 ## To add a provider
 
 Add its kind to `graft.broker.Kind`, and say in `graft.broker.voyage` where the browser goes and what comes back: a `Guest`. The flows, the mappers, the links and the session are the same for all of them.
@@ -51,7 +60,9 @@ Add its kind to `graft.broker.Kind`, and say in `graft.broker.voyage` where the 
 | `broker_token.blood` | Tokens of the provider |
 | `broker_reception.blood` | Who a guest is here, and the link |
 | `broker_mapper.blood` | What mappers do with the claims |
+| `broker_farewell.blood` | Logouts that begin at a provider. `vein.farewell` and `vein.parting` have those that begin here |
+| `broker_stash.blood` | Kept tokens |
 
 ## Tests
 
-`packages/heart/src/graft_tests.blood` has a provider that says whatever a test wants. `graft_address_tests.blood` is about addresses, and `graft_seal_tests.blood` about `clientAuthMethod` and new keys. The walks `graft`, `guest`, `kinship` and `heirloom` come from a real Keycloak, with one realm as the provider of another: see `scripts/walks-grafts.sh`.
+`packages/heart/src/graft_tests.blood` has a provider that says whatever a test wants. `graft_address_tests.blood` is about addresses, `graft_seal_tests.blood` about `clientAuthMethod` and new keys, and `graft_farewell_tests.blood` about what follows a login. The walks `graft`, `guest`, `kinship`, `heirloom` and `severance` come from a real Keycloak, with one realm as the provider of another: see `scripts/walks-grafts.sh`.

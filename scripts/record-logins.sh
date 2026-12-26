@@ -175,7 +175,7 @@ read_page='
 def entities: gsub("&lt;"; "<") | gsub("&gt;"; ">") | gsub("&quot;"; "\"") | gsub("&#39;"; "\u0027") | gsub("&nbsp;"; " ") | gsub("&amp;"; "&");
 def attribute($name): ([scan("[ \"]" + $name + "=\"([^\"]*)\"")] | .[0][0]? | select(. != null) | entities) // null;
 def plain: gsub("<[^>]*>"; "") | entities | gsub("\\s+"; " ") | gsub("^ | $"; "");
-def hidden: ["session_code", "tab_id", "code", "session_state", "id_token", "access_token", "auth_session_id", "response", "kc_state_checker",
+def hidden: ["session_code", "tab_id", "code", "session_state", "id_token", "id_token_hint", "access_token", "auth_session_id", "response", "kc_state_checker",
     "totpSecret", "generatedRecoveryAuthnCodes", "generatedAt"];
 def client_data: try (gsub("-"; "+") | gsub("_"; "/") | @base64d | fromjson | tojson) catch "?";
 # What a link in a mail is signed for. The time is in minutes. Keycloak writes the first login twice.
