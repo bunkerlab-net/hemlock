@@ -14,7 +14,7 @@ Hemlock is at an early stage and is not ready for production. There is no releas
 
 | Area | Works today | Missing today |
 |---|---|---|
-| Login | Passwords, one-time codes, recovery codes, security keys, passkeys | Login through identity providers |
+| Login | Passwords, one-time codes, recovery codes, security keys, passkeys, OpenID Connect and OAuth 2.0 identity providers | SAML and social identity providers, logout at an identity provider |
 | Self-service | Registration, password reset, required actions | Account console |
 | OpenID Connect | Code flow, refresh tokens, client credentials, password grant, logout, DPoP, PAR, device flow, CIBA, token exchange | Client registration, assertions of identity providers as a grant |
 | SAML | Nothing | All of it |

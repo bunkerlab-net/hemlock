@@ -17,6 +17,8 @@ Two ways to use users from elsewhere. An identity provider sends the user to ano
 | FED-IDP-08 | `jwt-authorization-grant` | Trust for assertions in the JWT bearer grant; not a login | `services/src/main/java/org/keycloak/broker/jwtauthorizationgrant/JWTAuthorizationGrantIdentityProviderFactory.java` | default | graft | missing |
 | FED-IDP-09 | `default-trust` | Trust material (JWKS URL, key or X.509 certificates) that others refer to | `services/src/main/java/org/keycloak/broker/trust/DefaultTrustIdentityProviderFactory.java` | default | graft | missing |
 
+`oidc` and `keycloak-oidc` are partly there. Users can log in with them, and the mappers work. The logout at the provider, `k_logout` and the refresh of stored tokens are missing.
+
 ## Social providers
 
 
@@ -69,7 +71,7 @@ Two ways to use users from elsewhere. An identity provider sends the user to ano
 
 | ID | Feature | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
-| FED-BRK-01 | First login | Create or link the local user through the first broker login flow | `services/src/main/java/org/keycloak/services/resources/IdentityBrokerService.java` | default | graft | missing |
+| FED-BRK-01 | First login | Create or link the local user through the first broker login flow | `services/src/main/java/org/keycloak/services/resources/IdentityBrokerService.java` | default | graft | done |
 | FED-BRK-02 | Account linking | From the account console, by `kc_action=idp_link:<alias>`, or by the legacy link endpoint | `services/src/main/java/org/keycloak/broker/provider/IdpLinkAction.java` | default | graft | missing |
 | FED-BRK-03 | Token retrieval | Read the stored external token (HTTP-BROKER-06 and HTTP-BROKER-07) | `services/src/main/java/org/keycloak/services/resources/IdentityBrokerService.java` | default | graft | missing |
 | FED-BRK-04 | Organization providers | A provider can belong to an organization with email domains and automatic membership | `services/src/main/java/org/keycloak/organization/authentication/authenticators/broker/IdpOrganizationAuthenticatorFactory.java` | default | graft | missing |
