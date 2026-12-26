@@ -50,7 +50,7 @@ The server runs as the user `hemlock`, number 65532, and never as root. `/home/h
 
 ## Install the chart
 
-Use Kubernetes 1.33 or later with native sidecars, Istio sidecar injection, the metrics API, and a CNI or controller that enforces `NetworkPolicy`. The chart uses Istio `Gateway` and `VirtualService` with the existing `istio: ingressgateway` deployment. This avoids separate Gateway API CRDs and limits retries to reads.
+Use Kubernetes 1.33 or later with native sidecars, Istio sidecar injection, the metrics API, and a CNI or controller that enforces `NetworkPolicy`. The chart uses Istio `Gateway`, `VirtualService` and `DestinationRule` with the existing `istio: ingressgateway` deployment. This avoids separate Gateway API CRDs and limits retries to reads.
 
 Local traffic uses HTTP on port 80. To terminate TLS at the gateway, create a TLS Secret in the ingress gateway namespace, set `gateway.tls.credentialName` to its name, and set `gateway.tls.enabled=true`. The gateway redirects HTTP to HTTPS on port 443 and requires TLS 1.2 or later.
 
