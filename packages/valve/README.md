@@ -18,7 +18,7 @@ match move valve.greet(options, settings, authorization, memory, takes_ticket)? 
 }
 
 // A password. One clamp for the whole replica, shared with `trocar` and `antigen`.
-provide { trocar.Clamp.Live(places, trocar.share_of_one(options.places())) } {
+provide { trocar.Clamp.Live(places, options.places()) } {
     match valve.check_password(options, settings, username, password)? {
         .Match { principal } => { /* the password is right */ }
         .Mismatch { reason } => { /* the same answer for every reason, and log it */ }

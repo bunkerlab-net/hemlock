@@ -38,7 +38,7 @@ The LDAP client of Hemlock, and the rules by which Keycloak reads and writes a d
 
 ```blood
 fn serve(options: antigen.HemostatOptions, places: std.sync.Semaphore) {
-    provide { antigen.Hemostat.Live(options, places), trocar.Clamp.Live(places, trocar.share_of_one(options.places())) } { ... }
+    provide { antigen.Hemostat.Live(options, places), trocar.Clamp.Live(places, options.places()) } { ... }
 }
 
 let options = antigen.HemostatOptions.fit(processors, workers)

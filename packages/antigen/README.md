@@ -274,7 +274,8 @@ workers of each listener free, so that the server still answers everything else.
 seconds, and the next login gets `Busy` at once.
 
 A login that waits for a directory or a Kerberos server holds a worker too. It takes its place from the same `places`
-(`trocar.Clamp`), so both kinds together never have more than three quarters.
+(`trocar.Clamp`), so both kinds together never have more than three quarters. One server gets half of the places, and
+all servers three quarters of them, so a password of our own finds one next to servers that hang.
 
 With 16 workers, 2 hashes at once and 200 logins with `pbkdf2`, a request for something else waited 90 seconds when
 every login could wait, and less than a millisecond when only 10 could.
