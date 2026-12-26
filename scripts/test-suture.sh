@@ -14,7 +14,7 @@ set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 files=${KCC_CHECKOUT:?set KCC_CHECKOUT to a checkout of keycloak-config-cli 6.6.0}
 files=$(cd "$files" && pwd)
-work=$root/target/assay
+work=$root/target/suture-assay
 container=suture-assay-$$
 KEYCLOAK_USER=${KEYCLOAK_USER:-admin}
 KEYCLOAK_PASSWORD=${KEYCLOAK_PASSWORD:-assay-$$-secret}
