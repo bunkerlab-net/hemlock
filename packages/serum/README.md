@@ -48,9 +48,9 @@ A door with `need: .Later` decides itself, because its right depends on the body
 
 1. `rejuvenate.blood` gives the file of an older Keycloak the form of today.
 2. `read_in` checks everything, adds what every realm has, and makes the keys and password hashes.
-3. `take_in`, `settlers.blood` and `finish_in` store the realm in one transaction, with 1,000 users at a time.
+3. `take_in`, `settlers.blood` and `finish_in` store the realm in one transaction, with 1,000 users at a time. The master realm comes last, because changes to it wait from then on.
 
-Each step can add a note about what was left out or is not used yet. The notes end up in the log.
+`implant.blood` adds the parts of a file to a realm that exists (`partialImport`). Each step can add a note about what was left out or is not used yet. The notes end up in the log.
 
 ## Adding a door
 
