@@ -81,7 +81,7 @@ The tests take 31 recorded walks through a login of Keycloak 26.8.4, with its re
 | A profile form that is refused | Changes nothing, not even what the user has to do next. |
 | The key of a new one-time code device | Comes from the login. A form with another key counts as a wrong code. |
 | Deleting the own account | Also ends the cookies of the login at once. |
-| Logout with an identity provider | The session here ends before the provider hears of it, so its event comes first too. Keycloak waits for the browser to come back. Without an ID token the provider hears nothing from this server, because it would not know whose session that was. |
+| Logout with an identity provider | The session here ends before the provider hears of it, so its event comes first too. Where this server tells the provider, it does so in the background, so a provider that is down holds up no logout. Keycloak waits for the browser to come back. Without an ID token the provider hears nothing from this server, because it would not know whose session that was. |
 | A link by `idp_link` | The session stays one of the provider through which the user logged in. A logout does not go to the provider of the link. |
 | `/broker/{alias}/link` | Always answers as in a Keycloak without `allow-client-initiated-account-linking`: status 400 and the error `not_allowed`. |
 | reCAPTCHA | If Google does not answer, nobody can register. |
