@@ -1,4 +1,4 @@
-# shellcheck shell=bash disable=SC2154,SC1010
+# shellcheck shell=bash disable=SC2154,SC1010,SC2016
 # The walks through logins at identity providers. The provider is a second realm of the same server, which the
 # setting `peer` describes. `scripts/record-logins.sh` reads this file, and has the functions.
 
@@ -341,5 +341,87 @@ if begin kinship "$(realm_of "[$app]" "$(list "$(person dee)" "$(person eve)" "$
     follow h1
     ties hal
     state hal
+    finish
+fi
+
+# gene ALIAS NAME TYPE KEY=VALUE... A mapper of a provider.
+gene() {
+    local alias=$1 name=$2 type=$3
+    shift 3
+    jq --null-input --compact-output --arg alias "$alias" --arg name "$name" --arg type "$type" '{name: $name, identityProviderAlias: $alias, identityProviderMapper: $type,
+        config: ($ARGS.positional | map(capture("^(?<key>[^=]*)=(?<value>.*)$")) | from_entries)}' --args "$@"
+}
+open_profile='{"attributes":[{"name":"username","permissions":{"view":["admin","user"],"edit":["admin","user"]}},{"name":"email","permissions":{"view":["admin","user"],"edit":["admin","user"]}},{"name":"firstName","permissions":{"view":["admin","user"],"edit":["admin","user"]}},{"name":"lastName","permissions":{"view":["admin","user"],"edit":["admin","user"]}}],"unmanagedAttributePolicy":"ENABLED"}'
+blue='claims=[{"key":"department","value":"blue"}]'
+
+# What the mappers make of a new user, of one who comes back with other claims, and of one who was there before.
+if begin heirloom "$(realm_of "[$app]" "$(list \
+        "$(person ann "{\"realmRoles\":[\"silver\",\"bronze\",\"copper\",\"base\"],\"groups\":[\"/north\"],\"attributes\":{\"department\":[\"none\"],\"old\":[\"none\"]},\"federatedIdentities\":[{\"identityProvider\":\"kin\",\"userId\":\"$ann\",\"userName\":\"ann\"},{\"identityProvider\":\"past\",\"userId\":\"$ann\",\"userName\":\"ann\"}]}")")" "$(plus \
+    "{\"profile\":$open_profile,\"roles\":{\"realm\":[{\"name\":\"gold\"},{\"name\":\"silver\"},{\"name\":\"bronze\"},{\"name\":\"copper\"},{\"name\":\"base\"},{\"name\":\"tin\"}]},\"groups\":[{\"name\":\"north\"},{\"name\":\"south\"}]}" \
+    "{\"peer\":$(peer heirloom "$(list "$(person ann "{\"id\":\"$ann\",\"attributes\":{\"department\":[\"red\"]}}")" "$(person bea '{"realmRoles":["smith"],"attributes":{"department":["blue"]}}')" "$(person dan '{"realmRoles":["smith"]}')")" \
+        "{\"profile\":$open_profile,\"roles\":{\"realm\":[{\"name\":\"smith\"}]},\"clients\":[{\"clientId\":\"hemlock\",\"secret\":\"s3cret\",\"redirectUris\":[\"http://localhost:8080/realms/heirloom/broker/*\"],\"protocolMappers\":[{\"name\":\"department\",\"protocol\":\"openid-connect\",\"protocolMapper\":\"oidc-usermodel-attribute-mapper\",\"config\":{\"user.attribute\":\"department\",\"claim.name\":\"department\",\"jsonType.label\":\"String\",\"id.token.claim\":\"true\",\"access.token.claim\":\"true\",\"userinfo.token.claim\":\"true\"}}]}]}")}" \
+    "{\"identityProviders\":$(list "$(donor heirloom kin '{"providerId":"keycloak-oidc"}')" "$(donor heirloom past '{"config":{"syncMode":"LEGACY"}}')")}" \
+    "{\"identityProviderMappers\":$(list \
+        "$(gene kin a-attribute oidc-user-attribute-idp-mapper syncMode=FORCE claim=department user.attribute=department)" \
+        "$(gene kin b-first oidc-user-attribute-idp-mapper syncMode=INHERIT claim=department user.attribute=first)" \
+        "$(gene kin c-old oidc-user-attribute-idp-mapper syncMode=LEGACY claim=department user.attribute=old)" \
+        "$(gene kin d-fixed hardcoded-attribute-idp-mapper syncMode=FORCE attribute=origin attribute.value=kin)" \
+        "$(gene kin e-role oidc-role-idp-mapper syncMode=FORCE claim=department claim.value=blue role=silver)" \
+        "$(gene kin f-any oidc-advanced-role-idp-mapper syncMode=IMPORT are.claim.values.regex=true 'claims=[{"key":"department","value":"b.*"}]' role=gold)" \
+        "$(gene kin g-past oidc-advanced-role-idp-mapper syncMode=LEGACY "$blue" role=bronze)" \
+        "$(gene kin h-smith keycloak-oidc-role-to-role-idp-mapper syncMode=FORCE external.role=smith role=copper)" \
+        "$(gene kin i-group oidc-advanced-group-idp-mapper syncMode=FORCE "$blue" group=/north)" \
+        "$(gene kin j-group oidc-hardcoded-group-idp-mapper syncMode=INHERIT group=/south)" \
+        "$(gene kin k-base oidc-hardcoded-role-idp-mapper syncMode=FORCE role=tin)" \
+        "$(gene kin l-power oidc-hardcoded-role-idp-mapper syncMode=FORCE role=realm-management.manage-users)" \
+        "$(gene kin m-name oidc-username-idp-mapper syncMode=FORCE 'template=${ALIAS}.${CLAIM.preferred_username | uppercase}' target=LOCAL)" \
+        "$(gene past a-attribute oidc-user-attribute-idp-mapper syncMode=INHERIT claim=department user.attribute=late)" \
+        "$(gene past b-role oidc-role-idp-mapper syncMode=INHERIT claim=department claim.value=blue role=base)" \
+        "$(gene past c-role oidc-hardcoded-role-idp-mapper syncMode=INHERIT role=gold)" \
+        "$(gene past d-name oidc-username-idp-mapper syncMode=INHERIT 'template=past-${CLAIM.sub}' target=LOCAL)")}")")"; then
+    # Somebody new with everything.
+    go a1 "${want[@]}" kc_idp_hint=kin
+    follow a1
+    follow a1
+    fill a1 username=bea password=pw
+    follow a1
+    follow a1
+    follow a1
+    look kin.bea
+    ties kin.bea
+    # The same person with another claim.
+    change peer bea '{"attributes":{"department":["red"]}}'
+    go b1 "${want[@]}" kc_idp_hint=kin
+    follow b1
+    follow b1
+    fill b1 username=bea password=pw
+    follow b1
+    look kin.bea
+    ties kin.bea
+    # Somebody without the claim.
+    go c1 "${want[@]}" kc_idp_hint=kin
+    follow c1
+    follow c1
+    fill c1 username=dan password=pw
+    follow c1
+    follow c1
+    follow c1
+    look kin.dan
+    ties kin.dan
+    # A user who was there before the mappers, at the provider with old ones first.
+    go d1 "${want[@]}" kc_idp_hint=past
+    follow d1
+    follow d1
+    fill d1 username=ann password=pw
+    follow d1
+    look ann
+    ties ann
+    go e1 "${want[@]}" kc_idp_hint=kin
+    follow e1
+    follow e1
+    fill e1 username=ann password=pw
+    follow e1
+    look kin.ann
+    ties kin.ann
     finish
 fi

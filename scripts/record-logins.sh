@@ -105,7 +105,9 @@ begin() {
     peer=
     if jq --exit-status .peer <<< "$settings" > /dev/null; then
         peer=$walk-idp
-        admin POST "" "$(jq --arg realm "$peer" --argjson usual "$usual" '{enabled: true, sslRequired: "none", requiredActions: $usual.requiredActions} + .peer + {realm: $realm}' <<< "$settings")"
+        admin POST "" "$(jq --arg realm "$peer" --argjson usual "$usual" '.peer as $own | {enabled: true, sslRequired: "none", requiredActions: $usual.requiredActions} + ($own | del(.profile)) + {realm: $realm}
+            | if $own.profile then .components = {"org.keycloak.userprofile.UserProfileProvider": [
+                {providerId: "declarative-user-profile", config: {"kc.user.profile.config": [$own.profile | tojson]}}]} else . end' <<< "$settings")"
     fi
     : > "$work/steps"
     rm -f "$work"/jar-* "$work"/tab-* "$work"/letter-*

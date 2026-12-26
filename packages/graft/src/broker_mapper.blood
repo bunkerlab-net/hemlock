@@ -1,0 +1,380 @@
+/// What the mappers of a provider do with the claims of a guest.
+///
+/// Each mapper works at two moments. [[prepare]] changes what the guest brings, before anybody looks for the user.
+/// [[give]] changes the user: always for a new one, and for a known one as its sync mode says.
+namespace graft.broker.mapper
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    FixedGroup, FixedRole, FixedAttribute, FixedNote,
+    ClaimRole, ClaimsRole, ClaimsGroup, ClaimsNote, ForeignRole, Attribute, Username,
+}
+
+pub fn Kind.of(id: str) -> Option<Kind> {
+    .Some(match id {
+        "oidc-hardcoded-group-idp-mapper" => .FixedGroup,
+        "oidc-hardcoded-role-idp-mapper" => .FixedRole,
+        "hardcoded-attribute-idp-mapper" => .FixedAttribute,
+        "hardcoded-user-session-attribute-idp-mapper" => .FixedNote,
+        "oidc-role-idp-mapper" => .ClaimRole,
+        "oidc-advanced-role-idp-mapper" => .ClaimsRole,
+        "oidc-advanced-group-idp-mapper" => .ClaimsGroup,
+        "oidc-user-session-note-idp-mapper" => .ClaimsNote,
+        "keycloak-oidc-role-to-role-idp-mapper" => .ForeignRole,
+        "oidc-user-attribute-idp-mapper" => .Attribute,
+        "oidc-username-idp-mapper" => .Username,
+        _ => return .None,
+    })
+}
+
+/// When a mapper changes a user who exists already.
+@derive(Copy, Eq, Show)
+priv enum Sync { Never, Legacy, Always }
+
+/// `INHERIT` takes the mode of the provider. A mapper without a mode is an old one.
+priv fn sync_of(provider: plasma.IdentityProvider, mapper: plasma.IdentityProviderMapper) -> Sync {
+    let own = setting(mapper, "syncMode")
+    let mode = if own == "INHERIT" { graft.broker.setting(provider, "syncMode") } else { own }
+    match mode { "FORCE" => .Always, "IMPORT" => .Never, _ => .Legacy }
+}
+
+priv fn setting(mapper: plasma.IdentityProviderMapper, name: str) -> str { if plasma.entry(mapper.config, name) is .Some(text) { text.to_owned() } else { "" } }
+
+priv fn is_on(mapper: plasma.IdentityProviderMapper, name: str) -> bool { std.text.ascii_lower_str(setting(mapper, name)) == "true" }
+
+/// A setting with names and values, such as `[{"key":"a","value":"b"}]`.
+priv fn pairs_in(mapper: plasma.IdentityProviderMapper, name: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if vein.claim.Claim.parse(setting(mapper, name)) is .Some(.List(items)) { for own in items { out.push((own.field("key").word(), own.field("value").word())) } }
+    out
+}
+
+// Claims.
+
+/// The value at a path. `takes_index` lets a part such as `roles[0]` pick an entry, as in the answer of UserInfo.
+priv fn value_at(claims: str, path: str, takes_index: bool) -> Option<vein.claim.Claim> {
+    let .Some(found) = vein.claim.Claim.parse(claims) else { return .None }
+    let own = found
+    for part in vein.claim.split_path(path) {
+        let place: Option<(str, Option<u64>)> = if takes_index { place_of(part) } else { .Some((part.clone(), .None)) }
+        let .Some((name, index)) = place else { return .None }
+        if !(own is .Map(_)) { return .None }
+        own = own.field(name)
+        if index is .Some(at) { own = if own is .List(items) { if at < items.len() { items[at].clone() } else { vein.claim.Claim.Null } } else { own } }
+    }
+    if own is .Null { .None } else { .Some(own) }
+}
+
+/// The name and the number in `roles[0]`.
+priv fn place_of(part: str) -> Option<(str, Option<u64>)> {
+    if !part.ends_with("]") { return .Some((part.clone(), .None)) }
+    let .Ok(open) = try part.find("[") else { return .None }
+    let number: Option<u64> = try std.num.parse_u64(part[open + 1..part.len() - 1].trim())
+    let .Some(at) = number else { return .None }
+    .Some((part[..open].trim().clone(), .Some(at)))
+}
+
+/// The value of a claim: from the access token if the provider sends a JWT, from the ID token, or from UserInfo.
+fn claim_of(guest: antigen.guest.Guest, path: str) -> Option<vein.claim.Claim> {
+    if path.is_empty() { return .None }
+    if value_at(guest.access, path, false) is .Some(value) { return .Some(value) }
+    if value_at(guest.identity, path, false) is .Some(value) { return .Some(value) }
+    if guest.profile.is_empty() || path.ends_with(".") { .None } else { value_at(guest.profile, path, true) }
+}
+
+/// Whether a claim is what the administrator wrote. A list has it if one entry is.
+fn is_value(wanted: str, value: vein.claim.Claim) -> bool {
+    match value {
+        .Text(text) => text == wanted,
+        .Bool(yes) => (std.text.ascii_lower_str(wanted) == "true") == yes,
+        .Number(text) => text == wanted || same_number(text, wanted),
+        .List(items) => items.any({ own => is_value(wanted, own) }),
+        _ => false,
+    }
+}
+
+priv fn same_number(a: str, b: str) -> bool {
+    let (.Ok(one), .Ok(two)) = (try std.num.parse_f64(a), try std.num.parse_f64(b.trim())) else { return false }
+    one == two
+}
+
+/// Whether a claim matches a pattern as a whole. A pattern that cannot be read, or that takes too long, matches nothing.
+fn matches(pattern: str, value: vein.claim.Claim) -> bool {
+    if value is .List(items) { return items.any({ own => matches(pattern, own) }) }
+    let compiled = phenotype.pattern.compile(pattern) catch { _ => return false }
+    compiled.matches(value.text()) is .Yes
+}
+
+/// Whether the guest has every claim of the mapper.
+priv fn has_all(mapper: plasma.IdentityProviderMapper, guest: antigen.guest.Guest) -> bool {
+    let is_pattern = is_on(mapper, "are.claim.values.regex")
+    pairs_in(mapper, "claims").all({ own =>
+        let value = claim_of(guest, own.0)
+        if value is .Some(claim) { if is_pattern { matches(own.1, claim) } else { is_value(own.1, claim) } } else { false }
+    })
+}
+
+/// Whether a mapper that gives a role or a group does so for this guest.
+priv fn applies(kind: Kind, mapper: plasma.IdentityProviderMapper, guest: antigen.guest.Guest) -> bool {
+    match kind {
+        .FixedGroup | .FixedRole => true,
+        .ClaimRole => if claim_of(guest, setting(mapper, "claim")) is .Some(value) { is_value(setting(mapper, "claim.value"), value) } else { false },
+        .ClaimsRole | .ClaimsGroup => has_all(mapper, guest),
+        .ForeignRole => {
+            let wanted = setting(mapper, "external.role")
+            let at = (try wanted.rfind(".")).ok()
+            let (path, name) = if at is .Some(dot) {
+                let owner = wanted[..dot].clone().replace(".", "\\.")
+                ("resource_access.$owner.roles", wanted[dot + 1..].clone())
+            } else { ("realm_access.roles", wanted.clone()) }
+            if value_at(guest.access, path, false) is .Some(value) { is_value(name, value) } else { false }
+        }
+        _ => false,
+    }
+}
+
+// Before anybody looks for the user.
+
+/// Lets all mappers of the provider change what the guest brings, in the order of their names.
+pub fn prepare(mut guest: antigen.guest.Guest, mappers: Vec<plasma.IdentityProviderMapper>) needs { std.sys.Random, std.Log } fails { clot.Error } {
+    for own in mappers {
+        let .Some(kind) = Kind.of(own.identity_provider_mapper ?? "") else { continue }
+        match kind {
+            .FixedAttribute => { let name = setting(own, "attribute"); if !name.is_empty() { guest.set(field_of(name), setting(own, "attribute.value")) } }
+            .Attribute => {
+                let name = field_of(setting(own, "user.attribute"))
+                let values = texts_of(claim_of(guest, setting(own, "claim")))
+                if name.is_empty() { continue }
+                if name == "username" { if !values.is_empty() && !plasma.java.is_blank(values[0]) { guest.set(name, values[0]) } }
+                else if is_field(name) {
+                    if values.is_empty() { continue }
+                    // That the provider has checked one address says nothing about another. That it has not stays.
+                    if name == "email" && guest.email_verified == .Some(true) && std.text.lower(guest.first(name) ?? "") != std.text.lower(values[0]) { guest.email_verified = .None }
+                    guest.set(name, values[0])
+                }
+                else { guest.attributes.insert(name, values) }
+            }
+            .Username => name_guest(mut guest, own)?,
+            _ => {}
+        }
+    }
+    // A note belongs to the session, however the user came to it.
+    note(mut guest, mappers)
+}
+
+/// The fields of a user have one spelling, whatever the administrator wrote.
+priv fn field_of(name: str) -> str { for own in ["username", "email", "firstName", "lastName"] { if name.eq_ignore_ascii_case(own) { return own.clone() } }; name.clone() }
+
+priv fn is_field(name: str) -> bool { name == "username" || name == "email" || name == "firstName" || name == "lastName" }
+
+priv fn texts_of(value: Option<vein.claim.Claim>) -> Vec<str> {
+    match value { .None | .Some(.Null) => [], .Some(.List(items)) => [own.text() for own in items if !(own is .Null)], .Some(own) => [own.text()] }
+}
+
+/// Notes in the session of the user, for the tokens of clients.
+priv fn note(mut guest: antigen.guest.Guest, mappers: Vec<plasma.IdentityProviderMapper>) {
+    for own in mappers {
+        match Kind.of(own.identity_provider_mapper ?? "") {
+            .Some(.FixedNote) => { let name = setting(own, "attribute"); if !name.is_empty() { guest.notes.insert(name, setting(own, "attribute.value")) } }
+            .Some(.ClaimsNote) => {
+                let is_pattern = is_on(own, "are.claim.values.regex")
+                for (name, wanted) in pairs_in(own, "claims") {
+                    if claim_of(guest, name) is .Some(.Text(text)) { if if is_pattern { matches(wanted, .Text(text.clone())) } else { text == wanted } { guest.notes.insert(name.clone(), text.clone()) } }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// `oidc-username-idp-mapper`: a name from a template such as `${ALIAS}.${CLAIM.sub | lowercase}`. Without all of its claims, it
+/// is empty, so that nobody gets half a name.
+priv fn name_guest(mut guest: antigen.guest.Guest, mapper: plasma.IdentityProviderMapper) needs { std.sys.Random, std.Log } fails { clot.Error } {
+    let rest = setting(mapper, "template")
+    let out = ""
+    let is_whole = true
+    loop {
+        let .Ok(start) = try rest.find("$${") else { break }
+        let .Ok(end) = try rest[start..].clone().find("}") else { break }
+        out.push(rest[..start])
+        let inside = rest[start + 2..start + end].clone()
+        rest = rest[start + end + 1..].clone()
+        let bar = (try inside.rfind("|")).ok()
+        let (name, change) = if bar is .Some(at) { (inside[..at].trim().clone(), inside[at + 1..].trim().clone()) } else { (inside.clone(), "") }
+        let value = if name == "ALIAS" { guest.alias.clone() } else if name == "UUID" { clot.random_uuid()? } else if name.starts_with("CLAIM.") {
+            match claim_of(guest, name[6..].clone()) {
+                .None => { is_whole = false; "" }
+                .Some(.List(items)) if items.len() == 1 => items[0].text(),
+                .Some(own) => own.text(),
+            }
+        } else { name.clone() }
+        out.push(match change { "uppercase" => std.text.upper(value), "lowercase" => plasma.java.lower(value), "localpart" => value[..(try value.rfind("@")).ok() ?? value.len()].clone(), _ => value })
+    }
+    out.push(rest)
+    if !is_whole {
+        std.Log.warn("a template for a username has claims that the identity provider does not send", [.Str("hemlock.identity_provider", guest.alias), .Str("hemlock.mapper", mapper.name ?? "")])
+        out = ""
+    }
+    match setting(mapper, "target") {
+        "BROKER_ID" => { guest.id = out }
+        "BROKER_USERNAME" => { guest.name = out }
+        _ => guest.set("username", out),
+    }
+}
+
+// The user.
+
+/// What the mappers have given in this login. A role that one of them gives stays, whatever the next one says.
+priv struct Given { roles: Vec<str> = [], groups: Vec<str> = [] }
+
+/// Lets the mappers change the user, in the transaction of the caller. `is_new` is for a user whom this login has made.
+pub fn give(realm_id: str, user_id: str, provider: plasma.IdentityProvider, mappers: Vec<plasma.IdentityProviderMapper>, guest: antigen.guest.Guest, is_new: bool)
+    needs { sql.Db, std.Log } fails { sql.Error }
+{
+    let given = Given {}
+    for own in mappers {
+        let .Some(kind) = Kind.of(own.identity_provider_mapper ?? "") else { continue }
+        let mode: Sync = if is_new { .Always } else { sync_of(provider, own) }
+        if mode is .Never { continue }
+        match kind {
+            .FixedRole | .ClaimRole | .ClaimsRole | .ForeignRole => give_role(realm_id, user_id, provider, own, kind, applies(kind, own, guest), is_new, mode, mut given)?,
+            .FixedGroup | .ClaimsGroup => join(realm_id, user_id, provider, own, applies(kind, own, guest), is_new, mut given)?,
+            // A new user has all of it from [[prepare]].
+            .FixedAttribute => { if !is_new { put(realm_id, user_id, field_of(setting(own, "attribute")), [setting(own, "attribute.value")], false)? } }
+            .Attribute => { if !is_new { put(realm_id, user_id, field_of(setting(own, "user.attribute")), texts_of(claim_of(guest, setting(own, "claim"))), is_on(own, "allow.nullable.property"))? } }
+            .Username => { if mode is .Always && !is_new { rename(realm_id, user_id, own, guest)? } }
+            .FixedNote | .ClaimsNote => {}
+        }
+    }
+}
+
+/// An old mapper (`LEGACY`) only takes a role away, and gives none to a user who exists.
+priv fn give_role(
+    realm_id: str, user_id: str, provider: plasma.IdentityProvider, mapper: plasma.IdentityProviderMapper, kind: Kind, is_due: bool, is_new: bool, mode: Sync, mut given: Given,
+) needs { sql.Db, std.Log } fails { sql.Error } {
+    let name = setting(mapper, "role")
+    let .Some(role) = role_called(realm_id, name)? else { return lament(realm_id, mapper, "there is no role $name") }
+    let id = role.id.clone() ?? ""
+    if is_administrative(realm_id, role)? && !graft.broker.is_on(provider, "allowAdminRoleMapping") { return lament(realm_id, mapper, "the role $name is for administrators, and allowAdminRoleMapping is off") }
+    if mode is .Legacy {
+        if (kind is .ClaimRole | .ClaimsRole) && !is_due { marrow.user.remove_role(realm_id, user_id, id)? }
+        return
+    }
+    if is_due {
+        given.roles.push(id.clone())
+        marrow.user.add_role(realm_id, user_id, id)?
+    } else if !is_new && !given.roles.contains(id) { marrow.user.remove_role(realm_id, user_id, id)? }
+}
+
+priv fn join(realm_id: str, user_id: str, provider: plasma.IdentityProvider, mapper: plasma.IdentityProviderMapper, is_due: bool, is_new: bool, mut given: Given) needs { sql.Db, std.Log } fails { sql.Error } {
+    // Groups of organizations come with organizations.
+    if setting(mapper, "groupType") == "ORGANIZATION" { return }
+    let path = setting(mapper, "group")
+    let .Some(group) = marrow.group.find_by_path(realm_id, path)? else { return lament(realm_id, mapper, "there is no group $path") }
+    let id = group.id.clone() ?? ""
+    if has_administrators(realm_id, group)? && !graft.broker.is_on(provider, "allowAdminRoleMapping") { return lament(realm_id, mapper, "the group $path has roles for administrators, and allowAdminRoleMapping is off") }
+    if is_due {
+        given.groups.push(id.clone())
+        marrow.user.join_group(realm_id, user_id, id, .Unmanaged)?
+    } else if !is_new && !given.groups.contains(id) { marrow.user.leave_group(realm_id, user_id, id)? }
+}
+
+priv fn lament(realm_id: str, mapper: plasma.IdentityProviderMapper, why: str) needs { std.Log } {
+    std.Log.warn("a mapper of an identity provider does nothing", [.Str("hemlock.realm_id", realm_id), .Str("hemlock.mapper", mapper.name ?? ""), .Str("error.message", why)])
+}
+
+/// How many dots of a name can be the one between a client and its role.
+priv const MAX_DOTS: u64 = 25
+
+/// A role as settings write it: `role`, or `client.role`, where both can have dots.
+pub fn role_called(realm_id: str, name: str) -> Option<plasma.Role> needs { sql.Db } fails { sql.Error } {
+    if name.is_empty() { return .None }
+    let end = name.len()
+    for _ in 0..MAX_DOTS {
+        let .Ok(dot) = try name[..end].rfind(".") else { return marrow.role.find_by_name(realm_id, .None, name)? }
+        if marrow.client.find_by_client_id(realm_id, name[..dot])? is .Some(client) { return marrow.role.find_by_name(realm_id, client.id.clone(), name[dot + 1..])? }
+        end = dot
+    }
+    .None
+}
+
+/// The roles that let somebody administrate a realm.
+priv const FOR_ADMINISTRATORS: [str; 24] = [
+    "admin", "create-realm", "realm-admin", "impersonation", "create-client", "view-realm", "view-users", "view-clients", "view-events", "view-identity-providers", "view-authorization", "view-organizations",
+    "manage-realm", "manage-users", "manage-clients", "manage-events", "manage-identity-providers", "manage-authorization", "manage-organizations",
+    "query-users", "query-clients", "query-realms", "query-groups", "query-organizations",
+]
+
+priv fn is_for_administrators(realm_id: str, role: plasma.Role) -> bool needs { sql.Db } fails { sql.Error } {
+    if !FOR_ADMINISTRATORS.any({ name => role.name == .Some(name.clone()) }) { return false }
+    let is_master = (marrow.realm.settings(realm_id)? ?? plasma.Realm {}).realm == .Some(stem.MASTER.clone())
+    if !(role.client_role ?? false) { return is_master }
+    let .Some(client) = marrow.client.find(realm_id, role.container_id ?? "")? else { return false }
+    let client_id = client.client_id ?? ""
+    client_id == "realm-management" || is_master && client_id.ends_with("-realm")
+}
+
+/// Whether the role is one of them, or has one inside.
+pub fn is_administrative(realm_id: str, role: plasma.Role) -> bool needs { sql.Db } fails { sql.Error } {
+    let open: Vec<plasma.Role> = [role.clone()]
+    let seen: Vec<str> = []
+    loop {
+        let .Ok(own) = try open.pop() else { break }
+        let id = own.id.clone() ?? ""
+        if seen.contains(id) { continue }
+        seen.push(id.clone())
+        if is_for_administrators(realm_id, own)? { return true }
+        for child in marrow.role.children(realm_id, id)? { open.push(child.clone()) }
+    }
+    false
+}
+
+/// Whether the group or one above it gives such a role.
+pub fn has_administrators(realm_id: str, group: plasma.Group) -> bool needs { sql.Db } fails { sql.Error } {
+    let own = group.clone()
+    loop {
+        let id = own.id.clone() ?? ""
+        for role in marrow.group.roles_of(realm_id, [id.clone()])?.get_cloned(id) ?? [] { if is_administrative(realm_id, role)? { return true } }
+        let .Some(parent) = own.parent_id.clone() else { return false }
+        let .Some(above) = marrow.group.find(realm_id, parent)? else { return false }
+        own = above
+    }
+}
+
+/// Stores the values of an attribute of a user who exists. `takes_nothing` lets no value empty a field.
+priv fn put(realm_id: str, user_id: str, name: str, values: Vec<str>, takes_nothing: bool) needs { sql.Db, std.Log } fails { sql.Error } {
+    if name.is_empty() { return }
+    let first: Option<str> = if values.is_empty() { .None } else { .Some(values[0].clone()) }
+    if is_field(name) {
+        if first.is_none() && (!takes_nothing || name == "username") { return }
+        let text = first ?? ""
+        match name {
+            "username" => if !plasma.java.is_blank(text) { change_name(realm_id, user_id, text)? },
+            "email" => marrow.user.update(realm_id, user_id, plasma.User { email: .Some(plasma.java.lower(text)) })?,
+            "firstName" => marrow.user.update(realm_id, user_id, plasma.User { first_name: .Some(text) })?,
+            _ => marrow.user.update(realm_id, user_id, plasma.User { last_name: .Some(text) })?,
+        }
+        return
+    }
+    let user = marrow.user.find(realm_id, user_id)? ?? plasma.User {}
+    let all = user.attributes ?? std.BTreeMap.new()
+    if (all.get_cloned(name) ?? []) == values { return }
+    if values.is_empty() { let _ = all.remove(name) } else { all.insert(name.clone(), values.clone()) }
+    marrow.user.update(realm_id, user_id, plasma.User { attributes: .Some(all) })?
+}
+
+/// A name that somebody else has stays theirs.
+priv fn change_name(realm_id: str, user_id: str, name: str) needs { sql.Db, std.Log } fails { sql.Error } {
+    let own = plasma.java.lower(name)
+    if marrow.user.claim(realm_id, [own.clone()])?.any({ other => other.id != user_id }) { return std.Log.warn("a mapper of an identity provider cannot change a username, because somebody else has the new one", [.Str("hemlock.realm_id", realm_id), .Str("hemlock.user_id", user_id)]) }
+    marrow.user.update(realm_id, user_id, plasma.User { username: .Some(own) })?
+}
+
+priv fn rename(realm_id: str, user_id: str, mapper: plasma.IdentityProviderMapper, guest: antigen.guest.Guest) needs { sql.Db, std.Log } fails { sql.Error } {
+    let target = setting(mapper, "target")
+    if target == "BROKER_ID" || target == "BROKER_USERNAME" { return }
+    let realm = marrow.realm.settings(realm_id)? ?? plasma.Realm {}
+    let name = guest.first("username") ?? ""
+    if (realm.registration_email_as_username ?? false) || plasma.java.is_blank(name) { return }
+    change_name(realm_id, user_id, name)?
+}

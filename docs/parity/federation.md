@@ -9,7 +9,7 @@ Two ways to use users from elsewhere. An identity provider sends the user to ano
 |---|---|---|---|---|---|---|
 | FED-IDP-01 | `oidc` | Any OpenID Connect provider | `services/src/main/java/org/keycloak/broker/oidc/OIDCIdentityProviderFactory.java` | default | graft | missing |
 | FED-IDP-02 | `keycloak-oidc` | Another Keycloak; also reads roles from the access token and accepts `k_logout` | `services/src/main/java/org/keycloak/broker/oidc/KeycloakOIDCIdentityProviderFactory.java` | default | graft | missing |
-| FED-IDP-03 | `oauth2` | An OAuth 2.0 server with a user info endpoint and configurable claim names | `services/src/main/java/org/keycloak/broker/oauth/OAuth2IdentityProviderFactory.java` | default | graft | missing |
+| FED-IDP-03 | `oauth2` | An OAuth 2.0 server with a user info endpoint and configurable claim names | `services/src/main/java/org/keycloak/broker/oauth/OAuth2IdentityProviderFactory.java` | default | graft | done |
 | FED-IDP-04 | `saml` | A SAML 2.0 identity provider | `services/src/main/java/org/keycloak/broker/saml/SAMLIdentityProviderFactory.java` | default | graft | missing |
 | FED-IDP-05 | `oid4vp` | A wallet that presents a credential (OpenID for Verifiable Presentations) | `services/src/main/java/org/keycloak/broker/oid4vp/OID4VPIdentityProviderFactory.java` | experimental | graft | missing |
 | FED-IDP-06 | `kubernetes` | Trust for Kubernetes service account tokens as client assertions; not a login | `services/src/main/java/org/keycloak/broker/kubernetes/KubernetesIdentityProviderFactory.java` | default | graft | missing |
@@ -81,17 +81,17 @@ Two ways to use users from elsewhere. An identity provider sends the user to ano
 
 | ID | Mapper id | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
-| FED-MAP-01 | `oidc-hardcoded-group-idp-mapper` | Fixed group; works for every provider | `services/src/main/java/org/keycloak/broker/provider/HardcodedGroupMapper.java` | default | graft | missing |
-| FED-MAP-02 | `oidc-hardcoded-role-idp-mapper` | Fixed role; works for every provider | `services/src/main/java/org/keycloak/broker/provider/HardcodedRoleMapper.java` | default | graft | missing |
-| FED-MAP-03 | `hardcoded-attribute-idp-mapper` | Fixed user attribute; works for every provider | `services/src/main/java/org/keycloak/broker/provider/HardcodedAttributeMapper.java` | default | graft | missing |
-| FED-MAP-04 | `hardcoded-user-session-attribute-idp-mapper` | Fixed session note; works for every provider | `services/src/main/java/org/keycloak/broker/provider/HardcodedUserSessionAttributeMapper.java` | default | graft | missing |
-| FED-MAP-05 | `oidc-role-idp-mapper` | Role if a claim has a value | `services/src/main/java/org/keycloak/broker/oidc/mappers/ClaimToRoleMapper.java` | default | graft | missing |
-| FED-MAP-06 | `oidc-advanced-role-idp-mapper` | Role if several claims match, with regular expressions | `services/src/main/java/org/keycloak/broker/oidc/mappers/AdvancedClaimToRoleMapper.java` | default | graft | missing |
-| FED-MAP-07 | `oidc-advanced-group-idp-mapper` | Group if several claims match, with regular expressions | `services/src/main/java/org/keycloak/broker/oidc/mappers/AdvancedClaimToGroupMapper.java` | default | graft | missing |
-| FED-MAP-08 | `oidc-user-session-note-idp-mapper` | Claims to session notes | `services/src/main/java/org/keycloak/broker/oidc/mappers/ClaimToUserSessionNoteMapper.java` | default | graft | missing |
-| FED-MAP-09 | `keycloak-oidc-role-to-role-idp-mapper` | Role of the external Keycloak to a local role | `services/src/main/java/org/keycloak/broker/oidc/mappers/ExternalKeycloakRoleToRoleMapper.java` | default | graft | missing |
-| FED-MAP-10 | `oidc-user-attribute-idp-mapper` | Claim to a user attribute | `services/src/main/java/org/keycloak/broker/oidc/mappers/UserAttributeMapper.java` | default | graft | missing |
-| FED-MAP-11 | `oidc-username-idp-mapper` | User name or broker id from a template such as `${ALIAS}.${CLAIM.sub}` | `services/src/main/java/org/keycloak/broker/oidc/mappers/UsernameTemplateMapper.java` | default | graft | missing |
+| FED-MAP-01 | `oidc-hardcoded-group-idp-mapper` | Fixed group; works for every provider | `services/src/main/java/org/keycloak/broker/provider/HardcodedGroupMapper.java` | default | graft | done |
+| FED-MAP-02 | `oidc-hardcoded-role-idp-mapper` | Fixed role; works for every provider | `services/src/main/java/org/keycloak/broker/provider/HardcodedRoleMapper.java` | default | graft | done |
+| FED-MAP-03 | `hardcoded-attribute-idp-mapper` | Fixed user attribute; works for every provider | `services/src/main/java/org/keycloak/broker/provider/HardcodedAttributeMapper.java` | default | graft | done |
+| FED-MAP-04 | `hardcoded-user-session-attribute-idp-mapper` | Fixed session note; works for every provider | `services/src/main/java/org/keycloak/broker/provider/HardcodedUserSessionAttributeMapper.java` | default | graft | done |
+| FED-MAP-05 | `oidc-role-idp-mapper` | Role if a claim has a value | `services/src/main/java/org/keycloak/broker/oidc/mappers/ClaimToRoleMapper.java` | default | graft | done |
+| FED-MAP-06 | `oidc-advanced-role-idp-mapper` | Role if several claims match, with regular expressions | `services/src/main/java/org/keycloak/broker/oidc/mappers/AdvancedClaimToRoleMapper.java` | default | graft | done |
+| FED-MAP-07 | `oidc-advanced-group-idp-mapper` | Group if several claims match, with regular expressions | `services/src/main/java/org/keycloak/broker/oidc/mappers/AdvancedClaimToGroupMapper.java` | default | graft | done |
+| FED-MAP-08 | `oidc-user-session-note-idp-mapper` | Claims to session notes | `services/src/main/java/org/keycloak/broker/oidc/mappers/ClaimToUserSessionNoteMapper.java` | default | graft | done |
+| FED-MAP-09 | `keycloak-oidc-role-to-role-idp-mapper` | Role of the external Keycloak to a local role | `services/src/main/java/org/keycloak/broker/oidc/mappers/ExternalKeycloakRoleToRoleMapper.java` | default | graft | done |
+| FED-MAP-10 | `oidc-user-attribute-idp-mapper` | Claim to a user attribute | `services/src/main/java/org/keycloak/broker/oidc/mappers/UserAttributeMapper.java` | default | graft | done |
+| FED-MAP-11 | `oidc-username-idp-mapper` | User name or broker id from a template such as `${ALIAS}.${CLAIM.sub}` | `services/src/main/java/org/keycloak/broker/oidc/mappers/UsernameTemplateMapper.java` | default | graft | done |
 | FED-MAP-12 | `oid4vp-sd-jwt-user-attribute-idp-mapper` | SD-JWT claim to a user attribute | `services/src/main/java/org/keycloak/broker/oid4vp/mappers/OID4VPSdJwtUserAttributeMapper.java` | experimental | graft | missing |
 | FED-MAP-13 | `oid4vp-sd-jwt-user-session-attribute-idp-mapper` | SD-JWT claim to a session note | `services/src/main/java/org/keycloak/broker/oid4vp/mappers/OID4VPSdJwtUserSessionAttributeMapper.java` | experimental | graft | missing |
 | FED-MAP-14 | `saml-role-idp-mapper` | Role if an attribute has a value | `services/src/main/java/org/keycloak/broker/saml/mappers/AttributeToRoleMapper.java` | default | graft | missing |
