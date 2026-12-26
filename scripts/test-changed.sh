@@ -29,8 +29,12 @@ if [ "${#packages[@]}" -eq 0 ]; then exit 0; fi
 # `blood test` exits with 2 when a package has no tests, which is fine, but also when code does not
 # compile. Only its message tells the two apart. The time limit for one test is that of CI, because
 # others may use the processor at the same time.
-code=0
-output=$(scripts/heavy.sh blood test "${!packages[@]}" --skip-tag slow --timeout 120 2>&1) || code=$?
-printf '%s\n' "$output"
-if [ "$code" -eq 2 ] && [[ $output == *"refused : no matching tests"* ]]; then exit 0; fi
-exit "$code"
+mapfile -t parts < <(scripts/test-parts.sh "${!packages[@]}")
+for part in "${parts[@]}"; do
+    read -ra targets <<< "$part"
+    code=0
+    output=$(scripts/heavy.sh blood test "${targets[@]}" --skip-tag slow --timeout 120 2>&1) || code=$?
+    printf '%s\n' "$output"
+    if [ "$code" -eq 2 ] && [[ $output == *"refused : no matching tests"* ]]; then continue; fi
+    if [ "$code" -ne 0 ]; then exit "$code"; fi
+done

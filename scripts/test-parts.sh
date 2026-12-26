@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Prints what to give to `blood test`, one line for each run. Blood keeps its memory until a run ends, and all tests in
+# one run need more than the 16 GB of a GitHub runner. Each line here needs less than 11 GB.
+#
+# Test files of `heart` and packages that nothing here names go into the last line of each, so no test is left out. When one of the lines gets too large, split it, and change the matrix in .github/workflows/check.yaml.
+#
+# Usage: scripts/test-parts.sh [PACKAGE...], for example: scripts/test-parts.sh packages/vein packages/heart
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+if [ "$#" -eq 0 ]; then set -- packages/*; fi
+providers=() entry=() errands=() walks=() server=() protocols=() others=()
+
+has_tests() { grep -qsE '^[[:space:]]*test "' "$@"; }
+
+for package in "$@"; do
+    case "$package" in
+        packages/heart)
+            for file in packages/heart/src/*_tests.blood; do
+                if ! has_tests "$file"; then continue; fi
+                case "$(basename "$file" _tests.blood)" in
+                    graft | graft_*) providers+=("$file") ;;
+                    chamber | circulation | door | entrance | greeter | key | proof) entry+=("$file") ;;
+                    courier | link | link_race | realm) errands+=("$file") ;;
+                    siege | ticket | trial | walk) walks+=("$file") ;;
+                    *) server+=("$file") ;;
+                esac
+            done
+            ;;
+        packages/antigen | packages/serum | packages/vein) protocols+=("$package") ;;
+        *) if has_tests "$package"/src/*_tests.blood; then others+=("$package"); fi ;;
+    esac
+done
+
+for line in "${providers[*]}" "${entry[*]}" "${errands[*]}" "${walks[*]}" "${server[*]}" "${protocols[*]}" "${others[*]}"; do
+    if [ -n "$line" ]; then echo "$line"; fi
+done

@@ -40,20 +40,35 @@ uses='let pool = \([a-z]*\.\)\{0,1\}postgres_specimen(url)?'
 # GitHub runs all tests here, so that none runs twice. Other tools set `CI` too.
 packages=()
 if [ -z "${GITHUB_ACTIONS:-}" ]; then mapfile -t packages < <(grep -l "$uses" packages/*/src/*_tests.blood | cut -d / -f 1,2 | sort -u); fi
+mapfile -t parts < <(scripts/test-parts.sh "${packages[@]}")
+# With an argument such as `-k`, few tests are left, and most parts would have none.
+if [ "$#" -gt 0 ]; then parts=("${packages[*]}"); fi
+if [ -n "${TEST_PART:-}" ]; then
+    if [ "${TEST_PART#*/}" != "${#parts[@]}" ]; then
+        echo "TEST_PART is $TEST_PART, but scripts/test-parts.sh makes ${#parts[@]} parts" >&2
+        exit 1
+    fi
+    parts=("${parts[${TEST_PART%/*} - 1]}")
+fi
 
-# Blood would otherwise repeat the verdict of a run without a database.
-BLOOD_NO_VERDICT_CACHE=1 \
-HEMLOCK_TEST_PG_URL="postgres://postgres:marrow@127.0.0.1:$port/postgres?sslmode=disable" \
-    scripts/heavy.sh blood test "${packages[@]}" --timeout 120 --slowest 15 "$@"
+files=()
+for part in "${parts[@]}"; do
+    read -ra targets <<< "$part"
+    for target in "${targets[@]}"; do if [ -d "$target" ]; then files+=("$target"/src/*_tests.blood); else files+=("$target"); fi; done
+    # Blood would otherwise repeat the verdict of a run without a database.
+    BLOOD_NO_VERDICT_CACHE=1 \
+    HEMLOCK_TEST_PG_URL="postgres://postgres:marrow@127.0.0.1:$port/postgres?sslmode=disable" \
+        scripts/heavy.sh blood test "${targets[@]}" --timeout 120 --slowest 15 "$@"
+done
 
 # Each test that uses PostgreSQL creates a schema of its own, so the server knows how many did.
 used="$(docker exec "$container" psql --username postgres --tuples-only --no-align \
     --command "SELECT count(*) FROM pg_namespace WHERE nspname LIKE 't\_%'")"
 expected=1
 if [ "$#" -eq 0 ]; then
-    expected="$(cat packages/*/src/*_tests.blood | grep -c "$uses")"
+    expected="$(cat "${files[@]}" | grep -c "$uses")" || true
     # One test also needs a Keycloak checkout, which CI does not have.
-    if [ ! -d "${HEMLOCK_KEYCLOAK_SRC:-.tmp/ref/keycloak}" ]; then
+    if [[ " ${files[*]} " == *" packages/marrow/src/keycloak_tests.blood "* ]] && [ ! -d "${HEMLOCK_KEYCLOAK_SRC:-.tmp/ref/keycloak}" ]; then
         echo "Storing Keycloak's test realms WAS NOT TESTED: set HEMLOCK_KEYCLOAK_SRC"
         expected=$((expected - 1))
     fi
