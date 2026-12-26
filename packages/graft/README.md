@@ -23,6 +23,8 @@ Logins at other servers. A user goes to an identity provider, and comes back wit
 
 A call to a provider has 10 seconds and takes 1 MiB. Its keys come from `vein.keyring`, which asks again when a token names a new key.
 
+A login that waits for a provider holds a worker, so it takes a place of `trocar.Clamp` first, which password hashes share. One provider gets at most three quarters of the places. Whoever finds none sees a page with status 503, and can load it again, because the code of the login is not used up yet.
+
 ## Kinds and mappers
 
 | Kind | What is different |

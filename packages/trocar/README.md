@@ -12,7 +12,7 @@ The LDAP client of Hemlock, and the rules by which Keycloak reads and writes a d
 | `Harvest` | The result of a search |
 | `Drip` | A search that arrives page by page. Linear, so the owner must call `end_drip` |
 | `Shunt` | Internal: one LDAP connection, over a socket of the package `lumen` |
-| `Clamp` | How many logins may wait for directories and Kerberos servers at once |
+| `Clamp` | How many logins may wait for directories, Kerberos servers and identity providers at once |
 
 `Dn`, `Filter`, `Search`, `Change`, `Entry` and `Vendor` keep their usual names.
 
