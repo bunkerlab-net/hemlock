@@ -198,7 +198,7 @@ Fields of `/.well-known/openid-configuration` in the order of the Java class. UR
 | OIDC-DISC-23 | `request_object_encryption_alg_values_supported` | Key management providers | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | done |
 | OIDC-DISC-24 | `request_object_encryption_enc_values_supported` | Content encryption providers | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | done |
 | OIDC-DISC-25 | `response_modes_supported` | The seven modes above | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | done |
-| OIDC-DISC-26 | `registration_endpoint` | `/clients-registrations/openid-connect` | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | missing |
+| OIDC-DISC-26 | `registration_endpoint` | `/clients-registrations/openid-connect` | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | done |
 | OIDC-DISC-27 | `token_endpoint_auth_methods_supported` | Methods of the client authenticators | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | done |
 | OIDC-DISC-28 | `token_endpoint_auth_signing_alg_values_supported` | Client signature providers | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | done |
 | OIDC-DISC-29 | `client_attestation_signing_alg_values_supported` | Signature providers; only with `client-auth-abca` | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | experimental | vein | missing |
@@ -272,30 +272,30 @@ A file named by the provider option `openid-configuration-override` can replace 
 
 | ID | Provider id | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
-| OIDC-REG-01 | `default` | `ClientRepresentation` JSON | `services/src/main/java/org/keycloak/services/clientregistration/DefaultClientRegistrationProviderFactory.java` | default | vein | missing |
-| OIDC-REG-02 | `openid-connect` | OIDC client metadata (RFC 7591 and 7592) | `services/src/main/java/org/keycloak/services/clientregistration/oidc/OIDCClientRegistrationProviderFactory.java` | default | vein | missing |
-| OIDC-REG-03 | `install` | Adapter configuration | `services/src/main/java/org/keycloak/services/clientregistration/AdapterInstallationClientRegistrationProviderFactory.java` | default | vein | missing |
-| OIDC-REG-04 | `saml2-entity-descriptor` | SAML metadata | `services/src/main/java/org/keycloak/protocol/saml/clientregistration/EntityDescriptorClientRegistrationProviderFactory.java` | default | artery | missing |
+| OIDC-REG-01 | `default` | `ClientRepresentation` JSON | `services/src/main/java/org/keycloak/services/clientregistration/DefaultClientRegistrationProviderFactory.java` | default | vein | done |
+| OIDC-REG-02 | `openid-connect` | OIDC client metadata (RFC 7591 and 7592) | `services/src/main/java/org/keycloak/services/clientregistration/oidc/OIDCClientRegistrationProviderFactory.java` | default | vein | done |
+| OIDC-REG-03 | `install` | Adapter configuration | `services/src/main/java/org/keycloak/services/clientregistration/AdapterInstallationClientRegistrationProviderFactory.java` | default | vein | done |
+| OIDC-REG-04 | `saml2-entity-descriptor` | SAML metadata | `services/src/main/java/org/keycloak/protocol/saml/clientregistration/EntityDescriptorClientRegistrationProviderFactory.java` | default | artery | done |
 
 
 | ID | Client description converter | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
-| OIDC-CONV-01 | `keycloak` | Keycloak JSON | `services/src/main/java/org/keycloak/exportimport/KeycloakClientDescriptionConverter.java` | default | vein | missing |
-| OIDC-CONV-02 | `openid-connect` | OIDC metadata | `services/src/main/java/org/keycloak/protocol/oidc/OIDCClientDescriptionConverterFactory.java` | default | vein | missing |
-| OIDC-CONV-03 | `saml2-entity-descriptor` | SAML metadata | `services/src/main/java/org/keycloak/protocol/saml/EntityDescriptorDescriptionConverter.java` | default | artery | missing |
+| OIDC-CONV-01 | `keycloak` | Keycloak JSON | `services/src/main/java/org/keycloak/exportimport/KeycloakClientDescriptionConverter.java` | default | vein | done |
+| OIDC-CONV-02 | `openid-connect` | OIDC metadata | `services/src/main/java/org/keycloak/protocol/oidc/OIDCClientDescriptionConverterFactory.java` | default | vein | done |
+| OIDC-CONV-03 | `saml2-entity-descriptor` | SAML metadata | `services/src/main/java/org/keycloak/protocol/saml/EntityDescriptorDescriptionConverter.java` | default | artery | done |
 
 
 | ID | Registration policy | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
-| OIDC-REGPOL-01 | `trusted-hosts` | Limit callers and client URIs to trusted hosts | `services/src/main/java/org/keycloak/services/clientregistration/policy/impl/TrustedHostClientRegistrationPolicyFactory.java` | default | vein | missing |
-| OIDC-REGPOL-02 | `consent-required` | New clients need consent | `services/src/main/java/org/keycloak/services/clientregistration/policy/impl/ConsentRequiredClientRegistrationPolicyFactory.java` | default | vein | missing |
-| OIDC-REGPOL-03 | `scope` | New clients have no full scope | `services/src/main/java/org/keycloak/services/clientregistration/policy/impl/ScopeClientRegistrationPolicyFactory.java` | default | vein | missing |
-| OIDC-REGPOL-04 | `default-roles` | Keep the realm default roles from being changed through a client's `defaultRoles` | `services/src/main/java/org/keycloak/services/clientregistration/policy/impl/DefaultRolesClientRegistrationPolicyFactory.java` | default | vein | missing |
-| OIDC-REGPOL-05 | `max-clients` | Limit the number of clients | `services/src/main/java/org/keycloak/services/clientregistration/policy/impl/MaxClientsClientRegistrationPolicyFactory.java` | default | vein | missing |
-| OIDC-REGPOL-06 | `client-disabled` | New clients start disabled | `services/src/main/java/org/keycloak/services/clientregistration/policy/impl/ClientDisabledClientRegistrationPolicyFactory.java` | default | vein | missing |
-| OIDC-REGPOL-07 | `allowed-protocol-mappers` | List of allowed mapper types | `services/src/main/java/org/keycloak/services/clientregistration/policy/impl/ProtocolMappersClientRegistrationPolicyFactory.java` | default | vein | missing |
-| OIDC-REGPOL-08 | `allowed-client-templates` | List of allowed client scopes | `services/src/main/java/org/keycloak/services/clientregistration/policy/impl/ClientScopesClientRegistrationPolicyFactory.java` | default | vein | missing |
-| OIDC-REGPOL-09 | `registration-web-origins` | Allowed CORS origins for the registration endpoint | `services/src/main/java/org/keycloak/services/clientregistration/policy/impl/RegistrationWebOriginsPolicyFactory.java` | default | vein | missing |
+| OIDC-REGPOL-01 | `trusted-hosts` | Limit callers and client URIs to trusted hosts | `services/src/main/java/org/keycloak/services/clientregistration/policy/impl/TrustedHostClientRegistrationPolicyFactory.java` | default | vein | done |
+| OIDC-REGPOL-02 | `consent-required` | New clients need consent | `services/src/main/java/org/keycloak/services/clientregistration/policy/impl/ConsentRequiredClientRegistrationPolicyFactory.java` | default | vein | done |
+| OIDC-REGPOL-03 | `scope` | New clients have no full scope | `services/src/main/java/org/keycloak/services/clientregistration/policy/impl/ScopeClientRegistrationPolicyFactory.java` | default | vein | done |
+| OIDC-REGPOL-04 | `default-roles` | Keep the realm default roles from being changed through a client's `defaultRoles` | `services/src/main/java/org/keycloak/services/clientregistration/policy/impl/DefaultRolesClientRegistrationPolicyFactory.java` | default | vein | done |
+| OIDC-REGPOL-05 | `max-clients` | Limit the number of clients | `services/src/main/java/org/keycloak/services/clientregistration/policy/impl/MaxClientsClientRegistrationPolicyFactory.java` | default | vein | done |
+| OIDC-REGPOL-06 | `client-disabled` | New clients start disabled | `services/src/main/java/org/keycloak/services/clientregistration/policy/impl/ClientDisabledClientRegistrationPolicyFactory.java` | default | vein | done |
+| OIDC-REGPOL-07 | `allowed-protocol-mappers` | List of allowed mapper types | `services/src/main/java/org/keycloak/services/clientregistration/policy/impl/ProtocolMappersClientRegistrationPolicyFactory.java` | default | vein | done |
+| OIDC-REGPOL-08 | `allowed-client-templates` | List of allowed client scopes | `services/src/main/java/org/keycloak/services/clientregistration/policy/impl/ClientScopesClientRegistrationPolicyFactory.java` | default | vein | done |
+| OIDC-REGPOL-09 | `registration-web-origins` | Allowed CORS origins for the registration endpoint | `services/src/main/java/org/keycloak/services/clientregistration/policy/impl/RegistrationWebOriginsPolicyFactory.java` | default | vein | done |
 
 ## Protocol mappers
 
@@ -398,7 +398,7 @@ Keys of `attributes` in the client JSON that change OIDC behaviour. The dates an
 |---|---|---|---|---|---|---|
 | OIDC-ATTR-01 | `user.info.response.signature.alg`, `user.info.encrypted.response.alg`, `user.info.encrypted.response.enc` | UserInfo format | `server-spi-private/src/main/java/org/keycloak/protocol/oidc/OIDCConfigAttributes.java` | default | vein | done |
 | OIDC-ATTR-02 | `request.object.signature.alg`, `request.object.encryption.alg`, `request.object.encryption.enc`, `request.object.required`, `request.uris` | Request objects | `server-spi-private/src/main/java/org/keycloak/protocol/oidc/OIDCConfigAttributes.java` | default | vein | done |
-| OIDC-ATTR-03 | `use.jwks.url`, `jwks.url`, `use.jwks.string`, `jwks.string` | Client keys | `server-spi-private/src/main/java/org/keycloak/protocol/oidc/OIDCConfigAttributes.java` | default | vein | missing |
+| OIDC-ATTR-03 | `use.jwks.url`, `jwks.url`, `use.jwks.string`, `jwks.string` | Client keys | `server-spi-private/src/main/java/org/keycloak/protocol/oidc/OIDCConfigAttributes.java` | default | vein | done |
 | OIDC-ATTR-04 | `exclude.session.state.from.auth.response`, `exclude.issuer.from.auth.response` | Compatibility for old clients | `server-spi-private/src/main/java/org/keycloak/protocol/oidc/OIDCConfigAttributes.java` | default | vein | done |
 | OIDC-ATTR-05 | `tls.client.certificate.bound.access.tokens`, `dpop.bound.access.tokens` | Sender-constrained tokens | `server-spi-private/src/main/java/org/keycloak/protocol/oidc/OIDCConfigAttributes.java` | default | vein | done |
 | OIDC-ATTR-06 | `id.token.signed.response.alg`, `id.token.encrypted.response.alg`, `id.token.encrypted.response.enc`, `id.token.as.detached.signature` | ID token format | `server-spi-private/src/main/java/org/keycloak/protocol/oidc/OIDCConfigAttributes.java` | default | vein | done |
@@ -406,18 +406,18 @@ Keys of `attributes` in the client JSON that change OIDC behaviour. The dates an
 | OIDC-ATTR-08 | `client.use.lightweight.access.token.enabled`, `client.introspection.response.allow.jwt.claim.enabled` | Lightweight tokens and JWT introspection | `server-spi-private/src/main/java/org/keycloak/models/Constants.java` | default | vein | done |
 | OIDC-ATTR-09 | `client.session.idle.timeout`, `client.session.max.lifespan`, `client.offline.session.idle.timeout`, `client.offline.session.max.lifespan` | Session limits by client | `server-spi-private/src/main/java/org/keycloak/protocol/oidc/OIDCConfigAttributes.java` | default | vein | done |
 | OIDC-ATTR-10 | `pkce.code.challenge.method` | Required PKCE method | `server-spi-private/src/main/java/org/keycloak/protocol/oidc/OIDCConfigAttributes.java` | default | vein | done |
-| OIDC-ATTR-11 | `token.endpoint.auth.signing.alg`, `token.endpoint.auth.signing.max.exp` | Client assertions | `server-spi-private/src/main/java/org/keycloak/protocol/oidc/OIDCConfigAttributes.java` | default | vein | missing |
+| OIDC-ATTR-11 | `token.endpoint.auth.signing.alg`, `token.endpoint.auth.signing.max.exp` | Client assertions | `server-spi-private/src/main/java/org/keycloak/protocol/oidc/OIDCConfigAttributes.java` | default | vein | done |
 | OIDC-ATTR-12 | `backchannel.logout.url`, `backchannel.logout.session.required`, `backchannel.logout.revoke.offline.tokens` | Back-channel logout | `server-spi-private/src/main/java/org/keycloak/protocol/oidc/OIDCConfigAttributes.java` | default | vein | done |
 | OIDC-ATTR-13 | `frontchannel.logout.url`, `frontchannel.logout.session.required`, `logout.confirmation.enabled` | Front-channel logout and the confirm page | `server-spi-private/src/main/java/org/keycloak/protocol/oidc/OIDCConfigAttributes.java` | default | vein | done |
 | OIDC-ATTR-14 | `post.logout.redirect.uris` | Joined with `##`; `+` means the redirect URIs, `-` means none | `server-spi-private/src/main/java/org/keycloak/protocol/oidc/OIDCConfigAttributes.java` | default | vein | done |
 | OIDC-ATTR-15 | `use.refresh.tokens`, `client_credentials.use_refresh_token` | Refresh tokens | `server-spi-private/src/main/java/org/keycloak/protocol/oidc/OIDCConfigAttributes.java` | default | vein | done |
 | OIDC-ATTR-16 | `authorization.signed.response.alg`, `authorization.encrypted.response.alg`, `authorization.encrypted.response.enc` | JARM | `server-spi-private/src/main/java/org/keycloak/protocol/oidc/OIDCConfigAttributes.java` | default | vein | done |
 | OIDC-ATTR-17 | `standard.token.exchange.enabled`, `standard.token.exchange.enableRefreshRequestedTokenType`, `standard.token.exchange.allowTokenExpirationAfterSubjectTokenExpiration` | Token exchange | `server-spi-private/src/main/java/org/keycloak/protocol/oidc/OIDCConfigAttributes.java` | default | vein | done |
-| OIDC-ATTR-18 | `oauth2.jwt.authorization.grant.enabled`, `oauth2.jwt.authorization.grant.idp`, `oauth2.jwt.authorization.grant.audience` | JWT bearer grant | `server-spi-private/src/main/java/org/keycloak/protocol/oidc/OIDCConfigAttributes.java` | default | vein | missing |
+| OIDC-ATTR-18 | `oauth2.jwt.authorization.grant.enabled`, `oauth2.jwt.authorization.grant.idp`, `oauth2.jwt.authorization.grant.audience` | JWT bearer grant | `server-spi-private/src/main/java/org/keycloak/protocol/oidc/OIDCConfigAttributes.java` | default | vein | done |
 | OIDC-ATTR-19 | `oauth2.device.authorization.grant.enabled`, `oauth2.device.code.lifespan`, `oauth2.device.polling.interval` | Device flow | `server-spi/src/main/java/org/keycloak/models/OAuth2DeviceConfig.java` | default | vein | done |
 | OIDC-ATTR-20 | `oidc.ciba.grant.enabled`, `ciba.backchannel.token.delivery.mode`, `ciba.backchannel.client.notification.endpoint`, `ciba.backchannel.auth.request.signing.alg` | CIBA | `server-spi/src/main/java/org/keycloak/models/CibaConfig.java` | default | vein | done |
 | OIDC-ATTR-21 | `external.token.enabled`, `external.token.idp` | Identity brokering API v2 | `server-spi-private/src/main/java/org/keycloak/protocol/oidc/OIDCConfigAttributes.java` | disabled | graft | missing |
-| OIDC-ATTR-22 | `logoUri`, `tosUri`, `policyUri`, `sectorIdentifierUri` | Client metadata | `server-spi-private/src/main/java/org/keycloak/protocol/oidc/OIDCConfigAttributes.java` | default | vein | missing |
+| OIDC-ATTR-22 | `logoUri`, `tosUri`, `policyUri`, `sectorIdentifierUri` | Client metadata | `server-spi-private/src/main/java/org/keycloak/protocol/oidc/OIDCConfigAttributes.java` | default | vein | done |
 | OIDC-ATTR-23 | `acr.loa.map`, `default.acr.values`, `minimum.acr.value`, `acr.uri.map` | Levels of authentication; `acr.uri.map` is for SAML | `server-spi-private/src/main/java/org/keycloak/models/Constants.java` | default | vein | missing |
 | OIDC-ATTR-24 | `client.secret.creation.time`, `client.secret.expiration.time`, `client.secret.rotated`, `client.secret.rotated.creation.time`, `client.secret.rotated.expiration.time` | Secret rotation | `server-spi-private/src/main/java/org/keycloak/models/ClientSecretConstants.java` | default | vein | missing |
 | OIDC-ATTR-25 | `require.pushed.authorization.requests` | PAR is required | `server-spi/src/main/java/org/keycloak/models/ParConfig.java` | default | vein | done |

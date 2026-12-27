@@ -79,7 +79,7 @@ The tests in `gate_tests.blood` walk through all doors. They check that none ope
 - A client cannot turn authorization services on. The answer is 501.
 - Nothing enforces client policies. They are checked, stored and shown. No policy rotates secrets, so a change of a client removes an older secret.
 - Users: links to a user store, and impersonation.
-- Clients: Java key stores under `certificates`, initial access tokens, example SAML responses, and installation files for SAML and Docker.
+- Clients: Java key stores under `certificates`, example SAML responses, and installation files for SAML and Docker.
 - `serverinfo` does not describe the settings of component types and mappers.
 - Groups and roles of organizations.
 - keycloak-config-cli and `hemlock apply` also ask for authorization settings of clients and for components that store users. They stop at the first of these that is not there.

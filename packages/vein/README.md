@@ -16,6 +16,7 @@ Addresses are below `/realms/{realm}`, and `…` stands for `protocol/openid-con
 | `vein.push` | `…/ext/par/request` | An address for a request that a client pushes before the browser comes |
 | `vein.panel` | `…/auth/device`, `device`, `device/status` | Codes for devices without a browser, and the pages where their users enter them |
 | `vein.pager` | `…/ext/ciba/auth`, `…/ext/ciba/auth/callback` | Logins that a client begins for a user, who agrees on a phone |
+| `vein.registration` | `clients-registrations/*` | Create, read, update and delete clients, or get their adapter configuration |
 | `vein.signboard` | `.well-known/*` | Discovery |
 
 Start a new endpoint with [`hilum`](../hilum/README.md), and get the `Address` from `vein.realm.address_of(stay)`.
@@ -69,9 +70,17 @@ For a device, `vein.Reception` always asks the user for consent, also for a clie
 
 For a phone, the server calls the authentication channel, a server of the administrator with the address in `Desk.channel`. Without one, discovery does not name CIBA. The bearer token of that call is good for one callback, and for nothing else. If it comes again, the wait ends and nobody gets in. A client with the mode `ping` hears from `ciba.backchannel.client.notification.endpoint` when to ask. The session begins when the client gets its tokens. The notes `ciba_backchannel_request_param_…` and `ciba_callback_response_param_…` of the client session have what the client and the channel sent besides the usual.
 
+Each user can have five CIBA requests waiting at once across all clients of the realm. A sixth request gets HTTP 429 with `slow_down`. An answer, a failed delivery or the end of the waiting time frees a place.
+
+### Client registration
+
+Use `POST /admin/realms/{realm}/clients-initial-access` with `count` (default 1), `expiration` in seconds (default 0, no expiry) and optional `webOrigins`. Only this answer contains the token. Send it as a bearer token to `clients-registrations/openid-connect` with OpenID Connect client metadata, or to `clients-registrations/default` with Keycloak JSON. Only a successful registration uses up one count. The realm's registration components decide who else may register. A new realm requires a trusted host for anonymous registrations and has none on its list.
+
+Use the returned registration access token to read, change or delete that client. Keep the token that a successful update returns. `install/{clientId}` gives the adapter its settings. The `saml2-entity-descriptor` provider accepts service provider metadata. SAML login and logout are separate.
+
 ### Addresses of clients
 
-`vein.source_of(client)` says who chose the addresses in a client's settings, and every [call](../../docs/architecture.md#calls-to-other-servers) to one of them must pass it on to `cannula`. An administrator made every client so far, so their addresses may lead anywhere. A client that registers itself is a stranger, and dynamic registration has to say so in that function. When a client names a server of its own, in `clients-managements/register-node` or with a request for tokens, only the host in the admin URL is the choice of the administrator. Any other host may be in a private network, but not on this machine.
+`vein.source_of(client)` says who chose the addresses in a client's settings, and every [call](../../docs/architecture.md#calls-to-other-servers) to one of them must pass it on to `cannula`. A client that can change its own settings with a registration access token counts as a stranger. This covers key sets, logout URLs and CIBA notifications. When an administrator chose a client's addresses, only the host in its admin URL has that trust for node registration.
 
 ### Keys of clients
 

@@ -170,14 +170,14 @@ Hemlock also has `mldsa-generated` for ML-DSA keys. Keycloak 26.8.4 does not: se
 
 | ID | Name | For | Settings | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|
-| DEF-REGPOL-01 | `Trusted Hosts` | anonymous | both checks on, no hosts, so nobody can register | `services/src/main/java/org/keycloak/services/clientregistration/policy/DefaultClientRegistrationPolicies.java` | default | vein | missing |
-| DEF-REGPOL-02 | `Consent Required` | anonymous |  | `services/src/main/java/org/keycloak/services/clientregistration/policy/DefaultClientRegistrationPolicies.java` | default | vein | missing |
-| DEF-REGPOL-03 | `Full Scope Disabled` | anonymous and authenticated |  | `services/src/main/java/org/keycloak/services/clientregistration/policy/DefaultClientRegistrationPolicies.java` | default | vein | missing |
-| DEF-REGPOL-04 | `Max Clients Limit` | anonymous | 200 | `services/src/main/java/org/keycloak/services/clientregistration/policy/DefaultClientRegistrationPolicies.java` | default | vein | missing |
-| DEF-REGPOL-05 | `Default Roles Disabled` | anonymous and authenticated |  | `services/src/main/java/org/keycloak/services/clientregistration/policy/DefaultClientRegistrationPolicies.java` | default | vein | missing |
-| DEF-REGPOL-06 | `Allowed Protocol Mapper Types` | anonymous and authenticated | `saml-user-attribute-mapper`, `oidc-usermodel-attribute-mapper`, `saml-user-property-mapper`, `oidc-usermodel-property-mapper`, `oidc-full-name-mapper`, `oidc-address-mapper`, `oidc-sha256-pairwise-sub-mapper`, `saml-role-list-mapper` | `services/src/main/java/org/keycloak/services/clientregistration/policy/DefaultClientRegistrationPolicies.java` | default | vein | missing |
-| DEF-REGPOL-07 | `Allowed Client Scopes` | anonymous and authenticated | realm default scopes are allowed | `services/src/main/java/org/keycloak/services/clientregistration/policy/DefaultClientRegistrationPolicies.java` | default | vein | missing |
-| DEF-REGPOL-08 | `Allowed Registration Web Origins` | anonymous and authenticated | empty | `services/src/main/java/org/keycloak/services/clientregistration/policy/DefaultClientRegistrationPolicies.java` | default | vein | missing |
+| DEF-REGPOL-01 | `Trusted Hosts` | anonymous | both checks on, no hosts, so nobody can register | `services/src/main/java/org/keycloak/services/clientregistration/policy/DefaultClientRegistrationPolicies.java` | default | vein | done |
+| DEF-REGPOL-02 | `Consent Required` | anonymous |  | `services/src/main/java/org/keycloak/services/clientregistration/policy/DefaultClientRegistrationPolicies.java` | default | vein | done |
+| DEF-REGPOL-03 | `Full Scope Disabled` | anonymous and authenticated |  | `services/src/main/java/org/keycloak/services/clientregistration/policy/DefaultClientRegistrationPolicies.java` | default | vein | done |
+| DEF-REGPOL-04 | `Max Clients Limit` | anonymous | 200 | `services/src/main/java/org/keycloak/services/clientregistration/policy/DefaultClientRegistrationPolicies.java` | default | vein | done |
+| DEF-REGPOL-05 | `Default Roles Disabled` | anonymous and authenticated |  | `services/src/main/java/org/keycloak/services/clientregistration/policy/DefaultClientRegistrationPolicies.java` | default | vein | done |
+| DEF-REGPOL-06 | `Allowed Protocol Mapper Types` | anonymous and authenticated | `saml-user-attribute-mapper`, `oidc-usermodel-attribute-mapper`, `saml-user-property-mapper`, `oidc-usermodel-property-mapper`, `oidc-full-name-mapper`, `oidc-address-mapper`, `oidc-sha256-pairwise-sub-mapper`, `saml-role-list-mapper` | `services/src/main/java/org/keycloak/services/clientregistration/policy/DefaultClientRegistrationPolicies.java` | default | vein | done |
+| DEF-REGPOL-07 | `Allowed Client Scopes` | anonymous and authenticated | realm default scopes are allowed | `services/src/main/java/org/keycloak/services/clientregistration/policy/DefaultClientRegistrationPolicies.java` | default | vein | done |
+| DEF-REGPOL-08 | `Allowed Registration Web Origins` | anonymous and authenticated | empty | `services/src/main/java/org/keycloak/services/clientregistration/policy/DefaultClientRegistrationPolicies.java` | default | vein | done |
 
 ## User profile
 
