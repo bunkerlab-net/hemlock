@@ -123,8 +123,8 @@ One line, the vessel, runs from the top of the window to the main button. It is 
 beside an empty field, and cut on the error page. Whatever acts has one square corner, where the vessel enters.
 In a mail the same line runs from a drop beside the realm's name to the button.
 
-`Pigment.of(theme, accent)` makes all colours from one accent. `Pigment.spec` is a `ui.tokens.ThemeSpec`, so a console
-built with `ui` takes the same values. Spaces and radii are the constants of `ui.tokens`.
+`Pigment.of(theme, accent)` makes all colours from one accent. `Pigment.tone` and `Pigment.ink` take the roles
+from `ui.tokens`, so a console built with `ui` can use the same colours. Spaces and radii are the constants of `ui.tokens`.
 
 ## Escaping
 

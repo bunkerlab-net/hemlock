@@ -2,7 +2,7 @@
 
 Keycloak features that do not fit the rules of this project: Blood code only, official Blood packages only, SQLite and PostgreSQL only, all state in the database. Each entry gives the affected rows, the evidence and the options. The customer decides, so no entry recommends an option.
 
-Facts about Blood come from its 0.0.23 packages. Paths that start with `pkg/` or `docs/` are in the Blood source tree. `ui.web` is an official package outside that tree; version `3d91bc78` was read. Statements marked "inferred" were not tested.
+Facts about Blood come from its 0.0.25 packages. Paths that start with `pkg/` or `docs/` are in the Blood source tree. `ui.web` is an official package outside that tree; version `3d91bc78` was read. Statements marked "inferred" were not tested.
 
 The build depends on Blood in one place that will change: the `Dockerfile` and the workflows keep the compile cache with `BLOOD_DB`, which Blood plans to remove around 2027-01-23 ([anomalyco/blood#3969](https://github.com/anomalyco/blood/issues/3969)).
 
@@ -236,7 +236,7 @@ Options:
 
 Affects all inbound and outbound connections.
 
-Evidence: `pkg/http/README.md` says that `ClientFetch` "dials IPv4 only", the HTTP/2 dialer "connects to IPv4 only", and the server listens on IPv4 addresses. `pkg/pg/README.md` says the same for `dial_tcp`. The pooled HTTP client, `Client.Reactor`, tries IPv6 addresses after the IPv4 ones since 0.0.23, and only `hemlock apply` uses it. Keycloak supports IPv6 and dual-stack clusters.
+Evidence: `pkg/http/README.md` says that `ClientFetch` "dials IPv4 only", the HTTP/2 dialer "connects to IPv4 only", and the server listens on IPv4 addresses. `pkg/pg/README.md` says the same for `dial_tcp`. The pooled HTTP client, `Client.Reactor`, tries IPv6 addresses after the IPv4 ones, and only `hemlock apply` uses it. Keycloak supports IPv6 and dual-stack clusters.
 
 Options:
 
