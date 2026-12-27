@@ -79,6 +79,40 @@ Mails that no request may wait for are rows in the table `waiting_mail`: those f
 
 A browser finds its login by a signed cookie, and its session by a signed token in another one. Both name rows in the database, so any replica can answer the next request. A user session never has the id of the login that led to it.
 
+## Users from directories
+
+A realm can take users from LDAP directories and Kerberos servers. Each is a component of the kind `UserStorageProvider`, a *store*, and each user of one has a row in `user_account` like everybody else. So sessions, tokens, groups, roles, policies and searches read one table, and only a few places know that stores exist.
+
+**One way to find a user.** `phenotype.kin` finds users by name, address or id, and nothing outside of `phenotype` and `marrow` may look for a username or an address in the table itself. It reads the database first. If the plan of the realm has no store, that is the end, and nothing costs more than before. Otherwise it asks the service `phenotype.Kin`, which `graft` answers:
+
+1. Somebody whom the database has and who came from no store is taken as they are. No directory hears of them.
+2. Somebody from a store is read again there, by the id that the directory gave the entry. Whoever is gone there is removed here, or cannot log in while `removeInvalidUsersEnabled` is off. A store that is switched off lets nobody in.
+3. A name that nobody has goes to the stores of this realm, in the order of their priority, and the first one that knows it gets a new row.
+
+| Setting | What the row is |
+|---|---|
+| `importEnabled` on | The user, with an id of our own and `federationLink`. Mappers decide what follows the directory at each login, and what only a sync changes |
+| `importEnabled` off | A copy, with Keycloak's id `f:STORE:NAME`. All of it follows the directory. A sweep removes it a day after it was last read, unless the user has a session, a device, a consent or something else here |
+
+A row remembers when it was read (`seen_at`). `cachePolicy` says how old it may be when a token is renewed or a login goes on, an hour by default. Roles and groups that a mapper brings are ordinary rows that also name the mapper, so the next reading can replace them and leave those of an administrator alone.
+
+**What a login costs.** With an imported user, in one directory that has no group mapper: one search and one bind. The search uses a connection that is kept. The bind has a connection of its own, because a connection with a user's rights must serve nothing else. Each mapper for groups or roles adds one search, and none if it reads `memberOf` for a user without groups. In the database it is one round trip more than for a local user if nothing has changed, and one transaction if something has. An unknown name costs one search for each store.
+
+**Changes** go to the directory first and to the database after it, never inside of a transaction. If the second half fails, the next reading brings the row in line, because the directory is right about what it holds. The password of such a user is only in the directory, unless `editMode` is `UNSYNCED` and somebody has set one here.
+
+**Several replicas.** Two of them can meet a new user at the same moment. Both insert a row, the unique username lets one of them win, and the other one reads that row. Connections, and what a replica knows about a directory that is down, are in memory and can be lost at any time. A sync holds the lease `sync:STORE` and renews it with each page, so one runs at a time, by hand or on schedule. If its replica dies, the next one begins within a minute.
+
+**A directory that is slow or down.** A login that waits for one holds a worker, so it takes a place of `trocar.Clamp` first, like those that wait for identity providers. One directory gets half of the places, all other servers together three quarters, and a quarter of the workers never waits for any. Everything that a login asks of one directory has 10 seconds together. A directory that did not answer is left alone for 5 seconds, so the next logins hear at once that it is away.
+
+| Who logs in while a directory is away | What happens |
+|---|---|
+| A local user | Nothing changes, because the database knows them before anybody asks a directory |
+| A user of this directory, and a name that nobody else has | Status 503, the same for both. It counts as no failure, so it locks nobody |
+| A user of another directory with a lower priority | The same, because the name could belong to the first one |
+| Somebody who has a session | Goes on with the row as it is |
+
+**Secrets.** The bind password is a setting of the component, or `${vault.key}`. No answer of the admin API and no log line has it, and it goes only to the address and the account that it was stored for.
+
 ## Admin API
 
 Every endpoint below `/admin` is a line in a table of `serum`: its path, the right that opens it, whether it changes something, and its description. One function takes all requests through the same steps: the token, the realm, the right, the work. So an endpoint without a right does not compile, and a test finds one that opens too early. [The page of `serum`](../packages/serum/README.md) tells how to add one.

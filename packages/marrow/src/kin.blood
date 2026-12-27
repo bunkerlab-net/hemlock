@@ -1,0 +1,347 @@
+/// Users from directories: the stores of a realm, and what the rows of their users say beyond those of others.
+///
+/// A store is a component of the kind [[marrow.component.USER_STORAGE]]. `graft` reads directories and decides what
+/// changes. The functions here write it, for one user at a login and for a page of them in a sync.
+namespace marrow.kin
+
+/// The user attribute with the id that the directory gave the entry.
+pub const DIRECTORY_ID: str = "LDAP_ID"
+
+/// A store with its mappers.
+pub struct Store { pub component: plasma.Component, pub mappers: Vec<plasma.Component> = [] }
+
+/// The place of a store or a mapper among its siblings: the lower, the earlier.
+priv fn priority_of(component: plasma.Component) -> i64 {
+    let .Some(config) = component.config else { return 0 }
+    let .Some(text) = (config.get_cloned("priority") ?? []).get_cloned(0) else { return 0 }
+    std.num.parse_i64(text) ?? 0
+}
+
+/// Every store of the realm in the order in which they are asked, also those that are switched off.
+pub fn stores(realm_id: str) -> Vec<Store> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<Store> = []
+    for own in move marrow.component.list(realm_id, .None, .Some(marrow.component.USER_STORAGE), .None)? {
+        let mappers = marrow.component.list(realm_id, own.id.clone(), .None, .None)?
+        out.push(Store { component: move own, mappers: move mappers })
+    }
+    out.sort_by { (a: Store, b: Store) -> std.Ordering => priority_of(a.component).cmp(priority_of(b.component)) }
+    out
+}
+
+@derive(sql.Row)
+priv struct CrowdedRow { id: str, realm_id: str }
+
+/// The stores of all realms, by realm. Only a few servers have more than a handful.
+pub fn all_stores() -> Vec<(str, str)> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT id, realm_id FROM component WHERE provider_type = ${marrow.component.USER_STORAGE} AND is_open = TRUE ORDER BY realm_id, id".query_as<CrowdedRow>()?
+    [(row.realm_id.clone(), row.id.clone()) for row in rows]
+}
+
+/// Writes one setting of a store. The version of the realm stays, so that a sync does not empty the memory of all
+/// replicas. Use it only for settings that nobody keeps in memory, such as the time of the last sync.
+pub fn note(realm_id: str, store_id: str, name: str, value: str) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            let held = sql"SELECT id FROM component WHERE id = $store_id AND realm_id = $realm_id ${marrow.locking("FOR UPDATE")}".scalar_opt<str>()?
+            if held.is_none() { fail sql.Error.NotFound }
+            let own = marrow.component.find(realm_id, store_id)? ?? fail sql.Error.NotFound
+            let config = own.config.clone() ?? std.BTreeMap.new()
+            config.insert(name.clone(), [value.clone()])
+            let settings = plasma.encode(plasma.Component { config: .Some(move config) })
+            marrow.must_change(sql"UPDATE component SET settings = $settings WHERE id = $store_id AND realm_id = $realm_id".exec()?)?
+        }
+    })?
+}
+
+/// A role or a group of a user. `mapper_id` names the mapper that brought it, and `is_own` says that somebody gave it
+/// here. Both can be.
+@derive(Eq, Show)
+pub struct Link { pub id: str, pub is_own: bool = false, pub mapper_id: Option<str> = .None }
+
+/// What the row of a user of a store says beyond [[plasma.User]].
+pub struct Bond {
+    /// When the directory was read last, in milliseconds since 1970.
+    pub seen_at: i64 = 0,
+    pub is_copy: bool = false,
+    /// Whether the directory did not have the user any more then.
+    pub is_absent: bool = false,
+    /// The setting `enabled` of the user itself, whatever the store says.
+    pub is_enabled: bool = false,
+    pub roles: Vec<Link> = [],
+    pub groups: Vec<Link> = [],
+    /// Roles and groups that were given here and do not count now.
+    pub veiled_roles: Vec<str> = [],
+    pub veiled_groups: Vec<str> = [],
+}
+
+@derive(sql.Row)
+priv struct BondRow { id: str, seen_at: i64, is_copy: bool, is_absent: bool, enabled: bool }
+
+@derive(sql.Row)
+priv struct LinkRow { user_id: str, target: str, is_own: bool, mapper_id: Option<str> }
+
+@derive(sql.Row)
+priv struct VeilRow { user_id: str, role_id: Option<str>, group_id: Option<str> }
+
+/// The bonds of users of this realm, by user id. Groups of organizations are left out, because no mapper touches them.
+/// It takes one round trip.
+pub fn bonds(realm_id: str, user_ids: [str]) -> std.BTreeMap<str, Bond> needs { sql.Db } fails { sql.Error } {
+    let out = std.BTreeMap.new<str, Bond>()
+    if user_ids.len == 0 { return out }
+    let batch = sql.Batch.with_capacity(4)
+    let heads = batch.query_all<BondRow>(sql"""
+        SELECT u.id, u.seen_at, u.is_copy, u.is_absent, u.enabled FROM ${marrow.given(user_ids)} CROSS JOIN user_account u WHERE u.id = w.value AND u.realm_id = $realm_id
+        """)
+    let roles = batch.query_all<LinkRow>(sql"SELECT l.user_id, l.role_id AS target, l.is_own, l.mapper_id FROM ${marrow.given(user_ids)} CROSS JOIN user_role l WHERE l.user_id = w.value")
+    let groups = batch.query_all<LinkRow>(sql"""
+        SELECT l.user_id, l.group_id AS target, l.is_own, l.mapper_id FROM ${marrow.given(user_ids)} CROSS JOIN user_group_member l CROSS JOIN user_group g
+        WHERE l.user_id = w.value AND g.id = l.group_id AND g.is_organization = FALSE
+        """)
+    let veils = batch.query_all<VeilRow>(sql"SELECT l.user_id, l.role_id, l.group_id FROM ${marrow.given(user_ids)} CROSS JOIN veiled_link l WHERE l.user_id = w.value")
+    let done = batch.run()?
+    let of_roles = links_of(done.rows(roles)?)
+    let of_groups = links_of(done.rows(groups)?)
+    let veiled_roles = std.BTreeMap.new<str, Vec<str>>()
+    let veiled_groups = std.BTreeMap.new<str, Vec<str>>()
+    for row in move done.rows(veils)? {
+        if row.role_id is .Some(id) { marrow.gather(mut veiled_roles, row.user_id, id.clone()) }
+        if row.group_id is .Some(id) { marrow.gather(mut veiled_groups, row.user_id, id.clone()) }
+    }
+    for row in move done.rows(heads)? {
+        out.insert(row.id.clone(), Bond {
+            seen_at: row.seen_at, is_copy: row.is_copy, is_absent: row.is_absent, is_enabled: row.enabled, roles: of_roles.remove(row.id) ?? [], groups: of_groups.remove(row.id) ?? [],
+            veiled_roles: veiled_roles.remove(row.id) ?? [], veiled_groups: veiled_groups.remove(row.id) ?? [],
+        })
+    }
+    out
+}
+
+priv fn links_of(move rows: Vec<LinkRow>) -> std.BTreeMap<str, Vec<Link>> {
+    let out = std.BTreeMap.new<str, Vec<Link>>()
+    for row in move rows { marrow.gather(mut out, row.user_id, Link { id: row.target, is_own: row.is_own, mapper_id: row.mapper_id }) }
+    out
+}
+
+/// The users of this realm with one of these ids of a directory. An id has no case here, as in searches for attributes.
+pub fn find_by_directory_id(realm_id: str, directory_ids: [str]) -> Vec<plasma.User> needs { sql.Db } fails { sql.Error } {
+    if directory_ids.len == 0 { return [] }
+    let keys = [marrow.user.value_key(id) for id in directory_ids]
+    marrow.user.query_from(sql"""
+        ${marrow.given(keys)} CROSS JOIN user_attribute a CROSS JOIN user_account u
+        WHERE a.name = $DIRECTORY_ID AND a.value_key = w.value AND u.id = a.user_id AND u.realm_id = $realm_id
+        """, false)?
+}
+
+/// The users of this realm with this attribute, for a user whom something else than a name identifies.
+pub fn find_by_attribute(realm_id: str, name: str, value: str) -> Vec<plasma.User> needs { sql.Db } fails { sql.Error } {
+    marrow.user.look_up(sql"""
+        WHERE u.realm_id = $realm_id AND u.id IN (SELECT user_id FROM user_attribute WHERE name = $name AND value_key = ${marrow.user.value_key(value)}) ORDER BY u.username
+        """)?
+}
+
+/// What becomes of the row of one user.
+pub struct Change {
+    pub id: str,
+    /// For a new user the whole one, and else what changes, as [[marrow.user.update]] takes it.
+    pub user: plasma.User,
+    pub is_new: bool = false,
+    pub is_copy: bool = false,
+    pub is_absent: bool = false,
+    /// Links that are written over what is there.
+    pub roles: Vec<Link> = [],
+    pub groups: Vec<Link> = [],
+    /// Links that go away.
+    pub lost_roles: Vec<str> = [],
+    pub lost_groups: Vec<str> = [],
+    /// Links of our own that count no longer, and those that count again.
+    pub veiled_roles: Vec<str> = [],
+    pub veiled_groups: Vec<str> = [],
+    pub shown_roles: Vec<str> = [],
+    pub shown_groups: Vec<str> = [],
+}
+
+priv fn is_empty(user: plasma.User) -> bool { plasma.encode(user) == plasma.encode(plasma.User {}) }
+
+priv fn statements_of(c: Change, now: i64) -> Vec<sql.Query> {
+    let id = c.id
+    let out: Vec<sql.Query> = []
+    if !c.is_new { out.push(sql"UPDATE user_account SET seen_at = $now, is_absent = ${c.is_absent} WHERE id = $id") }
+    for role in c.lost_roles { out.push(sql"DELETE FROM user_role WHERE user_id = $id AND role_id = $role") }
+    for group in c.lost_groups { out.push(sql"DELETE FROM user_group_member WHERE user_id = $id AND group_id = $group") }
+    for role in c.veiled_roles {
+        out.push(sql"INSERT INTO veiled_link (user_id, role_id) VALUES ($id, $role) ON CONFLICT (user_id, role_id) DO UPDATE SET role_id = excluded.role_id")
+        out.push(sql"UPDATE user_role SET is_own = FALSE WHERE user_id = $id AND role_id = $role")
+        out.push(sql"DELETE FROM user_role WHERE user_id = $id AND role_id = $role AND mapper_id IS NULL")
+    }
+    for group in c.veiled_groups {
+        out.push(sql"INSERT INTO veiled_link (user_id, group_id) VALUES ($id, $group) ON CONFLICT (user_id, group_id) DO UPDATE SET group_id = excluded.group_id")
+        out.push(sql"UPDATE user_group_member SET is_own = FALSE WHERE user_id = $id AND group_id = $group")
+        out.push(sql"DELETE FROM user_group_member WHERE user_id = $id AND group_id = $group AND mapper_id IS NULL")
+    }
+    // A role or a group that somebody deleted in the meantime is simply not there.
+    for own in c.roles {
+        out.push(sql"""
+            INSERT INTO user_role (user_id, role_id, is_own, mapper_id) SELECT $id, id, ${own.is_own}, ${own.mapper_id} FROM role WHERE id = ${own.id}
+            ON CONFLICT (user_id, role_id) DO UPDATE SET is_own = excluded.is_own, mapper_id = excluded.mapper_id
+            """)
+    }
+    for own in c.groups {
+        out.push(sql"""
+            INSERT INTO user_group_member (user_id, group_id, membership_type, is_own, mapper_id)
+            SELECT $id, id, ${marrow.user.membership_text(.Unmanaged)}, ${own.is_own}, ${own.mapper_id} FROM user_group WHERE id = ${own.id}
+            ON CONFLICT (user_id, group_id) DO UPDATE SET is_own = excluded.is_own, mapper_id = excluded.mapper_id
+            """)
+    }
+    for role in c.shown_roles {
+        out.push(sql"INSERT INTO user_role (user_id, role_id) SELECT $id, id FROM role WHERE id = $role ON CONFLICT (user_id, role_id) DO UPDATE SET is_own = TRUE")
+        out.push(sql"DELETE FROM veiled_link WHERE user_id = $id AND role_id = $role")
+    }
+    for group in c.shown_groups {
+        out.push(sql"""
+            INSERT INTO user_group_member (user_id, group_id, membership_type) SELECT $id, id, ${marrow.user.membership_text(.Unmanaged)} FROM user_group WHERE id = $group
+            ON CONFLICT (user_id, group_id) DO UPDATE SET is_own = TRUE
+            """)
+        out.push(sql"DELETE FROM veiled_link WHERE user_id = $id AND group_id = $group")
+    }
+    out
+}
+
+/// How many statements go into one round trip.
+priv const MAX_STATEMENTS: u64 = 2_000
+
+/// Writes what a directory said about these users, in one transaction. It fails with `UniqueViolation` if a new name or
+/// address is taken, and changes nothing then.
+pub fn settle(realm_id: str, changes: Vec<Change>, now: i64) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            let fresh = [marrow.census.Citizen { user: own.user.clone(), is_copy: own.is_copy, seen_at: now } for own in changes if own.is_new]
+            if !fresh.is_empty() { marrow.census.settle(realm_id, fresh, now)? }
+            let left: Vec<sql.Query> = []
+            for own in changes {
+                if !own.is_new && !is_empty(own.user) { marrow.user.update(realm_id, own.id, own.user)? }
+                left.append_move(statements_of(own, now))
+                if left.len() >= MAX_STATEMENTS { let _ = marrow.run_all(std.mem.take(mut left))? }
+            }
+            if !left.is_empty() { let _ = marrow.run_all(left)? }
+        }
+    })?
+}
+
+@derive(sql.Row)
+priv struct NamedRow { name: str, id: str }
+
+priv fn owned_by(client_id: Option<str>) -> sql.Query { if client_id is .Some(id) { sql"r.client_id = $id" } else { sql"r.client_id IS NULL" } }
+
+/// The ids of realm roles, or of roles of one client, by name.
+pub fn roles_named(realm_id: str, client_id: Option<str>, names: [str]) -> std.BTreeMap<str, str> needs { sql.Db } fails { sql.Error } {
+    let out = std.BTreeMap.new<str, str>()
+    if names.len == 0 { return out }
+    let rows = sql"SELECT r.name, r.id FROM ${marrow.given(names)} CROSS JOIN role r WHERE r.realm_id = $realm_id AND r.name = w.value AND ${owned_by(client_id)}".query_as<NamedRow>()?
+    for row in move rows { out.insert(row.name, row.id) }
+    out
+}
+
+/// Which of these roles are realm roles, or belong to this client.
+pub fn roles_among(realm_id: str, client_id: Option<str>, role_ids: [str]) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    if role_ids.len == 0 { return [] }
+    sql.column<str>(sql"SELECT r.id FROM ${marrow.given(role_ids)} CROSS JOIN role r WHERE r.id = w.value AND r.realm_id = $realm_id AND ${owned_by(client_id)}")?
+}
+
+/// The ids of the groups directly below `parent_id`, or at the top, by name.
+pub fn groups_below(realm_id: str, parent_id: Option<str>, names: [str]) -> std.BTreeMap<str, str> needs { sql.Db } fails { sql.Error } {
+    let out = std.BTreeMap.new<str, str>()
+    if names.len == 0 { return out }
+    let place = if parent_id is .Some(id) { sql"g.parent_id = $id" } else { sql"g.parent_id IS NULL" }
+    let rows = sql"""
+        SELECT g.name, g.id FROM ${marrow.given(names)} CROSS JOIN user_group g
+        WHERE g.realm_id = $realm_id AND g.name = w.value AND g.is_organization = FALSE AND $place
+        """.query_as<NamedRow>()?
+    for row in move rows { out.insert(row.name, row.id) }
+    out
+}
+
+/// The names and ids of all groups with these names, wherever they are.
+pub fn groups_named(realm_id: str, names: [str]) -> Vec<(str, str)> needs { sql.Db } fails { sql.Error } {
+    if names.len == 0 { return [] }
+    let rows = sql"""
+        SELECT g.name, g.id FROM ${marrow.given(names)} CROSS JOIN user_group g
+        WHERE g.realm_id = $realm_id AND g.name = w.value AND g.is_organization = FALSE ORDER BY g.id
+        """.query_as<NamedRow>()?
+    [(row.name.clone(), row.id.clone()) for row in rows]
+}
+
+/// Says that the directory no longer has the user, who stays and cannot log in.
+pub fn mark_absent(realm_id: str, user_id: str, now: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE user_account SET is_absent = TRUE, seen_at = $now WHERE id = $user_id AND realm_id = $realm_id".exec()?
+}
+
+@derive(sql.Row)
+priv struct StrayRow { id: str, directory_id: Option<str> }
+
+/// Users of a store whom nobody has read since `before`, with their ids in the directory. `after` is the last id of the
+/// page before.
+pub fn strays(realm_id: str, store_id: str, before: i64, after: str, count: i64) -> Vec<(str, Option<str>)> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"""
+        SELECT u.id, (SELECT a.value FROM user_attribute a WHERE a.user_id = u.id AND a.name = $DIRECTORY_ID AND a.position = 0) AS directory_id
+        FROM user_account u WHERE u.federation_id = $store_id AND u.realm_id = $realm_id AND u.seen_at < $before AND u.id > $after ORDER BY u.id LIMIT $count
+        """.query_as<StrayRow>()?
+    [(row.id.clone(), row.directory_id.clone()) for row in rows]
+}
+
+/// Lets go of what a mapper brought. What was also given here stays.
+fn release_links(realm_id: str, mapper_id: str) needs { sql.Db } fails { sql.Error } {
+    if marrow.component.find(realm_id, mapper_id)?.is_none() { return }
+    let _ = marrow.run_all([
+        sql"DELETE FROM user_role WHERE mapper_id = $mapper_id AND is_own = FALSE", sql"UPDATE user_role SET mapper_id = NULL WHERE mapper_id = $mapper_id",
+        sql"DELETE FROM user_group_member WHERE mapper_id = $mapper_id AND is_own = FALSE", sql"UPDATE user_group_member SET mapper_id = NULL WHERE mapper_id = $mapper_id",
+    ])?
+}
+
+/// Takes the users of a store out of the permissions of the realm, and deletes what they own at resource servers. Do it
+/// before they go.
+fn forget_crowd(realm_id: str, store_id: str) needs { sql.Db } fails { sql.Error } {
+    let crowd = sql"SELECT id FROM user_account WHERE federation_id = $store_id AND realm_id = $realm_id"
+    let named = sql.column<str>(sql"SELECT DISTINCT name FROM resource WHERE name IN ($crowd)")?
+    if !named.is_empty() { marrow.authorization.forget_objects(realm_id, named)? }
+    let owners = sql.column<str>(sql"SELECT owner_id FROM resource WHERE owner_id IN ($crowd) UNION SELECT owner_id FROM policy WHERE owner_id IN ($crowd)")?
+    for owner in owners { marrow.authorization.forget_owner(realm_id, owner)? }
+}
+
+/// Deletes everybody whom the store brought, with their sessions. The store stays.
+pub fn remove_all(realm_id: str, store_id: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        provide { sql.InTx(tx.id()) } { forget_crowd(realm_id, store_id)? }
+        let crowd = sql"SELECT id FROM user_account WHERE federation_id = $store_id AND realm_id = $realm_id"
+        let _ = tx.exec(sql"DELETE FROM user_session WHERE realm_id = $realm_id AND user_id IN ($crowd)")?
+        let _ = tx.exec(sql"DELETE FROM login_failure WHERE realm_id = $realm_id AND user_id IN ($crowd)")?
+        tx.exec(sql"DELETE FROM user_account WHERE federation_id = $store_id AND realm_id = $realm_id")?
+    })?
+}
+
+/// Makes everybody whom the store brought a local user, who keeps the roles and groups that count now. Copies go,
+/// because they were never imported.
+pub fn unlink_all(realm_id: str, store_id: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        let crowd = sql"SELECT id FROM user_account WHERE federation_id = $store_id AND realm_id = $realm_id"
+        let _ = tx.exec(sql"DELETE FROM user_session WHERE realm_id = $realm_id AND user_id IN (SELECT id FROM user_account WHERE federation_id = $store_id AND is_copy = TRUE)")?
+        let _ = tx.exec(sql"DELETE FROM user_account WHERE federation_id = $store_id AND realm_id = $realm_id AND is_copy = TRUE")?
+        for table in ["user_role", "user_group_member"] { let _ = tx.exec(sql"UPDATE ${sql.ident(table)} SET is_own = TRUE, mapper_id = NULL WHERE user_id IN ($crowd)")? }
+        let _ = tx.exec(sql"DELETE FROM veiled_link WHERE user_id IN ($crowd)")?
+        tx.exec(sql"UPDATE user_account SET federation_id = NULL, is_absent = FALSE WHERE federation_id = $store_id AND realm_id = $realm_id")?
+    })?
+}
+
+/// The ids of copies that nobody has read since `before`, and that hold nothing of our own. SQLite takes only one value
+/// of the outer row in a subquery, so the sessions are joined.
+fn old_copies(before: i64, count: i64) -> sql.Query {
+    sql"""
+        SELECT u.id FROM user_account u LEFT JOIN user_session s ON s.realm_id = u.realm_id AND s.user_id = u.id
+        WHERE u.is_copy = TRUE AND u.seen_at < $before AND u.not_before = 0 AND s.id IS NULL
+        AND NOT EXISTS (SELECT 1 FROM credential c WHERE c.user_id = u.id)
+        AND NOT EXISTS (SELECT 1 FROM user_consent c WHERE c.user_id = u.id)
+        AND NOT EXISTS (SELECT 1 FROM federated_identity f WHERE f.user_id = u.id)
+        AND NOT EXISTS (SELECT 1 FROM resource r WHERE r.owner_id = u.id)
+        AND NOT EXISTS (SELECT 1 FROM resource r WHERE r.name = u.id)
+        ORDER BY u.seen_at LIMIT $count
+    """
+}

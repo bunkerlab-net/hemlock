@@ -1,0 +1,133 @@
+namespace marrow
+
+priv fn store_of(name: str, is_open: bool) -> plasma.Component {
+    let config = std.BTreeMap.new<str, Vec<str>>()
+    config.insert("enabled", ["$is_open"])
+    plasma.Component { name: .Some(name.clone()), provider_id: .Some("ldap"), provider_type: .Some(marrow.component.USER_STORAGE), config: .Some(move config) }
+}
+
+priv fn mapper_of(name: str, store: str) -> plasma.Component {
+    plasma.Component { name: .Some(name.clone()), provider_id: .Some("role-ldap-mapper"), provider_type: .Some("mapper"), parent_id: .Some(store.clone()) }
+}
+
+priv fn guest_of(store: str, name: str, directory_id: str) -> plasma.User {
+    let attributes = std.BTreeMap.new<str, Vec<str>>()
+    attributes.insert(marrow.kin.DIRECTORY_ID.clone(), [directory_id.clone()])
+    plasma.User { id: .Some(name.clone()), username: .Some(name.clone()), enabled: .Some(true), federation_link: .Some(store.clone()), attributes: .Some(move attributes) }
+}
+
+priv fn shown(links: Vec<marrow.kin.Link>) -> str {
+    let all = ["${own.id}:${own.is_own}:${own.mapper_id ?? "-"}" for own in links]
+    all.sort()
+    std.text.join(all, " ")
+}
+
+priv fn bond_of(id: str) -> marrow.kin.Bond needs { sql.Db } fails { sql.Error } {
+    let all = marrow.kin.bonds("r1", [id.clone()])?
+    all.remove(id) ?? fail sql.Error.NotFound
+}
+
+priv fn may_log_in(id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let own = marrow.user.find("r1", id)? ?? fail sql.Error.NotFound
+    let bearer = marrow.bearer.find("r1", id)? ?? fail sql.Error.NotFound
+    assert own.enabled == bearer.user.enabled
+    own.enabled ?? false
+}
+
+priv fn check_kin() needs { sql.Db } fails { sql.Error } {
+    let _ = migrate()?
+    for realm in ["r1", "r2"] { seed_realm(realm)? }
+    for (realm, store) in [("r1", "hall"), ("r1", "barn"), ("r2", "far")] { marrow.component.create(realm, store, store_of(store, true))? }
+    marrow.component.create("r1", "roles", mapper_of("roles", "hall"))?
+    for role in ["red", "blue", "green"] { seed_role("r1", .None, role)? }
+    seed_group("r1", .None, "crew")?
+    let stores = marrow.kin.stores("r1")?
+    assert stores.len() == 2 && stores[0].component.name == .Some("barn") && stores[1].mappers.len() == 1
+
+    // New users come as a page, with what the mappers bring.
+    let brought = marrow.kin.Link { id: "red", mapper_id: .Some("roles") }
+    marrow.kin.settle("r1", [
+        marrow.kin.Change { id: "ann", user: guest_of("hall", "ann", "ID-Ann"), is_new: true, roles: [brought], groups: [marrow.kin.Link { id: "crew", mapper_id: .Some("roles") }] },
+        marrow.kin.Change { id: "f:hall:Bo", user: plasma.User { id: .Some("f:hall:Bo"), ..guest_of("hall", "Bo", "id-bo") }, is_new: true, is_copy: true },
+    ], 1_000)?
+    marrow.user.add_role("r1", "ann", "blue")?
+    let ann = bond_of("ann")?
+    assert shown(ann.roles) == "blue:true:- red:false:roles" && shown(ann.groups) == "crew:false:roles" && ann.seen_at == 1_000 && !ann.is_copy
+    assert marrow.kin.find_by_directory_id("r1", ["id-ann", "nobody"])?.len() == 1
+    assert marrow.kin.find_by_directory_id("r2", ["id-ann"])?.is_empty()
+    assert marrow.kin.bonds("r2", ["ann"])?.is_empty()
+    assert marrow.kin.find_by_attribute("r1", marrow.kin.DIRECTORY_ID, "ID-ANN")?.len() == 1
+
+    // A copy is found in any case, and keeps the name that the directory has.
+    let bo = marrow.user.find_by_username("r1", "BO")? ?? fail sql.Error.NotFound
+    assert bo.username == .Some("Bo") && bond_of("f:hall:Bo")?.is_copy
+
+    // Our own roles make way for those of the directory, and come back.
+    marrow.user.add_role("r1", "ann", "red")?
+    marrow.kin.settle("r1", [marrow.kin.Change { id: "ann", user: plasma.User {}, veiled_roles: ["blue", "red"], roles: [marrow.kin.Link { id: "green", mapper_id: .Some("roles") }] }], 2_000)?
+    let veiled = bond_of("ann")?
+    veiled.veiled_roles.sort()
+    assert shown(veiled.roles) == "green:false:roles red:false:roles" && veiled.veiled_roles == ["blue", "red"] && veiled.seen_at == 2_000
+    marrow.kin.settle("r1", [marrow.kin.Change { id: "ann", user: plasma.User { last_name: .Some("Lee") }, shown_roles: ["blue", "red"], lost_roles: ["green"] }], 3_000)?
+    let back = bond_of("ann")?
+    assert shown(back.roles) == "blue:true:- red:true:roles" && back.veiled_roles.is_empty()
+    assert (marrow.user.find("r1", "ann")? ?? plasma.User {}).last_name == .Some("Lee")
+
+    // A name that somebody has stops the whole page.
+    let taken: Vec<marrow.kin.Change> = [marrow.kin.Change { id: "new", user: guest_of("hall", "new", "n"), is_new: true }, marrow.kin.Change { id: "x", user: guest_of("hall", "ANN", "x"), is_new: true }]
+    assert (try marrow.kin.settle("r1", taken, 4_000)) is .Err(.UniqueViolation { .. })
+    assert marrow.user.find("r1", "new")?.is_none()
+
+    // Nobody gets in from a store that is off, or once the directory does not have them.
+    assert may_log_in("ann")?
+    marrow.component.update("r1", "hall", store_of("hall", false))?
+    assert !may_log_in("ann")? && marrow.kin.all_stores()? == [("r1", "barn"), ("r2", "far")]
+    assert bond_of("ann")?.is_enabled
+    marrow.component.update("r1", "hall", store_of("hall", true))?
+    marrow.kin.mark_absent("r1", "ann", 5_000)?
+    assert !may_log_in("ann")? && bond_of("ann")?.is_absent
+    marrow.kin.settle("r1", [marrow.kin.Change { id: "ann", user: plasma.User {} }], 6_000)?
+    assert may_log_in("ann")?
+
+    // A note about a sync is no change of the realm.
+    let version = marrow.realm.version("r1")?
+    marrow.kin.note("r1", "hall", "lastSync_FULL", "77")?
+    assert marrow.realm.version("r1")? == version
+    let hall = marrow.component.find("r1", "hall")? ?? fail sql.Error.NotFound
+    assert (hall.config ?? std.BTreeMap.new()).get_cloned("lastSync_FULL") == .Some(["77"]) && (hall.config ?? std.BTreeMap.new()).get_cloned("enabled") == .Some(["true"])
+    assert (try marrow.kin.note("r2", "hall", "x", "y")) is .Err(.NotFound)
+
+    assert marrow.kin.strays("r1", "hall", 6_000, "", 10)? == [("f:hall:Bo", .Some("id-bo"))]
+    assert marrow.kin.strays("r2", "hall", 9_000, "", 10)?.is_empty()
+
+    // A mapper that goes takes what it brought, and leaves what was given here.
+    assert marrow.component.delete("r1", "roles")?
+    assert shown(bond_of("ann")?.roles) == "blue:true:- red:true:-" && bond_of("ann")?.groups.is_empty()
+
+    // Copies go once nobody has read them for a while and nothing of theirs is here.
+    assert sql.column<str>(marrow.kin.old_copies(1_000, 10))?.is_empty()
+    assert sql.column<str>(marrow.kin.old_copies(1_001, 10))? == ["f:hall:Bo"]
+    marrow.user.update("r1", "f:hall:Bo", plasma.User { not_before: .Some(5) })?
+    assert sql.column<str>(marrow.kin.old_copies(1_001, 10))?.is_empty()
+
+    // Unlinked users stay, and copies go.
+    assert marrow.kin.unlink_all("r2", "hall")? == 0
+    assert marrow.kin.unlink_all("r1", "hall")? == 1
+    assert (marrow.user.find("r1", "ann")? ?? plasma.User {}).federation_link.is_none() && marrow.user.find("r1", "f:hall:Bo")?.is_none()
+
+    // Everybody whom a store brought goes with it, or on request.
+    marrow.kin.settle("r1", [marrow.kin.Change { id: "cy", user: guest_of("hall", "cy", "c"), is_new: true }], 7_000)?
+    assert marrow.kin.remove_all("r2", "hall")? == 0 && marrow.kin.remove_all("r1", "hall")? == 1
+    assert marrow.user.find("r1", "cy")?.is_none() && marrow.user.find("r1", "ann")?.is_some()
+}
+
+test "users of directories keep what is given here apart from what the directory brings" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(migrations())?, trusted: true) } { check_kin()? }
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { check_kin()? }
+        }
+    }
+}
