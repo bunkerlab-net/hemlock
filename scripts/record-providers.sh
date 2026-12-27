@@ -86,6 +86,40 @@ steps() {
                 {kind: "duty", id: $id, displayName: ($all[0][] | select(.providerId == $id) | .name), configurable: has("properties"), properties: (.properties // [])}'
     done
 } | jq --compact-output 'del(..| nulls) | walk(if type == "string" then gsub("\\bKeycloak\\b"; "Hemlock") else . end)' | sort > "$work/rows"
+
+# The types of identity providers, each with the mappers that fit it. An id that Keycloak does not have by default is left out.
+: > "$work/kinds"
+: > "$work/mappers"
+brokers=/$realm/identity-provider
+for kind in oidc keycloak-oidc oauth2 saml jwt-authorization-grant kubernetes bitbucket facebook github gitlab google linkedin-openid-connect microsoft openshift-v4 paypal stackoverflow twitter; do
+    admin GET "$brokers/providers/$kind" > "$work/kind.json"
+    server=https://kin.example
+    # OpenShift asks its server when it starts, so its mappers come from the source: they are those of OAuth.
+    if [ "$kind" = openshift-v4 ]; then
+        jq --null-input '{"openshift-v4-user-attribute-mapper": null, "oidc-username-idp-mapper": null}' > "$work/types.json"
+    else
+        admin POST "$brokers/instances" "{\"alias\": \"$kind\", \"providerId\": \"$kind\", \"config\": {\"clientId\": \"c\", \"clientSecret\": \"s\", \"authorizationUrl\": \"$server/a\", \"tokenUrl\": \"$server/t\", \"userInfoUrl\": \"$server/u\", \"jwksUrl\": \"$server/j\"$([ "$kind" = google ] || echo ", \"issuer\": \"$server/$kind\"")}}"
+        admin GET "$brokers/instances/$kind/mapper-types" > "$work/types.json"
+    fi
+    jq --raw-output --arg kind "$kind" --slurpfile own "$work/kind.json" '[$kind, ($own[0] | del(..| nulls) | tojson), (keys | join(" "))] | @json' "$work/types.json" >> "$work/kinds"
+    jq --raw-output 'to_entries[] | select(.value) | [.key, (.value | del(..| nulls) | tojson)] | @json' "$work/types.json" >> "$work/mappers"
+done
+# rows NAME FIELDS FILE. A list of tuples in Blood.
+rows() {
+    echo
+    echo "const $1: [($2); $(wc -l < "$3")] = ["
+    jq --raw-output '"    (" + (map("r#\"" + gsub("\\bKeycloak\\b"; "Hemlock") + "\"#") | join(", ")) + "),"' "$3"
+    echo ']'
+}
+sort --unique "$work/mappers" > "$work/genes"
+{
+    echo '/// The types of identity providers and of their mappers, as the admin API describes them.'
+    echo '/// Written by scripts/record-providers.sh.'
+    echo 'namespace serum'
+    rows BROKER_KINDS 'str, str, str' "$work/kinds"
+    rows BROKER_MAPPERS 'str, str' "$work/genes"
+} > packages/serum/src/broker_rows.blood
+echo "wrote packages/serum/src/broker_rows.blood"
 admin DELETE "/$realm"
 
 {

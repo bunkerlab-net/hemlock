@@ -15,7 +15,7 @@ Two ways to use users from elsewhere. An identity provider sends the user to ano
 | FED-IDP-06 | `kubernetes` | Trust for Kubernetes service account tokens as client assertions; not a login | `services/src/main/java/org/keycloak/broker/kubernetes/KubernetesIdentityProviderFactory.java` | default | graft | missing |
 | FED-IDP-07 | `spiffe` | Trust for SPIFFE JWT-SVIDs as client assertions; not a login | `services/src/main/java/org/keycloak/broker/spiffe/SpiffeIdentityProviderFactory.java` | preview | graft | missing |
 | FED-IDP-08 | `jwt-authorization-grant` | Trust for assertions in the JWT bearer grant; not a login | `services/src/main/java/org/keycloak/broker/jwtauthorizationgrant/JWTAuthorizationGrantIdentityProviderFactory.java` | default | graft | done |
-| FED-IDP-09 | `default-trust` | Trust material (JWKS URL, key or X.509 certificates) that others refer to | `services/src/main/java/org/keycloak/broker/trust/DefaultTrustIdentityProviderFactory.java` | default | graft | missing |
+| FED-IDP-09 | `default-trust` | Trust material (JWKS URL, key or X.509 certificates) that others refer to | `services/src/main/java/org/keycloak/broker/trust/DefaultTrustIdentityProviderFactory.java` | preview | graft | missing |
 
 `oidc` and `keycloak-oidc` are partly there. Users can log in with them, and the mappers work. The logout at the provider, `k_logout` and the refresh of stored tokens are missing.
 
@@ -42,7 +42,7 @@ Two ways to use users from elsewhere. An identity provider sends the user to ano
 
 | ID | Settings | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
-| FED-CFG-01 | `alias`, `displayName`, `enabled`, `guiOrder`, `hideOnLogin`, `showInAccountConsole` | Appearance | `server-spi/src/main/java/org/keycloak/models/IdentityProviderModel.java` | default | graft | missing |
+| FED-CFG-01 | `alias`, `displayName`, `enabled`, `guiOrder`, `hideOnLogin`, `showInAccountConsole` | Appearance | `server-spi/src/main/java/org/keycloak/models/IdentityProviderModel.java` | default | graft | done |
 | FED-CFG-02 | `firstBrokerLoginFlowAlias`, `postBrokerLoginFlowAlias` | Flows after the external login | `server-spi/src/main/java/org/keycloak/models/IdentityProviderModel.java` | default | graft | done |
 | FED-CFG-03 | `syncMode` | `IMPORT` once, `LEGACY`, or `FORCE` at each login; a mapper can override it | `server-spi/src/main/java/org/keycloak/models/IdentityProviderModel.java` | default | graft | done |
 | FED-CFG-04 | `storeToken`, `addReadTokenRoleOnCreate`, `storeTokenInSession` | Keep the external tokens | `server-spi/src/main/java/org/keycloak/models/IdentityProviderModel.java` | default | graft | done |
@@ -52,7 +52,7 @@ Two ways to use users from elsewhere. An identity provider sends the user to ano
 | FED-CFG-08 | `loginHint`, `passMaxAge`, `uiLocales`, `forwardParameters`, `prompt`, `acr_values` | Values passed to the external server | `services/src/main/java/org/keycloak/broker/oidc/OAuth2IdentityProviderConfig.java` | default | graft | done |
 | FED-CFG-09 | `clientAuthMethod`, `clientId`, `clientSecret`, `clientAssertionSigningAlg`, `clientAssertionAudience`, `jwtX509HeadersEnabled` | Client authentication at the external server, by secret, HMAC JWT or signed JWT | `services/src/main/java/org/keycloak/broker/oidc/OAuth2IdentityProviderConfig.java` | default | graft | done |
 | FED-CFG-10 | `pkceEnabled`, `pkceMethod` | PKCE as a client | `services/src/main/java/org/keycloak/broker/oidc/OAuth2IdentityProviderConfig.java` | default | graft | done |
-| FED-CFG-11 | `authorizationUrl`, `tokenUrl`, `userInfoUrl`, `tokenIntrospectionUrl`, `logoutUrl`, `issuer`, `defaultScope` | External endpoints; can be imported from discovery | `services/src/main/java/org/keycloak/broker/oidc/OIDCIdentityProviderConfig.java` | default | graft | missing |
+| FED-CFG-11 | `authorizationUrl`, `tokenUrl`, `userInfoUrl`, `tokenIntrospectionUrl`, `logoutUrl`, `issuer`, `defaultScope` | External endpoints; can be imported from discovery | `services/src/main/java/org/keycloak/broker/oidc/OIDCIdentityProviderConfig.java` | default | graft | done |
 | FED-CFG-12 | `validateSignature`, `useJwksUrl`, `jwksUrl`, `publicKeySignatureVerifier` | Check of external tokens, with a key cache | `services/src/main/java/org/keycloak/broker/oidc/OIDCIdentityProviderConfig.java` | default | graft | done |
 | FED-CFG-13 | `disableNonce`, `disableUserInfo`, `disableTypeClaimCheck`, `isAccessTokenJWT`, `allowClientIdAsAudience`, `allowedClockSkew` | Tolerance for servers that differ | `services/src/main/java/org/keycloak/broker/oidc/OIDCIdentityProviderConfig.java` | default | graft | done |
 | FED-CFG-14 | `backchannelSupported`, `sendIdTokenOnLogout`, `sendClientIdOnLogout` | Logout at the external server | `services/src/main/java/org/keycloak/broker/oidc/OIDCIdentityProviderConfig.java` | default | graft | done |

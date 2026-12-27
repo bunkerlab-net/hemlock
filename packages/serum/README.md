@@ -82,6 +82,6 @@ The tests in `gate_tests.blood` walk through all doors. They check that none ope
 - Clients: Java key stores under `certificates`, initial access tokens, example SAML responses, and installation files for SAML and Docker.
 - `serverinfo` does not describe the settings of component types and mappers.
 - Groups and roles of organizations.
-- keycloak-config-cli and `hemlock apply` also ask for the identity providers of a realm and for authorization settings of clients. They stop at the first of these that is not there.
+- keycloak-config-cli and `hemlock apply` also ask for authorization settings of clients and for components that store users. They stop at the first of these that is not there.
 - A sector identifier URI of a pairwise mapper is checked for its form. Nobody reads the document behind it.
 - A new name of a role does not reach the mappers of identity providers.

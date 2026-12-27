@@ -115,6 +115,11 @@ The tests take 31 recorded walks through a login of Keycloak 26.8.4, with its re
 | A realm file with a step whose requirement does not exist, or a user profile that cannot be used | Answers 400. |
 | A flow or settings that several steps share | They stay until the last of these steps goes. |
 | A client description with a mistake | The converter answers 400 with the reason. |
+| An identity provider with `allowAdminRoleMapping` | Only an administrator with every right in the realm creates, changes or deletes it, and the same goes for its mappers. An import has the same rule. |
+| A masked secret of an identity provider | Stands for the stored one while the settings that say where it goes stay the same: the token and introspection addresses, the base address, the client id, the method, `tenantId` and `sandbox`. An import has the same rule. For a new provider a mask is no secret. |
+| A mapper of an identity provider | Is only found below its own provider, also for reading and deleting. |
+| `identity-provider/import-config` | Answers 400 with a reason if the address does not answer or sends no description. |
+| An identity provider with a flow that does not exist | Status 400 with a reason. |
 
 ## Open
 
