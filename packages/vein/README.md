@@ -78,6 +78,10 @@ Enable a policy in the realm and name one or more profiles. Each condition can m
 
 `fapi-1-baseline` checks the session parameter, PKCE, client authentication and URLs. It also asks for consent and restricts the scopes available to the client. Use HTTPS callbacks, a nonce with `openid`, and a code challenge with `S256`.
 
+`auth-flow-enforcer` selects a browser flow for one login. It takes priority over a client's own flow. A second tab has its own selection. If the flow disappears or the realm's policies change before the user finishes, start a new login. A lower-level single sign-on session still needs proof. Only the chosen flow can supply its level, and the client can require a higher one.
+
+Policies that require SAML requests, delegated token exchange (`may-act`) or client ID metadata documents refuse matching requests until the server can process those protocols.
+
 ### Client registration
 
 Use `POST /admin/realms/{realm}/clients-initial-access` with `count` (default 1), `expiration` in seconds (default 0, no expiry) and optional `webOrigins`. Only this answer contains the token. Send it as a bearer token to `clients-registrations/openid-connect` with OpenID Connect client metadata, or to `clients-registrations/default` with Keycloak JSON. Only a successful registration uses up one count. The realm's registration components decide who else may register. A new realm requires a trusted host for anonymous registrations and has none on its list.
