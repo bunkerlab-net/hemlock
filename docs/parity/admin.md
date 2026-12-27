@@ -40,7 +40,7 @@ Every field of `RealmRepresentation` is in one of these rows. The same JSON is t
 | ID | Object | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | ADM-MODEL-01 | Client | Every field of `ClientRepresentation`: URLs, switches for flows, secret, attributes, flow overrides, scopes, mappers, authorization settings | `core/src/main/java/org/keycloak/representations/idm/ClientRepresentation.java` | default | plasma | missing |
-| ADM-MODEL-02 | Client secret rotation | Old secret stays valid for a time; driven by the `secret-rotation` executor | `services/src/main/java/org/keycloak/protocol/oidc/OIDCClientSecretConfigWrapper.java` | default | vein | missing |
+| ADM-MODEL-02 | Client secret rotation | Old secret stays valid for a time; driven by the `secret-rotation` executor | `services/src/main/java/org/keycloak/protocol/oidc/OIDCClientSecretConfigWrapper.java` | default | vein | done |
 | ADM-MODEL-03 | Service account | User `service-account-{clientId}` for a client | `services/src/main/java/org/keycloak/services/managers/ClientManager.java` | default | plasma | missing |
 | ADM-MODEL-04 | Client types | Named client templates with fixed values; built in: `sla`, `oidc`, `service-account`, `saml` | `services/src/main/java/org/keycloak/services/clienttype/DefaultClientTypeManagerFactory.java`, `services/src/main/java/org/keycloak/services/clienttype/impl/DefaultClientTypeProviderFactory.java` | experimental | serum | missing |
 | ADM-MODEL-05 | Client validation | Checks redirect URIs, URLs, algorithms and pairwise settings on each change | `services/src/main/java/org/keycloak/validation/DefaultClientValidationProviderFactory.java` | default | vein | missing |
@@ -82,76 +82,76 @@ A profile is a list of executors. A policy applies profiles to clients that meet
 
 | ID | Condition | True if | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
-| ADM-COND-01 | `any-client` | Always | `services/src/main/java/org/keycloak/services/clientpolicy/condition/AnyClientConditionFactory.java` | default | vein | missing |
-| ADM-COND-02 | `client-access-type` | The client is `confidential`, `public` or `bearer-only` | `services/src/main/java/org/keycloak/services/clientpolicy/condition/ClientAccessTypeConditionFactory.java` | default | vein | missing |
-| ADM-COND-03 | `client-attributes` | The client has the given attributes | `services/src/main/java/org/keycloak/services/clientpolicy/condition/ClientAttributesConditionFactory.java` | default | vein | missing |
+| ADM-COND-01 | `any-client` | Always | `services/src/main/java/org/keycloak/services/clientpolicy/condition/AnyClientConditionFactory.java` | default | vein | done |
+| ADM-COND-02 | `client-access-type` | The client is `confidential`, `public` or `bearer-only` | `services/src/main/java/org/keycloak/services/clientpolicy/condition/ClientAccessTypeConditionFactory.java` | default | vein | done |
+| ADM-COND-03 | `client-attributes` | The client has the given attributes | `services/src/main/java/org/keycloak/services/clientpolicy/condition/ClientAttributesConditionFactory.java` | default | vein | done |
 | ADM-COND-04 | `client-id-uri` | The client id is a URL with an allowed scheme and domain | `services/src/main/java/org/keycloak/protocol/oauth2/cimd/clientpolicy/condition/ClientIdUriSchemeConditionFactory.java` | experimental | vein | missing |
-| ADM-COND-05 | `client-roles` | The client has one of the roles | `services/src/main/java/org/keycloak/services/clientpolicy/condition/ClientRolesConditionFactory.java` | default | vein | missing |
-| ADM-COND-06 | `client-scopes` | One of the scopes is requested or assigned | `services/src/main/java/org/keycloak/services/clientpolicy/condition/ClientScopesConditionFactory.java` | default | vein | missing |
-| ADM-COND-07 | `client-type` | The client's protocol matches | `services/src/main/java/org/keycloak/services/clientpolicy/condition/ClientProtocolConditionFactory.java` | default | vein | missing |
-| ADM-COND-08 | `client-updater-context` | The change came through the admin API, anonymous registration, an initial access token or a registration token | `services/src/main/java/org/keycloak/services/clientpolicy/condition/ClientUpdaterContextConditionFactory.java` | default | vein | missing |
-| ADM-COND-09 | `client-updater-source-groups` | The caller is in one of the groups | `services/src/main/java/org/keycloak/services/clientpolicy/condition/ClientUpdaterSourceGroupsConditionFactory.java` | default | vein | missing |
-| ADM-COND-10 | `client-updater-source-host` | The caller comes from a trusted host | `services/src/main/java/org/keycloak/services/clientpolicy/condition/ClientUpdaterSourceHostsConditionFactory.java` | default | vein | missing |
-| ADM-COND-11 | `client-updater-source-roles` | The caller has one of the roles | `services/src/main/java/org/keycloak/services/clientpolicy/condition/ClientUpdaterSourceRolesConditionFactory.java` | default | vein | missing |
-| ADM-COND-12 | `acr-condition` | The given `acr` is requested | `services/src/main/java/org/keycloak/services/clientpolicy/condition/AcrConditionFactory.java` | default | vein | missing |
-| ADM-COND-13 | `grant-type` | The grant type matches | `services/src/main/java/org/keycloak/services/clientpolicy/condition/GrantTypeConditionFactory.java` | default | vein | missing |
-| ADM-COND-14 | `identity-provider-alias` | The assertion or token comes from the given provider | `services/src/main/java/org/keycloak/services/clientpolicy/condition/IdentityProviderConditionFactory.java` | default | vein | missing |
+| ADM-COND-05 | `client-roles` | The client has one of the roles | `services/src/main/java/org/keycloak/services/clientpolicy/condition/ClientRolesConditionFactory.java` | default | vein | done |
+| ADM-COND-06 | `client-scopes` | One of the scopes is requested or assigned | `services/src/main/java/org/keycloak/services/clientpolicy/condition/ClientScopesConditionFactory.java` | default | vein | done |
+| ADM-COND-07 | `client-type` | The client's protocol matches | `services/src/main/java/org/keycloak/services/clientpolicy/condition/ClientProtocolConditionFactory.java` | default | vein | done |
+| ADM-COND-08 | `client-updater-context` | The change came through the admin API, anonymous registration, an initial access token or a registration token | `services/src/main/java/org/keycloak/services/clientpolicy/condition/ClientUpdaterContextConditionFactory.java` | default | vein | done |
+| ADM-COND-09 | `client-updater-source-groups` | The caller is in one of the groups | `services/src/main/java/org/keycloak/services/clientpolicy/condition/ClientUpdaterSourceGroupsConditionFactory.java` | default | vein | done |
+| ADM-COND-10 | `client-updater-source-host` | The caller comes from a trusted host | `services/src/main/java/org/keycloak/services/clientpolicy/condition/ClientUpdaterSourceHostsConditionFactory.java` | default | vein | done |
+| ADM-COND-11 | `client-updater-source-roles` | The caller has one of the roles | `services/src/main/java/org/keycloak/services/clientpolicy/condition/ClientUpdaterSourceRolesConditionFactory.java` | default | vein | done |
+| ADM-COND-12 | `acr-condition` | The given `acr` is requested | `services/src/main/java/org/keycloak/services/clientpolicy/condition/AcrConditionFactory.java` | default | vein | done |
+| ADM-COND-13 | `grant-type` | The grant type matches | `services/src/main/java/org/keycloak/services/clientpolicy/condition/GrantTypeConditionFactory.java` | default | vein | done |
+| ADM-COND-14 | `identity-provider-alias` | The assertion or token comes from the given provider | `services/src/main/java/org/keycloak/services/clientpolicy/condition/IdentityProviderConditionFactory.java` | default | vein | done |
 
 | ID | Executor | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
-| ADM-EXEC-01 | `secure-response-type` | Only secure response types, optionally with a detached signature ID token | `services/src/main/java/org/keycloak/services/clientpolicy/executor/SecureResponseTypeExecutorFactory.java` | default | vein | missing |
-| ADM-EXEC-02 | `secure-request-object` | Signed request objects with `exp`, `nbf` and all parameters | `services/src/main/java/org/keycloak/services/clientpolicy/executor/SecureRequestObjectExecutorFactory.java` | default | vein | missing |
-| ADM-EXEC-03 | `secure-client-authenticator` | Only listed client authenticators | `services/src/main/java/org/keycloak/services/clientpolicy/executor/SecureClientAuthenticatorExecutorFactory.java` | default | vein | missing |
-| ADM-EXEC-04 | `pkce-enforcer` | PKCE with `S256` | `services/src/main/java/org/keycloak/services/clientpolicy/executor/PKCEEnforcerExecutorFactory.java` | default | vein | missing |
-| ADM-EXEC-05 | `secure-session` | `nonce` or `state` is needed | `services/src/main/java/org/keycloak/services/clientpolicy/executor/SecureSessionEnforceExecutorFactory.java` | default | vein | missing |
-| ADM-EXEC-06 | `secure-signature-algorithm` | Only `PS*` and `ES*` token signatures | `services/src/main/java/org/keycloak/services/clientpolicy/executor/SecureSigningAlgorithmExecutorFactory.java` | default | vein | missing |
-| ADM-EXEC-07 | `secure-signature-algorithm-signed-jwt` | Only `PS*` and `ES*` client assertions | `services/src/main/java/org/keycloak/services/clientpolicy/executor/SecureSigningAlgorithmForSignedJwtExecutorFactory.java` | default | vein | missing |
-| ADM-EXEC-08 | `secure-client-uris` | HTTPS only and no wildcards | `services/src/main/java/org/keycloak/services/clientpolicy/executor/SecureClientUrisExecutorFactory.java` | default | vein | missing |
-| ADM-EXEC-09 | `secure-client-uris-pattern` | Client URIs must match patterns | `services/src/main/java/org/keycloak/services/clientpolicy/executor/SecureClientUrisPatternExecutorFactory.java` | default | vein | missing |
-| ADM-EXEC-10 | `secure-client-node-hostname` | Cluster node names must match patterns | `services/src/main/java/org/keycloak/services/clientpolicy/executor/SecureClientNodeExecutorFactory.java` | default | vein | missing |
-| ADM-EXEC-11 | `secure-redirect-uris-enforcer` | Strict redirect URI rules of OAuth 2.1 | `services/src/main/java/org/keycloak/services/clientpolicy/executor/SecureRedirectUrisEnforcerExecutorFactory.java` | default | vein | missing |
-| ADM-EXEC-12 | `holder-of-key-enforcer` | Certificate-bound tokens | `services/src/main/java/org/keycloak/services/clientpolicy/executor/HolderOfKeyEnforcerExecutorFactory.java` | default | vein | missing |
-| ADM-EXEC-13 | `dpop-bind-enforcer` | DPoP-bound tokens | `services/src/main/java/org/keycloak/services/clientpolicy/executor/DPoPBindEnforcerExecutorFactory.java` | default | vein | missing |
-| ADM-EXEC-14 | `confidential-client` | Only confidential clients; refuses public and bearer-only ones | `services/src/main/java/org/keycloak/services/clientpolicy/executor/ConfidentialClientAcceptExecutorFactory.java` | default | vein | missing |
-| ADM-EXEC-15 | `consent-required` | Consent is on | `services/src/main/java/org/keycloak/services/clientpolicy/executor/ConsentRequiredExecutorFactory.java` | default | vein | missing |
-| ADM-EXEC-16 | `full-scope-disabled` | Full scope is off | `services/src/main/java/org/keycloak/services/clientpolicy/executor/FullScopeDisabledExecutorFactory.java` | default | vein | missing |
-| ADM-EXEC-17 | `secure-ciba-session` | CIBA needs `binding_message` | `services/src/main/java/org/keycloak/protocol/oidc/grants/ciba/clientpolicy/executor/SecureCibaSessionEnforceExecutorFactory.java` | default | vein | missing |
-| ADM-EXEC-18 | `secure-ciba-signed-authn-req` | CIBA needs a signed request | `services/src/main/java/org/keycloak/protocol/oidc/grants/ciba/clientpolicy/executor/SecureCibaSignedAuthenticationRequestExecutorFactory.java` | default | vein | missing |
-| ADM-EXEC-19 | `secure-ciba-req-sig-algorithm` | Only `PS*` and `ES*` for CIBA requests | `services/src/main/java/org/keycloak/protocol/oidc/grants/ciba/clientpolicy/executor/SecureCibaAuthenticationRequestSigningAlgorithmExecutorFactory.java` | default | vein | missing |
+| ADM-EXEC-01 | `secure-response-type` | Only secure response types, optionally with a detached signature ID token | `services/src/main/java/org/keycloak/services/clientpolicy/executor/SecureResponseTypeExecutorFactory.java` | default | vein | done |
+| ADM-EXEC-02 | `secure-request-object` | Signed request objects with `exp`, `nbf` and all parameters | `services/src/main/java/org/keycloak/services/clientpolicy/executor/SecureRequestObjectExecutorFactory.java` | default | vein | done |
+| ADM-EXEC-03 | `secure-client-authenticator` | Only listed client authenticators | `services/src/main/java/org/keycloak/services/clientpolicy/executor/SecureClientAuthenticatorExecutorFactory.java` | default | vein | done |
+| ADM-EXEC-04 | `pkce-enforcer` | PKCE with `S256` | `services/src/main/java/org/keycloak/services/clientpolicy/executor/PKCEEnforcerExecutorFactory.java` | default | vein | done |
+| ADM-EXEC-05 | `secure-session` | `nonce` or `state` is needed | `services/src/main/java/org/keycloak/services/clientpolicy/executor/SecureSessionEnforceExecutorFactory.java` | default | vein | done |
+| ADM-EXEC-06 | `secure-signature-algorithm` | Only `PS*` and `ES*` token signatures | `services/src/main/java/org/keycloak/services/clientpolicy/executor/SecureSigningAlgorithmExecutorFactory.java` | default | vein | done |
+| ADM-EXEC-07 | `secure-signature-algorithm-signed-jwt` | Only `PS*` and `ES*` client assertions | `services/src/main/java/org/keycloak/services/clientpolicy/executor/SecureSigningAlgorithmForSignedJwtExecutorFactory.java` | default | vein | done |
+| ADM-EXEC-08 | `secure-client-uris` | HTTPS only and no wildcards | `services/src/main/java/org/keycloak/services/clientpolicy/executor/SecureClientUrisExecutorFactory.java` | default | vein | done |
+| ADM-EXEC-09 | `secure-client-uris-pattern` | Client URIs must match patterns | `services/src/main/java/org/keycloak/services/clientpolicy/executor/SecureClientUrisPatternExecutorFactory.java` | default | vein | done |
+| ADM-EXEC-10 | `secure-client-node-hostname` | Cluster node names must match patterns | `services/src/main/java/org/keycloak/services/clientpolicy/executor/SecureClientNodeExecutorFactory.java` | default | vein | done |
+| ADM-EXEC-11 | `secure-redirect-uris-enforcer` | Strict redirect URI rules of OAuth 2.1 | `services/src/main/java/org/keycloak/services/clientpolicy/executor/SecureRedirectUrisEnforcerExecutorFactory.java` | default | vein | done |
+| ADM-EXEC-12 | `holder-of-key-enforcer` | Certificate-bound tokens | `services/src/main/java/org/keycloak/services/clientpolicy/executor/HolderOfKeyEnforcerExecutorFactory.java` | default | vein | done |
+| ADM-EXEC-13 | `dpop-bind-enforcer` | DPoP-bound tokens | `services/src/main/java/org/keycloak/services/clientpolicy/executor/DPoPBindEnforcerExecutorFactory.java` | default | vein | done |
+| ADM-EXEC-14 | `confidential-client` | Only confidential clients; refuses public and bearer-only ones | `services/src/main/java/org/keycloak/services/clientpolicy/executor/ConfidentialClientAcceptExecutorFactory.java` | default | vein | done |
+| ADM-EXEC-15 | `consent-required` | Consent is on | `services/src/main/java/org/keycloak/services/clientpolicy/executor/ConsentRequiredExecutorFactory.java` | default | vein | done |
+| ADM-EXEC-16 | `full-scope-disabled` | Full scope is off | `services/src/main/java/org/keycloak/services/clientpolicy/executor/FullScopeDisabledExecutorFactory.java` | default | vein | done |
+| ADM-EXEC-17 | `secure-ciba-session` | CIBA needs `binding_message` | `services/src/main/java/org/keycloak/protocol/oidc/grants/ciba/clientpolicy/executor/SecureCibaSessionEnforceExecutorFactory.java` | default | vein | done |
+| ADM-EXEC-18 | `secure-ciba-signed-authn-req` | CIBA needs a signed request | `services/src/main/java/org/keycloak/protocol/oidc/grants/ciba/clientpolicy/executor/SecureCibaSignedAuthenticationRequestExecutorFactory.java` | default | vein | done |
+| ADM-EXEC-19 | `secure-ciba-req-sig-algorithm` | Only `PS*` and `ES*` for CIBA requests | `services/src/main/java/org/keycloak/protocol/oidc/grants/ciba/clientpolicy/executor/SecureCibaAuthenticationRequestSigningAlgorithmExecutorFactory.java` | default | vein | done |
 | ADM-EXEC-20 | `oid4vci-policy-executor` | Rules for credential offers | `services/src/main/java/org/keycloak/protocol/oid4vc/clientpolicy/CredentialClientPolicyExecutorFactory.java` | preview | capillary | missing |
-| ADM-EXEC-21 | `secure-logout` | No front-channel logout and HTTPS logout URLs | `services/src/main/java/org/keycloak/services/clientpolicy/executor/SecureLogoutExecutorFactory.java` | default | vein | missing |
-| ADM-EXEC-22 | `reject-ropc-grant` | No password grant | `services/src/main/java/org/keycloak/services/clientpolicy/executor/RejectResourceOwnerPasswordCredentialsGrantExecutorFactory.java` | default | vein | missing |
-| ADM-EXEC-23 | `reject-implicit-grant` | No implicit or hybrid flow | `services/src/main/java/org/keycloak/services/clientpolicy/executor/RejectImplicitGrantExecutorFactory.java` | default | vein | missing |
-| ADM-EXEC-24 | `reject-request` | Refuse everything | `services/src/main/java/org/keycloak/services/clientpolicy/executor/RejectRequestExecutorFactory.java` | default | vein | missing |
-| ADM-EXEC-25 | `secret-rotation` | Client secret lifetime and rotation | `services/src/main/java/org/keycloak/services/clientpolicy/executor/ClientSecretRotationExecutorFactory.java` | default | vein | missing |
+| ADM-EXEC-21 | `secure-logout` | No front-channel logout and HTTPS logout URLs | `services/src/main/java/org/keycloak/services/clientpolicy/executor/SecureLogoutExecutorFactory.java` | default | vein | done |
+| ADM-EXEC-22 | `reject-ropc-grant` | No password grant | `services/src/main/java/org/keycloak/services/clientpolicy/executor/RejectResourceOwnerPasswordCredentialsGrantExecutorFactory.java` | default | vein | done |
+| ADM-EXEC-23 | `reject-implicit-grant` | No implicit or hybrid flow | `services/src/main/java/org/keycloak/services/clientpolicy/executor/RejectImplicitGrantExecutorFactory.java` | default | vein | done |
+| ADM-EXEC-24 | `reject-request` | Refuse everything | `services/src/main/java/org/keycloak/services/clientpolicy/executor/RejectRequestExecutorFactory.java` | default | vein | done |
+| ADM-EXEC-25 | `secret-rotation` | Client secret lifetime and rotation | `services/src/main/java/org/keycloak/services/clientpolicy/executor/ClientSecretRotationExecutorFactory.java` | default | vein | done |
 | ADM-EXEC-26 | `intent-client-bind-checker` | Ask an external service if an open banking intent belongs to the client | `services/src/main/java/org/keycloak/services/clientpolicy/executor/IntentClientBindCheckExecutorFactory.java` | default | vein | missing |
-| ADM-EXEC-27 | `suppress-refresh-token-rotation` | Keep the same refresh token | `services/src/main/java/org/keycloak/services/clientpolicy/executor/SuppressRefreshTokenRotationExecutorFactory.java` | default | vein | missing |
-| ADM-EXEC-28 | `registration-access-token-rotation-disabled` | Keep the same registration access token | `services/src/main/java/org/keycloak/services/clientpolicy/executor/RegistrationAccessTokenRotationDisabledExecutorFactory.java` | default | vein | missing |
-| ADM-EXEC-29 | `secure-par-content` | The request must match what PAR received | `services/src/main/java/org/keycloak/services/clientpolicy/executor/SecureParContentsExecutorFactory.java` | default | vein | missing |
+| ADM-EXEC-27 | `suppress-refresh-token-rotation` | Keep the same refresh token | `services/src/main/java/org/keycloak/services/clientpolicy/executor/SuppressRefreshTokenRotationExecutorFactory.java` | default | vein | done |
+| ADM-EXEC-28 | `registration-access-token-rotation-disabled` | Keep the same registration access token | `services/src/main/java/org/keycloak/services/clientpolicy/executor/RegistrationAccessTokenRotationDisabledExecutorFactory.java` | default | vein | done |
+| ADM-EXEC-29 | `secure-par-content` | The request must match what PAR received | `services/src/main/java/org/keycloak/services/clientpolicy/executor/SecureParContentsExecutorFactory.java` | default | vein | done |
 | ADM-EXEC-30 | `use-lightweight-access-token` | Lightweight access tokens | `services/src/main/java/org/keycloak/services/clientpolicy/executor/UseLightweightAccessTokenExecutorFactory.java` | default | vein | missing |
 | ADM-EXEC-31 | `saml-secure-client-uris` | SAML: HTTPS only | `services/src/main/java/org/keycloak/services/clientpolicy/executor/SamlSecureClientUrisExecutorFactory.java` | default | artery | missing |
 | ADM-EXEC-32 | `saml-avoid-redirect` | SAML: no redirect binding for responses | `services/src/main/java/org/keycloak/services/clientpolicy/executor/SamlAvoidRedirectBindingExecutorFactory.java` | default | artery | missing |
 | ADM-EXEC-33 | `saml-signature-enforcer` | SAML: signatures are on | `services/src/main/java/org/keycloak/services/clientpolicy/executor/SamlSignatureEnforcerExecutorFactory.java` | default | artery | missing |
-| ADM-EXEC-34 | `auth-flow-enforcer` | Choose the login flow and level | `services/src/main/java/org/keycloak/services/clientpolicy/executor/AuthenticationFlowSelectorExecutorFactory.java` | default | vein | missing |
-| ADM-EXEC-35 | `secure-client-authentication-assertion` | Only the issuer as the audience of client assertions | `services/src/main/java/org/keycloak/services/clientpolicy/executor/SecureClientAuthenticationAssertionExecutorFactory.java` | default | vein | missing |
-| ADM-EXEC-36 | `downscope-assertion-grant-enforcer` | No extra scopes in exchange and JWT grants | `services/src/main/java/org/keycloak/services/clientpolicy/executor/DownscopeAssertionGrantEnforcerExecutorFactory.java` | default | vein | missing |
-| ADM-EXEC-37 | `jwt-claim-enforcer` | A claim of an assertion must match a pattern | `services/src/main/java/org/keycloak/services/clientpolicy/executor/JWTClaimEnforcerExecutorFactory.java` | default | vein | missing |
-| ADM-EXEC-38 | `tls-client-auth-ca-subject-dn` | Only certificates of a given CA | `services/src/main/java/org/keycloak/services/clientpolicy/executor/TlsClientAuthCASubjectDNExecutorFactory.java` | default | vein | missing |
-| ADM-EXEC-39 | `allowed-protocol-mappers` | Only listed mapper types | `services/src/main/java/org/keycloak/services/clientpolicy/executor/AllowedProtocolMappersExecutorFactory.java` | default | vein | missing |
+| ADM-EXEC-34 | `auth-flow-enforcer` | Choose the login flow and level | `services/src/main/java/org/keycloak/services/clientpolicy/executor/AuthenticationFlowSelectorExecutorFactory.java` | default | vein | done |
+| ADM-EXEC-35 | `secure-client-authentication-assertion` | Only the issuer as the audience of client assertions | `services/src/main/java/org/keycloak/services/clientpolicy/executor/SecureClientAuthenticationAssertionExecutorFactory.java` | default | vein | done |
+| ADM-EXEC-36 | `downscope-assertion-grant-enforcer` | No extra scopes in exchange and JWT grants | `services/src/main/java/org/keycloak/services/clientpolicy/executor/DownscopeAssertionGrantEnforcerExecutorFactory.java` | default | vein | done |
+| ADM-EXEC-37 | `jwt-claim-enforcer` | A claim of an assertion must match a pattern | `services/src/main/java/org/keycloak/services/clientpolicy/executor/JWTClaimEnforcerExecutorFactory.java` | default | vein | done |
+| ADM-EXEC-38 | `tls-client-auth-ca-subject-dn` | Only certificates of a given CA | `services/src/main/java/org/keycloak/services/clientpolicy/executor/TlsClientAuthCASubjectDNExecutorFactory.java` | default | vein | done |
+| ADM-EXEC-39 | `allowed-protocol-mappers` | Only listed mapper types | `services/src/main/java/org/keycloak/services/clientpolicy/executor/AllowedProtocolMappersExecutorFactory.java` | default | vein | done |
 | ADM-EXEC-40 | `may-act` | Refuse subject tokens with `may_act` | `services/src/main/java/org/keycloak/services/clientpolicy/executor/RejectMayActClaimExecutorFactory.java` | preview | vein | missing |
 | ADM-EXEC-41 | `client-id-metadata-document` | Rules for client id metadata documents | `services/src/main/java/org/keycloak/protocol/oauth2/cimd/clientpolicy/executor/ClientIdMetadataDocumentExecutorFactory.java` | experimental | vein | missing |
 
 | ID | Global profile | For | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
-| ADM-PROF-01 | `fapi-1-baseline` | FAPI 1 baseline | `services/src/main/resources/keycloak-default-client-profiles.json` | default | vein | missing |
-| ADM-PROF-02 | `fapi-1-advanced` | FAPI 1 advanced | `services/src/main/resources/keycloak-default-client-profiles.json` | default | vein | missing |
-| ADM-PROF-03 | `fapi-ciba` | FAPI CIBA | `services/src/main/resources/keycloak-default-client-profiles.json` | default | vein | missing |
-| ADM-PROF-04 | `fapi-2-security-profile` | FAPI 2 with certificate-bound tokens | `services/src/main/resources/keycloak-default-client-profiles.json` | default | vein | missing |
-| ADM-PROF-05 | `fapi-2-message-signing` | FAPI 2 message signing | `services/src/main/resources/keycloak-default-client-profiles.json` | default | vein | missing |
-| ADM-PROF-06 | `oauth-2-1-for-confidential-client` | OAuth 2.1 | `services/src/main/resources/keycloak-default-client-profiles.json` | default | vein | missing |
-| ADM-PROF-07 | `oauth-2-1-for-public-client` | OAuth 2.1 | `services/src/main/resources/keycloak-default-client-profiles.json` | default | vein | missing |
-| ADM-PROF-08 | `fapi-2-dpop-security-profile` | FAPI 2 with DPoP | `services/src/main/resources/keycloak-default-client-profiles.json` | default | vein | missing |
-| ADM-PROF-09 | `fapi-2-dpop-message-signing` | FAPI 2 message signing with DPoP | `services/src/main/resources/keycloak-default-client-profiles.json` | default | vein | missing |
+| ADM-PROF-01 | `fapi-1-baseline` | FAPI 1 baseline | `services/src/main/resources/keycloak-default-client-profiles.json` | default | vein | done |
+| ADM-PROF-02 | `fapi-1-advanced` | FAPI 1 advanced | `services/src/main/resources/keycloak-default-client-profiles.json` | default | vein | done |
+| ADM-PROF-03 | `fapi-ciba` | FAPI CIBA | `services/src/main/resources/keycloak-default-client-profiles.json` | default | vein | done |
+| ADM-PROF-04 | `fapi-2-security-profile` | FAPI 2 with certificate-bound tokens | `services/src/main/resources/keycloak-default-client-profiles.json` | default | vein | done |
+| ADM-PROF-05 | `fapi-2-message-signing` | FAPI 2 message signing | `services/src/main/resources/keycloak-default-client-profiles.json` | default | vein | done |
+| ADM-PROF-06 | `oauth-2-1-for-confidential-client` | OAuth 2.1 | `services/src/main/resources/keycloak-default-client-profiles.json` | default | vein | done |
+| ADM-PROF-07 | `oauth-2-1-for-public-client` | OAuth 2.1 | `services/src/main/resources/keycloak-default-client-profiles.json` | default | vein | done |
+| ADM-PROF-08 | `fapi-2-dpop-security-profile` | FAPI 2 with DPoP | `services/src/main/resources/keycloak-default-client-profiles.json` | default | vein | done |
+| ADM-PROF-09 | `fapi-2-dpop-message-signing` | FAPI 2 message signing with DPoP | `services/src/main/resources/keycloak-default-client-profiles.json` | default | vein | done |
 | ADM-PROF-10 | `saml-security-profile` | SAML | `services/src/main/resources/keycloak-default-client-profiles.json` | default | artery | missing |
 
 ## Authorization services

@@ -142,7 +142,7 @@ Each provider reads the certificate of the client from another place. See [confl
 | PRV-SRV-12 | Crypto | Algorithms, certificates and PEM | `core/src/main/java/org/keycloak/crypto/Algorithm.java`, `crypto/default/src/main/java/org/keycloak/crypto/def/DefaultCryptoProvider.java` | default | clot | missing |
 | PRV-SRV-13 | Crypto, FIPS | BouncyCastle FIPS mode | `crypto/fips1402/src/main/java/org/keycloak/crypto/fips/FIPS1402Provider.java` | disabled | clot | missing |
 | PRV-SRV-14 | Password policy | Joins the policies in AUTH-POLICY | `server-spi-private/src/main/java/org/keycloak/policy/DefaultPasswordPolicyManagerProviderFactory.java` | default | antigen | done |
-| PRV-SRV-15 | Client policy manager | Joins conditions and executors; global and realm policies | `services/src/main/java/org/keycloak/services/clientpolicy/DefaultClientPolicyManagerFactory.java` | default | vein | missing |
+| PRV-SRV-15 | Client policy manager | Joins conditions and executors; global and realm policies | `services/src/main/java/org/keycloak/services/clientpolicy/DefaultClientPolicyManagerFactory.java` | default | vein | done |
 | PRV-SRV-16 | Supplied configurations | Authenticator configurations that a Java extension supplies | `services/src/main/java/org/keycloak/deployment/DefaultDeployedConfigurationsProviderFactory.java` | default | antigen | missing |
 | PRV-SRV-17 | Realm manager | Realm creation for other providers | `services/src/main/java/org/keycloak/services/managers/RealmManagerProviderFactory.java` | default | plasma | missing |
 | PRV-SRV-18 | Component factory | Keeps component instances | `services/src/main/java/org/keycloak/services/DefaultComponentFactoryProviderFactory.java` | default | plasma | missing |

@@ -74,10 +74,11 @@ The tests in `gate_tests.blood` walk through all doors. They check that none ope
 
 `src/providers.blood` describes the steps of flows and the required actions. `scripts/record-providers.sh` writes it.
 
+Use `/admin/realms/{realm}/client-policies/profiles` to manage profiles and `/admin/realms/{realm}/client-policies/policies` to select the clients they apply to. Pass `include-global-profiles=true` to read the built-in profiles too. Their definitions are shared by all realms. The `secret-rotation` executor sets the life of a secret and how long the previous one works after renewal.
+
 ## What is not there yet
 
 - A client cannot turn authorization services on. The answer is 501.
-- Nothing enforces client policies. They are checked, stored and shown. No policy rotates secrets, so a change of a client removes an older secret.
 - Users: links to a user store, and impersonation.
 - Clients: Java key stores under `certificates`, example SAML responses, and installation files for SAML and Docker.
 - `serverinfo` does not describe the settings of component types and mappers.

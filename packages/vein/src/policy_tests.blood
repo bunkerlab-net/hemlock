@@ -1,0 +1,125 @@
+namespace vein.policy
+
+priv fn guard(id: str, config: str = "{}") -> Vec<Step> { [Step { id: id.clone(), config: std.json.Value.parse(config) ?? .Null }] }
+
+priv fn proposes(id: str, move proposed: plasma.Client, config: str = "{}", mapper: str = "") -> bool needs { std.sys.Random } {
+    let ok: Option<()> = try configure_client(guard(id, config), Context { event: .Create, source: "admin" }, plasma.Client {}, mut proposed, [mapper.clone()], 1_000)
+    ok.is_some()
+}
+
+test "client profiles reject unsafe settings and allow a corresponding client" {
+    provide { std.sys.Host } {
+        let public = plasma.Client { public_client: .Some(true) }
+        let private = plasma.Client { client_authenticator_type: .Some("client-jwt") }
+        let jwt = r#"{"allowed-client-authenticators":["client-jwt"]}"#
+        assert !proposes("confidential-client", public.clone()) && proposes("confidential-client", private.clone())
+        assert !proposes("secure-client-authenticator", public.clone(), jwt) && proposes("secure-client-authenticator", private.clone(), jwt)
+        assert !proposes("full-scope-disabled", plasma.Client { full_scope_allowed: .Some(true) }) && proposes("full-scope-disabled", plasma.Client { full_scope_allowed: .Some(false) })
+        assert !proposes("consent-required", private.clone()) && proposes("consent-required", plasma.Client { consent_required: .Some(true) })
+        let allowed = r#"{"allowed-protocol-mapper-types":["oidc-sub-mapper"]}"#
+        assert !proposes("allowed-protocol-mappers", private.clone(), allowed, "other") && proposes("allowed-protocol-mappers", private.clone(), allowed, "oidc-sub-mapper")
+        let bad = plasma.Client { redirect_uris: .Some(["http://example.net/*"]) }
+        let good = plasma.Client { redirect_uris: .Some(["https://example.org/app"]) }
+        for id in ["secure-client-uris", "secure-redirect-uris-enforcer", "secure-client-uris-pattern"] {
+            let config = r#"{"allowed-patterns":["https://example[.]org/.*"]}"#
+            assert !proposes(id, bad.clone(), config) && proposes(id, good.clone(), config)
+        }
+        let setup = r#"{"auto-configure":true}"#
+        for id in ["pkce-enforcer", "dpop-bind-enforcer", "holder-of-key-enforcer", "secure-response-type"] { assert !proposes(id, private.clone()) && proposes(id, private.clone(), setup) }
+        let signed = plasma.Client {}
+        configure(mut signed, "id.token.signed.response.alg", "RS256")
+        assert !proposes("secure-signature-algorithm", signed.clone())
+        configure(mut signed, "id.token.signed.response.alg", "ES256")
+        assert proposes("secure-signature-algorithm", signed)
+        let ciba = plasma.Client {}
+        configure(mut ciba, "ciba.backchannel.auth.request.signing.alg", "HS256")
+        assert !proposes("secure-ciba-req-sig-algorithm", ciba.clone())
+        configure(mut ciba, "ciba.backchannel.auth.request.signing.alg", "ES256")
+        assert proposes("secure-ciba-req-sig-algorithm", ciba)
+        let flows = plasma.Client { implicit_flow_enabled: .Some(true), direct_access_grants_enabled: .Some(true) }
+        for id in ["reject-implicit-grant", "reject-ropc-grant"] { assert !proposes(id, flows.clone()) && proposes(id, flows.clone(), setup) }
+    }
+}
+
+test "authorization profiles require the session parameter, a signed request, the response mode and a pushed request" {
+    let client = plasma.Client {}
+    let p = vein.petition.Petition {}
+    p.known.insert("scope", "openid")
+    p.known.insert("response_type", "code")
+    for id in ["secure-session", "secure-response-type", "secure-par-content", "secure-request-object"] {
+        assert (try authorization(guard(id), client, p, "realm", [], 10_000)).is_err()
+    }
+    p.known.insert("nonce", "once")
+    p.known.insert("response_mode", "jwt")
+    p.pushed = .Some("urn:ietf:params:oauth:request_uri:once")
+    p.object = vein.claim.Claim.parse(r#"{"exp":30,"nbf":5,"aud":"realm"}"#)
+    for id in ["secure-session", "secure-response-type", "secure-par-content", "secure-request-object"] {
+        assert (try authorization(guard(id), client, p, "realm", [], 10_000)).is_ok()
+    }
+}
+
+test "proof and logout policies check the request even when the client was already registered" {
+    let client = plasma.Client {}
+    let empty = vein.proof.Proof {}
+    let bound = vein.proof.Proof { key: "proof", certificate: "certificate" }
+    for id in ["dpop-bind-enforcer", "holder-of-key-enforcer"] {
+        assert (try request(guard(id), client, .Code, "realm", [], empty)).is_err()
+        assert (try request(guard(id), client, .Code, "realm", [], bound)).is_ok()
+    }
+    assert (try request(guard("secure-logout"), client, .Logout, "realm", [], empty, true)).is_err()
+    assert (try request(guard("secure-logout"), client, .Logout, "realm", [], empty)).is_ok()
+    assert (try request(guard("secure-par-content"), client, .Pushed, "realm", [], empty)).is_err()
+    assert (try request(guard("secure-par-content"), client, .Pushed, "realm", [("redirect_uri", "https://shop/")], empty)).is_ok()
+}
+
+test "the phone profile requires a binding message and a signed request for this client and realm" {
+    let token = vein.claim.Claim.parse(r#"{"iat":1,"nbf":1,"exp":30,"jti":"once","aud":["realm"],"iss":"client"}"#)
+    let signed = guard("secure-ciba-signed-authn-req")
+    assert (try ciba(signed, token, true, "other", "realm", 10)).is_err()
+    assert (try ciba(signed, token, true, "client", "realm", 10)).is_ok()
+    let session = guard("secure-ciba-session")
+    assert (try ciba(session, token, false, "client", "realm", 10)).is_err()
+    assert (try ciba(session, token, true, "client", "realm", 10)).is_ok()
+}
+test "claim and scope policies limit the assertion, and a node must have a permitted hostname" {
+    let claims = vein.claim.Claims { subject: .Some("ada"), scope: .Some("openid email") }
+    let scope = guard("downscope-assertion-grant-enforcer")
+    assert (try check_claims(scope, claims, "phone")).is_err() && (try check_claims(scope, claims, "email")).is_ok()
+    let id = guard("jwt-claim-enforcer", r#"{"claim-name":"sub","allowed-value":"a.*"}"#)
+    assert (try check_claims(id, claims, "")).is_ok()
+    claims.subject = .Some("bob")
+    assert (try check_claims(id, claims, "")).is_err()
+    let hosts = guard("secure-client-node-hostname", r#"{"hostname-allowed-patterns":["node[0-9]+[.]example"]}"#)
+    assert (try check_host(hosts[0].config, "node7.example")).is_ok()
+    assert (try check_host(hosts[0].config, "node7.example/path")).is_err()
+}
+
+test "signed assertion policies restrict the audience and algorithm after authentication" {
+    let client = plasma.Client { client_authenticator_type: .Some("client-jwt") }
+    let header = std.enc.base64_str("{\"alg\":\"ES256\"}", .UrlNoPad)
+    let body = std.enc.base64_str("{\"aud\":\"realm\"}", .UrlNoPad)
+    let assertion = "$header.$body.c2ln"
+    let signed = "secure-signature-algorithm-signed-jwt"
+    let audience = "secure-client-authentication-assertion"
+    assert (try check_assertion(.Null, signed, "realm", "", client)).is_err()
+    assert (try check_assertion(.Null, signed, "realm", assertion, client)).is_ok()
+    assert (try check_assertion(.Null, audience, "another", assertion, client)).is_err()
+    assert (try check_assertion(.Null, audience, "realm", assertion, client)).is_ok()
+}
+
+
+test "secret rotation keeps the current secret until the renewal window and the old one for the configured grace" {
+    provide { std.sys.Host } {
+        let config = guard("secret-rotation", r#"{"expiration-period":"100","remaining-rotation-period":"20","rotated-expiration-period":"10"}"#)
+        let old = plasma.Client { secret: .Some("first") }
+        configure(mut old, "client.secret.expiration.time", "100")
+        let client = old.clone()
+        let ctx = Context { event: .Updated }
+        configure_client(config, ctx, old, mut client, [], 79_000)?
+        assert client.secret == .Some("first") && vein.attribute(client, "client.secret.rotated").is_empty()
+        configure_client(config, ctx, old, mut client, [], 81_000)?
+        assert client.secret != .Some("first") && vein.attribute(client, "client.secret.rotated") == "first"
+        assert vein.attribute(client, "client.secret.rotated.expiration.time") == "91"
+        assert vein.attribute(client, "client.secret.expiration.time") == "181"
+    }
+}

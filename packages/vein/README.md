@@ -72,6 +72,12 @@ For a phone, the server calls the authentication channel, a server of the admini
 
 Each user can have five CIBA requests waiting at once across all clients of the realm. A sixth request gets HTTP 429 with `slow_down`. An answer, a failed delivery or the end of the waiting time frees a place.
 
+### Client policies
+
+Enable a policy in the realm and name one or more profiles. Each condition can match, fail or have no say about that request. At least one must match and none may fail. In strict mode they all have to match. Executors run in the order of the selected profiles. A policy with an unavailable executor refuses the matching request.
+
+`fapi-1-baseline` checks the session parameter, PKCE, client authentication and URLs. It also asks for consent and restricts the scopes available to the client. Use HTTPS callbacks, a nonce with `openid`, and a code challenge with `S256`.
+
 ### Client registration
 
 Use `POST /admin/realms/{realm}/clients-initial-access` with `count` (default 1), `expiration` in seconds (default 0, no expiry) and optional `webOrigins`. Only this answer contains the token. Send it as a bearer token to `clients-registrations/openid-connect` with OpenID Connect client metadata, or to `clients-registrations/default` with Keycloak JSON. Only a successful registration uses up one count. The realm's registration components decide who else may register. A new realm requires a trusted host for anonymous registrations and has none on its list.
