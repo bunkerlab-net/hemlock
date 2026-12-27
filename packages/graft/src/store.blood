@@ -1,0 +1,210 @@
+/// What the component of an LDAP store says, and the questions to its directory. Names and defaults are Keycloak's
+/// (`LDAPConfig`).
+namespace graft.store
+
+@derive(Copy, Eq, Show)
+pub enum EditMode {
+    /// Nothing that the directory holds can be changed here.
+    ReadOnly,
+    /// Changes go to the directory.
+    Writable,
+    /// Changes stay here, and the directory keeps what it has.
+    Unsynced,
+}
+
+/// A store cannot be used now: its settings do not fit together, or its directory did not answer. `why` is for the log
+/// and for administrators.
+pub struct Misfit { pub why: str }
+
+/// Runs a search that a login waits for.
+pub fn look_up(line: graft.Line, search: trocar.Search) -> trocar.Harvest needs { graft.Conduit } fails { Misfit } {
+    graft.Conduit.look_up(line, search) catch {
+        trocar.Busy {} => fail Misfit { why: "too many logins wait for other servers" }
+        fault => fail Misfit { why: "$fault" }
+    }
+}
+
+/// Runs a search that may take long, in pages of `page` entries unless that is 0.
+pub fn collect(line: graft.Line, search: trocar.Search, page: u32) -> trocar.Harvest needs { graft.Conduit } fails { Misfit } {
+    graft.Conduit.search(line, search, page) catch { fault => fail Misfit { why: "$fault" } }
+}
+
+fn new_id() -> str needs { std.sys.Random } fails { Misfit } { clot.random_uuid() catch { fault => fail Misfit { why: "$fault" } } }
+
+pub struct Rules {
+    pub id: str,
+    pub name: str,
+    pub vendor: trocar.Vendor,
+    pub mode: EditMode,
+    pub imports: bool,
+    pub users_dn: trocar.Dn,
+    pub scope: trocar.Scope,
+    pub username_attribute: str,
+    pub rdn_attribute: str,
+    pub uuid_attribute: str,
+    pub object_classes: Vec<str>,
+    priv custom: Vec<trocar.Filter>,
+    /// The size of a page in long searches, or 0 if the directory has no pages.
+    pub page: u32,
+    /// How many names go into one search.
+    pub max_conditions: u64,
+    pub trusts_email: bool,
+    pub removes_invalid: bool,
+    pub registers: bool,
+    /// The attribute with the Kerberos principal, whether tickets are taken or not.
+    pub principal_attribute: Option<str>,
+    pub takes_tickets: bool,
+    /// The mappers in the order in which Keycloak applies them.
+    pub mappers: Vec<plasma.Component>,
+}
+
+fn setting(component: plasma.Component, name: str) -> Option<str> { phenotype.kin.setting(component, name) }
+
+/// A setting that is not blank.
+fn filled(component: plasma.Component, name: str) -> Option<str> {
+    let text = setting(component, name) ?? return .None
+    if plasma.java.is_blank(text) { .None } else { .Some(text) }
+}
+
+fn is_on(component: plasma.Component, name: str) -> bool { trocar.is_true(setting(component, name)) }
+
+priv fn number(component: plasma.Component, name: str, usual: u64) -> u64 {
+    let text = filled(component, name) ?? return usual
+    std.num.parse_u64(std.text.trim(text)) ?? usual
+}
+
+fn dn(text: str, what: str) -> trocar.Dn fails { Misfit } { trocar.Dn.parse(text) catch { trocar.BadDn { .. } => fail Misfit { why: "$what is not a DN" } } }
+
+/// The mapper for the username comes first, and of several the one with the attribute that people log in with. Then come
+/// the other attributes, and then the rest (`LDAPMappersComparator`).
+priv fn rank(mapper: plasma.Component, username_attribute: str) -> u64 {
+    if mapper.provider_id != .Some("user-attribute-ldap-mapper") { return 3 }
+    if !std.text.eq_ignore_ascii_case(setting(mapper, "user.model.attribute") ?? "", "username") { return 2 }
+    if std.text.eq_ignore_ascii_case(setting(mapper, "ldap.attribute") ?? "", username_attribute) { 0 } else { 1 }
+}
+
+pub fn Rules.of(store: marrow.kin.Store) -> Rules fails { Misfit } {
+    let c = store.component
+    let vendor = trocar.Vendor.from_config(setting(c, "vendor"))
+    let username_attribute = filled(c, "usernameLDAPAttribute") ?? vendor.username_attribute()
+    let mode: EditMode = match setting(c, "editMode") ?? "READ_ONLY" { "WRITABLE" => .Writable, "UNSYNCED" => .Unsynced, _ => .ReadOnly }
+    let custom = trocar.Filter.parse_custom(setting(c, "customUserSearchFilter") ?? "") catch { trocar.BadFilter { .. } => fail Misfit { why: "the custom filter cannot be read" } }
+    let mappers = store.mappers.clone()
+    mappers.sort_by { (a: plasma.Component, b: plasma.Component) -> std.Ordering =>
+        let (first, second) = (rank(a, username_attribute), rank(b, username_attribute))
+        if first == second { (a.id ?? "").cmp(b.id ?? "") } else { first.cmp(second) }
+    }
+    Rules {
+        id: c.id.clone() ?? "", name: c.name.clone() ?? "", vendor, mode, imports: !(setting(c, "importEnabled") is .Some(text) && !std.text.eq_ignore_ascii_case(text, "true")),
+        users_dn: dn(setting(c, "usersDn") ?? "", "the users DN")?, scope: trocar.Scope.from_config(setting(c, "searchScope") ?? "2") ?? .Subtree,
+        rdn_attribute: filled(c, "rdnLDAPAttribute") ?? trocar.default_rdn_attribute(username_attribute),
+        uuid_attribute: filled(c, "uuidLDAPAttribute") ?? vendor.uuid_attribute(), object_classes: trocar.user_object_classes(setting(c, "userObjectClasses")),
+        custom: move custom, page: if is_on(c, "pagination") { std.num.min(number(c, "batchSizeForSync", 1_000), 100_000).to_u32() } else { 0 },
+        max_conditions: std.num.clamp(number(c, "maxConditions", 64), 1, 1_000), trusts_email: is_on(c, "trustEmail"),
+        removes_invalid: !(setting(c, "removeInvalidUsersEnabled") is .Some(text) && !std.text.eq_ignore_ascii_case(text, "true")),
+        registers: mode == .Writable && is_on(c, "syncRegistrations"), principal_attribute: filled(c, "krbPrincipalAttribute"),
+        takes_tickets: is_on(c, "allowKerberosAuthentication"), mappers: move mappers, username_attribute,
+    }
+}
+
+/// How to reach the directory. `realm` is the name of the realm, under which its vault has the password.
+pub fn line_of(store: plasma.Component, realm: str) -> graft.Line needs { spleen.Vault } fails { Misfit } {
+    let urls = setting(store, "connectionUrl") ?? ""
+    let endpoints = trocar.Endpoint.parse_all(urls) catch {
+        trocar.Error.BadUrl { why } => fail Misfit { why: "the connection URL cannot be used: $why" }
+        _ => fail Misfit { why: "the connection URL cannot be used" }
+    }
+    let is_anonymous = setting(store, "authType") == .Some("none")
+    let account = setting(store, "bindDn") ?? ""
+    let password = if is_anonymous { "" } else { spleen.Vault.reveal(realm, setting(store, "bindCredential") ?? "") }
+    let login: Option<trocar.Credential> = if is_anonymous { .None } else {
+        .Some(trocar.Credential.new(account, password) catch { _ => fail Misfit { why: "the bind DN or its password is missing" } })
+    }
+    let usual = trocar.Donor { endpoints: [] }
+    let connect_ms = std.num.clamp(number(store, "connectionTimeout", usual.connect_limit_ms), 1, 600_000)
+    let read_ms = std.num.clamp(number(store, "readTimeout", usual.read_limit_ms), 1, 3_600_000)
+    let start_tls = is_on(store, "startTls")
+    let asks_policy = is_on(store, "enableLdapPasswordPolicy")
+    let reuse = !std.text.eq_ignore_ascii_case(setting(store, "connectionPooling") ?? "", "false")
+    let parts = [store.id.clone() ?? "", urls, account, password, "$is_anonymous $start_tls $asks_policy $reuse $connect_ms $read_ms"]
+    graft.Line {
+        key: std.enc.base64_str(std.crypto.sha512(std.text.join(["${part.len()}:$part" for part in parts], "")), .Standard),
+        donor: trocar.Donor {
+            endpoints: move endpoints, start_tls, login: move login, connect_limit_ms: connect_ms, read_limit_ms: read_ms, login_limit_ms: LOGIN_LIMIT_MS, reuse, ask_policy: asks_policy,
+        },
+    }
+}
+
+/// How long a login waits for one answer of a directory.
+priv const LOGIN_LIMIT_MS: u64 = 5_000
+
+/// The attributes that the mappers and the server itself read.
+pub fn Rules.attributes(r: Rules) -> Vec<str> {
+    let all: Vec<str> = [r.uuid_attribute.clone(), r.username_attribute.clone(), r.rdn_attribute.clone(), r.vendor.password_time_attribute()]
+    if r.principal_attribute is .Some(own) { all.push(own.clone()) }
+    for mapper in r.mappers { all.append_move(graft.mapper.reads(mapper)) }
+    let out: Vec<str> = []
+    for name in all { if !name.is_empty() && !out.any({ own => std.text.eq_ignore_ascii_case(own, name) }) { out.push(name.clone()) } }
+    out
+}
+
+/// The attributes whose values are bytes because a mapper says so.
+pub fn Rules.binary_attributes(r: Rules) -> Vec<str> {
+    [setting(own, "ldap.attribute") ?? "" for own in r.mappers if is_on(own, "is.binary.attribute")]
+}
+
+/// A search for users that also meet `conditions`.
+pub fn Rules.search(r: Rules, move conditions: Vec<trocar.Filter>) -> trocar.Search {
+    let all = [trocar.Filter.equal("objectclass", name) for name in r.object_classes]
+    all.append_move(r.custom.clone())
+    all.append_move(move conditions)
+    trocar.Search { base: r.users_dn.clone(), scope: r.scope, filter: .All(move all), attributes: r.attributes() }
+}
+
+/// The search for one user by the id that the directory gave the entry, or `.None` if no entry can have it.
+pub fn Rules.by_id(r: Rules, id: str) -> Option<trocar.Search> {
+    let stored = trocar.UuidForm.of(r.vendor, r.uuid_attribute).to_stored(id) catch { trocar.BadGuid {} => return .None }
+    .Some(r.search([trocar.Filter.equal(r.uuid_attribute, stored)]))
+}
+
+/// The search for a user by a name or an address. Without a mapper for the address, the directory knows none.
+pub fn Rules.by_clue(r: Rules, clue: phenotype.kin.Clue) -> Option<trocar.Search> {
+    match clue {
+        .Username(name) => .Some(r.search([trocar.Filter.equal(r.username_attribute, name)])),
+        .Email(address) => {
+            let attribute = graft.mapper.attribute_for(r.mappers, "email") ?? return .None
+            .Some(r.search([trocar.Filter.equal(attribute, address)]))
+        }
+    }
+}
+
+/// One user as the directory has them.
+pub struct Leaf {
+    pub dn: trocar.Dn,
+    /// What the directory calls the entry, whatever its name is.
+    pub id: str,
+    /// In lower case, unless the store keeps no users here.
+    pub username: str,
+    priv texts: std.BTreeMap<str, Vec<str>>,
+}
+
+pub fn Leaf.all(l: Leaf, attribute: str) -> Vec<str> { l.texts.get_cloned(std.text.ascii_lower_str(attribute)) ?? [] }
+pub fn Leaf.first(l: Leaf, attribute: str) -> Option<str> { l.all(attribute).get_cloned(0) }
+
+/// Reads an entry. It fails if the entry has no name or no id, because then the settings are wrong.
+pub fn Rules.leaf(r: Rules, entry: trocar.Entry) -> Leaf fails { Misfit } {
+    let binary = r.binary_attributes()
+    let texts = std.BTreeMap.new<str, Vec<str>>()
+    let id = ""
+    for own in entry.attributes {
+        // `member;range=0-1499` is a part of `member`.
+        let name = if trocar.Ranged.parse(own.name) is .Some(part) { part.name.clone() } else { own.name.clone() }
+        if own.values.is_empty() { continue }
+        if std.text.eq_ignore_ascii_case(name, r.uuid_attribute) { id = trocar.UuidForm.of(r.vendor, r.uuid_attribute).to_text(own.values[0]) }
+        texts.insert(std.text.ascii_lower_str(name), own.to_texts(trocar.is_binary_attribute(name, binary)))
+    }
+    if id.is_empty() { fail Misfit { why: "a user has no ${r.uuid_attribute}, which is the UUID LDAP attribute" } }
+    let username = (texts.get_cloned(std.text.ascii_lower_str(r.username_attribute)) ?? []).get_cloned(0) ?? ""
+    if username.is_empty() { fail Misfit { why: "a user has no ${r.username_attribute}, which is the username LDAP attribute" } }
+    Leaf { dn: dn(entry.dn, "the name of a user")?, id, username: if r.imports { plasma.java.lower(username) } else { username }, texts: move texts }
+}

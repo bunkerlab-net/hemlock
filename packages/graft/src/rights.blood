@@ -1,0 +1,220 @@
+/// The roles and groups that mappers bring from a directory.
+///
+/// A row that a mapper brought names the mapper, so the next reading can replace it. What an administrator gave here
+/// stays, and is only hidden while a mapper lets nobody but the directory decide.
+namespace graft.rights
+
+@derive(Copy, Eq, Show)
+pub enum Mode {
+    /// Only the directory decides, and changes go there.
+    LdapOnly,
+    /// The directory decides once, when somebody comes for the first time.
+    Import,
+    /// The directory and this server decide together.
+    ReadOnly,
+}
+
+@derive(Copy, Eq, Show)
+priv enum Way { ByMember, ByMemberDeep, MemberOf }
+
+/// One mapper for roles or groups.
+pub struct Circle {
+    /// The id of the mapper.
+    pub id: str,
+    pub name: str,
+    pub is_group: bool,
+    pub mode: Mode,
+    pub base: trocar.Dn,
+    /// Where new entries go, relative to `base`.
+    pub create_dn: trocar.Dn,
+    pub name_attribute: str,
+    pub object_classes: Vec<str>,
+    pub membership_attribute: str,
+    /// Whether members are named by their DN, and not by `user_attribute`.
+    pub uses_dn: bool,
+    pub user_attribute: str,
+    /// The client whose roles these are, or `.None` for realm roles.
+    pub client: Option<str>,
+    /// The group below which the groups of the directory are, or `/`.
+    pub path: str,
+    pub keeps_tree: bool,
+    pub ignores_missing: bool,
+    pub drops_missing: bool,
+    pub decodes_uuid: bool,
+    /// The attributes of a group that it keeps here.
+    pub attributes: Vec<str>,
+    priv way: Way,
+    priv member_of: str,
+    priv custom: Vec<trocar.Filter>,
+}
+
+priv fn words(text: str) -> Vec<str> { [std.text.trim(part) for part in std.text.split_views(text, ",") if !std.text.trim_view(part).is_empty()] }
+
+pub fn Circle.of(rules: graft.store.Rules, mapper: plasma.Component) -> Circle fails { graft.store.Misfit } {
+    let is_group = graft.mapper.Kind.of(mapper) == .Groups
+    let part = if is_group { "group" } else { "role" }
+    let base = graft.store.setting(mapper, "${part}s.dn") ?? ""
+    if plasma.java.is_blank(base) { fail graft.store.Misfit { why: "a mapper has no ${part}s DN" } }
+    let relative = std.text.trim(graft.store.setting(mapper, "${part}s.relative.create.dn") ?? "")
+    let below = if relative.is_empty() { base.clone() } else if relative.ends_with(",") { "$relative$base" } else { "$relative,$base" }
+    let mode: Mode = match std.text.ascii_upper_str(graft.store.setting(mapper, "mode") ?? "") {
+        "LDAP_ONLY" => .LdapOnly,
+        "IMPORT" => .Import,
+        "READ_ONLY" => .ReadOnly,
+        _ => fail graft.store.Misfit { why: "a mapper has no mode" },
+    }
+    let way: Way = match graft.store.setting(mapper, "user.roles.retrieve.strategy") ?? "" {
+        "GET_ROLES_FROM_USER_MEMBEROF_ATTRIBUTE" | "GET_GROUPS_FROM_USER_MEMBEROF_ATTRIBUTE" => .MemberOf,
+        "LOAD_ROLES_BY_MEMBER_ATTRIBUTE_RECURSIVELY" | "LOAD_GROUPS_BY_MEMBER_ATTRIBUTE_RECURSIVELY" => .ByMemberDeep,
+        _ => .ByMember,
+    }
+    let is_realm_wide = graft.store.setting(mapper, "use.realm.roles.mapping") ?? "true"
+    let path = std.text.trim(graft.store.setting(mapper, "groups.path") ?? "")
+    Circle {
+        id: mapper.id.clone() ?? "", name: mapper.name.clone() ?? "", is_group, mode, base: graft.store.dn(base, "the ${part}s DN of a mapper")?,
+        create_dn: graft.store.dn(below, "the DN for new ${part}s")?, name_attribute: graft.store.setting(mapper, "$part.name.ldap.attribute") ?? "cn",
+        object_classes: words(graft.store.setting(mapper, "$part.object.classes") ?? (if rules.vendor == .ActiveDirectory { "group" } else { "groupOfNames" })),
+        membership_attribute: graft.store.setting(mapper, "membership.ldap.attribute") ?? "member", uses_dn: graft.store.setting(mapper, "membership.attribute.type") != .Some("UID"),
+        user_attribute: graft.store.setting(mapper, "membership.user.ldap.attribute") ?? rules.username_attribute, client: if is_group || trocar.is_true(.Some(is_realm_wide)) { .None } else { .Some(graft.store.setting(mapper, "client.id") ?? "") },
+        path: if path.is_empty() { "/" } else { path }, keeps_tree: graft.store.is_on(mapper, "preserve.group.inheritance"), ignores_missing: graft.store.is_on(mapper, "ignore.missing.groups"),
+        drops_missing: graft.store.is_on(mapper, "drop.non.existing.groups.during.sync"), decodes_uuid: graft.store.is_on(mapper, "decode.group.uuid.attribute"),
+        attributes: words(graft.store.setting(mapper, "mapped.group.attributes") ?? ""), way, member_of: graft.mapper.member_of(mapper),
+        custom: trocar.Filter.parse_custom(graft.store.setting(mapper, "${part}s.ldap.filter") ?? "") catch { trocar.BadFilter { .. } => fail graft.store.Misfit { why: "the filter of a mapper cannot be read" } },
+    }
+}
+
+/// A search for the groups or roles of the directory that also meet `conditions`.
+pub fn Circle.search(c: Circle, rules: graft.store.Rules, move conditions: Vec<trocar.Filter>, with_members: bool) -> trocar.Search {
+    let all = [trocar.Filter.equal("objectclass", name) for name in c.object_classes]
+    all.append_move(c.custom.clone())
+    all.append_move(move conditions)
+    let attributes: Vec<str> = [c.name_attribute.clone()]
+    if with_members { attributes.push(c.membership_attribute.clone()) }
+    attributes.append_move(c.attributes.clone())
+    trocar.Search { base: c.base.clone(), scope: rules.scope, filter: .All(move all), attributes: move attributes }
+}
+
+/// How the entry of the user is named in a list of members.
+pub fn Circle.member_value(c: Circle, leaf: graft.store.Leaf) -> Option<str> { if c.uses_dn { .Some(leaf.dn.as_text().to_owned()) } else { leaf.first(c.user_attribute) } }
+
+/// The search for the groups or roles that somebody is in, or `.None` if the entry says already that there are none.
+priv fn Circle.search_for(c: Circle, rules: graft.store.Rules, leaf: graft.store.Leaf) -> Option<trocar.Search> {
+    if c.way == .MemberOf {
+        let names = c.names_in(leaf)
+        if names.is_empty() { return .None }
+        return .Some(c.search(rules, [trocar.Filter.Any([trocar.Filter.equal(c.name_attribute, name) for name in names])], false))
+    }
+    let value = c.member_value(leaf) ?? return .None
+    let condition = if c.way == .ByMemberDeep { trocar.Filter.matches(c.membership_attribute, trocar.RULE_IN_CHAIN, value) } else { trocar.Filter.equal(c.membership_attribute, value) }
+    .Some(c.search(rules, [condition], false))
+}
+
+/// The names in the user's own list of groups that are below the DN of the mapper.
+priv fn Circle.names_in(c: Circle, leaf: graft.store.Leaf) -> Vec<str> {
+    let out: Vec<str> = []
+    for text in leaf.all(c.member_of) {
+        let .Ok(dn) = try trocar.Dn.parse(text) else { continue }
+        if !dn.is_below(c.base) { continue }
+        if dn.first() is .Some(first) { if first.value(c.name_attribute) is .Some(name) { out.push(name) } }
+    }
+    out
+}
+
+/// All groups or roles of a mapper with their members, for a sync. One search in place of one for each user.
+pub struct Roster {
+    names: Vec<str>,
+    /// The keys of the DNs of these groups, in the same order.
+    keys: Vec<str>,
+    /// The places in `names` by the key of a member.
+    by_member: std.BTreeMap<str, Vec<u64>>,
+}
+
+/// Texts that can name the same entry have the same key.
+priv fn dn_key(text: str) -> str {
+    let dn = trocar.Dn.parse(text) catch { trocar.BadDn { .. } => return text.clone() }
+    dn.key()
+}
+
+priv fn Circle.key_of(c: Circle, value: str) -> str { if c.uses_dn { dn_key(value) } else { plasma.java.lower(value) } }
+
+pub fn Roster.load(c: Circle, rules: graft.store.Rules, line: graft.Line) -> Roster needs { graft.Conduit } fails { graft.store.Misfit } {
+    let out = Roster { names: [], keys: [], by_member: std.BTreeMap.new() }
+    let found = graft.store.collect(line, c.search(rules, [], c.way != .MemberOf), rules.page)?
+    for entry in found.entries {
+        let .Some(name) = entry.text(c.name_attribute) else { continue }
+        let place = out.names.len()
+        out.names.push(name)
+        out.keys.push(dn_key(entry.dn))
+        for value in graft.rights.members_of(line, entry, c.membership_attribute)? { note(mut out.by_member, c.key_of(value), place) }
+    }
+    out
+}
+
+priv fn note(mut into: std.BTreeMap<str, Vec<u64>>, key: str, place: u64) {
+    let list = into.remove(key) ?? []
+    list.push(place)
+    into.insert(key.clone(), move list)
+}
+
+/// All values of an attribute, also those that Active Directory gives only in parts.
+pub fn members_of(line: graft.Line, entry: trocar.Entry, attribute: str) -> Vec<str> needs { graft.Conduit } fails { graft.store.Misfit } {
+    let out: Vec<str> = []
+    let part = entry.clone()
+    loop {
+        let last: Option<u32> = .None
+        for own in part.attributes {
+            let ranged = trocar.Ranged.parse(own.name)
+            let name = if ranged is .Some(r) { r.name.clone() } else { own.name.clone() }
+            if !std.text.eq_ignore_ascii_case(name, attribute) { continue }
+            for value in own.to_texts(false) { out.push(value.clone()) }
+            if ranged is .Some(r) { last = r.last }
+        }
+        let end = last ?? break
+        let dn = trocar.Dn.parse(entry.dn) catch { trocar.BadDn { .. } => break }
+        let more = graft.store.collect(line, trocar.Search { base: dn, scope: .Base, filter: trocar.Filter.present("objectclass"), attributes: [trocar.range_after(attribute, end)] }, 0)?
+        part = more.entries.get_cloned(0) ?? break
+    }
+    out
+}
+
+/// The names of the groups or roles that somebody is in.
+pub fn Roster.names_of(r: Roster, c: Circle, leaf: graft.store.Leaf) -> Vec<str> {
+    if c.way == .MemberOf {
+        let wanted = c.names_in(leaf)
+        return [name.clone() for name in r.names if wanted.any({ own => std.text.eq_ignore_ascii_case(own, name) })]
+    }
+    let start = c.member_value(leaf) ?? return []
+    let places = std.BTreeSet.new<u64>()
+    let next: Vec<u64> = r.by_member.get_cloned(c.key_of(start)) ?? []
+    while !next.is_empty() {
+        let level: Vec<u64> = []
+        for place in next {
+            if !places.insert(place) || c.way != .ByMemberDeep { continue }
+            level.append_move(r.by_member.get_cloned(r.keys[place]) ?? [])
+        }
+        next = move level
+    }
+    [r.names[place].clone() for place in places.to_vec_cloned()]
+}
+
+/// What the directory says about one user. Names become ids in [[settle]].
+pub struct Share { pub circle: Circle, pub names: Vec<str>, pub entries: Vec<trocar.Entry> = [] }
+
+/// Asks the directory for the groups and roles of one user, while a login waits.
+pub fn ask(rules: graft.store.Rules, line: graft.Line, leaf: graft.store.Leaf, is_new: bool) -> Vec<Share> needs { graft.Conduit } fails { graft.store.Misfit } {
+    let out: Vec<Share> = []
+    for mapper in rules.mappers {
+        let kind = graft.mapper.Kind.of(mapper)
+        if kind != .Roles && kind != .Groups { continue }
+        let circle = Circle.of(rules, mapper)?
+        if circle.mode == .Import && !is_new { continue }
+        let names: Vec<str> = []
+        let entries: Vec<trocar.Entry> = []
+        if circle.search_for(rules, leaf) is .Some(search) {
+            entries = graft.store.look_up(line, search)?.entries
+            for entry in entries { if entry.text(circle.name_attribute) is .Some(name) { names.push(name) } }
+        }
+        out.push(Share { circle, names: move names, entries: move entries })
+    }
+    out
+}

@@ -1,0 +1,155 @@
+/// How everybody else finds a user: in the database first, and then in the directories of the realm. The chapter
+/// "Users from directories" in docs/architecture.md says why.
+///
+/// A plan without stores never asks [[Kin]], so realms without directories pay nothing for this.
+namespace phenotype.kin
+
+/// A directory did not answer, or too many logins wait for directories already. Answer with status 503, and count no
+/// failed login.
+@derive(Copy, Eq, Show)
+pub struct Away {}
+
+/// What somebody is looked for by.
+@derive(Eq, Show)
+pub enum Clue { Username(str), Email(str) }
+
+/// What a directory says about a password.
+@derive(Copy, Eq, Show)
+pub enum Proof {
+    Right,
+    /// Right, but the directory wants a new one first.
+    Expired,
+    Wrong,
+    /// The directory has switched the account off, and says so only to who knows the password.
+    Disabled,
+}
+
+/// The directories of a realm. `graft` answers for them. Never call it inside of a transaction, because a directory may
+/// take seconds.
+pub service Kin {
+    /// Asks the stores that are switched on, in their order. The first one that knows somebody gives them a row.
+    fn seek(plan: phenotype.plan.Plan, clue: Clue) -> Option<plasma.User> fails { sql.Error, Away }
+    /// Reads somebody again in the store that they came from, and brings the row in line. Whom the directory no longer
+    /// has is removed and `.None`, or stays and is switched off if `removeInvalidUsersEnabled` is off.
+    fn renew(plan: phenotype.plan.Plan, user: plasma.User) -> Option<plasma.User> fails { sql.Error, Away }
+    /// Checks a password with the store that the user came from.
+    fn prove(plan: phenotype.plan.Plan, user: plasma.User, password: str) -> Proof fails { sql.Error, Away }
+}
+
+/// For programs and tests without directories.
+pub layer Kin.Nobody: Kin {
+    fn seek(_plan: phenotype.plan.Plan, _clue: Clue) -> Option<plasma.User> fails { sql.Error, Away } { .None }
+    fn renew(_plan: phenotype.plan.Plan, user: plasma.User) -> Option<plasma.User> fails { sql.Error, Away } { .Some(user.clone()) }
+    fn prove(_plan: phenotype.plan.Plan, _user: plasma.User, _password: str) -> Proof fails { sql.Error, Away } { .Wrong }
+}
+
+/// The first value of a setting of a store or a mapper.
+pub fn setting(component: plasma.Component, name: str) -> Option<str> {
+    let .Some(config) = component.config else { return .None }
+    (config.get_cloned(name) ?? []).get_cloned(0)
+}
+
+/// The store that somebody came from, if the realm still has it.
+pub fn store_of(plan: phenotype.plan.Plan, user: plasma.User) -> Option<view marrow.kin.Store> from { plan } {
+    let .Some(id) = user.federation_link else { return .None }
+    let place = plan.stores.find_index { own => own.component.id == .Some(id.clone()) } ?? return .None
+    plan.stores.get_view(place)
+}
+
+priv const HOUR: i64 = 3_600_000
+priv const DAY: i64 = 24 * HOUR
+/// 1970 began on a Thursday, and Java counts days of the week from Sunday, which is 1.
+priv const FIRST_DAY: i64 = 5
+
+priv fn whole(component: plasma.Component, name: str) -> Option<i64> { if setting(component, name) is .Some(text) { try std.num.parse_i64(text) } else { .None } }
+
+/// When a row that is read now would have to be read again at the earliest, so whether one from `seen_at` still counts.
+/// These are Keycloak's cache policies. Hours are in UTC.
+pub fn is_fresh(component: plasma.Component, seen_at: i64, now: i64) -> bool {
+    let hour = std.num.clamp(whole(component, "evictionHour") ?? 0, 0, 23)
+    let minute = std.num.clamp(whole(component, "evictionMinute") ?? 0, 0, 59)
+    let moment = hour * HOUR + minute * 60_000
+    match setting(component, "cachePolicy") ?? "DEFAULT" {
+        "NO_CACHE" => false,
+        "MAX_LIFESPAN" => now - seen_at < (whole(component, "maxLifespan") ?? 0),
+        "EVICT_DAILY" => seen_at >= last_time(now, moment, DAY),
+        "EVICT_WEEKLY" => {
+            let day = std.num.clamp(whole(component, "evictionDay") ?? 1, 1, 7)
+            seen_at >= last_time(now, (day - FIRST_DAY) * DAY + moment, 7 * DAY)
+        }
+        _ => now - seen_at < HOUR,
+    }
+}
+
+/// The last moment up to `now` that is `offset` after a multiple of `period`.
+priv fn last_time(now: i64, offset: i64, period: i64) -> i64 { now - (now - offset) % period }
+
+/// The user of this realm with this id. Somebody from a store is read again there if the row is too old. While the
+/// directory is away the row counts as it is, because this person has logged in before.
+pub fn find(plan: phenotype.plan.Plan, id: str, now: i64) -> Option<plasma.User> needs { sql.Db, Kin } fails { sql.Error } {
+    let .Some(user) = marrow.user.find(plan.realm_id, id)? else { return .None }
+    let .Some(store) = store_of(plan, user) else { return .Some(user) }
+    if !marrow.component.is_open(store.component) || !(user.enabled ?? false) { return .Some(user) }
+    let bonds = marrow.kin.bonds(plan.realm_id, [id.clone()])?
+    let seen_at = if bonds.remove(id) is .Some(bond) { bond.seen_at } else { 0 }
+    if is_fresh(store.component, seen_at, now) { return .Some(user) }
+    Kin.renew(plan, user) catch { Away {} => .Some(user), e => fail e }
+}
+
+/// The user with this name. It is the only way to find somebody who may come from a directory, and it always asks the
+/// directory of whom it finds.
+pub fn find_by_username(plan: phenotype.plan.Plan, name: str) -> Option<plasma.User> needs { sql.Db, Kin } fails { sql.Error, Away } {
+    settle(plan, marrow.user.find_by_username(plan.realm_id, name)?, .Username(name.clone()))?
+}
+
+/// The users with this address, of whom there can be several if the realm allows that.
+pub fn find_by_email(plan: phenotype.plan.Plan, address: str) -> Vec<plasma.User> needs { sql.Db, Kin } fails { sql.Error, Away } {
+    let known = marrow.user.find_by_email(plan.realm_id, address)?
+    if known.len() > 1 { return known }
+    let own: Option<plasma.User> = known.get_cloned(0)
+    if settle(plan, move own, .Email(address.clone()))? is .Some(user) { [user] } else { [] }
+}
+
+/// Whom a name that somebody typed can lead to.
+pub enum Found { One(plasma.User), Nobody, Several }
+
+/// The user with a name or an address that somebody typed. The database is asked for both before any directory hears of
+/// them, so a local user never waits for one. The queries do not depend on who is found.
+pub fn find_by_login(plan: phenotype.plan.Plan, text: str) -> Found needs { sql.Db, Kin } fails { sql.Error, Away } {
+    let is_address = plan.rules.login_with_email && text.contains("@")
+    let twins: Vec<plasma.User> = if is_address { marrow.user.find_by_email(plan.realm_id, text)? } else { [] }
+    let own = marrow.user.find_by_username(plan.realm_id, text)?
+    if twins.len() > 1 { return .Several }
+    if twins.get_cloned(0) is .Some(user) {
+        if settle(plan, .Some(user.clone()), .Email(text.clone()))? is .Some(found) { return .One(found.clone()) }
+    } else if own.is_none() && is_address && !plan.stores.is_empty() {
+        if Kin.seek(plan, .Email(text.clone()))? is .Some(found) { return .One(found.clone()) }
+    }
+    if settle(plan, move own, .Username(text.clone()))? is .Some(found) { .One(found.clone()) } else { .Nobody }
+}
+
+/// Whether the clue still leads to this user. A directory may have given the name to somebody else.
+priv fn fits(user: plasma.User, clue: Clue) -> bool {
+    match clue {
+        .Username(name) => plasma.java.lower(user.username ?? "") == plasma.java.lower(name),
+        .Email(address) => plasma.java.lower(user.email ?? "") == plasma.java.lower(address),
+    }
+}
+
+priv fn settle(plan: phenotype.plan.Plan, move known: Option<plasma.User>, clue: Clue) -> Option<plasma.User> needs { Kin } fails { sql.Error, Away } {
+    if plan.stores.is_empty() { return known }
+    if move known is .Some(user) {
+        let .Some(store) = store_of(plan, user) else { return .Some(user) }
+        if !marrow.component.is_open(store.component) { return .Some(user) }
+        if move Kin.renew(plan, user)? is .Some(own) { if fits(own, clue) { return .Some(own) } }
+    }
+    Kin.seek(plan, clue)?
+}
+
+/// Checks the password of somebody whom a store keeps, or returns `.None` if the password is here.
+pub fn prove(plan: phenotype.plan.Plan, user: plasma.User, password: str) -> Option<Proof> needs { Kin } fails { sql.Error, Away } {
+    let .Some(store) = store_of(plan, user) else { return .None }
+    // An empty password would be an anonymous login, which many directories accept.
+    if password.is_empty() || !marrow.component.is_open(store.component) { return .Some(.Wrong) }
+    .Some(Kin.prove(plan, user, password)?)
+}

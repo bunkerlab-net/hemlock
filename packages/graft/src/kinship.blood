@@ -1,0 +1,372 @@
+/// Users from LDAP directories: it reads an entry, and brings the row of the user in line with it. This is what
+/// `phenotype.kin` asks. The chapter "Users from directories" in docs/architecture.md has the rules.
+namespace graft.kinship
+
+pub bundle Tools = { sql.Db, graft.Conduit, spleen.Vault, std.Log, std.sys.Clock, std.sys.Random }
+
+/// A store that can be asked.
+pub struct Opened { pub realm_id: str, pub rules: graft.store.Rules, pub line: graft.Line }
+
+pub fn open(plan: phenotype.plan.Plan, store: marrow.kin.Store) -> Opened needs { spleen.Vault } fails { graft.store.Misfit } {
+    Opened { realm_id: plan.realm_id.clone(), rules: graft.store.Rules.of(store)?, line: graft.store.line_of(store.component, plan.realm)? }
+}
+
+/// Says in the log why a store did not answer. An error of `trocar` has no credentials in it.
+pub fn complain(realm_id: str, store: plasma.Component, why: str) needs { std.Log } {
+    std.Log.warn("a user store did not answer", [.Str("hemlock.realm_id", realm_id), .Str("hemlock.store", store.name ?? ""), .Str("error.message", why)])
+}
+
+priv fn note(o: Opened, message: str, who: str, why: str) needs { std.Log } {
+    std.Log.warn(message, [.Str("hemlock.realm_id", o.realm_id), .Str("hemlock.store", o.rules.name), .Str("hemlock.username", who), .Str("error.message", why)])
+}
+
+/// The roles or groups that a mapper names, with their ids here. A sync keeps one for all users.
+pub struct Place {
+    circle: graft.rights.Circle,
+    /// The client of the roles, or the group that the groups are in.
+    home: Option<str>,
+    ids: std.BTreeMap<str, str>,
+    has_tree: bool = false,
+}
+
+/// It returns `.None` if the client or the group that the mapper names is gone.
+pub fn Place.of(realm_id: str, circle: graft.rights.Circle) -> Option<Place> needs { sql.Db } fails { sql.Error } {
+    let home = (if circle.is_group { graft.circles.home_of(realm_id, circle)? } else { graft.circles.container_of(realm_id, circle)? }) ?? return .None
+    .Some(Place { circle: circle.clone(), home, ids: std.BTreeMap.new() })
+}
+
+/// The groups with these names, wherever below the path of the mapper they are.
+priv fn Place.find_in_tree(p: Place, realm_id: str, names: Vec<str>) -> std.BTreeMap<str, str> needs { sql.Db } fails { sql.Error } {
+    let out = std.BTreeMap.new<str, str>()
+    let found = marrow.kin.groups_named(realm_id, names)?
+    let paths = marrow.group.paths(realm_id, [own.1.clone() for own in found])?
+    let start = if p.circle.path.ends_with("/") { p.circle.path.clone() } else { "${p.circle.path}/" }
+    for (name, id) in found { if (paths.get_cloned(id) ?? "").starts_with(start) { out.insert(name.clone(), id.clone()) } }
+    out
+}
+
+/// The ids of the roles or groups with these names. What is not here yet is made.
+priv fn Place.ids_of(mut p: Place, o: Opened, share: graft.rights.Share, is_login: bool) -> Vec<str> needs { Tools }
+    fails { sql.Error, graft.store.Misfit }
+{
+    let missing = [name.clone() for name in share.names if p.ids.get_cloned(name).is_none()]
+    if !missing.is_empty() {
+        let c = p.circle.clone()
+        let known = if !c.is_group { marrow.kin.roles_named(o.realm_id, p.home, missing)? } else if c.keeps_tree { p.find_in_tree(o.realm_id, missing)? } else { marrow.kin.groups_below(o.realm_id, p.home, missing)? }
+        if c.is_group && c.keeps_tree && !p.has_tree && missing.any({ name => known.get_cloned(name).is_none() }) {
+            // Only all groups together show where a new one belongs.
+            let _ = graft.circles.import_groups(o.realm_id, o.rules, c, o.line, is_login)?
+            p.has_tree = true
+            known = p.find_in_tree(o.realm_id, missing)?
+        }
+        for name in missing {
+            let id = known.get_cloned(name) ?? ""
+            if id.is_empty() {
+                if c.is_group && c.keeps_tree { continue }
+                id = if c.is_group { graft.circles.grow(o.realm_id, p.home, name, attributes_in(o.rules, share, name))? } else { graft.circles.cast(o.realm_id, p.home, name)? }
+            }
+            p.ids.insert(name.clone(), id)
+        }
+    }
+    let out: Vec<str> = []
+    for name in share.names { if p.ids.get_cloned(name) is .Some(id) { out.push(id) } }
+    out
+}
+
+priv fn attributes_in(rules: graft.store.Rules, share: graft.rights.Share, name: str) -> std.BTreeMap<str, Vec<str>> {
+    for entry in share.entries { if entry.text(share.circle.name_attribute) == .Some(name.clone()) { return graft.circles.attributes_of(rules, share.circle, entry, .None) } }
+    std.BTreeMap.new()
+}
+
+/// What mappers want a user to have. The maps lead from a role or a group to the mapper that brings it.
+struct Wanted {
+    roles: std.BTreeMap<str, str>,
+    groups: std.BTreeMap<str, str>,
+    /// What the user gets for good, like something that an administrator gave.
+    given_roles: Vec<str>,
+    given_groups: Vec<str>,
+    /// The containers whose roles only the directory decides about.
+    closed: Vec<Option<str>>,
+    /// Whether only the directory decides about all groups.
+    closes_groups: bool,
+}
+
+fn Wanted.none() -> Wanted { Wanted { roles: std.BTreeMap.new(), groups: std.BTreeMap.new(), given_roles: [], given_groups: [], closed: [], closes_groups: false } }
+
+/// Turns the names from the directory into ids. `places` keeps them for the next user.
+fn want(o: Opened, shares: Vec<graft.rights.Share>, mut places: std.BTreeMap<str, Place>, is_login: bool) -> Wanted needs { Tools }
+    fails { sql.Error, graft.store.Misfit }
+{
+    let out = Wanted.none()
+    for mapper in o.rules.mappers {
+        let id = mapper.id.clone() ?? ""
+        match graft.mapper.Kind.of(mapper) {
+            .FixedRole => if graft.broker.mapper.role_called(o.realm_id, graft.store.setting(mapper, "role") ?? "")? is .Some(role) { out.roles.insert(role.id.clone() ?? "", id) },
+            .FixedGroup => if marrow.group.find_by_path(o.realm_id, graft.store.setting(mapper, "group") ?? "")? is .Some(group) { out.groups.insert(group.id.clone() ?? "", id) },
+            _ => (),
+        }
+    }
+    for share in shares {
+        let c = share.circle
+        if places.get_view(c.id).is_none() {
+            let .Some(fresh) = Place.of(o.realm_id, c)? else {
+                note(o, "a mapper of a user store does nothing", "", "the client or the group that ${c.name} names is gone")
+                continue
+            }
+            places.insert(c.id.clone(), fresh)
+        }
+        let .Some(place) = places.remove(c.id) else { continue }
+        let ids = place.ids_of(o, share, is_login)?
+        if c.mode == .LdapOnly { if c.is_group { if c.path == "/" { out.closes_groups = true } } else { out.closed.push(place.home.clone()) } }
+        places.insert(c.id.clone(), move place)
+        for own in ids {
+            if c.mode == .Import { if c.is_group { out.given_groups.push(own.clone()) } else { out.given_roles.push(own.clone()) } } else if c.is_group { out.groups.insert(own.clone(), c.id.clone()) } else {
+                out.roles.insert(own.clone(), c.id.clone())
+            }
+        }
+    }
+    out
+}
+
+/// The changes to the roles or the groups of a user.
+struct Diff { links: Vec<marrow.kin.Link>, lost: Vec<str>, veiled: Vec<str>, shown: Vec<str> }
+
+/// Compares what somebody has with what they should have. `hidden` are those of our own that do not count while only the
+/// directory decides.
+fn compare(has: Vec<marrow.kin.Link>, veiled: Vec<str>, wanted: std.BTreeMap<str, str>, given: Vec<str>, hidden: Vec<str>) -> Diff {
+    let out = Diff { links: [], lost: [], veiled: [], shown: [] }
+    for link in has {
+        let mapper = wanted.get_cloned(link.id)
+        let hides = link.is_own && hidden.contains(link.id)
+        if hides { out.veiled.push(link.id.clone()) }
+        if mapper.is_some() {
+            if mapper != link.mapper_id { out.links.push(marrow.kin.Link { id: link.id.clone(), is_own: link.is_own && !hides, mapper_id: mapper }) }
+        } else if link.mapper_id.is_some() {
+            if link.is_own && !hides { out.links.push(marrow.kin.Link { id: link.id.clone(), is_own: true }) } else { out.lost.push(link.id.clone()) }
+        }
+    }
+    for id in wanted.keys_cloned() { if !has.any({ link => link.id == id }) { out.links.push(marrow.kin.Link { id: id.clone(), mapper_id: wanted.get_cloned(id) }) } }
+    for id in given {
+        if hidden.contains(id) { if !veiled.contains(id) && !out.veiled.contains(id) { out.veiled.push(id.clone()) } } else if !has.any({ link => link.id == id && link.is_own }) && !out.links.any({ link => link.id == id && link.is_own }) {
+            out.links.push(marrow.kin.Link { id: id.clone(), is_own: true, mapper_id: wanted.get_cloned(id) })
+        }
+    }
+    for id in veiled { if !hidden.contains(id) { out.shown.push(id.clone()) } }
+    out
+}
+
+/// Fills in the part of a change that is about roles and groups.
+fn grant(realm_id: str, wanted: Wanted, bond: marrow.kin.Bond, mut change: marrow.kin.Change) needs { sql.Db } fails { sql.Error } {
+    let own_roles = [link.id.clone() for link in bond.roles if link.is_own]
+    own_roles.append_move(bond.veiled_roles.clone())
+    own_roles.append_move(wanted.given_roles.clone())
+    let hidden: Vec<str> = []
+    for container in wanted.closed { hidden.append_move(marrow.kin.roles_among(realm_id, container, own_roles)?) }
+    let roles = compare(bond.roles, bond.veiled_roles, wanted.roles, wanted.given_roles, hidden)
+    let hidden_groups: Vec<str> = []
+    if wanted.closes_groups {
+        for link in bond.groups { hidden_groups.push(link.id.clone()) }
+        hidden_groups.append_move(bond.veiled_groups.clone())
+        hidden_groups.append_move(wanted.given_groups.clone())
+    }
+    let groups = compare(bond.groups, bond.veiled_groups, wanted.groups, wanted.given_groups, hidden_groups)
+    change.roles = roles.links; change.lost_roles = roles.lost; change.veiled_roles = roles.veiled; change.shown_roles = roles.shown
+    change.groups = groups.links; change.lost_groups = groups.lost; change.veiled_groups = groups.veiled; change.shown_groups = groups.shown
+}
+
+/// Whether the change does more than note the time.
+fn matters(c: marrow.kin.Change) -> bool {
+    c.is_new || plasma.encode(c.user) != plasma.encode(plasma.User {}) || !(c.roles.is_empty() && c.groups.is_empty() && c.lost_roles.is_empty() && c.lost_groups.is_empty())
+        || !(c.veiled_roles.is_empty() && c.veiled_groups.is_empty() && c.shown_roles.is_empty() && c.shown_groups.is_empty())
+}
+
+/// How old the note about the last reading may be before a login that changes nothing writes it again.
+priv const NOTE_AGE_MS: i64 = 600_000
+
+/// The row of a new user.
+fn newcomer(plan: phenotype.plan.Plan, o: Opened, leaf: graft.store.Leaf, mut wanted: Wanted) -> marrow.kin.Change needs { sql.Db, std.sys.Random } fails { sql.Error, graft.store.Misfit } {
+    let id = if o.rules.imports { graft.store.new_id()? } else { "f:${o.rules.id}:${leaf.username}" }
+    let user = graft.mapper.first_draft(o.rules, leaf).to_user(id, o.rules.id)
+    if plan.default_role is .Some(own) { wanted.given_roles.push(own.clone()) }
+    wanted.given_groups.append_move(plan.default_groups.clone())
+    if o.rules.imports { user.required_actions = .Some(plan.default_actions.clone()) }
+    let change = marrow.kin.Change { id, user, is_new: true, is_copy: !o.rules.imports }
+    grant(plan.realm_id, wanted, marrow.kin.Bond {}, mut change)?
+    change
+}
+
+/// The change that brings an existing user in line with the entry.
+fn update(o: Opened, leaf: graft.store.Leaf, user: plasma.User, bond: marrow.kin.Bond, wanted: Wanted, is_import: bool) -> marrow.kin.Change needs { sql.Db } fails { sql.Error } {
+    // `enabled` of a user who was looked up also says whether the store is on.
+    let old = plasma.User { enabled: .Some(bond.is_enabled), ..user.clone() }
+    let draft = graft.mapper.Draft.of(old)
+    graft.mapper.write(o.rules, leaf, mut draft, is_import)
+    draft.sign(leaf)
+    let change = marrow.kin.Change { id: user.id.clone() ?? "", user: draft.patch_for(old) }
+    grant(o.realm_id, wanted, bond, mut change)?
+    change
+}
+
+/// Reads one entry again or for the first time, and returns the user as they are now.
+priv fn absorb(plan: phenotype.plan.Plan, o: Opened, leaf: graft.store.Leaf, known: Option<plasma.User>, is_import: bool, now: i64) -> plasma.User needs { Tools }
+    fails { sql.Error, graft.store.Misfit }
+{
+    let shares = graft.rights.ask(o.rules, o.line, leaf, known.is_none())?
+    let places = std.BTreeMap.new<str, Place>()
+    let wanted = want(o, shares, mut places, true)?
+    let .Some(user) = known else {
+        let change = newcomer(plan, o, leaf, mut wanted)?
+        let fresh_id = change.id.clone()
+        marrow.kin.settle(o.realm_id, [change], now)?
+        return marrow.user.find(o.realm_id, fresh_id)? ?? fail sql.Error.NotFound
+    }
+    let id = user.id.clone() ?? ""
+    let bonds = marrow.kin.bonds(o.realm_id, [id.clone()])?
+    let bond = bonds.remove(id) ?? fail sql.Error.NotFound
+    let change = update(o, leaf, user, bond, wanted, is_import)?
+    let has_changes = matters(change)
+    if !has_changes && !bond.is_absent && now - bond.seen_at < NOTE_AGE_MS { return user.clone() }
+    marrow.kin.settle(o.realm_id, [change], now)?
+    if !has_changes && !bond.is_absent { return user.clone() }
+    marrow.user.find(o.realm_id, id)? ?? fail sql.Error.NotFound
+}
+
+/// Gives somebody whom the database did not find a row, or finds the row that they have under another name.
+priv fn adopt(plan: phenotype.plan.Plan, o: Opened, leaf: graft.store.Leaf, now: i64) -> Option<plasma.User> needs { Tools }
+    fails { sql.Error, graft.store.Misfit }
+{
+    let own = known_as(o, leaf)?
+    try { .Some(absorb(plan, o, leaf, own, true, now)?) } catch {
+        sql.Error.UniqueViolation => {
+            // Another replica may have been faster. Otherwise somebody else has the name or the address.
+            let .Some(user) = known_as(o, leaf)? else {
+                note(o, "a user of a directory cannot come in", leaf.username, "somebody else has this name or email address")
+                return .None
+            }
+            .Some(user)
+        }
+        e => fail e,
+    }
+}
+
+/// The user of this store who has the entry.
+fn known_as(o: Opened, leaf: graft.store.Leaf) -> Option<plasma.User> needs { sql.Db } fails { sql.Error } {
+    for user in marrow.kin.find_by_directory_id(o.realm_id, [leaf.id.clone()])? { if user.federation_link == .Some(o.rules.id.clone()) && (o.rules.imports || user.username == .Some(leaf.username.clone())) { return .Some(user.clone()) } }
+    .None
+}
+
+/// Asks one store for somebody whom the database does not have.
+priv fn seek_in(plan: phenotype.plan.Plan, store: marrow.kin.Store, clue: phenotype.kin.Clue) -> Option<plasma.User> needs { Tools }
+    fails { sql.Error, graft.store.Misfit }
+{
+    let o = open(plan, store)?
+    let search = o.rules.by_clue(clue) ?? return .None
+    let found = graft.store.look_up(o.line, search)?
+    if found.entries.len() > 1 {
+        note(o, "a user of a directory cannot come in", "", "several entries have the same name or email address")
+        return .None
+    }
+    let entry = found.entries.get_cloned(0) ?? return .None
+    adopt(plan, o, o.rules.leaf(entry)?, stem.key.wall_ms())?
+}
+
+/// Reads somebody again.
+priv fn renew_in(plan: phenotype.plan.Plan, store: marrow.kin.Store, user: plasma.User) -> Option<plasma.User> needs { Tools }
+    fails { sql.Error, graft.store.Misfit }
+{
+    let o = open(plan, store)?
+    let id = user.id.clone() ?? ""
+    let directory_id = ((user.attributes ?? std.BTreeMap.new()).get_cloned(marrow.kin.DIRECTORY_ID) ?? []).get_cloned(0) ?? ""
+    let now = stem.key.wall_ms()
+    let search = o.rules.by_id(directory_id) ?? return leave(o, user, now)?
+    let found = graft.store.look_up(o.line, search)?
+    // A server that gave up did not say that nobody is there.
+    if found.cut_short && found.entries.is_empty() { fail graft.store.Misfit { why: "the server stopped before it answered" } }
+    let entry = found.entries.get_cloned(0) ?? return leave(o, user, now)?
+    let leaf = o.rules.leaf(entry)?
+    // The id of a copy has the name, so somebody with another name is somebody else.
+    if !o.rules.imports && id != "f:${o.rules.id}:${leaf.username}" { return leave(o, user, now)? }
+    try { .Some(absorb(plan, o, leaf, .Some(user.clone()), !o.rules.imports, now)?) } catch {
+        sql.Error.UniqueViolation => {
+            note(o, "a user of a directory keeps an old name or email address", user.username ?? "", "somebody else has the new one")
+            .Some(user.clone())
+        }
+        // An administrator deleted them a moment ago.
+        sql.Error.NotFound => .None,
+        e => fail e,
+    }
+}
+
+/// What becomes of somebody whom the directory does not have any more.
+priv fn leave(o: Opened, user: plasma.User, now: i64) -> Option<plasma.User> needs { sql.Db, std.Log } fails { sql.Error } {
+    let id = user.id.clone() ?? ""
+    std.Log.info("a user is gone from the directory", [.Str("hemlock.realm_id", o.realm_id), .Str("hemlock.store", o.rules.name), .Str("hemlock.user_id", id)])
+    if o.rules.removes_invalid || !o.rules.imports {
+        let _ = marrow.user.delete(o.realm_id, id)?
+        return .None
+    }
+    marrow.kin.mark_absent(o.realm_id, id, now)?
+    .Some(plasma.User { enabled: .Some(false), ..user.clone() })
+}
+
+/// Checks a password at the directory. The user was read a moment ago, so the DN is good.
+priv fn prove_in(plan: phenotype.plan.Plan, store: marrow.kin.Store, user: plasma.User, password: str) -> phenotype.kin.Proof needs { Tools }
+    fails { sql.Error, graft.store.Misfit }
+{
+    let o = open(plan, store)?
+    let text = ((user.attributes ?? std.BTreeMap.new()).get_cloned(graft.mapper.ENTRY_DN) ?? []).get_cloned(0) ?? return .Wrong
+    let dn = graft.store.dn(text, "the DN of a user")?
+    // An entry outside of the users DN is none of this store, whoever wrote it into the attribute.
+    if !dn.is_below(o.rules.users_dn) { return .Wrong }
+    let answer = graft.Conduit.crossmatch(o.line, dn, password) catch {
+        trocar.Busy {} => fail graft.store.Misfit { why: "too many logins wait for other servers" }
+        fault => fail graft.store.Misfit { why: "$fault" }
+    }
+    match answer {
+        .Match { must_change, .. } => if !must_change { .Right } else if o.rules.mode == .Writable { .Expired } else { .Wrong },
+        .Mismatch { outcome, .. } => {
+            let judges = o.rules.mappers.any({ own => graft.mapper.Kind.of(own) == .AccountControl || graft.mapper.Kind.of(own) == .LdsAccountControl })
+            if !judges || o.rules.mode != .Writable { return .Wrong }
+            match trocar.account_fault(outcome.message) ?? return .Wrong {
+                .PasswordChangeNeeded => .Expired,
+                .Disabled => {
+                    marrow.user.update(o.realm_id, user.id ?? "", plasma.User { enabled: .Some(false) })?
+                    .Disabled
+                }
+                .Locked => .Wrong,
+            }
+        }
+    }
+}
+
+priv fn is_ldap(store: marrow.kin.Store) -> bool { store.component.provider_id == .Some("ldap") }
+
+/// Turns the reason into a line of the log, because whoever logs in must not learn about settings.
+priv fn away(plan: phenotype.plan.Plan, store: marrow.kin.Store, why: str) -> phenotype.kin.Away needs { std.Log } {
+    complain(plan.realm_id, store.component, why)
+    phenotype.kin.Away {}
+}
+
+/// Answers for the LDAP stores of all realms.
+pub layer Live: phenotype.kin.Kin needs { Tools } {
+    fn seek(plan: phenotype.plan.Plan, clue: phenotype.kin.Clue) -> Option<plasma.User> fails { sql.Error, phenotype.kin.Away } {
+        for store in plan.stores {
+            if !is_ldap(store) || !marrow.component.is_open(store.component) { continue }
+            let found = seek_in(plan, store, clue) catch { graft.store.Misfit { why } => fail away(plan, store, why), e => fail e }
+            if found is .Some(user) { return .Some(user.clone()) }
+        }
+        .None
+    }
+
+    fn renew(plan: phenotype.plan.Plan, user: plasma.User) -> Option<plasma.User> fails { sql.Error, phenotype.kin.Away } {
+        let .Some(store) = phenotype.kin.store_of(plan, user) else { return .Some(user.clone()) }
+        if !is_ldap(store) { return .Some(user.clone()) }
+        renew_in(plan, store, user) catch { graft.store.Misfit { why } => fail away(plan, store, why), e => fail e }
+    }
+
+    fn prove(plan: phenotype.plan.Plan, user: plasma.User, password: str) -> phenotype.kin.Proof fails { sql.Error, phenotype.kin.Away } {
+        let .Some(store) = phenotype.kin.store_of(plan, user) else { return .Wrong }
+        if !is_ldap(store) { return .Wrong }
+        prove_in(plan, store, user, password) catch { graft.store.Misfit { why } => fail away(plan, store, why), e => fail e }
+    }
+}

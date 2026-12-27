@@ -1,0 +1,179 @@
+/// Brings the groups and roles of a directory here, with the tree that groups have there.
+namespace graft.circles
+
+/// What a sync did. `failed` counts what is written in the log.
+pub struct Tally { pub added: i64 = 0, pub updated: i64 = 0, pub removed: i64 = 0, pub failed: i64 = 0 }
+
+/// A group of the directory with the names of the groups in it.
+priv struct Knot { name: str, entry: trocar.Entry, children: Vec<str> }
+
+/// The names of the groups inside of a group. Members that are no groups do not count.
+priv fn children_of(circle: graft.rights.Circle, line: graft.Line, entry: trocar.Entry) -> Vec<str> needs { graft.Conduit } fails { graft.store.Misfit } {
+    let out: Vec<str> = []
+    if !circle.uses_dn { return out }
+    for text in graft.rights.members_of(line, entry, circle.membership_attribute)? {
+        let .Ok(dn) = try trocar.Dn.parse(text) else { continue }
+        if !dn.is_below(circle.base) { continue }
+        if dn.first() is .Some(first) { if first.value(circle.name_attribute) is .Some(name) { if !out.contains(name) { out.push(name) } } }
+    }
+    out
+}
+
+/// The parent of each group by name, after the checks that Keycloak makes (`GroupTreeResolver`).
+priv fn parents_of(mut knots: std.BTreeMap<str, Knot>, ignores_missing: bool) -> std.BTreeMap<str, str> fails { graft.store.Misfit } {
+    let out = std.BTreeMap.new<str, str>()
+    let names = knots.keys_cloned()
+    for name in names {
+        let .Some(knot) = knots.get_view(name) else { continue }
+        for child in knot.children {
+            if knots.get_view(child).is_none() {
+                if ignores_missing { continue }
+                fail graft.store.Misfit { why: "Group '$child' referenced as member of group '$name' doesn't exist" }
+            }
+            if out.get_cloned(child) is .Some(other) {
+                fail graft.store.Misfit { why: "Group '$child' detected to have multiple parents. This is not allowed in Keycloak. Parents are: [$other, $name]" }
+            }
+            out.insert(child.clone(), name.clone())
+        }
+    }
+    // Whoever goes up from a group in a loop never arrives.
+    for name in names {
+        let path: Vec<str> = [name.clone()]
+        let at = name.clone()
+        while out.get_cloned(at) is .Some(parent) {
+            if path.contains(parent) { fail graft.store.Misfit { why: "Recursion detected when trying to resolve group '$parent'. Whole recursion path: [${std.text.join(path, ", ")}, $parent]" } }
+            path.push(parent.clone())
+            at = parent
+        }
+    }
+    out
+}
+
+/// The attributes that the mapper keeps, over those that the group has.
+fn attributes_of(rules: graft.store.Rules, circle: graft.rights.Circle, entry: trocar.Entry, old: Option<std.BTreeMap<str, Vec<str>>>) -> std.BTreeMap<str, Vec<str>> {
+    let out = old.clone() ?? std.BTreeMap.new()
+    for name in circle.attributes {
+        let _ = out.remove(name)
+        let .Some(own) = entry.attribute(name) else { continue }
+        let is_uuid = std.text.eq_ignore_ascii_case(name, rules.uuid_attribute)
+        let form = trocar.UuidForm.of(rules.vendor, rules.uuid_attribute)
+        let values = if is_uuid && (circle.decodes_uuid || form == .Text) { [form.to_text(value) for value in own.values] } else { own.to_texts(trocar.is_binary_attribute(name, [])) }
+        if !values.is_empty() { out.insert(name.clone(), move values) }
+    }
+    out
+}
+
+/// The group below which the groups of the mapper are, `.Some(.None)` for the top, and `.None` if it is gone.
+pub fn home_of(realm_id: str, circle: graft.rights.Circle) -> Option<Option<str>> needs { sql.Db } fails { sql.Error } {
+    if circle.path == "/" { return .Some(.None) }
+    let group = marrow.group.find_by_path(realm_id, circle.path)? ?? return .None
+    .Some(group.id.clone())
+}
+
+/// Creates a group unless somebody else has just done it, and returns its id.
+fn grow(realm_id: str, parent_id: Option<str>, name: str, attributes: std.BTreeMap<str, Vec<str>>) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, graft.store.Misfit } {
+    let id = graft.store.new_id()?
+    try { marrow.group.create(realm_id, parent_id, id, plasma.Group { name: .Some(name.clone()), attributes: .Some(attributes.clone()) })? } catch {
+        sql.Error.UniqueViolation => return marrow.kin.groups_below(realm_id, parent_id, [name.clone()])?.get_cloned(name) ?? fail sql.Error.UniqueViolation,
+        e => fail e,
+    }
+    id
+}
+
+/// Brings all groups of a mapper here. A login passes `is_login`, and then the search has its limits.
+pub fn import_groups(realm_id: str, rules: graft.store.Rules, circle: graft.rights.Circle, line: graft.Line, is_login: bool) -> Tally
+    needs { sql.Db, graft.Conduit, std.sys.Random } fails { sql.Error, graft.store.Misfit }
+{
+    let tally = Tally {}
+    let search = circle.search(rules, [], circle.keeps_tree)
+    let found = if is_login { graft.store.look_up(line, search)? } else { graft.store.collect(line, search, rules.page)? }
+    let knots = std.BTreeMap.new<str, Knot>()
+    for entry in found.entries {
+        let .Some(name) = entry.text(circle.name_attribute) else { continue }
+        let children: Vec<str> = if circle.keeps_tree { children_of(circle, line, entry)? } else { [] }
+        knots.insert(name.clone(), Knot { name, entry: entry.clone(), children: move children })
+    }
+    let parents = parents_of(mut knots, circle.ignores_missing)?
+    let home = home_of(realm_id, circle)? ?? return tally
+    let seen = std.BTreeSet.new<str>()
+    // From the top down, so that each parent is there before its children.
+    let level: Vec<(Option<str>, Vec<str>)> = [(home.clone(), [name.clone() for name in knots.keys_cloned() if parents.get_cloned(name).is_none()])]
+    while !level.is_empty() {
+        let next: Vec<(Option<str>, Vec<str>)> = []
+        for (parent_id, names) in move level {
+            let known = marrow.kin.groups_below(realm_id, parent_id, names)?
+            for name in names {
+                let .Some(knot) = knots.get_view(name) else { continue }
+                let id = known.get_cloned(name) ?? ""
+                if id.is_empty() {
+                    id = grow(realm_id, parent_id, name, attributes_of(rules, circle, knot.entry, .None))?
+                    tally.added += 1
+                } else {
+                    refresh(realm_id, rules, circle, id, knot.entry)?
+                    tally.updated += 1
+                }
+                seen.insert(id.clone())
+                let below = [child.clone() for child in knot.children if parents.get_cloned(child) == .Some(name.clone())]
+                if !below.is_empty() { next.push((.Some(id), move below)) }
+            }
+        }
+        level = move next
+    }
+    if circle.drops_missing && !is_login { tally.removed = drop_others(realm_id, home, seen)? }
+    tally
+}
+
+/// Writes the attributes of a group if they changed. A change of a group empties the memory of all replicas.
+priv fn refresh(realm_id: str, rules: graft.store.Rules, circle: graft.rights.Circle, id: str, entry: trocar.Entry) needs { sql.Db } fails { sql.Error } {
+    if circle.attributes.is_empty() { return }
+    let .Some(own) = marrow.group.find(realm_id, id)? else { return }
+    let fresh = attributes_of(rules, circle, entry, own.attributes)
+    if fresh != (own.attributes ?? std.BTreeMap.new()) { marrow.group.update(realm_id, id, plasma.Group { name: own.name.clone(), attributes: .Some(fresh) })? }
+}
+
+/// Deletes the groups below `home` that the directory does not have. A group goes with everything in it.
+priv fn drop_others(realm_id: str, home: Option<str>, seen: std.BTreeSet<str>) -> i64 needs { sql.Db } fails { sql.Error } {
+    let tops: Vec<str> = if home is .Some(id) { [id.clone()] } else { [group.id.clone() ?? "" for group in marrow.group.list(realm_id, .None, "", false, marrow.Page.all())?] }
+    let count: i64 = 0
+    for id in marrow.group.with_descendants(realm_id, tops)? {
+        if (home ?? "") == id || seen.contains(id) { continue }
+        if marrow.group.delete(realm_id, id)? { count += 1 }
+    }
+    count
+}
+
+/// The client whose roles a mapper brings: `.Some(.None)` for realm roles, and `.None` if there is no such client.
+pub fn container_of(realm_id: str, circle: graft.rights.Circle) -> Option<Option<str>> needs { sql.Db } fails { sql.Error } {
+    let .Some(name) = circle.client else { return .Some(.None) }
+    let client = marrow.client.find_by_client_id(realm_id, name)? ?? return .None
+    .Some(client.id.clone())
+}
+
+/// Creates a role unless somebody else has just done it, and returns its id.
+fn cast(realm_id: str, client_id: Option<str>, name: str) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, graft.store.Misfit } {
+    let id = graft.store.new_id()?
+    try { marrow.role.create(realm_id, client_id, id, plasma.Role { name: .Some(name.clone()) })? } catch {
+        sql.Error.UniqueViolation => return marrow.kin.roles_named(realm_id, client_id, [name.clone()])?.get_cloned(name) ?? fail sql.Error.UniqueViolation,
+        e => fail e,
+    }
+    id
+}
+
+/// Brings all roles of a mapper here.
+pub fn import_roles(realm_id: str, rules: graft.store.Rules, circle: graft.rights.Circle, line: graft.Line) -> Tally
+    needs { sql.Db, graft.Conduit, std.sys.Random } fails { sql.Error, graft.store.Misfit }
+{
+    let tally = Tally {}
+    let client_id = container_of(realm_id, circle)? ?? return tally
+    let found = graft.store.collect(line, circle.search(rules, [], false), rules.page)?
+    let names = std.BTreeSet.new<str>()
+    for entry in found.entries { if entry.text(circle.name_attribute) is .Some(name) { names.insert(name) } }
+    let all = names.to_vec_cloned()
+    let known = marrow.kin.roles_named(realm_id, client_id, all)?
+    for name in all {
+        if known.get_cloned(name).is_some() { tally.updated += 1; continue }
+        let _ = cast(realm_id, client_id, name)?
+        tally.added += 1
+    }
+    tally
+}

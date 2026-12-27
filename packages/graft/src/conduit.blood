@@ -1,0 +1,223 @@
+/// The connections of this replica to directories. They rest here between requests, because a new one costs a TLS
+/// handshake and a bind.
+///
+/// Everything in here can be lost at any time. What it knows about a directory that is away only spares the next
+/// logins a wait.
+namespace graft
+
+/// How to reach the directory of one store. `key` changes with everything in `donor`, so a store with new settings gets
+/// new connections.
+pub struct Line { pub key: str, pub donor: trocar.Donor }
+
+/// One change in a directory. None of them is ever repeated.
+pub enum Stitch {
+    Add { dn: trocar.Dn, attributes: Vec<trocar.Attribute> },
+    Modify { dn: trocar.Dn, changes: Vec<trocar.Change> },
+    /// Renames an entry, or gives it a name next to the wanted one if that is taken.
+    Rename { old: trocar.Dn, new: trocar.Dn },
+    /// Deletes an entry with everything below it.
+    Delete { dn: trocar.Dn },
+    Password { dn: trocar.Dn, password: str, way: trocar.PasswordWay, hints: bool },
+}
+
+/// How long a login leaves a directory alone that did not answer.
+const PAUSE_NS: u64 = 5_000_000_000
+
+/// The most directories whose connections are kept.
+priv const MAX_BANKS: u64 = 256
+
+/// Make one for the whole process. Never call it inside of a transaction.
+pub shareable service Conduit {
+    /// A search that a login waits for. It takes a place of `trocar.Clamp`, and fails at once if the directory did not
+    /// answer a moment ago.
+    fn look_up(line: Line, search: trocar.Search) -> trocar.Harvest fails { trocar.Error, trocar.Busy }
+    /// Checks a password with a connection of its own, with the same limits.
+    fn crossmatch(line: Line, dn: trocar.Dn, password: str) -> trocar.Crossmatch fails { trocar.Error, trocar.Busy }
+    /// A search without the limits of a login, in pages if `page` is not 0.
+    fn search(line: Line, search: trocar.Search, page: u32) -> trocar.Harvest fails { trocar.Error }
+    /// Starts a search whose pages come one by one, and returns its number. Whoever starts one has to stop it.
+    fn start(line: Line, search: trocar.Search, page: u32) -> u64 fails { trocar.Error }
+    fn next(number: u64) -> Option<trocar.Harvest> fails { trocar.Error }
+    fn stop(number: u64)
+    /// Makes a change, and returns the name that the entry has now.
+    fn stitch(line: Line, stitch: Stitch) -> trocar.Dn fails { trocar.Error }
+    /// Connects and logs in once, and keeps nothing. For settings that somebody is trying out.
+    fn probe(line: Line) fails { trocar.Error }
+}
+
+priv struct Cabinet { key: str, bank: std.sync.Shared<trocar.Bank>, away_until: u64 }
+
+priv struct Running { number: u64, drip: trocar.Drip, bank: std.sync.Shared<trocar.Bank> }
+
+priv struct Hall { cabinets: Vec<Cabinet>, running: Vec<Running>, last_number: u64 }
+
+priv fn Hall.place(h: Hall, key: str) -> Option<u64> {
+    for i in 0..h.cabinets.len() { if h.cabinets[i].key == key { return .Some(i) } }
+    .None
+}
+
+priv fn put_away(move bank: std.sync.Shared<trocar.Bank>) needs { trocar.Supply } { std.sync.Shared.release_with(move bank, { move last => last.close() }) }
+
+priv fn empty_hall(move hall: std.sync.Mutex<Hall>) needs { trocar.Supply } {
+    let Hall { cabinets, running, .. } = std.sync.Mutex.into_inner(move hall)
+    Vec.drain_with(move running) { move own => finish(move own) }
+    Vec.drain_with(move cabinets) { move own => {
+        let Cabinet { bank, .. } = move own
+        put_away(move bank)
+    } }
+}
+
+/// The bank of a line, which is opened if there is none yet. Give the share back with [[put_away]].
+priv fn bank_of(hall: std.sync.Mutex<Hall>, line: Line, roots: tls.TrustStore) -> std.sync.Shared<trocar.Bank> needs { trocar.Supply } fails { trocar.Error } {
+    let known: Option<std.sync.Shared<trocar.Bank>> = hall.with { mut h => if h.place(line.key) is .Some(i) { .Some(std.sync.Shared.share(h.cabinets[i].bank)) } else { .None } }
+    if move known is .Some(bank) { return move bank }
+    let fresh = std.sync.Shared.new(trocar.Bank.open(line.donor.clone(), roots.clone())?)
+    let mine = std.sync.Shared.share(fresh)
+    let gone: Option<Cabinet> = hall.with { mut h =>
+        // Two requests can meet here. The bank of the second one lives as long as its request.
+        if h.place(line.key).is_some() { return .Some(Cabinet { key: line.key.clone(), bank: move fresh, away_until: 0 }) }
+        h.cabinets.push_linear(Cabinet { key: line.key.clone(), bank: move fresh, away_until: 0 })
+        if h.cabinets.len() > MAX_BANKS { (try h.cabinets.remove(0)).ok() } else { .None }
+    }
+    // Outside of the lock, because closing talks to the directory.
+    if move gone is .Some(old) {
+        let Cabinet { bank, .. } = move old
+        put_away(move bank)
+    }
+    move mine
+}
+
+priv fn is_away(hall: std.sync.Mutex<Hall>, key: str) -> bool needs { std.sys.Clock } {
+    let now = lumen.now_ns()
+    hall.with { mut h => if h.place(key) is .Some(i) { h.cabinets[i].away_until > now } else { false } }
+}
+
+/// Remembers for the next logins whether the directory answered.
+priv fn remember(hall: std.sync.Mutex<Hall>, key: str, is_away: bool) needs { std.sys.Clock } {
+    let until = if is_away { lumen.now_ns().saturating_add(PAUSE_NS) } else { 0 }
+    hall.with { mut h => if h.place(key) is .Some(i) { h.cabinets[i].away_until = until } }
+}
+
+priv fn host_of(line: Line) -> str { if line.donor.endpoints.get_view(0) is .Some(first) { first.host.clone() } else { "" } }
+
+/// For programs and tests that reach no directory.
+pub layer Conduit.Off: Conduit {
+    fn look_up(_line: Line, _search: trocar.Search) -> trocar.Harvest fails { trocar.Error, trocar.Busy } { fail nowhere() }
+    fn crossmatch(_line: Line, _dn: trocar.Dn, _password: str) -> trocar.Crossmatch fails { trocar.Error, trocar.Busy } { fail nowhere() }
+    fn search(_line: Line, _search: trocar.Search, _page: u32) -> trocar.Harvest fails { trocar.Error } { fail nowhere() }
+    fn start(_line: Line, _search: trocar.Search, _page: u32) -> u64 fails { trocar.Error } { fail nowhere() }
+    fn next(_number: u64) -> Option<trocar.Harvest> fails { trocar.Error } { fail nowhere() }
+    fn stop(_number: u64) {}
+    fn stitch(_line: Line, _stitch: Stitch) -> trocar.Dn fails { trocar.Error } { fail nowhere() }
+    fn probe(_line: Line) fails { trocar.Error } { fail nowhere() }
+}
+
+priv fn nowhere() -> trocar.Error { trocar.Error.Unreachable { host: "", why: "this program reaches no directory" } }
+
+pub layer Conduit.Live(roots: tls.TrustStore): Conduit needs { trocar.Supply, trocar.Clamp } {
+    let hall: std.sync.Mutex<Hall> = std.sync.Mutex.new(Hall { cabinets: Vec.new_linear<Cabinet>(), running: Vec.new_linear<Running>(), last_number: 0 })
+    defer empty_hall(move hall)
+
+    fn look_up(line: Line, search: trocar.Search) -> trocar.Harvest fails { trocar.Error, trocar.Busy } {
+        refuse_away(hall, line)?
+        let bank = bank_of(hall, line, roots)?
+        let answer = std.sync.Shared.with(bank, { own => ask(own, search) })
+        put_away(move bank)
+        remember(hall, line.key, answer is .Fault(fault) && fault.is_outage())
+        match move answer { .Found(harvest) => move harvest, .Fault(fault) => fail fault, .Crowded => fail trocar.Busy {} }
+    }
+
+    fn crossmatch(line: Line, dn: trocar.Dn, password: str) -> trocar.Crossmatch fails { trocar.Error, trocar.Busy } {
+        refuse_away(hall, line)?
+        let bank = bank_of(hall, line, roots)?
+        let answer = std.sync.Shared.with(bank, { own => match_up(own, dn, password) })
+        put_away(move bank)
+        remember(hall, line.key, answer is .Fault(fault) && fault.is_outage())
+        match move answer { .Found(outcome) => move outcome, .Fault(fault) => fail fault, .Crowded => fail trocar.Busy {} }
+    }
+
+    fn search(line: Line, search: trocar.Search, page: u32) -> trocar.Harvest fails { trocar.Error } {
+        let bank = bank_of(hall, line, roots)?
+        let answer = std.sync.Shared.with(bank, { own => if page == 0 { try own.search(search.clone()) } else { try own.search_all(search.clone(), page) } })
+        put_away(move bank)
+        match move answer { .Ok(harvest) => move harvest, .Err(fault) => fail fault }
+    }
+
+    fn start(line: Line, search: trocar.Search, page: u32) -> u64 fails { trocar.Error } {
+        let bank = bank_of(hall, line, roots)?
+        let answer = std.sync.Shared.with(bank, { own => try own.start_drip(search.clone(), page) })
+        match move answer {
+            .Ok(drip) => hall.with { mut h =>
+                h.last_number += 1
+                h.running.push_linear(Running { number: h.last_number, drip: move drip, bank: move bank })
+                h.last_number
+            },
+            .Err(fault) => { put_away(move bank); fail fault }
+        }
+    }
+
+    fn next(number: u64) -> Option<trocar.Harvest> fails { trocar.Error } {
+        let .Some(own) = move take_running(hall, number) else { return .None }
+        let Running { drip, bank, .. } = move own
+        let page = std.sync.Shared.with(bank, { own => try own.next_page(mut drip) })
+        hall.with { mut h => h.running.push_linear(Running { number, drip: move drip, bank: move bank }) }
+        match move page { .Ok(found) => move found, .Err(fault) => fail fault }
+    }
+
+    fn stop(number: u64) { if move take_running(hall, number) is .Some(own) { finish(move own) } }
+
+    fn stitch(line: Line, stitch: Stitch) -> trocar.Dn fails { trocar.Error } {
+        let bank = bank_of(hall, line, roots)?
+        let answer = std.sync.Shared.with(bank, { own => try sew(own, stitch) })
+        put_away(move bank)
+        match move answer { .Ok(dn) => dn, .Err(fault) => fail fault }
+    }
+
+    fn probe(line: Line) fails { trocar.Error } {
+        let bank = trocar.Bank.open(line.donor.clone(), roots.clone())?
+        defer bank.close()
+        bank.probe()?
+    }
+}
+
+/// What became of a question that a login waits for.
+priv enum Answer<T> { Found(T), Fault(trocar.Error), Crowded }
+
+priv fn ask(bank: trocar.Bank, search: trocar.Search) -> Answer<trocar.Harvest> needs { trocar.Supply, trocar.Clamp } {
+    try { .Found(bank.look_up(search.clone())?) } catch { trocar.Busy {} => .Crowded, fault => .Fault(fault) }
+}
+
+priv fn match_up(bank: trocar.Bank, dn: trocar.Dn, password: str) -> Answer<trocar.Crossmatch> needs { trocar.Supply, trocar.Clamp } {
+    try { .Found(bank.crossmatch(dn, password)?) } catch { trocar.Busy {} => .Crowded, fault => .Fault(fault) }
+}
+
+priv fn refuse_away(hall: std.sync.Mutex<Hall>, line: Line) needs { std.sys.Clock } fails { trocar.Error } {
+    if is_away(hall, line.key) { fail trocar.Error.Unreachable { host: host_of(line), why: "it did not answer a moment ago" } }
+}
+
+priv fn take_running(hall: std.sync.Mutex<Hall>, number: u64) -> Option<Running> {
+    hall.with { mut h =>
+        for i in 0..h.running.len() { if h.running[i].number == number { return (try h.running.remove(i)).ok() } }
+        .None
+    }
+}
+
+/// Ends a search in pages. Pages that are left are dropped with their connection.
+priv fn finish(move own: Running) needs { trocar.Supply } {
+    let Running { drip, bank, .. } = move own
+    // The closure runs once, and takes the search out of here.
+    let left: Option<trocar.Drip> = .Some(move drip)
+    std.sync.Shared.with(bank, { all => if move left.take() is .Some(last) { all.end_drip(move last) } })
+    if move left is .Some(last) { last.cut() }
+    put_away(move bank)
+}
+
+priv fn sew(bank: trocar.Bank, stitch: Stitch) -> trocar.Dn needs { trocar.Supply } fails { trocar.Error } {
+    match stitch {
+        .Add { dn, attributes } => { bank.add(dn, attributes.clone())?; dn.clone() }
+        .Modify { dn, changes } => { bank.modify(dn, changes.clone())?; dn.clone() }
+        .Rename { old, new } => bank.rename_aside(old, new)?,
+        .Delete { dn } => { bank.delete_tree(dn)?; dn.clone() }
+        .Password { dn, password, way, hints } => { bank.set_password(dn, password, way, hints)?; dn.clone() }
+    }
+}

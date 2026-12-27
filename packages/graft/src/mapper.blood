@@ -1,0 +1,240 @@
+/// What the mappers of an LDAP store make of an entry. Nothing here asks a directory or the database.
+///
+/// Keycloak's mappers do two things. At an import they write into the user, and later some of them answer in place of
+/// what is stored. Here the second kind is written too, each time the entry is read: see [[follows]].
+namespace graft.mapper
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    /// One attribute of the entry becomes one of the user. Certificates are the same for a login.
+    Attribute,
+    FullName,
+    FixedAttribute,
+    /// Writes a fixed value into new entries.
+    FixedEntryAttribute,
+    FixedRole,
+    FixedGroup,
+    Roles,
+    Groups,
+    /// Active Directory says in numbers whether an account is on and its password still good.
+    AccountControl,
+    /// The same for Active Directory Lightweight Directory Services.
+    LdsAccountControl,
+    KerberosPrincipal,
+    Unknown,
+}
+
+pub fn Kind.of(mapper: plasma.Component) -> Kind {
+    match mapper.provider_id ?? "" {
+        "user-attribute-ldap-mapper" | "certificate-ldap-mapper" => .Attribute,
+        "full-name-ldap-mapper" => .FullName,
+        "hardcoded-attribute-mapper" => .FixedAttribute,
+        "hardcoded-ldap-attribute-mapper" => .FixedEntryAttribute,
+        "hardcoded-ldap-role-mapper" => .FixedRole,
+        "hardcoded-ldap-group-mapper" => .FixedGroup,
+        "role-ldap-mapper" => .Roles,
+        "group-ldap-mapper" => .Groups,
+        "msad-user-account-control-mapper" => .AccountControl,
+        "msad-lds-user-account-control-mapper" => .LdsAccountControl,
+        "kerberos-principal-attribute-mapper" => .KerberosPrincipal,
+        _ => .Unknown,
+    }
+}
+
+/// The user attributes with the DN of the entry, and with the Kerberos name of the user.
+const ENTRY_DN: str = "LDAP_ENTRY_DN"
+const KERBEROS_PRINCIPAL: str = "KERBEROS_PRINCIPAL"
+
+priv fn setting(mapper: plasma.Component, name: str) -> str { graft.store.setting(mapper, name) ?? "" }
+priv fn is_on(mapper: plasma.Component, name: str) -> bool { graft.store.is_on(mapper, name) }
+priv fn same(a: str, b: str) -> bool { std.text.eq_ignore_ascii_case(a, b) }
+
+fn full_name_attribute(mapper: plasma.Component) -> str { graft.store.setting(mapper, "ldap.full.name.attribute") ?? "cn" }
+
+/// Whether a mapper for roles or groups takes them from the user's own entry.
+fn reads_member_of(mapper: plasma.Component) -> bool {
+    let way = setting(mapper, "user.roles.retrieve.strategy")
+    way == "GET_ROLES_FROM_USER_MEMBEROF_ATTRIBUTE" || way == "GET_GROUPS_FROM_USER_MEMBEROF_ATTRIBUTE"
+}
+
+fn member_of(mapper: plasma.Component) -> str { graft.store.setting(mapper, "memberof.ldap.attribute") ?? "memberOf" }
+
+/// The attributes of an entry that the mapper reads.
+fn reads(mapper: plasma.Component) -> Vec<str> {
+    match Kind.of(mapper) {
+        .Attribute => [setting(mapper, "ldap.attribute")],
+        .FullName => if is_on(mapper, "write.only") { [] } else { [full_name_attribute(mapper)] },
+        .AccountControl => ["pwdLastSet", "userAccountControl"],
+        .LdsAccountControl => ["pwdLastSet", "msDS-UserAccountDisabled", "msDS-UserPasswordExpired"],
+        .Roles | .Groups => {
+            let out: Vec<str> = if reads_member_of(mapper) { [member_of(mapper)] } else { [] }
+            // Groups can name their members by an attribute of the user in place of the DN.
+            if setting(mapper, "membership.attribute.type") == "UID" { out.push(setting(mapper, "membership.user.ldap.attribute")) }
+            out
+        }
+        _ => [],
+    }
+}
+
+/// The attribute of the directory behind an attribute of users.
+pub fn attribute_for(mappers: Vec<plasma.Component>, name: str) -> Option<str> {
+    for own in mappers { if Kind.of(own) == .Attribute && same(setting(own, "user.model.attribute"), name) { return graft.store.filled(own, "ldap.attribute") } }
+    .None
+}
+
+/// Whether the directory always has the last word on what this mapper brings. The rest only changes in a sync.
+priv fn follows(rules: graft.store.Rules, mapper: plasma.Component) -> bool {
+    if !rules.imports { return true }
+    match Kind.of(mapper) {
+        .FixedAttribute => true,
+        .AccountControl | .LdsAccountControl => is_on(mapper, "always.read.enabled.value.from.ldap"),
+        .Attribute => {
+            let name = setting(mapper, "user.model.attribute")
+            is_on(mapper, "always.read.value.from.ldap") || (rules.mode == .Writable && !is_on(mapper, "read.only") && (name == "username" || name == "email"))
+        }
+        _ => false,
+    }
+}
+
+/// A user while the mappers write into them. The empty text means that there is no such value.
+pub struct Draft {
+    pub username: str,
+    pub email: str = "",
+    pub first_name: str = "",
+    pub last_name: str = "",
+    pub enabled: bool,
+    pub email_verified: bool = false,
+    pub attributes: std.BTreeMap<str, Vec<str>> = std.BTreeMap.new(),
+}
+
+fn Draft.of(user: plasma.User) -> Draft {
+    Draft {
+        username: user.username.clone() ?? "", email: user.email.clone() ?? "", first_name: user.first_name.clone() ?? "", last_name: user.last_name.clone() ?? "",
+        enabled: user.enabled ?? false, email_verified: user.email_verified ?? false, attributes: user.attributes.clone() ?? std.BTreeMap.new(),
+    }
+}
+
+/// Sets an attribute, or the field of the user that has this name in Keycloak. Case counts for attributes only.
+fn Draft.set(mut d: Draft, name: str, move values: Vec<str>) {
+    let first: Option<str> = values.get_cloned(0)
+    let text = first.clone() ?? ""
+    match plasma.java.lower(name) {
+        "username" => if !text.is_empty() { d.username = text },
+        "email" => d.email = plasma.java.lower(text),
+        "firstname" => d.first_name = text,
+        "lastname" => d.last_name = text,
+        "enabled" => if first.is_some() { d.enabled = trocar.is_true(first) },
+        "emailverified" => if first.is_some() { d.email_verified = trocar.is_true(first) },
+        // Keycloak has fields of these names too, which no directory may set.
+        "id" | "createdtimestamp" | "federationlink" | "serviceaccountclientlink" => (),
+        _ => if values.is_empty() { let _ = d.attributes.remove(name) } else { d.attributes.insert(name.clone(), move values) },
+    }
+}
+
+/// The values of a mapped attribute as users of the server see them.
+priv fn shown_values(rules: graft.store.Rules, leaf: graft.store.Leaf, mapper: plasma.Component) -> Vec<str> {
+    let attribute = setting(mapper, "ldap.attribute")
+    let values = leaf.all(attribute)
+    if !is_on(mapper, "is.binary.attribute") || !trocar.shows_uuid(graft.store.setting(mapper, "binary.attribute.decoder"), attribute, rules.uuid_attribute) { return values }
+    let form = trocar.UuidForm.of(rules.vendor, attribute)
+    if form == .Text { form = .ObjectGuid }
+    [as_uuid(form, own) for own in values]
+}
+
+/// Bytes that are no UUID stay in base64.
+priv fn as_uuid(form: trocar.UuidForm, encoded: str) -> str {
+    let bytes = trocar.base64_mime(encoded) catch { _ => return encoded.clone() }
+    if bytes.len() == 16 { form.to_text(bytes) } else { encoded.clone() }
+}
+
+/// Whether the directory says that the account is switched on.
+priv fn is_enabled(leaf: graft.store.Leaf, kind: Kind) -> bool {
+    if kind == .LdsAccountControl { return !trocar.is_true(leaf.first("msDS-UserAccountDisabled")) }
+    // A value that is no number says nothing, and an account that nobody can judge stays out.
+    let control = trocar.UserAccountControl.parse(leaf.first("userAccountControl")) catch { trocar.BadNumber {} => return false }
+    control.is_enabled()
+}
+
+/// Lets the mappers write into a user. `is_import` is for a new user and for a sync, and without it only what always
+/// follows the directory is written.
+pub fn write(rules: graft.store.Rules, leaf: graft.store.Leaf, mut draft: Draft, is_import: bool) {
+    let count = rules.mappers.len()
+    for i in 0..count {
+        // The most important mapper comes last, so that it wins.
+        let mapper = rules.mappers[count - 1 - i]
+        if !is_import && !follows(rules, mapper) { continue }
+        let kind = Kind.of(mapper)
+        match kind {
+            .Attribute => {
+                // Keycloak never stores bytes, because they can be large, and shows them only if they are always read.
+                if is_on(mapper, "is.binary.attribute") && !is_on(mapper, "always.read.value.from.ldap") { continue }
+                draft.set(setting(mapper, "user.model.attribute"), shown_values(rules, leaf, mapper))
+            }
+            .FixedAttribute => draft.set(setting(mapper, "user.model.attribute"), [setting(mapper, "attribute.value")]),
+            .FullName => if !is_on(mapper, "write.only") {
+                let text = std.text.trim(leaf.first(full_name_attribute(mapper)) ?? "")
+                if text.is_empty() { continue }
+                let name = trocar.FullName.parse(text)
+                if name.first is .Some(first) { draft.first_name = first.clone() }
+                if name.last is .Some(last) { draft.last_name = last.clone() }
+            },
+            .AccountControl | .LdsAccountControl => draft.enabled = is_enabled(leaf, kind),
+            .KerberosPrincipal => {
+                let attribute = rules.principal_attribute.clone() ?? continue
+                if leaf.first(attribute) is .Some(principal) { draft.attributes.insert(KERBEROS_PRINCIPAL.clone(), [principal.clone()]) }
+            }
+            _ => (),
+        }
+    }
+}
+
+/// What a user from the directory looks like here for the first time.
+pub fn first_draft(rules: graft.store.Rules, leaf: graft.store.Leaf) -> Draft {
+    let draft = Draft { username: leaf.username.clone(), enabled: true }
+    write(rules, leaf, mut draft, true)
+    // An id of a copy has the name that the directory gives, so no mapper may change it.
+    draft.username = if rules.imports { plasma.java.lower(draft.username) } else { leaf.username.clone() }
+    if rules.trusts_email { draft.email_verified = true }
+    if rules.takes_tickets {
+        let attribute = rules.principal_attribute.clone() ?? ""
+        if leaf.first(attribute) is .Some(principal) { draft.attributes.insert(KERBEROS_PRINCIPAL.clone(), [with_realm_in_capitals(principal)]) }
+    }
+    draft.sign(leaf)
+    draft
+}
+
+/// The text that Java's `KerberosPrincipal` has.
+priv fn with_realm_in_capitals(principal: str) -> str {
+    let at = principal.rfind("@") ?? return principal.clone()
+    let realm = std.text.ascii_upper_str(principal[at + 1..].clone())
+    "${principal[..at]}@$realm"
+}
+
+/// Writes down which entry the user is.
+fn Draft.sign(mut d: Draft, leaf: graft.store.Leaf) {
+    d.attributes.insert(marrow.kin.DIRECTORY_ID.clone(), [leaf.id.clone()])
+    d.attributes.insert(ENTRY_DN.clone(), [leaf.dn.as_text().to_owned()])
+}
+
+/// What has to be written to turn `old` into the draft. Most logins change nothing.
+pub fn Draft.patch_for(d: Draft, old: plasma.User) -> plasma.User {
+    let patch = plasma.User {}
+    if plasma.java.lower(d.username) != plasma.java.lower(old.username ?? "") { patch.username = .Some(d.username.clone()) }
+    if d.email != (old.email ?? "") { patch.email = .Some(d.email.clone()) }
+    if d.first_name != (old.first_name ?? "") { patch.first_name = .Some(d.first_name.clone()) }
+    if d.last_name != (old.last_name ?? "") { patch.last_name = .Some(d.last_name.clone()) }
+    if d.enabled != (old.enabled ?? false) { patch.enabled = .Some(d.enabled) }
+    if d.email_verified != (old.email_verified ?? false) { patch.email_verified = .Some(d.email_verified) }
+    if d.attributes != (old.attributes ?? std.BTreeMap.new()) { patch.attributes = .Some(d.attributes.clone()) }
+    patch
+}
+
+priv fn unless_empty(text: str) -> Option<str> { if text.is_empty() { .None } else { .Some(text.clone()) } }
+
+/// The whole draft as a new user.
+pub fn Draft.to_user(d: Draft, id: str, store_id: str) -> plasma.User {
+    plasma.User {
+        id: .Some(id.clone()), username: .Some(d.username.clone()), email: unless_empty(d.email), first_name: unless_empty(d.first_name), last_name: unless_empty(d.last_name),
+        enabled: .Some(d.enabled), email_verified: .Some(d.email_verified), attributes: .Some(d.attributes.clone()), federation_link: .Some(store_id.clone()),
+    }
+}
