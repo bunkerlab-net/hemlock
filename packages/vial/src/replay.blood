@@ -1,0 +1,75 @@
+/// Conformance for models with one initial state. `verify.Sut` is pure, so record observations
+/// from SQL first. The model supplies paths, never the answers the recorder gives to `conform`.
+namespace vial
+
+/// A state that owns all its fields. `Sut.observe` cannot borrow the recorder's storage.
+pub trait Observation { fn owned(s: Self) -> Self from {}; }
+
+/// A tree of action prefixes. A shared prefix must give the same observation on every replay.
+priv struct Record<S, A> {
+    states: Vec<S> = [],
+    next: Map<(u64, A), u64>,
+}
+
+priv struct Cursor<S, A> { at: u64 = 0, tree: view Record<S, A> }
+
+impl<S: Observation, A: std.Clone + std.Hash + std.Eq> verify.Sut<S, A> for Cursor<S, A> {
+    fn reset(mut r: Self) { r.at = 0 }
+    fn apply(mut r: Self, a: A) fails { verify.Refused } {
+        let .Some(i) = r.tree.next.get_cloned((r.at, a.clone())) else { fail verify.Refused {} }
+        r.at = i
+    }
+    fn observe(r: Self) -> S { Observation.owned(r.tree.states[r.at]) }
+}
+
+/// Run the shortest trace to each state plus each outgoing action against the real database.
+/// Rolling back the outer transaction between paths also resets counters and consumed values.
+pub fn replay<M: verify.Model<S, A> + verify.Named<A>, S: Observation + std.Clone + std.Eq + std.Hash, A: std.Clone + std.Eq + std.Hash>(
+    spec: verify.Spec<M, S, A, verify.Exact<M, S>>, space: verify.Space<S, A, verify.Exact<M, S>>,
+    run: |u64, Vec<A>| -> Vec<S> from {} fails E,
+) needs { sql.Db, std.test.Asserts, std.sys.Stdio } fails { sql.Error, E } {
+    conform(spec, space, |path: Vec<A>| -> Vec<S> {
+        let tx = sql.Db.begin(.Immediate)?
+        let results = run(tx, path)?
+        sql.Db.rollback(tx)?
+        results
+    })?
+}
+
+/// For operations such as migration that must own the outer transaction themselves.
+pub fn conform<M: verify.Model<S, A> + verify.Named<A>, S: Observation + std.Clone + std.Eq + std.Hash, A: std.Clone + std.Eq + std.Hash>(
+    spec: verify.Spec<M, S, A, verify.Exact<M, S>>, space: verify.Space<S, A, verify.Exact<M, S>>,
+    run: |Vec<A>| -> Vec<S> from {} fails E,
+) needs { std.test.Asserts, std.sys.Stdio } fails { sql.Error, E } {
+    std.sys.Stdio.eprintln("${space.states_len()} states, ${space.generated_edges()} edges")
+    let record = Record<S, A> { next: Map.new() }
+    let actions: Vec<A> = []
+    for i: u64 in 0..space.states_len() {
+        let .Some(state) = space.get_cloned(i) else { fail sql.Error.NotFound }
+        let prefix = space.trace(std.arena.Ordinal.of(i))
+        actions.clear()
+        verify.Model.actions(spec.model, state, mut actions)
+        for last in actions {
+            prefix.push(last.clone())
+            let results = run(prefix)?
+            assert results.len() == prefix.len() + 1
+            if record.states.is_empty() { record.states.push(Observation.owned(results[0])) }
+            assert record.states[0] == results[0]
+            let at: u64 = 0
+            for n: u64 in 0..prefix.len() {
+                let key = (at, prefix[n].clone())
+                if record.next.get_cloned(key) is .Some(old) {
+                    assert record.states[old] == results[n + 1]
+                    at = old
+                } else {
+                    at = record.states.len()
+                    record.next.insert(key, at)
+                    record.states.push(Observation.owned(results[n + 1]))
+                }
+            }
+            let _ = try prefix.pop()
+        }
+    }
+    let cursor = Cursor<S, A> { tree: record }
+    spec.conform(space, mut cursor, .{})
+}

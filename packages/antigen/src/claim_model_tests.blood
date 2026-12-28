@@ -1,0 +1,141 @@
+/// One login per bit. A crash before the credential change loses the attempt; a crash after it
+/// leaves the code spent. The holder of a mail link can continue its own login, even after expiry.
+namespace antigen
+
+@derive(Copy, Eq, Hash)
+priv struct Claims { pending: u8 = 0, holder: u8 = 0, expired: bool = false, twice: bool = false, late: bool = false }
+@derive(Copy, Eq, Hash, Show)
+priv enum ProofStep { Start(u8), Crash(u8), Submit(u8), Expire }
+@derive(Copy)
+priv struct ProofRule { link: bool, timed: bool, reusable: bool = false, skip_time: bool = false }
+
+impl vial.Observation for Claims { fn owned(s: Self) -> Self { s } }
+impl verify.Named<ProofStep> for ProofRule { fn action_name(m: Self, a: ProofStep) -> str { "$a" } }
+impl verify.Model<Claims, ProofStep> for ProofRule {
+    fn init(m: Self, mut out: Vec<Claims>) { out.push(Claims {}) }
+    fn actions(m: Self, s: Claims, mut out: Vec<ProofStep>) {
+        if m.timed && !s.expired { out.push(.Expire) }
+        for bit in [1u8, 2, 4] {
+            if s.pending & bit == 0 { out.push(.Start(bit)) } else { out.push(.Crash(bit)); out.push(.Submit(bit)) }
+        }
+    }
+    fn step(m: Self, s: Claims, a: ProofStep) -> Option<Claims> {
+        let next = s
+        match a {
+            .Start(bit) => next.pending |= bit,
+            .Crash(bit) => next.pending &= ~bit,
+            .Expire => next.expired = true,
+            .Submit(bit) => {
+                next.pending &= ~bit
+                if (!s.expired || m.skip_time) && (s.holder == 0 || m.reusable) {
+                    next.late = s.expired
+                    next.twice = s.holder != 0 && (!m.link || s.holder != bit)
+                    next.holder = bit
+                }
+            },
+        }
+        .Some(next)
+    }
+    fn check(m: Self, s: Claims, mut broken: Vec<verify.FailureId>) {
+        if s.twice { broken.push(verify.FailureId.invariant("submit", .Custom("twice"))) }
+        if s.late { broken.push(verify.FailureId.invariant("submit", .Custom("expired"))) }
+    }
+}
+
+priv fn start_clock() needs { std.sys.Clock.TestControl } {
+    std.sys.Clock.Test.reset()
+    std.sys.Clock.Test.advance(std.time.nanos(86_400_000_000_000))
+}
+
+priv fn submit(path: Vec<ProofStep>, kind: str, code: str, mut p: antigen.passage.Passage) -> Vec<Claims>
+    needs { sql.Db, std.sys.Clock.TestControl } fails { sql.Error, aorta.Fault }
+{
+    start_clock()
+    let s = Claims {}
+    let out = [s].to_vec()
+    let snapshots = Map.new<u8, plasma.Credential>()
+    for step in path {
+        match step {
+            .Start(bit) => {
+                s.pending |= bit
+                if s.holder == 0 && (kind == HOTP || kind == "recovery") {
+                    let own = if kind == HOTP { marrow.credential.find(REALM, "ann", HOTP)? }
+                        else { marrow.credential.list(REALM, "ann", RECOVERY_CODES)?.get_cloned(0) }
+                    snapshots.insert(bit, own ?? fail sql.Error.NotFound)
+                }
+            },
+            .Crash(bit) => { s.pending &= ~bit; let _ = snapshots.remove(bit) },
+            .Expire => {
+                std.sys.Clock.Test.advance(std.time.nanos(360_000_000_000))
+                s.expired = true
+            },
+            .Submit(bit) => {
+                s.pending &= ~bit
+                let continuing = kind == "link" && bit == s.holder
+                let snapshot = snapshots.remove(bit)
+                let accepted = if kind == "link" {
+                    p.tab.tab_id = "$bit"
+                    p.now = marrow.database_time()?
+                    let got = true
+                    let _ = antigen.duty.claim(p) catch {
+                        aorta.Fault { error, .. } if error == antigen.duty.SPENT => { got = false; plasma.User {} },
+                        _ => ?,
+                    }
+                    got
+                } else if snapshot is .Some(old) && s.holder != 0 {
+                    // Both callers read the same data and computed the same next counter or list.
+                    // The loser must not be able to save even that identical result.
+                    let saved = marrow.credential.find(REALM, "ann", old.id ?? "")? ?? fail sql.Error.NotFound
+                    marrow.credential.replace_data(REALM, "ann", old, saved.secret_data ?? "", saved.credential_data ?? "")?
+                } else { present(kind, code) ?? fail sql.Error.Transaction }
+                if accepted && !continuing {
+                    s.twice = s.holder != 0
+                    s.late = s.expired
+                    s.holder = bit
+                }
+                if continuing { assert accepted }
+            },
+        }
+        out.push(s)
+    }
+    out
+}
+
+priv fn claim_graph(kind: str, code: str, mut p: antigen.passage.Passage)
+    needs { sql.Db, std.sys.Clock.TestControl, std.test.Asserts, std.sys.Stdio } fails { sql.Error, aorta.Fault }
+{
+    let rule = ProofRule { link: kind == "link", timed: kind == TOTP || kind == "link" }
+    let spec = verify.spec<ProofRule, Claims, ProofStep>(rule)
+    let space = spec.explore(.{ name: kind.clone() })
+    let bad = verify.spec<ProofRule, Claims, ProofStep>(ProofRule { reusable: true, ..rule }).try_explore(.{}).verdict
+    verify.breaks("skip use marker", bad, kind: .Some(.Custom("twice"))).assert_caught()
+    if rule.timed {
+        let late = verify.spec<ProofRule, Claims, ProofStep>(ProofRule { skip_time: true, ..rule }).try_explore(.{}).verdict
+        verify.breaks("skip time check", late, kind: .Some(.Custom("expired"))).assert_caught()
+    }
+    vial.replay(spec, space, |tx: u64, path: Vec<ProofStep>| -> Vec<Claims> {
+        provide { sql.InTx(tx) } { submit(path, kind, code, mut p)? }
+    })?
+}
+
+@tag("slow")
+test "model: a link belongs to one login and a credential works once" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test, sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } {
+            start_clock()
+            let codes = right_codes(plant_codes()?)?
+            codes.push(("link", ""))
+            let realm = plasma.Realm { id: .Some(REALM), realm: .Some("garden") }
+            let ways = antigen.pathway.load(realm, 1, [])?
+            let rules = rules_of("")?
+            let profile = phenotype.plan.make(REALM, 1, phenotype.plan.rules_of(realm, []), .None)
+            let request = antigen.passage.Request {}
+            let client = plasma.Client {}
+            let tab = plasma.AuthenticationSession { root_id: "root", tab_id: "", realm_id: REALM, client_id: "c", created_at: 0, version: -1, state: plasma.AuthenticationState { authenticated_user_id: .Some("ann") } }
+            let p = antigen.passage.Passage { flow: "reset", tab, realm, ways, rules, client, profile, request, now: marrow.database_time()?, event: antigen.passage.Happening { type: "LOGIN" } }
+            p.set_note(antigen.duty.LINK, "reset")
+            p.set_note(antigen.duty.LINK_ENDS, "${p.now / 1_000 + 360}")
+            for (kind, code) in move codes { claim_graph(kind, code, mut p)? }
+        }
+    }
+}

@@ -1,0 +1,87 @@
+/// Authorization codes, SAML artifacts and UMA tickets all depend on the result of `consume`.
+/// A successful delete counts even if the caller crashes before sending its answer.
+namespace marrow.once
+
+@derive(Copy, Eq, Hash)
+priv struct Race { readers: u8 = 0, expired: bool = false, winners: u8 = 0, late: bool = false }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Move { Read(u8), Crash(u8), Take(u8), Expire }
+
+@derive(Copy)
+priv struct Once { trust_read: bool = false, ignore_expiry: bool = false }
+
+impl vial.Observation for Race { fn owned(s: Self) -> Self { s } }
+impl verify.Named<Move> for Once { fn action_name(m: Self, a: Move) -> str { "$a" } }
+
+impl verify.Model<Race, Move> for Once {
+    fn init(m: Self, mut out: Vec<Race>) { out.push(Race {}) }
+    fn actions(m: Self, s: Race, mut out: Vec<Move>) {
+        if !s.expired { out.push(.Expire) }
+        for bit in [1u8, 2, 4] {
+            if s.readers & bit == 0 { out.push(.Read(bit)) } else { out.push(.Crash(bit)) }
+            // Code exchange can go straight to DELETE, without a read first.
+            out.push(.Take(bit))
+        }
+    }
+    fn step(m: Self, s: Race, a: Move) -> Option<Race> {
+        let next = s
+        match a {
+            .Expire => next.expired = true,
+            .Read(bit) => if !s.expired && s.winners == 0 { next.readers |= bit },
+            .Crash(bit) => next.readers &= ~bit,
+            .Take(bit) => {
+                next.readers &= ~bit
+                if (s.winners == 0 || (m.trust_read && s.readers & bit != 0)) && (!s.expired || m.ignore_expiry) {
+                    next.winners += 1
+                    next.late = s.expired
+                }
+            },
+        }
+        .Some(next)
+    }
+    fn check(m: Self, s: Race, mut broken: Vec<verify.FailureId>) {
+        if s.winners > 1 { broken.push(verify.FailureId.invariant("take", .Custom("twice"))) }
+        if s.late { broken.push(verify.FailureId.invariant("take", .Custom("expired"))) }
+    }
+}
+
+priv fn redeem(path: Vec<Move>, mut out: Vec<Race>) needs { sql.Db, std.sys.Clock.TestControl } fails { sql.Error } {
+    std.sys.Clock.Test.reset()
+    if !put("r", plasma.SingleUseObject { key: "code:c", expires_at: marrow.database_time()? + 60_000 })? { fail sql.Error.Transaction }
+    let s = Race {}
+    out.push(s)
+    for action in path {
+        match action {
+            .Read(bit) => if peek("r", "code:c")?.is_some() { s.readers |= bit },
+            .Crash(bit) => s.readers &= ~bit,
+            .Expire => {
+                std.sys.Clock.Test.advance(std.time.nanos(60_000_000_000))
+                s.expired = true
+            },
+            .Take(bit) => {
+                s.readers &= ~bit
+                if consume("r", "code:c")?.is_some() { s.winners += 1; s.late = s.expired }
+            },
+        }
+        out.push(s)
+    }
+}
+
+test "model: only one live delete wins across three replicas" {
+    let spec = verify.spec<Once, Race, Move>(Once {})
+    let space = spec.explore(.{ name: "consume" })
+    for (mutant, why) in [(Once { trust_read: true }, "twice"), (Once { ignore_expiry: true }, "expired")] {
+        let bad = verify.spec<Once, Race, Move>(mutant).try_explore(.{}).verdict
+        verify.breaks(why, bad, kind: .Some(.Custom(why.clone()))).assert_caught()
+    }
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test, sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } {
+            vial.replay(spec, space, |tx: u64, path: Vec<Move>| -> Vec<Race> {
+                let out: Vec<Race> = []
+                provide { sql.InTx(tx) } { redeem(path, mut out)? }
+                out
+            })?
+        }
+    }
+}
