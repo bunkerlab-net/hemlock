@@ -91,9 +91,13 @@ pub fn create(id: str, move realm: plasma.Realm) needs { sql.Db } fails { sql.Er
     let duplicates = realm.duplicate_emails_allowed ?? false
     let settings = settings_of(move realm)
     sql.tx_write(|mut tx: sql.Tx| -> () {
-        // The version starts at the time, so that a realm that is deleted and imported again under
-        // its old id never repeats a version that a replica still has a copy of.
         let _ = tx.exec(sql"INSERT INTO realm (id, name, enabled, duplicate_emails, version, settings) VALUES ($id, $name, $enabled, $duplicates, ${marrow.clock()}, $settings)")?
+        // The insert may have waited for a deletion of this id. Read its last version in a new
+        // statement, after that transaction committed, even if the database clock went back.
+        let _ = tx.exec(sql"""
+            UPDATE realm SET version = (SELECT last_version + 1 FROM realm_version_floor)
+            WHERE id = $id AND version <= (SELECT last_version FROM realm_version_floor)
+            """)?
         let _ = tx.exec(sql"INSERT INTO realm_anchor (realm_id) VALUES ($id)")?
     })?
 }
@@ -145,18 +149,21 @@ priv const PORTION: i64 = 2_000
 /// Deletes a realm with everything in it. Returns whether it existed. PostgreSQL deletes the crowds in portions, so
 /// that no answer takes longer than a request may wait for the database.
 pub fn delete(id: str) -> bool needs { sql.Db } fails { sql.Error } {
-    if !(sql.Db.dialect() is .Postgres) { return sql"DELETE FROM realm WHERE id = $id".exec()? > 0 }
     sql.tx_write(|mut tx: sql.Tx| -> bool {
         provide { sql.InTx(tx.id()) } {
-            // Nothing new can come into the realm from here on. A new user holds the anchor and needs the realm, so both
-            // are locked here in an order that lets him finish.
-            if sql"SELECT id FROM realm WHERE id = $id FOR NO KEY UPDATE".scalar_opt<str>()?.is_none() { return false }
-            let _ = sql"SELECT realm_id FROM realm_anchor WHERE realm_id = $id FOR UPDATE".scalar_opt<str>()?
-            let _ = sql"SELECT id FROM realm WHERE id = $id FOR UPDATE".scalar_opt<str>()?
-            for table in CROWDS {
-                while sql"DELETE FROM ${sql.ident(table)} WHERE ctid = ANY(ARRAY(SELECT ctid FROM ${sql.ident(table)} WHERE realm_id = $id LIMIT $PORTION))".exec()? > 0 {}
+            if sql.Db.dialect() is .Postgres {
+                // A new user holds the anchor and needs the realm. Lock in an order that lets it finish.
+                if sql"SELECT id FROM realm WHERE id = $id FOR NO KEY UPDATE".scalar_opt<str>()?.is_none() { return false }
+                let _ = sql"SELECT realm_id FROM realm_anchor WHERE realm_id = $id FOR UPDATE".scalar_opt<str>()?
+                let _ = sql"SELECT id FROM realm WHERE id = $id FOR UPDATE".scalar_opt<str>()?
+                for table in CROWDS {
+                    while sql"DELETE FROM ${sql.ident(table)} WHERE ctid = ANY(ARRAY(SELECT ctid FROM ${sql.ident(table)} WHERE realm_id = $id LIMIT $PORTION))".exec()? > 0 {}
+                }
             }
-            sql"DELETE FROM realm WHERE id = $id".exec()? > 0
+            let .Some(last) = sql"DELETE FROM realm WHERE id = $id RETURNING version".scalar_opt<i64>()? else { return false }
+            // Concurrent deletions can only raise the floor. Keep the lock until commit.
+            let _ = sql"UPDATE realm_version_floor SET last_version = $last WHERE last_version < $last".exec()?
+            true
         }
     })?
 }
