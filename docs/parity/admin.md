@@ -118,7 +118,7 @@ A profile is a list of executors. A policy applies profiles to clients that meet
 | ADM-EXEC-17 | `secure-ciba-session` | CIBA needs `binding_message` | `services/src/main/java/org/keycloak/protocol/oidc/grants/ciba/clientpolicy/executor/SecureCibaSessionEnforceExecutorFactory.java` | default | vein | done |
 | ADM-EXEC-18 | `secure-ciba-signed-authn-req` | CIBA needs a signed request | `services/src/main/java/org/keycloak/protocol/oidc/grants/ciba/clientpolicy/executor/SecureCibaSignedAuthenticationRequestExecutorFactory.java` | default | vein | done |
 | ADM-EXEC-19 | `secure-ciba-req-sig-algorithm` | Only `PS*` and `ES*` for CIBA requests | `services/src/main/java/org/keycloak/protocol/oidc/grants/ciba/clientpolicy/executor/SecureCibaAuthenticationRequestSigningAlgorithmExecutorFactory.java` | default | vein | done |
-| ADM-EXEC-20 | `oid4vci-policy-executor` | Rules for credential offers | `services/src/main/java/org/keycloak/protocol/oid4vc/clientpolicy/CredentialClientPolicyExecutorFactory.java` | preview | capillary | done |
+| ADM-EXEC-20 | `oid4vci-policy-executor` | Rules for credential offers | `services/src/main/java/org/keycloak/protocol/oid4vc/clientpolicy/CredentialClientPolicyExecutorFactory.java` | preview | capillary | missing |
 | ADM-EXEC-21 | `secure-logout` | No front-channel logout and HTTPS logout URLs | `services/src/main/java/org/keycloak/services/clientpolicy/executor/SecureLogoutExecutorFactory.java` | default | vein | done |
 | ADM-EXEC-22 | `reject-ropc-grant` | No password grant | `services/src/main/java/org/keycloak/services/clientpolicy/executor/RejectResourceOwnerPasswordCredentialsGrantExecutorFactory.java` | default | vein | done |
 | ADM-EXEC-23 | `reject-implicit-grant` | No implicit or hybrid flow | `services/src/main/java/org/keycloak/services/clientpolicy/executor/RejectImplicitGrantExecutorFactory.java` | default | vein | done |
@@ -138,7 +138,7 @@ A profile is a list of executors. A policy applies profiles to clients that meet
 | ADM-EXEC-37 | `jwt-claim-enforcer` | A claim of an assertion must match a pattern | `services/src/main/java/org/keycloak/services/clientpolicy/executor/JWTClaimEnforcerExecutorFactory.java` | default | vein | done |
 | ADM-EXEC-38 | `tls-client-auth-ca-subject-dn` | Only certificates of a given CA | `services/src/main/java/org/keycloak/services/clientpolicy/executor/TlsClientAuthCASubjectDNExecutorFactory.java` | default | vein | done |
 | ADM-EXEC-39 | `allowed-protocol-mappers` | Only listed mapper types | `services/src/main/java/org/keycloak/services/clientpolicy/executor/AllowedProtocolMappersExecutorFactory.java` | default | vein | done |
-| ADM-EXEC-40 | `may-act` | Refuse subject tokens with `may_act` | `services/src/main/java/org/keycloak/services/clientpolicy/executor/RejectMayActClaimExecutorFactory.java` | preview | vein | missing |
+| ADM-EXEC-40 | `may-act` | Refuse subject tokens with `may_act` | `services/src/main/java/org/keycloak/services/clientpolicy/executor/RejectMayActClaimExecutorFactory.java` | preview | vein | done |
 | ADM-EXEC-41 | `client-id-metadata-document` | Rules for client id metadata documents | `services/src/main/java/org/keycloak/protocol/oauth2/cimd/clientpolicy/executor/ClientIdMetadataDocumentExecutorFactory.java` | experimental | vein | missing |
 
 | ID | Global profile | For | Java source | Level | Package | Status |

@@ -70,23 +70,27 @@ For a device, `vein.Reception` always asks the user for consent, also for a clie
 
 For a phone, the server calls the authentication channel, a server of the administrator with the address in `Desk.channel`. Without one, discovery does not name CIBA. The bearer token of that call is good for one callback, and for nothing else. If it comes again, the wait ends and nobody gets in. A client with the mode `ping` hears from `ciba.backchannel.client.notification.endpoint` when to ask. The session begins when the client gets its tokens. The notes `ciba_backchannel_request_param_…` and `ciba_callback_response_param_…` of the client session have what the client and the channel sent besides the usual.
 
-Each user can have five CIBA requests waiting at once across all clients of the realm. A sixth request gets HTTP 429 with `slow_down`. An answer, a failed delivery or the end of the waiting time frees a place.
+Each client can have five CIBA requests waiting at once for the same user, and all clients of the realm together can have 20. The next request gets HTTP 429 with `slow_down`, and a client asks again later. An answer, a failed delivery or the end of the waiting time frees a place.
 
 ### Client policies
 
-Enable a policy in the realm and name one or more profiles. Each condition can match, fail or have no say about that request. At least one must match and none may fail. In strict mode they all have to match. Executors run in the order of the selected profiles. A policy with an unavailable executor refuses the matching request.
+Enable a policy in the realm and name one or more profiles. Each condition can match, fail or have no say about that request. At least one must match and none may fail. In strict mode they all have to match. Executors run in the order of the selected profiles. A policy with an unavailable executor refuses the matching request, and policies that nobody can read refuse every request.
+
+A change of a client is weighed twice. Before the change, the conditions see the client as it is stored, so leaving a setting out of the request changes nothing. After it, they see the result. A partial import runs no policies. `client-updater-source-host` and the registration rule `trusted-hosts` compare the address of the caller with those that the name server gives for each host. Hemlock looks up no names for addresses, so for the sender an entry such as `*.example.com` fits nobody. For the addresses of a client it does.
 
 `fapi-1-baseline` checks the session parameter, PKCE, client authentication and URLs. It also asks for consent and restricts the scopes available to the client. Use HTTPS callbacks, a nonce with `openid`, and a code challenge with `S256`.
 
 `auth-flow-enforcer` selects a browser flow for one login. It takes priority over a client's own flow. A second tab has its own selection. If the flow disappears or the realm's policies change before the user finishes, start a new login. A lower-level single sign-on session still needs proof. Only the chosen flow can supply its level, and the client can require a higher one.
 
-Policies that require SAML requests, delegated token exchange (`may-act`) or client ID metadata documents refuse matching requests until the server can process those protocols.
+`may-act` refuses access tokens with the claim `may_act`. Hemlock has no delegated token exchange, so it can check no names in that claim. Policies that require SAML requests or client ID metadata documents refuse matching requests until the server can process those protocols.
 
 ### Client registration
 
 Use `POST /admin/realms/{realm}/clients-initial-access` with `count` (default 1), `expiration` in seconds (default 0, no expiry) and optional `webOrigins`. Only this answer contains the token. Send it as a bearer token to `clients-registrations/openid-connect` with OpenID Connect client metadata, or to `clients-registrations/default` with Keycloak JSON. Only a successful registration uses up one count. The realm's registration components decide who else may register. A new realm requires a trusted host for anonymous registrations and has none on its list.
 
 Use the returned registration access token to read, change or delete that client. Keep the token that a successful update returns. `install/{clientId}` gives the adapter its settings. The `saml2-entity-descriptor` provider accepts service provider metadata. SAML login and logout are separate.
+
+Only an administrator can choose the login flows of a client (`authenticationFlowBindingOverrides`) or name secrets of the vault. A client that registers itself gets an error for them, but it can send back what it read. An update with OpenID Connect metadata keeps the default scopes and all mappers except the one for pairwise subjects.
 
 ### Addresses of clients
 
