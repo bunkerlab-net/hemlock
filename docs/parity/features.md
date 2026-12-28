@@ -16,7 +16,7 @@ How Keycloak decides what is on:
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | FEAT-01 | `authorization:v1` | `AUTHORIZATION` | Authorization Service. | DEFAULT | 1 | on |  | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | default | lymph | missing |
 | FEAT-02 | `authzen:v1` | `AUTHZEN` | OpenID AuthZen Authorization. | EXPERIMENTAL | 1 | off |  | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | experimental | lymph | missing |
-| FEAT-03 | `account-api:v1` | `ACCOUNT_API` | Account Management REST API. | DEFAULT | 1 | on |  | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | default | skin | missing |
+| FEAT-03 | `account-api:v1` | `ACCOUNT_API` | Account Management REST API. | DEFAULT | 1 | on |  | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | default | vein | done |
 | FEAT-04 | `account:v3` | `ACCOUNT_V3` | Account Console version 3. | DEFAULT | 3 | on | `account-api` | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | default | skin | missing |
 | FEAT-05 | `admin-fine-grained-authz:v1` | `ADMIN_FINE_GRAINED_AUTHZ` | Fine-Grained Admin Permissions. | DEPRECATED | 1 | off |  | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | deprecated | lymph | missing |
 | FEAT-06 | `admin-fine-grained-authz:v2` | `ADMIN_FINE_GRAINED_AUTHZ_V2` | Fine-Grained Admin Permissions version 2. | DEFAULT | 2 | on | `authorization` | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | default | lymph | missing |

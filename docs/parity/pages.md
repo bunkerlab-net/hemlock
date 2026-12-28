@@ -137,7 +137,7 @@ A React application in Keycloak. It uses the account REST API, rows HTTP-ACCT.
 | ID | Page | Shows | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | PAGE-ACCT-01 | Personal info | Profile form from the user profile configuration, language, delete account | `js/apps/account-ui/src/routes.tsx` | default | skin | missing |
-| PAGE-ACCT-02 | Signing in | Credentials: add, remove, order, label | `js/apps/account-ui/src/routes.tsx` | default | skin | missing |
+| PAGE-ACCT-02 | Signing in | Credentials in stored order: add, remove, label | `js/apps/account-ui/src/routes.tsx` | default | skin | missing |
 | PAGE-ACCT-03 | Device activity | Sessions with sign-out | `js/apps/account-ui/src/routes.tsx` | default | skin | missing |
 | PAGE-ACCT-04 | Linked accounts | Identity provider links | `js/apps/account-ui/src/routes.tsx` | default | skin | missing |
 | PAGE-ACCT-05 | Applications | Clients, consents and offline access | `js/apps/account-ui/src/routes.tsx` | default | skin | missing |

@@ -18,6 +18,7 @@ Addresses are below `/realms/{realm}`, and `…` stands for `protocol/openid-con
 | `vein.pager` | `…/ext/ciba/auth`, `…/ext/ciba/auth/callback` | Logins that a client begins for a user, who agrees on a phone |
 | `vein.registration` | `clients-registrations/*` | Create, read, update and delete clients, or get their adapter configuration |
 | `vein.signboard` | `.well-known/*` | Discovery |
+| `vein.account` | `account`, `account/v1alpha1` and the paths below them | Your profile, credentials, sessions, devices, applications, consents, groups and linked accounts |
 
 Start a new endpoint with [`hilum`](../hilum/README.md), and get the `Address` from `vein.realm.address_of(stay)`.
 
@@ -27,6 +28,14 @@ Start a new endpoint with [`hilum`](../hilum/README.md), and get the `Address` f
 - **A new grant** needs a row in `GRANTS` of `counter.blood`. Discovery reads that table.
 - **A password** goes through the direct grant flow with `antigen.direct`. A refusal there has written its event. The session, the client in it, the tokens and the event are stored together, so a client that may not have offline tokens leaves nothing behind.
 - **Discovery** names an endpoint if the server has a route for it, and with the login page and the logout page everything that needs them. So it needs no change when a package connects its routes.
+
+### Account API
+
+Send `Accept: application/json` and a bearer token for the `account` audience to `GET /realms/{realm}/account`. The token must belong to a user in this realm. The `view-profile` role of `account` lets you read your profile. To change it, send the profile as JSON with `POST` and the `manage-account` role. The user profile settings decide which fields you can read and change.
+
+Use `GET account/sessions/devices` to see the devices where you signed in. `DELETE account/sessions` signs out the other sessions. Add `?current=true` to end this session too.
+
+To link an identity provider, start a login with `kc_action=idp_link:ALIAS`. To remove a credential, use `kc_action=delete_credential:ID`. The sign-in pages ask for the proof the realm requires. `GET account/credentials` lists the actions for adding and updating credentials.
 
 ### Requests that a client signs or pushes
 

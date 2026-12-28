@@ -1,0 +1,153 @@
+/// The caller of an account operation always comes from the checked token.
+namespace vein.account
+
+bundle Services = { sql.Db, aorta.Genome, hilum.Memory, hilum.Trail, antigen.Library, vein.Shelf, vein.badge.Ward, vein.farewell.Herald, pulse.Vitals, std.Log, std.sys.Clock, std.sys.Random }
+
+struct Account {
+    stay: view hilum.Stay,
+    plan: view vein.plan.Plan,
+    login: view vein.mapper.Login,
+    claims: view vein.claim.Claims,
+    query: Vec<(str, str)>,
+    route: u32,
+    now: i64,
+}
+
+fn Account.realm(a: Account) -> str { a.stay.estate.id.clone() }
+fn Account.user(a: Account) -> str { a.login.session.user_id.clone() }
+fn Account.key(a: Account) -> str { a.stay.visit.param(1) ?? "" }
+fn Account.field(a: Account, name: str) -> Option<str> { vein.badge.first(a.query, name) }
+fn Account.flag(a: Account, name: str, fallback: bool = true) -> bool { if a.field(name) is .Some(own) { vein.is_true(own) } else { fallback } }
+fn Account.event(a: Account, type: plasma.EventType) -> hilum.Report {
+    let report = a.stay.event(type)
+    report.client("account")
+    report.user(a.user())
+    report.session(a.login.session)
+    report
+}
+
+fn encoded(status: u16, move text: str) -> aorta.Reply {
+    let reply = aorta.Reply.empty(status)
+    reply.media = "application/json"
+    reply.body = .Text(move text)
+    reply
+}
+fn json<T: plasma.Transfuse>(value: T) -> aorta.Reply { encoded(200, plasma.encode(value)) }
+fn problem(status: u16, error: str) -> aorta.Fault { aorta.Fault { status, error: error.clone() } }
+priv fn unauthorized() -> aorta.Fault { aorta.Fault.of_status(401) }
+
+pub fn answer(visit: aorta.Visit) -> aorta.Reply needs { Services, pulse.Chart } fails { aorta.Fault } {
+    hilum.within(visit, { stay => try serve(stay) })?
+}
+
+priv fn serve(stay: hilum.Stay) -> aorta.Reply needs { Services } fails { aorta.Fault } {
+    if stay.visit.route % VERSION == PREFLIGHT {
+        return stay.guarded(stay.visit.preflight(aorta.Cors { credentials: true, methods: ["GET", "POST", "DELETE", "PUT", "HEAD", "OPTIONS"] }))
+    }
+    if stay.visit.route == UNKNOWN {
+        let path = stay.visit.param(1) ?? ""
+        let bytes: [u8] = path
+        if bytes.len >= 2 && bytes[0] == 'v' && std.text.is_ascii_digit(bytes[1]) {
+            return stay.guarded(aorta.Reply.of_fault(problem(404, "API version not found")))
+        }
+        fail aorta.Fault.not_found()
+    }
+    let reply = identify(stay) catch {
+        fault => if fault.status >= 500 { fail fault } else { aorta.Reply.of_fault(fault) },
+    }
+    let route = stay.visit.route % VERSION
+    if reply.status < 300 {
+        if reply.media == "application/json" { reply.media = "application/json;charset=UTF-8" }
+        match route {
+            LOCALES | LINKS | LINK | UNLINK | CONSENT | GRANT | REPLACE | REVOKE => {},
+            _ => { let _ = reply.headers.set("Cache-Control", "no-cache") },
+        }
+    }
+    stay.guarded(move reply)
+}
+
+priv fn identify(stay: hilum.Stay) -> aorta.Reply needs { Services } fails { aorta.Fault } {
+    if !stay.is_enabled() || stay.lacks_https() { fail unauthorized() }
+    let .Some(brought) = vein.proof.brought_by(stay.visit) else { fail unauthorized() }
+    let niche = hilum.Memory.niche()
+    defer niche.close()
+    let found = vein.check.read(niche, vein.realm.address_of(stay), stay.estate.id, stay.estate.version, brought.token) catch { error => fail hilum.trouble(stay.visit, error) }
+    let .Some(claims) = found else { fail unauthorized() }
+    let .Some(plan) = move vein.counter.borrow(stay, claims.client_id ?? "")? else { fail unauthorized() }
+    defer std.sync.Shared.release(move plan)
+    let answer: Result<aorta.Reply, aorta.Fault> = std.sync.Shared.with(plan, { own => try checked(stay, own, claims, brought) })
+    move answer?
+}
+
+priv fn checked(stay: hilum.Stay, plan: vein.plan.Plan, token: vein.claim.Claims, brought: vein.proof.Brought) -> aorta.Reply needs { Services } fails { aorta.Fault } {
+    admit(stay, plan, token, brought) catch {
+        vein.Refusal { .. } => fail unauthorized(),
+        clot.Error.NoEntropy | clot.Error.BadKey { .. } | clot.Error.BadSignature | clot.Error.BadToken { .. } | clot.Error.Undecryptable | clot.Error.Unsupported { .. }
+            | clot.Error.BadCredential { .. } | clot.Error.Fault => fail vein.counter.broken(stay, "no random numbers"),
+        aorta.Fault { status, error, description } => fail aorta.Fault { status, error, description },
+        error => fail hilum.trouble(stay.visit, error),
+    }
+}
+
+priv fn admit(stay: hilum.Stay, plan: vein.plan.Plan, token: vein.claim.Claims, brought: vein.proof.Brought) -> aorta.Reply
+    needs { Services } fails { aorta.Fault, sql.Error, vein.Refusal, clot.Error }
+{
+    let now = stem.key.wall_ms()
+    let address = vein.realm.address_of(stay)
+    let proof = vein.proof.of_token(stay, plan.client, token, brought, now)?
+    let login = vein.check.accept(address, plan, token, now, proof)?
+    if login.bearer.user.service_account_client_id.is_some() { fail unauthorized() }
+    let .Some(client) = marrow.client.find_by_client_id(stay.estate.id, "account")? else { fail aorta.Fault.not_found() }
+    if !(client.enabled ?? true) { fail aorta.Fault.not_found() }
+    if vein.has_flag(plan.client, "client.use.lightweight.access.token.enabled") {
+        let draft = vein.mapper.draft(plan, login, token.scope ?? "", false, .Some(client))?
+        if !draft.choose(token) { fail unauthorized() }
+        let shown = token.clone()
+        draft.fill(address, plan, login, .Introspection, now, mut shown)?
+        return authorize(stay, plan, login, shown, now)?
+    }
+    authorize(stay, plan, login, token, now)?
+}
+
+priv fn allowed(route: u32, roles: Vec<str>) -> bool {
+    if roles.contains("manage-account") { return true }
+    match route {
+        LOCALES => true,
+        PROFILE | CREDENTIALS | SESSIONS | DEVICES | LINKS => roles.contains("view-profile"),
+        GROUPS => roles.contains("view-groups"),
+        APPS => roles.contains("view-applications"),
+        CONSENT => roles.contains("view-consent") || roles.contains("manage-consent"),
+        GRANT | REPLACE | REVOKE => roles.contains("manage-consent"),
+        _ => false,
+    }
+}
+
+priv fn authorize(stay: hilum.Stay, plan: vein.plan.Plan, login: vein.mapper.Login, claims: vein.claim.Claims, now: i64) -> aorta.Reply
+    needs { Services } fails { aorta.Fault, sql.Error }
+{
+    if !claims.audience.contains("account") { fail problem(401, "Invalid audience for client account") }
+    let cors = aorta.Cors { credentials: true, methods: ["GET", "PUT", "POST", "DELETE"], origins: claims.origins.clone() }
+    stay.visit.check_origin(cors)?
+    let route = stay.visit.route % VERSION
+    if !allowed(route, claims.client_roles.get_cloned("account") ?? []) { return stay.visit.with_cors(aorta.Reply.of_fault(problem(403, "Forbidden")), cors) }
+    let account = Account { stay, plan, login, claims, query: stay.visit.query(), route, now }
+    let reply = dispatch(account) catch {
+        aorta.Fault { status, error, description } => if route == LINK || route == UNLINK {
+            encoded(status, "{\"errorMessage\":${std.json.encode(error)}}")
+        } else { aorta.Reply.of_fault(aorta.Fault { status, error, description }) },
+        _ => ?,
+    }
+    stay.visit.with_cors(move reply, cors)
+}
+
+priv fn dispatch(a: Account) -> aorta.Reply needs { Services } fails { aorta.Fault, sql.Error } {
+    match a.route {
+        LOCALES => aorta.Reply.json(200, a.stay.realm().supported_locales ?? []),
+        PROFILE | UPDATE | CREDENTIALS | REMOVE | LABEL => personal(a)?,
+        GROUPS => groups(a)?,
+        SESSIONS | DEVICES | SIGN_OUT | END | DETACH => sessions(a)?,
+        APPS | CONSENT | GRANT | REPLACE | REVOKE => applications(a)?,
+        LINKS | LINK | UNLINK => links(a)?,
+        _ => fail aorta.Fault.not_found(),
+    }
+}

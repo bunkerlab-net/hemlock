@@ -15,7 +15,7 @@ Hemlock is at an early stage and is not ready for production. There is no releas
 | Area | Works today | Missing today |
 |---|---|---|
 | Login | Passwords, one-time codes, recovery codes, security keys, passkeys, OpenID Connect and OAuth 2.0 identity providers | SAML and social identity providers |
-| Self-service | Registration, password reset, required actions | Account console |
+| Self-service | Registration, password reset, required actions, [account REST API](packages/vein/README.md#account-api) | Account console |
 | OpenID Connect | Code flow, refresh tokens, client credentials, password grant, logout, DPoP, PAR, device flow, CIBA, token exchange, assertions of identity providers, client registration, client profiles and policies | Client ID metadata documents, token exchange with delegation |
 | SAML | Nothing | All of it |
 | Administration | Admin REST API for realms, users, groups, clients, client scopes, roles, authentication flows and required actions | Admin console |

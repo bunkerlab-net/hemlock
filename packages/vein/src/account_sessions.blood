@@ -1,0 +1,132 @@
+/// Sessions can have an online and an offline part under the same id.
+namespace vein.account
+
+@derive(plasma.Transfuse)
+struct Session {
+    id: str = "",
+    ip_address: str = "",
+    started: i64 = 0,
+    last_access: i64 = 0,
+    expires: i64 = 0,
+    browser: Option<str> = .None,
+    current: Option<bool> = .None,
+    clients: Vec<Application> = [],
+}
+
+@derive(plasma.Transfuse)
+struct Device {
+    os: str = "",
+    os_version: str = "",
+    device: str = "",
+    mobile: bool = false,
+    last_access: i64 = 0,
+    current: Option<bool> = .None,
+    sessions: Vec<Session> = [],
+}
+
+fn Account.active(a: Account, offline: bool) -> Vec<plasma.UserSession> needs { sql.Db } fails { sql.Error } {
+    marrow.session.of_user(a.realm(), a.user(), offline, vein.lifespan.lifetimes(a.plan, a.now))?
+}
+
+priv fn current(a: Account, session: plasma.UserSession) -> bool {
+    session.id == a.login.session.id && session.offline == a.login.session.offline
+}
+
+priv fn expires(s: plasma.UserSession, limits: plasma.SessionLimits) -> i64 {
+    let seconds = if s.offline { if limits.offline_max > 0 { limits.offline_max } else { limits.offline_idle } } else if s.remember_me { limits.remember_me_max } else { limits.max }
+    (s.started_at / 1_000).saturating_add(seconds)
+}
+
+priv fn activity(a: Account) -> aorta.Reply needs { sql.Db } fails { sql.Error } {
+    let all = a.active(false)?
+    if a.route == DEVICES { std.Vec.append_move(mut all, a.active(true)?) }
+    let visits = marrow.session.describe(a.realm(), all)?
+    let apps = std.BTreeMap.new<str, Application>()
+    let sessions: Vec<Session> = []
+    let devices: Vec<Device> = []
+    let limits = a.stay.realm().session_limits()
+    for i in 0..all.len() {
+        let s = all[i]
+        let d = antigen.device.of_session(s)
+        let own = Session {
+            id: s.id.clone(), ip_address: s.ip_address.clone(), started: s.started_at / 1_000, last_access: s.last_seen_at / 1_000,
+            expires: expires(s, limits), browser: d.browser.clone(), current: if current(a, s) { .Some(true) } else { .None },
+        }
+        let clients = visits[i].clients ?? std.BTreeMap.new()
+        for key in clients.keys_cloned() {
+            if !apps.contains(key) {
+                let .Some(name) = clients.get_cloned(key) ?? .None else { continue }
+                let .Some(client) = marrow.client.glance(a.realm(), name)? else { continue }
+                apps.insert(key.clone(), Application { client_id: name.clone(), client_name: client.name.clone() })
+            }
+            if apps.get_cloned(key) is .Some(app) { own.clients.push(app.clone()) }
+        }
+        if a.route == SESSIONS { sessions.push(move own); continue }
+        let index = devices.find_index({ other => d.os == other.os && d.os_version == other.os_version }) ?? devices.len()
+        if index == devices.len() { devices.push(Device { os: d.os.clone(), os_version: d.os_version.clone(), device: d.device.clone(), mobile: d.mobile }) }
+        if current(a, s) { devices[index].current = .Some(true) }
+        if devices[index].last_access < own.last_access { devices[index].last_access = own.last_access }
+        devices[index].sessions.push(move own)
+    }
+    if a.route == SESSIONS { json(sessions) } else { json(devices) }
+}
+
+priv struct Departure { session: plasma.UserSession, clients: Vec<plasma.ClientSession> }
+
+/// A consent revocation also withdraws offline tokens, even if the user had no consent.
+priv fn end(a: Account, client: Option<str>) -> Vec<Departure> needs { sql.Db } fails { sql.Error } {
+    let (realm, user) = (a.realm(), a.user())
+    marrow.session.hold_user(realm, user)?
+    let granted = a.route == REVOKE && marrow.credential.revoke_consent(realm, user, client ?? "")?
+    let out: Vec<Departure> = []
+    for offline in [false, true] {
+        if a.route == REVOKE && !offline && !granted { continue }
+        for session in a.active(offline)? {
+            if a.route == SIGN_OUT && !a.flag("current", false) && current(a, session) { continue }
+            if a.route == END && session.id != a.key() { continue }
+            let visits = marrow.session.clients(session)?
+            if client is .Some(id) {
+                let .Some(at) = visits.find_index({ own => own.client_id == id }) else { continue }
+                if !marrow.session.delete_client(realm, session.id, offline, id)? { continue }
+                if !offline && a.route == DETACH && visits.len() == 1 { let _ = marrow.session.delete(realm, session.id, offline)? }
+                out.push(Departure { session: session.clone(), clients: [visits[at].clone()] })
+            } else if marrow.session.delete(realm, session.id, offline)? {
+                out.push(Departure { session: session.clone(), clients: move visits })
+            }
+        }
+    }
+    out
+}
+
+priv fn close(a: Account, client: Option<str>) -> Vec<Departure> needs { sql.Db, hilum.Trail, std.Log } fails { sql.Error, aorta.Fault } {
+    a.stay.transact({ mut diary =>
+        let ended = provide { sql.InTx(diary.tx()) } { end(a, client)? }
+        if a.route == REVOKE {
+            let report = a.event(.RevokeGrant)
+            report.detail("revoked_client", a.key())
+            diary.record(a.stay, report)
+        } else {
+            for own in ended {
+                let report = a.event(.Logout)
+                report.session(own.session)
+                if client.is_some() { report.detail("revoked_client", a.key()) }
+                diary.record(a.stay, report)
+            }
+        }
+        ended
+    })?
+}
+
+fn sign_out(a: Account, client: Option<str>) -> aorta.Reply needs { Services } fails { sql.Error, aorta.Fault } {
+    for own in close(a, client)? { vein.farewell.announce(a.stay, own.session, own.clients, a.now, client.is_some())? }
+    aorta.Reply.empty(204)
+}
+
+fn sessions(a: Account) -> aorta.Reply needs { Services } fails { sql.Error, aorta.Fault } {
+    if a.route == SESSIONS || a.route == DEVICES { return activity(a)? }
+    if a.route == DETACH {
+        let .Some(client) = marrow.client.glance(a.realm(), a.key())? else { return aorta.Reply.empty(204) }
+        return sign_out(a, client.id)?
+    }
+    sign_out(a, .None)?
+}
