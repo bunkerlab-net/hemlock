@@ -26,6 +26,17 @@ feature_flags=()
 case " $* " in
     *" --only AuthZEN "*) feature_flags=(--features=authzen); export HEMLOCK_FEATURES=authzen ;;
 esac
+only=
+previous=
+for option in "$@"; do
+    if [[ $previous == --only ]]; then only=$option; fi
+    if [[ $option == --only=* ]]; then only=${option#--only=}; fi
+    previous=$option
+done
+mail_ports=()
+if [[ 'organizations invitations' == *"$only"* ]]; then
+    mail_ports=(-p 127.0.0.1::1025 -p 127.0.0.1::8025)
+fi
 
 cd "$(dirname "$0")/.."
 export ASSAY_ADMIN_USER=${ASSAY_ADMIN_USER:-admin} ASSAY_ADMIN_PASSWORD=${ASSAY_ADMIN_PASSWORD:-admin}
@@ -43,9 +54,16 @@ trap cleanup EXIT
 trap 'exit 130' INT TERM
 
 start_keycloak() {
-    containers+=("$(docker run -d --rm --memory 1g -p 127.0.0.1::8080 \
+    containers+=("$(docker run -d --rm --memory 1g -p 127.0.0.1::8080 "${mail_ports[@]}" \
         -e KC_SPI_X509CERT_LOOKUP__PROVIDER=rfc9440 -e KC_BOOTSTRAP_ADMIN_USERNAME="$ASSAY_ADMIN_USER" -e KC_BOOTSTRAP_ADMIN_PASSWORD="$ASSAY_ADMIN_PASSWORD" \
         "$image" start --db=dev-file --http-enabled=true --hostname-strict=false --hostname-debug=true "${feature_flags[@]}")")
+}
+
+# The mail server shares Keycloak's loopback address. Hemlock reaches it on the published port.
+mailbox() {
+    containers+=("$(docker run -d --rm --init --memory 128m --no-healthcheck --network "container:$1" \
+        --entrypoint timeout docker.io/axllent/mailpit:v1.35.1@sha256:1f1a10999bb1ff72519f4d2693b1e08d878dd90f3beeb6abb5ecf1889f960721 \
+        900 /mailpit --smtp 0.0.0.0:1025 --listen 0.0.0.0:8025 --smtp-disable-rdns)")
 }
 
 # Prints the base URL of a container once Keycloak answers in it.
@@ -117,6 +135,22 @@ start_keycloak
 if [ "$candidate" = keycloak ]; then start_keycloak; fi
 servers=("${containers[@]}")
 for own in "${servers[@]}"; do start_directory "$own"; done
+if (( ${#mail_ports[@]} )); then
+    mailbox "${containers[0]}"
+    ASSAY_REFERENCE_INBOX="http://$(docker port "${containers[0]}" 8025)"
+    export ASSAY_REFERENCE_INBOX
+    export ASSAY_REFERENCE_SMTP=1025
+    if [[ $candidate == keycloak ]]; then
+        mailbox "${containers[1]}"
+        ASSAY_CANDIDATE_INBOX="http://$(docker port "${containers[1]}" 8025)"
+        export ASSAY_CANDIDATE_INBOX
+        export ASSAY_CANDIDATE_SMTP=1025
+    elif [[ $candidate != none ]]; then
+        export ASSAY_CANDIDATE_INBOX="$ASSAY_REFERENCE_INBOX"
+        smtp=$(docker port "${containers[0]}" 1025)
+        export ASSAY_CANDIDATE_SMTP=${smtp##*:}
+    fi
+fi
 reference=$(await_keycloak "${servers[0]}")
 case $candidate in
     keycloak) candidate=$(await_keycloak "${servers[1]}") ;;

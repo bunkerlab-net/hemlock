@@ -70,6 +70,7 @@ The mapper `saml-xpath-attribute-idp-mapper` has XPath 1.0 without variables, `i
 
 When the first login runs `idp-add-organization-member`, the login can add the user to organizations linked to this provider.
 The link sets the type of membership. Only new accounts can become managed during the first login.
+For an organization with domains, the address must match a domain. The user must also prove the address unless the provider has verified it.
 
 ## To add a provider
 

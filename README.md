@@ -21,7 +21,7 @@ Hemlock is at an early stage and is not ready for production. There is no releas
 | Administration | Admin REST API for realms, users, groups, clients, client scopes, roles, authentication flows and required actions. [Realm search and profile settings](packages/serum/README.md#realm-search-and-profile-settings) and [admin console sign-in, realm switching, user search, creation and deletion](packages/serum/README.md#admin-console) | Other admin console pages |
 | Realm files | `hemlock import`, `hemlock export` and `start --import-realm` for whole realms, also from older Keycloak versions. `hemlock apply` with files for keycloak-config-cli, for the objects that the admin API covers | Logins with imported social identity providers |
 | User directories | Users, groups and roles from LDAP directories, changes that go back to them, and syncs on request and on schedule. Kerberos tickets and passwords | LDAP referrals, SSSD |
-| Organizations | Realm files, administration, invitations, identity-first login, account API and token scopes | Login policy settings and comparison with Keycloak |
+| Organizations | Realm files, administration, invitations, identity-first login, account API and token scopes | Account console |
 | Authorization services | Resources, scopes, policies, permissions, evaluation and settings through the [admin API](packages/serum/README.md#authorization-services) and realm files. [UMA 2.0](packages/vein/README.md#uma-20) tickets, grants and protection API. [AuthZEN](packages/vein/README.md#authzen) evaluation with `HEMLOCK_FEATURES=authzen` | |
 
 At each start, Hemlock logs the features that Keycloak has on by default and Hemlock doesn't have yet. The [parity list](docs/parity/README.md) has the status of every endpoint, option and feature.
@@ -76,9 +76,12 @@ For Kubernetes, use the Helm chart as the [deployment guide](docs/deployment.md#
 ## Organizations
 
 Set `organizationsEnabled` to `true` in the realm. Use `/admin/realms/{realm}/organizations` to add an organization and its domains.
-Link its identity provider before you set `identityProviderAlias` and `autoRedirect` on a domain. A wildcard such as `*.example.org` matches subdomains only.
+Link its identity provider before you set `identityProviderAlias` and `autoRedirect` on a domain. A wildcard such as `*.example.org` matches `example.org` and its subdomains.
 
 Give administrators separate permissions for users and identity providers. A managed account needs the organization's provider to log in.
+Set `requiresUserMembership` on the `organization` step to require membership for login.
+If the client requests `organization`, a user with several memberships chooses one after authentication.
+
 Removal of the membership deletes that account. An unmanaged account stays.
 
 To invite someone, configure SMTP for the realm. Send `email` as form data to `POST /admin/realms/{realm}/organizations/{org-id}/members/invite-user`.

@@ -68,6 +68,9 @@ For administrators:
 - **`Ward.authorization`** guards the settings of a client. For the client with the admin permissions it needs
   `manage-realm`.
 
+For an organization, check `Ward.organization`. For access to its members, also check `Ward.users`.
+Use `members_of_organization` with the group id to list only the members of a subgroup that the administrator can see.
+
 ## How a decision is made
 
 A permission binds policies to a resource, to a type of resources, or to scopes. Its strategy says how many
