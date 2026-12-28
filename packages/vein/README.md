@@ -119,6 +119,26 @@ The session of the ID token ends, and the one of the browser too if it is anothe
 
 `vein.farewell.end` removes a session and stores the event in one transaction, and hands a notice for each client in the session to `Herald`. Only the request that removed the session does that, so each client hears once. Eight tasks of the server deliver the notices, at most two at the same time to one client, and each may take 5 seconds. Nobody who signs out waits for them.
 
+## AuthZEN
+
+Run `HEMLOCK_FEATURES=authzen hemlock start` to try the experimental API. The discovery document at
+`/realms/{realm}/.well-known/authzen-configuration` lists the evaluation endpoints. Use a service account
+access token for the client that protects the resource.
+
+For one decision, post the following JSON to `/realms/{realm}/authzen/access/v1/evaluation`:
+
+```json
+{"subject":{"type":"user","id":"username:jo"},"resource":{"type":"doc","id":"guide"},"action":{"name":"read"}}
+```
+
+The resource ID is its name. The action is the scope. A user ID can start with `id:`, `username:` or
+`email:`. For a client subject, use `client` and the calling client's `clientId`.
+
+To ask up to 100 questions, put the requests in `evaluations` and post to `/realms/{realm}/authzen/access/v1/evaluations`.
+Each request inherits the subject, resource, action and context it omits from the top level. Set
+`options.evaluations_semantic` to `deny_on_first_deny` or `permit_on_first_permit` to stop early. The default
+is `execute_all`.
+
 ## UMA 2.0
 
 To [protect a client](../serum/README.md#authorization-services), enable authorization services.

@@ -217,8 +217,8 @@ Source: the `*Permissions.java` and `*PermissionsV2.java` classes in `services/s
 
 | ID | Method | Path | Does | Parameters | Permission | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|---|
-| HTTP-AZEN-01 | POST | `/realms/{realm}/authzen/access/v1/evaluation` | Evaluate one access request (subject, resource, action, context) and return `decision` |  | service account token | `authzen/services/src/main/java/org/keycloak/authorization/authzen/AuthZenResource.java` `evaluate` | experimental | lymph | missing |
-| HTTP-AZEN-02 | POST | `/realms/{realm}/authzen/access/v1/evaluations` | Evaluate a batch; `options.evaluations_semantic` is `execute_all`, `deny_on_first_deny` or `permit_on_first_permit` |  | service account token | `authzen/services/src/main/java/org/keycloak/authorization/authzen/AuthZenResource.java` `evaluations` | experimental | lymph | missing |
+| HTTP-AZEN-01 | POST | `/realms/{realm}/authzen/access/v1/evaluation` | Evaluate one access request (subject, resource, action, context) and return `decision` |  | service account token | `authzen/services/src/main/java/org/keycloak/authorization/authzen/AuthZenResource.java` `evaluate` | experimental | vein | done |
+| HTTP-AZEN-02 | POST | `/realms/{realm}/authzen/access/v1/evaluations` | Evaluate a batch; `options.evaluations_semantic` is `execute_all`, `deny_on_first_deny` or `permit_on_first_permit` |  | service account token | `authzen/services/src/main/java/org/keycloak/authorization/authzen/AuthZenResource.java` `evaluations` | experimental | vein | done |
 
 ## Account
 
@@ -831,7 +831,7 @@ HTTP-REALM-05 serves each alias at `/realms/{realm}/.well-known/{alias}`. HTTP-R
 | HTTP-WK-03 | `uma2-configuration` | no | UMA 2.0 metadata | `services/src/main/java/org/keycloak/authorization/config/UmaWellKnownProviderFactory.java` | default | vein | done |
 | HTTP-WK-04 | `openid-credential-issuer` | yes | OID4VCI issuer metadata, JSON or signed JWT | `services/src/main/java/org/keycloak/protocol/oid4vc/issuance/OID4VCIssuerWellKnownProviderFactory.java` | preview | capillary | missing |
 | HTTP-WK-05 | `jwt-vc-issuer` | yes | SD-JWT VC issuer metadata with the signing keys | `services/src/main/java/org/keycloak/protocol/oid4vc/issuance/JWTVCIssuerWellKnownProviderFactory.java` | preview | capillary | missing |
-| HTTP-WK-06 | `authzen-configuration` | yes | AuthZEN policy decision point metadata | `authzen/services/src/main/java/org/keycloak/authorization/authzen/AuthZenWellKnownProviderFactory.java` | experimental | lymph | missing |
+| HTTP-WK-06 | `authzen-configuration` | yes | AuthZEN policy decision point metadata | `authzen/services/src/main/java/org/keycloak/authorization/authzen/AuthZenWellKnownProviderFactory.java` | experimental | vein | done |
 | HTTP-WK-07 | `ssf-configuration` | yes | SSF transmitter metadata | `ssf/transmitter/src/main/java/org/keycloak/ssf/transmitter/metadata/SsfTransmitterMetadataWellKnownProviderFactory.java` | experimental | capillary | missing |
 | HTTP-WK-08 | `sse-configuration` | no | Older name of the SSF metadata, for legacy receivers; the provider option `enabled` is off by default | `ssf/transmitter/src/main/java/org/keycloak/ssf/transmitter/metadata/SseTransmitterMetadataWellKnownProviderFactory.java` | experimental | capillary | missing |
 

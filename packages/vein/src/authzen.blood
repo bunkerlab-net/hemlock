@@ -1,0 +1,145 @@
+/// The experimental AuthZEN access evaluation API.
+namespace vein.authzen
+
+priv fn route(id: u32, suffix: str, name: str) -> aorta.Route {
+    aorta.Route {
+        id, method: .Post, pattern: "/realms/{realm}/authzen/access/v1/$suffix", gene: .Some(.Authzen), max_body: aorta.MAX_BODY,
+        operation: .Some(aorta.Operation { id: name.clone(), tag: "AuthZEN", summary: "Evaluates access to a resource", access: .Bearer,
+            parameters: [aorta.Parameter { name: "realm", place: .Path, description: "The name of the realm", required: true }],
+            body: [aorta.Content { schema: .Any }],
+            responses: [aorta.Response { status: 200, description: "The decision", content: [aorta.Content { schema: .Any }] }, aorta.Response { status: 401, description: "A service account token is required" }],
+        }),
+    }
+}
+
+pub fn routes() -> Vec<aorta.Route> { [route(1, "evaluation", "accessEvaluation"), route(2, "evaluations", "accessEvaluations")] }
+
+pub fn answer(visit: aorta.Visit) -> aorta.Reply needs { vein.protection.Tools, pulse.Chart, hilum.Trail } fails { aorta.Fault } {
+    hilum.within(visit, { stay => try evaluate(stay) })?
+}
+
+priv fn challenge(stay: hilum.Stay) -> aorta.Reply {
+    let reply = aorta.Reply.text(401, r#"{"error":"HTTP 401 Unauthorized"}"#)
+    reply.media = "application/json"
+    stay.guarded(move reply)
+}
+
+priv fn evaluate(stay: hilum.Stay) -> aorta.Reply needs { vein.protection.Tools } fails { aorta.Fault } {
+    if move stay.refuse_http(vein.counter.closed_cors()) is .Some(reply) { return move reply }
+    if move stay.refuse_disabled(vein.counter.closed_cors()) is .Some(reply) { return move reply }
+    let .Some(brought) = vein.proof.brought_by(stay.visit) else { return challenge(stay) }
+    let niche = hilum.Memory.niche()
+    defer niche.close()
+    let guest = vein.uma.authenticate(stay, niche, brought, stem.key.wall_ms()) catch {
+        vein.Refusal { .. } => return challenge(stay),
+        clot.Error.NoEntropy | clot.Error.BadKey { .. } | clot.Error.BadSignature | clot.Error.BadToken { .. } | clot.Error.Undecryptable | clot.Error.Unsupported { .. }
+            | clot.Error.BadCredential { .. } | clot.Error.Fault => fail aorta.Fault.internal(),
+        problem => fail hilum.trouble(stay.visit, problem),
+    }
+    if guest.login.session.auth_method != "client_auth" || guest.login.bearer.user.service_account_client_id != .Some(guest.plan.client_id()) { return challenge(stay) }
+    let body = std.bytes.to_str(stay.visit.request.body_bytes()) ?? fail aorta.Fault.of_status(400)
+    let sent = vein.claim.Claim.parse(body) ?? fail aorta.Fault.of_status(400)
+    let inputs = if stay.visit.route == 2 { sent.field("evaluations") } else { vein.claim.Claim.Null }
+    let batch = match inputs { .List(items) => items.clone(), .Null => [], _ => fail aorta.Fault.of_status(400) }
+    let semantic = sent.field("options").field("evaluations_semantic").word()
+    if batch.len() > 100 || !(semantic == "" || semantic == "execute_all" || semantic == "deny_on_first_deny" || semantic == "permit_on_first_permit") { fail aorta.Fault.of_status(400) }
+    let results: Vec<str> = []
+    let size = if batch.is_empty() { 1u64 } else { batch.len() }
+    for index in 0..size {
+        let item = if batch.is_empty() { vein.claim.Claim.Null } else { batch[index].clone() }
+        let decision = single(stay, guest, sent, item) catch {
+            lymph.Undecided { .. } | lymph.Refused { .. } => false,
+            aorta.Fault { status, error, description } => fail aorta.Fault { status, error, description },
+            problem => fail hilum.trouble(stay.visit, problem),
+        }
+        if !decision && semantic == "deny_on_first_deny" && !batch.is_empty() {
+            results.push(r#"{"decision":false,"context":{"reason":"deny_on_first_deny"}}"#)
+            break
+        }
+        results.push("{\"decision\":$decision}")
+        if decision && semantic == "permit_on_first_permit" { break }
+    }
+    let text = if batch.is_empty() { results[0].clone() } else { "{\"evaluations\":[${std.text.join(results, ",")}] }" }
+    let reply = aorta.Reply.text(200, move text)
+    reply.media = "application/json;charset=UTF-8"
+    stay.guarded(move reply)
+}
+
+priv fn field(item: vein.claim.Claim, defaults: vein.claim.Claim, name: str) -> vein.claim.Claim {
+    let value = item.field(name)
+    if value is .Null { defaults.field(name) } else { value }
+}
+
+priv fn add(mut values: std.BTreeMap<str, Vec<str>>, source: vein.claim.Claim) {
+    if source is .Map(fields) {
+        fields.for_each { key, item =>
+            if !key.starts_with("kc.") && !values.contains(key) {
+                if item is .List(items) { values.insert(key.clone(), [if member is .Text(text) { text.clone() } else { member.json() } for member in items]) }
+                else if !(item is .Null) { values.insert(key.clone(), [if item is .Text(text) { text.clone() } else { item.json() }]) }
+            }
+        }
+    }
+}
+
+priv fn single(stay: hilum.Stay, guest: vein.uma.Guest, defaults: vein.claim.Claim, item: vein.claim.Claim) -> bool
+    needs { sql.Db, std.sys.Clock } fails { aorta.Fault, sql.Error, lymph.Refused, lymph.Undecided } {
+    let subject = field(item, defaults, "subject")
+    let resource = field(item, defaults, "resource")
+    let action = field(item, defaults, "action")
+    if subject is .Null || resource is .Null || action is .Null { return false }
+    if subject.field("id") is .Null || resource.field("id") is .Null || resource.field("type") is .Null || action.field("name") is .Null { fail aorta.Fault.of_status(400) }
+    let name = subject.field("id").word()
+    let realm = stay.estate.id
+    let server = guest.plan.key()
+    if marrow.authorization.version(realm, server)?.is_none() { return false }
+    let client = match subject.field("type").word() {
+        "client" => true, "user" => false, _ => fail aorta.Fault.of_status(400),
+    }
+    if client && name != guest.plan.client_id() { return false }
+    let bearer = if client { guest.login.bearer.clone() } else {
+        let .Some(user) = find_user(realm, guest.plan.realm, name)? else { return false }
+        let .Some(found) = marrow.bearer.find(realm, user.id ?? "")? else { return false }
+        found.clone()
+    }
+    let id = bearer.user.id ?? ""
+    let who = lymph.Identity { id: if client { server.clone() } else { id.clone() }, user_id: id.clone(), attributes: bearer.user.attributes.clone() ?? std.BTreeMap.new() }
+    for key in who.attributes.keys_cloned() { if key.starts_with("kc.") { let _ = who.attributes.remove(key) } }
+    for role in bearer.roles {
+        if !role.enabled { continue }
+        let key = if role.client_id is .Some(text) { "kc.client.$text.roles" } else { "kc.realm.roles" }
+        let roles = who.attributes.remove(key) ?? []
+        roles.push(role.name.clone())
+        who.attributes.insert(key, roles)
+    }
+    if client { who.attributes.insert("scope", [guest.claims.scope.clone() ?? ""]) }
+    add(mut who.attributes, subject.field("properties"))
+    let filter = marrow.authorization.ResourceFilter { names: .Some([resource.field("id").word()]), owner: .Some(server.clone()) }
+    let resources = marrow.authorization.holdings(realm, server, filter, marrow.Page.all())?
+    if resources.is_empty() || (resources[0].type ?? "") != resource.field("type").word() { return false }
+    let scope = action.field("name").word()
+    if marrow.authorization.scopes(realm, server, marrow.authorization.ScopeFilter { names: .Some([scope.clone()]) }, marrow.Page.all())?.is_empty() { return false }
+    let request = lymph.Request { realm: stay.estate.name.clone(), address: stay.visit.caller.address.clone(), user_agent: stay.visit.header("User-Agent"), now: stem.key.wall_ms() }
+    let claims = std.BTreeMap.new<str, Vec<str>>()
+    add(mut claims, resource.field("properties"))
+    add(mut claims, field(item, defaults, "context"))
+    let context = request.attributes(who, claims)
+    let key = resources[0].id
+    let focus = marrow.authorization.Focus.Some { holdings: [key.clone()], scopes: [scope.clone()] }
+    let .Some(chart) = marrow.authorization.chart(realm, server, focus)? else { return false }
+    let court = lymph.court.open(realm, server, chart, who, context)?
+    let .Some(index) = court.holdings.get_cloned(key) else { return false }
+    court.judge(lymph.court.Ask { holding: .Some(index), scopes: [scope] })?.grant.is_some()
+}
+
+priv fn find_user(realm: str, settings: plasma.Realm, name: str) -> Option<plasma.User> needs { sql.Db } fails { aorta.Fault, sql.Error } {
+    if name == "id:" || name == "username:" || name == "email:" { fail aorta.Fault.of_status(400) }
+    if name.starts_with("id:") { return marrow.user.find(realm, name[3..])? }
+    if name.starts_with("username:") { return marrow.user.find_by_username(realm, name[9..])? }
+    if name.starts_with("email:") {
+        if settings.duplicate_emails_allowed ?? false { fail aorta.Fault.of_status(400) }
+        let found = marrow.user.find_by_email(realm, name[6..])?
+        return if found.len() == 1 { .Some(found[0].clone()) } else { .None }
+    }
+    let uuid = phenotype.pattern.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$") catch { _ => fail aorta.Fault.internal() }
+    if uuid.matches(name) == .Yes { marrow.user.find(realm, name)? } else { marrow.user.find_by_username(realm, name)? }
+}

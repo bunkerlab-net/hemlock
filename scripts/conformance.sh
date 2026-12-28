@@ -8,6 +8,7 @@
 #   URL       Judge a server that already runs. The tool deletes and creates its realm "assay".
 #
 # Options go to the tool, for example --only "device flow", --reference-only or --json FILE.
+# Use `--only AuthZEN` to turn on that experimental feature on both servers.
 # ASSAY_ADMIN_USER and ASSAY_ADMIN_PASSWORD name the administrator on both servers, by default
 # admin and admin.
 set -euo pipefail
@@ -19,6 +20,10 @@ if [ $# -gt 0 ] && [ "${1#-}" = "$1" ]; then
     shift
 fi
 case " $* " in *" --reference-only "*) candidate=none ;; esac
+feature_flags=()
+case " $* " in
+    *" --only AuthZEN "*) feature_flags=(--features=authzen); export HEMLOCK_FEATURES=authzen ;;
+esac
 
 cd "$(dirname "$0")/.."
 export ASSAY_ADMIN_USER=${ASSAY_ADMIN_USER:-admin} ASSAY_ADMIN_PASSWORD=${ASSAY_ADMIN_PASSWORD:-admin}
@@ -38,7 +43,7 @@ trap 'exit 130' INT TERM
 start_keycloak() {
     containers+=("$(docker run -d --rm --memory 1g -p 127.0.0.1::8080 \
         -e KC_SPI_X509CERT_LOOKUP__PROVIDER=rfc9440 -e KC_BOOTSTRAP_ADMIN_USERNAME="$ASSAY_ADMIN_USER" -e KC_BOOTSTRAP_ADMIN_PASSWORD="$ASSAY_ADMIN_PASSWORD" \
-        "$image" start --db=dev-file --http-enabled=true --hostname-strict=false --hostname-debug=true)")
+        "$image" start --db=dev-file --http-enabled=true --hostname-strict=false --hostname-debug=true "${feature_flags[@]}")")
 }
 
 # Prints the base URL of a container once Keycloak answers in it.
