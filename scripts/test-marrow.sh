@@ -13,10 +13,10 @@ if [ -z "$container" ]; then
     trap 'docker rm --force "$container" > /dev/null 2>&1 || true' EXIT
     trap 'exit 130' INT TERM
     # `fsync=off` is safe here because nothing outlives the container. The container's own time limit
-    # removes it if this script is killed.
+    # removes it if this script is killed. It covers the waits of every part for `scripts/heavy.sh`.
     docker run --detach --rm --name "$container" --publish 127.0.0.1::5432 \
         --env POSTGRES_PASSWORD=marrow --entrypoint timeout docker.io/postgres:19-alpine \
-        1800 docker-entrypoint.sh postgres -c fsync=off -c max_connections=300 > /dev/null
+        10800 docker-entrypoint.sh postgres -c fsync=off -c max_connections=300 > /dev/null
 fi
 
 # The image starts a temporary server first, which only listens on its Unix socket.
