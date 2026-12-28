@@ -7,8 +7,8 @@ This file covers Keycloak as a SAML identity provider. Keycloak as a service pro
 
 | ID | Binding | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
-| SAML-BIND-01 | HTTP-Redirect | Deflated message in the query; the signature covers the query string (`SigAlg`, `Signature`) | `services/src/main/java/org/keycloak/protocol/saml/SamlService.java` | default | artery | missing |
-| SAML-BIND-02 | HTTP-POST | Base64 message in a form that posts itself; signature inside the XML; see [conflicts.md](conflicts.md) | `services/src/main/java/org/keycloak/protocol/saml/SamlService.java` | default | artery | missing |
+| SAML-BIND-01 | HTTP-Redirect | Deflated message in the query; the signature covers the query string (`SigAlg`, `Signature`) | `services/src/main/java/org/keycloak/protocol/saml/SamlService.java` | default | vein | done |
+| SAML-BIND-02 | HTTP-POST | Base64 message in a form that posts itself; signature inside the XML; see [conflicts.md](conflicts.md) | `services/src/main/java/org/keycloak/protocol/saml/SamlService.java` | default | vein | done |
 | SAML-BIND-03 | HTTP-Artifact | `SAMLart` in the browser, then `ArtifactResolve` over SOAP; artifacts are single use | `services/src/main/java/org/keycloak/protocol/saml/SamlService.java` | default | artery | missing |
 | SAML-BIND-04 | SOAP | Artifact resolution and back-channel logout | `services/src/main/java/org/keycloak/protocol/saml/SamlService.java` | default | artery | missing |
 | SAML-BIND-05 | PAOS and ECP | Enhanced client profile: AuthnRequest over SOAP with HTTP Basic, flow `saml ecp` | `services/src/main/java/org/keycloak/protocol/saml/profile/ecp/SamlEcpProfileService.java` | default | artery | missing |
@@ -19,15 +19,15 @@ This file covers Keycloak as a SAML identity provider. Keycloak as a service pro
 
 | ID | Feature | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
-| SAML-MSG-01 | AuthnRequest | Reads `Issuer`, `AssertionConsumerServiceURL`, `ProtocolBinding`, `NameIDPolicy`, `ForceAuthn`, `IsPassive`, `Destination`, `RequestedAuthnContext` | `services/src/main/java/org/keycloak/protocol/saml/SamlService.java` | default | artery | missing |
-| SAML-MSG-02 | Subject in the request | A `NameID` in the request becomes the login hint | `services/src/main/java/org/keycloak/protocol/saml/SamlService.java` | default | artery | missing |
-| SAML-MSG-03 | Destination check | `Destination` must be this endpoint; default ports are normalized | `saml-core/src/main/java/org/keycloak/saml/validators/DestinationValidator.java` | default | artery | missing |
-| SAML-MSG-04 | Requested level | `RequestedAuthnContext` with exact, minimum, maximum and better maps to a level through `acr.uri.map` and `acr.loa.map` | `services/src/main/java/org/keycloak/protocol/saml/SamlService.java` | default | artery | missing |
-| SAML-MSG-05 | Response | `Response` with one `Assertion`: subject confirmation, conditions, audience, `AuthnStatement`, attributes | `saml-core/src/main/java/org/keycloak/saml/SAML2LoginResponseBuilder.java` | default | artery | missing |
-| SAML-MSG-06 | Error response | `Responder` or `Requester` with `NoPassive`, `AuthnFailed`, `RequestDenied`, `NoAuthnContext`, `InvalidNameIDPolicy` | `saml-core/src/main/java/org/keycloak/saml/SAML2ErrorResponseBuilder.java` | default | artery | missing |
-| SAML-MSG-07 | IdP-initiated SSO | `/protocol/saml/clients/{name}` with a default `RelayState` | `services/src/main/java/org/keycloak/protocol/saml/SamlService.java` | default | artery | missing |
-| SAML-MSG-08 | IdP metadata | Entity descriptor with SSO, logout and artifact services for each binding, name id formats and signing keys; optionally signed | `services/src/main/java/org/keycloak/protocol/saml/IDPMetadataDescriptor.java` | default | artery | missing |
-| SAML-MSG-09 | Client keys | From the uploaded certificate or from the client's metadata URL with a cache | `services/src/main/java/org/keycloak/protocol/saml/SamlMetadataKeyLocator.java`, `services/src/main/java/org/keycloak/protocol/saml/SamlMetadataPublicKeyLoader.java` | default | artery | missing |
+| SAML-MSG-01 | AuthnRequest | Reads `Issuer`, `AssertionConsumerServiceURL`, `ProtocolBinding`, `NameIDPolicy`, `ForceAuthn`, `IsPassive`, `Destination`, `RequestedAuthnContext` | `services/src/main/java/org/keycloak/protocol/saml/SamlService.java` | default | vein | done |
+| SAML-MSG-02 | Subject in the request | A `NameID` in the request becomes the login hint | `services/src/main/java/org/keycloak/protocol/saml/SamlService.java` | default | vein | done |
+| SAML-MSG-03 | Destination check | `Destination` must be this endpoint; default ports are normalized | `saml-core/src/main/java/org/keycloak/saml/validators/DestinationValidator.java` | default | vein | done |
+| SAML-MSG-04 | Requested level | `RequestedAuthnContext` with exact, minimum, maximum and better maps to a level through `acr.uri.map` and `acr.loa.map` | `services/src/main/java/org/keycloak/protocol/saml/SamlService.java` | default | vein | done |
+| SAML-MSG-05 | Response | `Response` with one `Assertion`: subject confirmation, conditions, audience, `AuthnStatement`, attributes | `saml-core/src/main/java/org/keycloak/saml/SAML2LoginResponseBuilder.java` | default | vein | done |
+| SAML-MSG-06 | Error response | `Responder` or `Requester` with `NoPassive`, `AuthnFailed`, `RequestDenied`, `NoAuthnContext`, `InvalidNameIDPolicy` | `saml-core/src/main/java/org/keycloak/saml/SAML2ErrorResponseBuilder.java` | default | vein | done |
+| SAML-MSG-07 | IdP-initiated SSO | `/protocol/saml/clients/{name}` with a default `RelayState` | `services/src/main/java/org/keycloak/protocol/saml/SamlService.java` | default | vein | done |
+| SAML-MSG-08 | IdP metadata | Entity descriptor with SSO, logout and artifact services for each binding, name id formats and signing keys; optionally signed | `services/src/main/java/org/keycloak/protocol/saml/IDPMetadataDescriptor.java` | default | vein | done |
+| SAML-MSG-09 | Client keys | From the uploaded certificate or from the client's metadata URL with a cache | `services/src/main/java/org/keycloak/protocol/saml/SamlMetadataKeyLocator.java`, `services/src/main/java/org/keycloak/protocol/saml/SamlMetadataPublicKeyLoader.java` | default | vein | done |
 | SAML-MSG-10 | SAML 1.1 | Off by default, see CFG-SPI in [configuration.md](configuration.md) | `services/src/main/java/org/keycloak/protocol/saml/SamlProtocolFactory.java` | default | artery | missing |
 | SAML-MSG-11 | Preprocessor SPI | Java hook that can change requests; no built-in implementation, see [conflicts.md](conflicts.md) | `services/src/main/java/org/keycloak/protocol/saml/preprocessor/SamlAuthenticationPreprocessorSpi.java` | default | artery | missing |
 
@@ -36,10 +36,10 @@ This file covers Keycloak as a SAML identity provider. Keycloak as a service pro
 
 | ID | `saml_name_id_format` | Value | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
-| SAML-NAMEID-01 | `username` | User name, format `unspecified`; the default | `services/src/main/java/org/keycloak/protocol/saml/SamlProtocol.java` | default | artery | missing |
-| SAML-NAMEID-02 | `email` | Email address, format `emailAddress` | `services/src/main/java/org/keycloak/protocol/saml/SamlProtocol.java` | default | artery | missing |
-| SAML-NAMEID-03 | `transient` | New id for each login | `services/src/main/java/org/keycloak/protocol/saml/SamlProtocol.java` | default | artery | missing |
-| SAML-NAMEID-04 | `persistent` | Stored id `saml.persistent.name.id.for.{client}`, or `.*`, generated as `G-<uuid>` | `services/src/main/java/org/keycloak/protocol/saml/SamlProtocol.java` | default | artery | missing |
+| SAML-NAMEID-01 | `username` | User name, format `unspecified`; the default | `services/src/main/java/org/keycloak/protocol/saml/SamlProtocol.java` | default | vein | done |
+| SAML-NAMEID-02 | `email` | Email address, format `emailAddress` | `services/src/main/java/org/keycloak/protocol/saml/SamlProtocol.java` | default | vein | done |
+| SAML-NAMEID-03 | `transient` | New id for each login | `services/src/main/java/org/keycloak/protocol/saml/SamlProtocol.java` | default | vein | done |
+| SAML-NAMEID-04 | `persistent` | Stored id `saml.persistent.name.id.for.{client}`, or `.*`, generated as `G-<uuid>` | `services/src/main/java/org/keycloak/protocol/saml/SamlProtocol.java` | default | vein | done |
 
 `saml_force_name_id_format` makes the client's format win over the request.
 
@@ -84,38 +84,38 @@ This file covers Keycloak as a SAML identity provider. Keycloak as a service pro
 
 | ID | Mapper id | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
-| SAML-MAP-01 | `saml-role-list-mapper` | All roles in one attribute, or one attribute for each role | `services/src/main/java/org/keycloak/protocol/saml/mappers/RoleListMapper.java` | default | artery | missing |
-| SAML-MAP-02 | `saml-role-name-mapper` | Rename a role | `services/src/main/java/org/keycloak/protocol/saml/mappers/RoleNameMapper.java` | default | artery | missing |
-| SAML-MAP-03 | `saml-hardcode-role-mapper` | Fixed role | `services/src/main/java/org/keycloak/protocol/saml/mappers/HardcodedRole.java` | default | artery | missing |
-| SAML-MAP-04 | `saml-hardcode-attribute-mapper` | Fixed attribute | `services/src/main/java/org/keycloak/protocol/saml/mappers/HardcodedAttributeMapper.java` | default | artery | missing |
-| SAML-MAP-05 | `saml-user-attribute-mapper` | User attribute to a SAML attribute | `services/src/main/java/org/keycloak/protocol/saml/mappers/UserAttributeStatementMapper.java` | default | artery | missing |
-| SAML-MAP-06 | `saml-user-property-mapper` | User property to a SAML attribute | `services/src/main/java/org/keycloak/protocol/saml/mappers/UserPropertyAttributeStatementMapper.java` | default | artery | missing |
-| SAML-MAP-07 | `saml-user-session-note-mapper` | Session note to a SAML attribute | `services/src/main/java/org/keycloak/protocol/saml/mappers/UserSessionNoteStatementMapper.java` | default | artery | missing |
-| SAML-MAP-08 | `saml-group-membership-mapper` | Groups to a SAML attribute | `services/src/main/java/org/keycloak/protocol/saml/mappers/GroupMembershipMapper.java` | default | artery | missing |
-| SAML-MAP-09 | `saml-audience-mapper` | Add an audience | `services/src/main/java/org/keycloak/protocol/saml/mappers/SAMLAudienceProtocolMapper.java` | default | artery | missing |
-| SAML-MAP-10 | `saml-audience-resolve-mapper` | Add every client whose roles are in the assertion | `services/src/main/java/org/keycloak/protocol/saml/mappers/SAMLAudienceResolveProtocolMapper.java` | default | artery | missing |
-| SAML-MAP-11 | `saml-user-attribute-nameid-mapper` | User attribute as the name id for one format | `services/src/main/java/org/keycloak/protocol/saml/mappers/UserAttributeNameIdMapper.java` | default | artery | missing |
-| SAML-MAP-12 | `saml-organization-membership-mapper` | Organizations to a SAML attribute | `services/src/main/java/org/keycloak/organization/protocol/mappers/saml/OrganizationMembershipMapper.java` | default | artery | missing |
-| SAML-MAP-13 | `saml-organization-group-membership-mapper` | Organization groups to a SAML attribute | `services/src/main/java/org/keycloak/organization/protocol/mappers/saml/OrganizationGroupMembershipMapper.java` | default | artery | missing |
-| SAML-MAP-14 | `saml-authn-context-class-ref-mapper` | `AuthnContextClassRef` from the reached level | `services/src/main/java/org/keycloak/protocol/saml/mappers/AuthnContextClassRefMapper.java` | default | artery | missing |
+| SAML-MAP-01 | `saml-role-list-mapper` | All roles in one attribute, or one attribute for each role | `services/src/main/java/org/keycloak/protocol/saml/mappers/RoleListMapper.java` | default | vein | done |
+| SAML-MAP-02 | `saml-role-name-mapper` | Rename a role | `services/src/main/java/org/keycloak/protocol/saml/mappers/RoleNameMapper.java` | default | vein | done |
+| SAML-MAP-03 | `saml-hardcode-role-mapper` | Fixed role | `services/src/main/java/org/keycloak/protocol/saml/mappers/HardcodedRole.java` | default | vein | done |
+| SAML-MAP-04 | `saml-hardcode-attribute-mapper` | Fixed attribute | `services/src/main/java/org/keycloak/protocol/saml/mappers/HardcodedAttributeMapper.java` | default | vein | done |
+| SAML-MAP-05 | `saml-user-attribute-mapper` | User attribute to a SAML attribute | `services/src/main/java/org/keycloak/protocol/saml/mappers/UserAttributeStatementMapper.java` | default | vein | done |
+| SAML-MAP-06 | `saml-user-property-mapper` | User property to a SAML attribute | `services/src/main/java/org/keycloak/protocol/saml/mappers/UserPropertyAttributeStatementMapper.java` | default | vein | done |
+| SAML-MAP-07 | `saml-user-session-note-mapper` | Session note to a SAML attribute | `services/src/main/java/org/keycloak/protocol/saml/mappers/UserSessionNoteStatementMapper.java` | default | vein | done |
+| SAML-MAP-08 | `saml-group-membership-mapper` | Groups to a SAML attribute | `services/src/main/java/org/keycloak/protocol/saml/mappers/GroupMembershipMapper.java` | default | vein | done |
+| SAML-MAP-09 | `saml-audience-mapper` | Add an audience | `services/src/main/java/org/keycloak/protocol/saml/mappers/SAMLAudienceProtocolMapper.java` | default | vein | done |
+| SAML-MAP-10 | `saml-audience-resolve-mapper` | Add every client whose roles are in the assertion | `services/src/main/java/org/keycloak/protocol/saml/mappers/SAMLAudienceResolveProtocolMapper.java` | default | vein | done |
+| SAML-MAP-11 | `saml-user-attribute-nameid-mapper` | User attribute as the name id for one format | `services/src/main/java/org/keycloak/protocol/saml/mappers/UserAttributeNameIdMapper.java` | default | vein | done |
+| SAML-MAP-12 | `saml-organization-membership-mapper` | Organizations to a SAML attribute | `services/src/main/java/org/keycloak/organization/protocol/mappers/saml/OrganizationMembershipMapper.java` | default | vein | done |
+| SAML-MAP-13 | `saml-organization-group-membership-mapper` | Organization groups to a SAML attribute | `services/src/main/java/org/keycloak/organization/protocol/mappers/saml/OrganizationGroupMembershipMapper.java` | default | vein | done |
+| SAML-MAP-14 | `saml-authn-context-class-ref-mapper` | `AuthnContextClassRef` from the reached level | `services/src/main/java/org/keycloak/protocol/saml/mappers/AuthnContextClassRefMapper.java` | default | vein | done |
 
 ## Client attributes
 
 
 | ID | Attributes | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
-| SAML-ATTR-01 | `saml_assertion_consumer_url_post`, `saml_assertion_consumer_url_redirect`, `saml_artifact_binding_url` | Where the response goes for each binding | `services/src/main/java/org/keycloak/protocol/saml/SamlProtocol.java` | default | artery | missing |
+| SAML-ATTR-01 | `saml_assertion_consumer_url_post`, `saml_assertion_consumer_url_redirect`, `saml_artifact_binding_url` | Where the response goes for each binding | `services/src/main/java/org/keycloak/protocol/saml/SamlProtocol.java` | default | vein | done |
 | SAML-ATTR-02 | `saml_single_logout_service_url_post`, `..._redirect`, `..._artifact`, `..._soap` | Where logout messages go | `services/src/main/java/org/keycloak/protocol/saml/SamlProtocol.java` | default | artery | missing |
 | SAML-ATTR-03 | `saml_artifact_resolution_service_url` | Artifact resolution at the client | `services/src/main/java/org/keycloak/protocol/saml/SamlProtocol.java` | default | artery | missing |
-| SAML-ATTR-04 | `saml_idp_initiated_sso_url_name`, `saml_idp_initiated_sso_relay_state` | IdP-initiated SSO | `services/src/main/java/org/keycloak/protocol/saml/SamlProtocol.java` | default | artery | missing |
-| SAML-ATTR-05 | `saml_name_id_format`, `saml_force_name_id_format` | Name id | `services/src/main/java/org/keycloak/protocol/saml/SamlConfigAttributes.java` | default | artery | missing |
-| SAML-ATTR-06 | `saml.server.signature`, `saml.assertion.signature`, `saml.client.signature` | Sign the document, sign the assertion, require client signatures | `services/src/main/java/org/keycloak/protocol/saml/SamlConfigAttributes.java` | default | artery | missing |
-| SAML-ATTR-07 | `saml.signature.algorithm`, `saml_signature_canonicalization_method`, `saml.server.signature.keyinfo.ext`, `saml.server.signature.keyinfo.xmlSigKeyInfoKeyNameTransformer` | Signature format | `services/src/main/java/org/keycloak/protocol/saml/SamlConfigAttributes.java` | default | artery | missing |
-| SAML-ATTR-08 | `saml.encrypt`, `saml.encryption.algorithm`, `saml.encryption.keyAlgorithm`, `saml.encryption.digestMethod`, `saml.encryption.maskGenerationFunction` | Encryption | `services/src/main/java/org/keycloak/protocol/saml/SamlConfigAttributes.java` | default | artery | missing |
+| SAML-ATTR-04 | `saml_idp_initiated_sso_url_name`, `saml_idp_initiated_sso_relay_state` | IdP-initiated SSO | `services/src/main/java/org/keycloak/protocol/saml/SamlProtocol.java` | default | vein | done |
+| SAML-ATTR-05 | `saml_name_id_format`, `saml_force_name_id_format` | Name id | `services/src/main/java/org/keycloak/protocol/saml/SamlConfigAttributes.java` | default | vein | done |
+| SAML-ATTR-06 | `saml.server.signature`, `saml.assertion.signature`, `saml.client.signature` | Sign the document, sign the assertion, require client signatures | `services/src/main/java/org/keycloak/protocol/saml/SamlConfigAttributes.java` | default | vein | done |
+| SAML-ATTR-07 | `saml.signature.algorithm`, `saml_signature_canonicalization_method`, `saml.server.signature.keyinfo.ext`, `saml.server.signature.keyinfo.xmlSigKeyInfoKeyNameTransformer` | Signature format | `services/src/main/java/org/keycloak/protocol/saml/SamlConfigAttributes.java` | default | vein | done |
+| SAML-ATTR-08 | `saml.encrypt`, `saml.encryption.algorithm`, `saml.encryption.keyAlgorithm`, `saml.encryption.digestMethod`, `saml.encryption.maskGenerationFunction` | Encryption | `services/src/main/java/org/keycloak/protocol/saml/SamlConfigAttributes.java` | default | vein | done |
 | SAML-ATTR-09 | `saml.signing.certificate`, `saml.signing.private.key`, `saml.encryption.certificate`, `saml.encryption.private.key` | Client keys | `services/src/main/java/org/keycloak/protocol/saml/SamlConfigAttributes.java` | default | artery | missing |
-| SAML-ATTR-10 | `saml.useMetadataDescriptorUrl`, `saml.metadataDescriptorUrl`, `saml.descriptor.cache.seconds` | Client keys from metadata | `services/src/main/java/org/keycloak/protocol/saml/SamlConfigAttributes.java` | default | artery | missing |
+| SAML-ATTR-10 | `saml.useMetadataDescriptorUrl`, `saml.metadataDescriptorUrl`, `saml.descriptor.cache.seconds` | Client keys from metadata | `services/src/main/java/org/keycloak/protocol/saml/SamlConfigAttributes.java` | default | vein | done |
 | SAML-ATTR-11 | `saml.force.post.binding`, `saml.artifact.binding`, `saml.artifact.binding.identifier`, `saml.allow.ecp.flow` | Binding choice | `services/src/main/java/org/keycloak/protocol/saml/SamlConfigAttributes.java` | default | artery | missing |
-| SAML-ATTR-12 | `saml.authnstatement`, `saml.onetimeuse.condition`, `saml.assertion.lifespan` | Assertion content | `services/src/main/java/org/keycloak/protocol/saml/SamlConfigAttributes.java` | default | artery | missing |
+| SAML-ATTR-12 | `saml.authnstatement`, `saml.onetimeuse.condition`, `saml.assertion.lifespan` | Assertion content | `services/src/main/java/org/keycloak/protocol/saml/SamlConfigAttributes.java` | default | vein | done |
 
 ## Client installation files
 

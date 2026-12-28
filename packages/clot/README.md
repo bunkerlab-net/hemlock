@@ -31,6 +31,7 @@ Nobody has audited this package. Do not protect anything real with it until an i
 - JWK and JWKS, with ML-DSA as RFC 9964 defines it, RFC 7638 thumbprints, and the `kid` that Keycloak computes.
 - JWS in compact form. The caller names the allowed algorithms on every check, and `none` does not exist.
 - JWE in compact form: `dir`, `A128KW`, `A256KW`, `RSA-OAEP`, `RSA-OAEP-256` and the `ECDH-ES` family, with AES-GCM and AES-CBC-HMAC.
+- XML encryption: AES-GCM and whole AES-CBC blocks with the padding supplied by the caller. The digest and MGF1 hash for RSA-OAEP can differ.
 - PKCS#8, PKCS#1, SEC1 and SubjectPublicKeyInfo, in DER and PEM, both ways. An ML-DSA key can be read as a seed, expanded or both, and is written as its seed. A file whose parts contradict each other is refused.
 - Self-signed version 3 certificates. The parser reads versions 1 and 3.
 - Certificate chains for the attestations of security keys, by the rules of RFC 5280 that Java follows. `verify_rsa_sha1` and `verify_der` are for them too.

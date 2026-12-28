@@ -1,0 +1,96 @@
+/// What the browser takes back to its service provider.
+namespace vein.saml
+
+fn denial(stay: hilum.Stay, client: plasma.Client, to: str, notes: std.BTreeMap<str, str>, code: str, now: i64) -> aorta.Reply
+    needs { sql.Db, hilum.Memory, std.Log, std.sys.Random } fails { sql.Error, aorta.Fault }
+{
+    if !registered(stay, client, to) || !accepts(client) { return stay.failure_page(400, "invalidRequestMessage") }
+    let head = artery.Head.fresh(artery.Beat.at(now), stay.issuer(), .Some(to.clone())) catch { _ => fail aorta.Fault.internal() }
+    head.in_response_to = notes.get_cloned(REQUEST)
+    let response = artery.Response { head, status: artery.Status.responder(code, .None) }
+    deliver(stay, client, to, notes, artery.Document.new(response.to_element()), .Response, false, now)?
+}
+
+priv fn lifetime(value: i32) -> u32 { if value > 0 { value.to_u32() } else { 0 } }
+
+fn welcome(stay: hilum.Stay, tab: plasma.AuthenticationSession, client: plasma.Client, session: plasma.UserSession, mut event: antigen.passage.Happening, now: i64) -> aorta.Reply
+    needs { sql.Db, hilum.Memory, std.sys.Random, std.Log } fails { sql.Error, clot.Error, aorta.Fault }
+{
+    let .Some(to) = tab.state.redirect_uri else { fail aorta.Fault.internal() }
+    if !accepts(client) || !registered(stay, client, to) { fail aorta.Fault.not_found() }
+    let .Some(plan) = move vein.plan.find(session.realm_id, client.client_id ?? "")? else { fail aorta.Fault.not_found() }
+    if plan.key() != tab.client_id || plan.client.protocol != .Some(PROTOCOL) { fail aorta.Fault.not_found() }
+    let notes = tab.state.client_notes.clone()
+    let format = vein.note(notes, FORMAT)
+    notes.insert("level-of-authentication", tab.state.auth_notes.get_cloned(antigen.level.REACHED) ?? "-1")
+    let mapped = claims(plan, session, notes, format)?
+    let .Some(name) = mapped.name else { return denial(stay, client, to, notes, artery.STATUS_INVALID_NAMEID_POLICY, now)? }
+    notes.insert("SAML_NAME_ID", name.clone())
+    event.detail("response_type", PROTOCOL)
+    event.detail("response_mode", vein.note(notes, BINDING))
+    let entered = vein.session.enter(plan, session, notes, tab.state.redirect_uri, now)?
+    let seconds = lifetime(phenotype.number.parse_int(vein.attribute(client, "saml.assertion.lifespan")) ?? 0)
+    let login = artery.Login {
+        now: artery.Beat.at(now), issuer: stay.issuer(), destination: to.clone(), audience: plan.client_id(), request_id: notes.get_cloned(REQUEST),
+        name_id: artery.NameId { value: name.clone(), format: .Some(format) },
+        assertion_seconds: if seconds > 0 { seconds } else { lifetime(plan.realm.access_code_lifespan ?? 60) },
+        subject_seconds: if seconds > 0 { seconds } else { lifetime(plan.realm.access_token_lifespan ?? 300) },
+        session_seconds: lifetime(plan.realm.sso_session_max_lifespan ?? 36000), session_index: .Some("${session.id}::${entered.client_id}"),
+        class_ref: move mapped.context, authn_statement: vein.has_flag(client, "saml.authnstatement"), one_time_use: vein.has_flag(client, "saml.onetimeuse.condition"),
+    }
+    let response = login.to_response() catch { _ => fail clot.Error.NoEntropy }
+    let .Plain(assertion) = move (response.assertions.pop() catch { _ => fail aorta.Fault.internal() }) else { fail aorta.Fault.internal() }
+    if !mapped.attributes.is_empty() { assertion.attributes.push(move mapped.attributes) }
+    if move assertion.conditions.take() is .Some(conditions) {
+        for audience in mapped.audiences { conditions.audiences[0].push(audience.clone()) }
+        assertion.conditions = .Some(move conditions)
+    }
+    response.assertions.push(.Plain(move assertion))
+    if vein.note(notes, BINDING) == "get" && vein.has_flag(client, "saml.server.signature") && vein.has_flag(client, "saml.server.signature.keyinfo.ext") {
+        let ring = stay.ring()?
+        defer ring.release()
+        let kid: str = ring.with { keys => if keys.active(.Sig, "RS256", now) is .Some(key) { key.kid.clone() } else { "" } }
+        if !kid.is_empty() { response.head.extensions.push(artery.key_extension(kid)) }
+    }
+    deliver(stay, client, to, notes, artery.Document.new(response.to_element()), .Response, true, now)?
+}
+
+fn sign(move doc: artery.Document, client: plasma.Client, ring: stem.key.Ring, now: i64, children: bool) -> artery.Document
+    needs { std.sys.Random } fails { aorta.Fault }
+{
+    signed(move doc, ring, algorithm(client), vein.attribute(client, "saml_signature_canonicalization_method"),
+        vein.attribute(client, "saml.server.signature.keyinfo.xmlSigKeyInfoKeyNameTransformer"), now, children)?
+}
+
+fn deliver(stay: hilum.Stay, client: plasma.Client, to: str, notes: std.BTreeMap<str, str>, move doc: artery.Document, parcel: artery.Parcel, assertions: bool, now: i64) -> aorta.Reply
+    needs { sql.Db, hilum.Memory, std.Log, std.sys.Random } fails { sql.Error, aorta.Fault }
+{
+    let binding = vein.note(notes, BINDING)
+    let relay = notes.get_cloned(RELAY)
+    let ring = stay.ring()?
+    defer ring.release()
+    if assertions && vein.has_flag(client, "saml.assertion.signature") { doc = sign(move doc, client, ring, now, true)? }
+    if assertions && vein.has_flag(client, "saml.encrypt") { doc = encrypted(move doc, client, ring, now, notes)? }
+    let signs = vein.has_flag(client, "saml.server.signature")
+    if binding == "get" {
+        let url = if signs { signed_url(doc, ring, algorithm(client), now, to, parcel, relay)? } else { artery.redirect_url(to, doc, parcel, relay) }
+        return aorta.Reply.redirect(302, url)
+    }
+    if signs { doc = sign(move doc, client, ring, now, false)? }
+    let fields: Vec<(str, str)> = []
+    if binding == "artifact" {
+        let artifact = artery.Artifact.mint(stay.issuer(), 0) catch { _ => fail aorta.Fault.internal() }
+        let value = artifact.to_str()
+        let expiry = lifetime(stay.realm().access_code_lifespan ?? 60).to_i64() * 1000
+        let item = plasma.SingleUseObject { key: "saml-artifact:$value", expires_at: now + expiry }
+        item.notes.insert("client", client.id.clone() ?? "")
+        item.notes.insert("xml", doc.to_str())
+        if !marrow.once.put(stay.estate.id, item)? { fail aorta.Fault.internal() }
+        fields.push(("SAMLart", move value))
+    } else { fields.push((parcel.parameter(), artery.post_value(doc))) }
+    if relay is .Some(value) { fields.push((RELAY.clone(), value.clone())) }
+    if binding == "artifact" && vein.note(notes, "saml.artifact.transport") == "get" {
+        return vein.handed_over(stay, vein.answer.send(.Query, to, fields))
+    }
+    vein.handed_over(stay, .Form { to: to.clone(), fields })
+}

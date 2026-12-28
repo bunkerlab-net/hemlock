@@ -49,6 +49,13 @@ Use `GET account/sessions/devices` to see the devices where you signed in. `DELE
 
 To link an identity provider, start a login with `kc_action=idp_link:ALIAS`. To remove a credential, use `kc_action=delete_credential:ID`. The sign-in pages ask for the proof the realm requires. `GET account/credentials` lists the actions for adding and updating credentials.
 
+### SAML single sign-on
+
+Use `/realms/{realm}/protocol/saml/descriptor` for the identity provider metadata. The entity ID is the realm URL.
+Register a client with protocol `saml` and the service provider's entity ID as its client ID. Register its assertion consumer URLs as redirect URIs. Set `saml_assertion_consumer_url_post` or `saml_assertion_consumer_url_redirect` for requests without a URL. Set `saml_idp_initiated_sso_url_name` to give the client a login link at `/realms/{realm}/protocol/saml/clients/{name}`.
+
+The login uses the realm's browser flow and the same session as OpenID Connect. Requests need a destination and a fresh ID. For signed requests, supply the service provider certificate in `saml.signing.certificate` or enable its metadata URL. Choose the NameID and map attributes on the client or its default scopes. The POST page has a button for browsers that block scripts.
+
 ### Requests that a client signs or pushes
 
 `vein.petition.read` puts together what a client asks for: the parameters of the address, a request object from `request` or `request_uri`, and a pushed request. The address has the least to say. A request object can be signed, sealed for the realm, or both, and its `exp` and `nbf` count. The realm needs a key for encryption before a client can seal one. An address in `request_uri` has to fit the client's `request.uris`. The call takes up to 5 seconds, so never read a petition in a transaction.

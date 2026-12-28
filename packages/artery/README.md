@@ -2,6 +2,7 @@
 
 SAML 2.0 for Hemlock: XML, canonicalization, signatures, encryption, messages, metadata and bindings.
 It has no HTTP endpoints and no realm logic. It reads no clock: every check takes the time as a parameter.
+The [identity provider](../vein/README.md#saml-single-sign-on) lives in `vein`.
 
 ## How to use it
 

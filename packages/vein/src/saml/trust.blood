@@ -1,0 +1,103 @@
+/// The address and trust anchors come from the registered client. The request supplies only its issuer.
+namespace vein.saml
+
+priv fn cache_key(client: plasma.Client) -> str {
+    "saml-metadata:${client.id ?? ""}:${client.client_id ?? ""}:${vein.attribute(client, "saml.metadataDescriptorUrl")}"
+}
+
+priv fn fresh(role: artery.Role, now: i64) -> bool {
+    if role.valid_until is .Some(end) && end.milliseconds() <= now { return false }
+    role.protocols.contains(artery.PROTOCOL_NS)
+}
+
+fn metadata(realm: str, client: plasma.Client, now: i64) -> Option<artery.SpDescriptor> needs { sql.Db, cannula.Cannula } fails { sql.Error } {
+    if !vein.has_flag(client, "saml.useMetadataDescriptorUrl") { return .None }
+    let key = cache_key(client)
+    let cached = marrow.once.peek(realm, key)?
+    let document = if cached is .Some(hit) {
+        let xml = vein.note(hit.notes, "xml")
+        artery.parse(xml, artery.Limits {}) catch { _ => return .None }
+    } else {
+        let url = vein.attribute(client, "saml.metadataDescriptorUrl")
+        if !safe(url) { return .None }
+        let answer = cannula.Cannula.send(cannula.Request.get(url).at_most(1_048_576).within(5000)) catch { _ => return .None }
+        if !answer.is_ok() { return .None }
+        artery.parse(answer.body, artery.Limits {}) catch { _ => return .None }
+    }
+    let entities = artery.read_metadata(document.unverified()) catch { _ => return .None }
+    for entity in move entities {
+        if entity.entity_id != (client.client_id ?? "") { continue }
+        if entity.valid_until is .Some(end) && end.milliseconds() <= now { return .None }
+        for sp in move entity.sps {
+            if !fresh(sp.role, now) { continue }
+            if cached.is_none() {
+                let expires = now + 60_000
+                if entity.valid_until is .Some(end) { expires = std.num.min(expires, end.milliseconds()) }
+                if sp.role.valid_until is .Some(end) { expires = std.num.min(expires, end.milliseconds()) }
+                let item = plasma.SingleUseObject { key: key.clone(), expires_at: expires }
+                item.notes.insert("xml", document.to_str())
+                let _ = marrow.once.put(realm, item)?
+            }
+            return .Some(move sp)
+        }
+    }
+    .None
+}
+
+fn public_keys(client: plasma.Client, sp: Option<artery.SpDescriptor>, signing: bool, now: i64) -> Vec<clot.Platelet> {
+    let all: Vec<clot.Platelet> = []
+    if !vein.has_flag(client, "saml.useMetadataDescriptorUrl") {
+        let name = if signing { "saml.signing.certificate" } else { "saml.encryption.certificate" }
+        if move certificate(vein.attribute(client, name)) is .Some(cert) { all.push(move cert.key) }
+    } else if sp is .Some(info) && fresh(info.role, now) {
+        for descriptor in info.role.keys {
+            if descriptor.use_for is .Some(purpose) && (purpose is .Signing) != signing { continue }
+            for value in descriptor.key.certificates {
+                let .Some(cert) = move certificate(value) else { continue }
+                if cert.not_before <= now / 1000 && cert.not_after >= now / 1000 { all.push(move cert.key) }
+                if all.len() == 16 { return all }
+            }
+        }
+    }
+    all
+}
+
+enum Envelope { Query(artery.Redirected), Xml(artery.Document) }
+
+fn Envelope.claimed(e: Envelope) -> Option<str> {
+    let root = match e { .Query(r) => r.unverified(), .Xml(d) => d.unverified() }
+    let .Some(issuer) = root.child(artery.ASSERTION_NS, "Issuer") else { return .None }
+    .Some(issuer.text())
+}
+
+fn verify(move envelope: Envelope, required: bool, keys: Vec<clot.Platelet>) -> Option<artery.Message> {
+    provide { Verifier(keys) } {
+        let doc = match move envelope {
+            .Query(r) => {
+                if r.has_signature() || required {
+                    let checked = r.crossmatch(artery.Rules {}) catch { _ => return .None }
+                    checked.into_document()
+                } else { r.into_document() }
+            }
+            .Xml(d) => {
+                if required && d.unverified().child(artery.DSIG_NS, "Signature").is_none() { return .None }
+                move d
+            }
+        }
+        if doc.unverified().child(artery.DSIG_NS, "Signature").is_some() {
+            let checked = artery.crossmatch(move doc, artery.Rules {}) catch { _ => return .None }
+            return (try artery.Message.from_element(checked.element())).ok()
+        }
+        (try artery.Message.from_element(doc.unverified())).ok()
+    }
+}
+
+fn accept(realm: str, client: plasma.Client, head: artery.Head, url: str, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let .Some(issuer) = head.issuer else { return false }
+    if issuer.value != (client.client_id ?? "") || head.id.is_empty() { return false }
+    let .Some(destination) = head.destination else { return false }
+    if !artery.same_address(destination, url) { return false }
+    let issued = head.issue_instant.milliseconds()
+    if issued <= now - 300_000 || issued > now + 60_000 { return false }
+    marrow.once.put(realm, plasma.SingleUseObject { key: "saml-id:${head.id}", expires_at: issued + 300_000 })?
+}

@@ -46,7 +46,7 @@ Everything Keycloak shows to people. Templates are FreeMarker files in `themes/s
 | PAGE-LOGIN-38 | `error.ftl` | Error with a link to the application | `themes/src/main/resources/theme/base/login/error.ftl` | default | skin | done |
 | PAGE-LOGIN-39 | `code.ftl` | Shows the code for `urn:ietf:wg:oauth:2.0:oob` | `themes/src/main/resources/theme/base/login/code.ftl` | default | skin | done |
 | PAGE-LOGIN-40 | `cli_splash.ftl` | Text page for command-line logins | `themes/src/main/resources/theme/base/login/cli_splash.ftl` | default | skin | done |
-| PAGE-LOGIN-41 | `saml-post-form.ftl` | Form that posts a SAML message | `themes/src/main/resources/theme/base/login/saml-post-form.ftl` | default | skin | missing |
+| PAGE-LOGIN-41 | `saml-post-form.ftl` | Form that posts a SAML message | `themes/src/main/resources/theme/base/login/saml-post-form.ftl` | default | skin | done |
 | PAGE-LOGIN-42 | `login-oid4vp.ftl` | QR code or link to a wallet | `themes/src/main/resources/theme/keycloak.v2/login/login-oid4vp.ftl` | experimental | skin | missing |
 | PAGE-LOGIN-43 | `oid4vc-credential-offer.ftl` | QR code or link with a credential offer | `themes/src/main/resources/theme/keycloak.v2/login/oid4vc-credential-offer.ftl` | preview | skin | missing |
 | PAGE-LOGIN-44 | `qr-code.ftl` | Shared part: QR code | `themes/src/main/resources/theme/keycloak.v2/login/qr-code.ftl` | default | skin | missing |
