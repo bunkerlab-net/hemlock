@@ -76,13 +76,22 @@ The tests in `gate_tests.blood` walk through all doors. They check that none ope
 
 Use `/admin/realms/{realm}/client-policies/profiles` to manage profiles and `/admin/realms/{realm}/client-policies/policies` to select the clients they apply to. Pass `include-global-profiles=true` to read the built-in profiles too. Their definitions are shared by all realms. The `secret-rotation` executor sets the life of a secret and how long the previous one works after renewal.
 
+## Authorization services
+
+To protect a client, set `authorizationServicesEnabled` to `true`. Hemlock makes the client confidential, enables its service account and grants that account the client's `uma_protection` role. A new resource server starts empty and enforces its permissions.
+
+Use `/admin/realms/{realm}/clients/{client-uuid}/authz/resource-server` with the internal client ID. `GET settings` exports the configuration. `POST import` merges it by ID or name. You can also send `authorizationSettings` with the client. In a realm file, policies can name users, roles and groups from the same file.
+
+Use `resource` and `scope` for the objects to protect. For example, add a role policy at `policy/role` and bind it to a resource at `permission/resource`. `POST policy/evaluate` explains the decision for a user and resources. Policies can refer to other policies. Cycles and JavaScript policies are refused.
+
+An administrator needs permission to view the users, groups, roles and clients a policy refers to. Evaluation and export require access to those directories.
+
 ## What is not there yet
 
-- A client cannot turn authorization services on. The answer is 501.
 - Users: links to a user store, and impersonation.
 - Clients: Java key stores under `certificates`, example SAML responses, and installation files for SAML and Docker.
 - `serverinfo` does not describe the settings of component types and mappers.
 - Groups and roles of organizations.
-- keycloak-config-cli and `hemlock apply` also ask for authorization settings of clients and for components that store users. They stop at the first of these that is not there.
+- keycloak-config-cli and `hemlock apply` also ask for components that store users.
 - A sector identifier URI of a pairwise mapper is checked for its form. Nobody reads the document behind it.
 - A new name of a role does not reach the mappers of identity providers.

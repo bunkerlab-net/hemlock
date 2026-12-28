@@ -1,0 +1,134 @@
+/// The resource server of a client. All changes share the transaction of the admin event.
+namespace serum
+
+fn enable_protection(mut client: plasma.Client) needs { aorta.Genome } fails { Refusal } {
+    if client.authorization_services_enabled != .Some(true) {
+        if client.authorization_settings.is_some() { fail wrong("Set authorizationServicesEnabled to import authorizationSettings") }
+        return
+    }
+    if !aorta.Genome.is_on(.Authorization) { fail switched_off() }
+    client.public_client = .Some(false)
+    client.bearer_only = .Some(false)
+    client.service_accounts_enabled = .Some(true)
+}
+
+fn grant_protection(realm: str, server: str) needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let client: Option<str> = .Some(server.clone())
+    let account = marrow.user.find_service_account(realm, server)? ?? fail sql.Error.NotFound
+    let role = if marrow.role.find_by_name(realm, client, PROTECTION)? is .Some(own) {
+        own.id.clone() ?? fail sql.Error.NotFound
+    } else {
+        let id = plasma.new_id()?
+        marrow.role.create(realm, client, id, plasma.Role { name: .Some(PROTECTION) })?
+        id
+    }
+    marrow.user.add_role(realm, account.id ?? "", role)?
+}
+
+fn provision(mut t: Turn, server: str, settings: Option<plasma.ResourceServer>, exists: bool) needs { Tools } fails { Refusal, sql.Error, std.os.Errno } {
+    if exists && settings.is_none() { return }
+    let realm = t.realm_id()
+    if !exists { grant_protection(realm, server)? }
+    let own = settings.clone() ?? plasma.ResourceServer {}
+    check_import(t, own)?
+    lymph.server.import_settings(realm, server, own) catch {
+        lymph.Refused { status, error, error_description, error_message } => fail of_lymph(lymph.Refused { status, error, error_description, error_message }),
+        problem => fail problem,
+    }
+    let report = t.report_at(if exists { .Update } else { .Create }, .AuthorizationResourceServer, "clients/$server/authz/resource-server")
+    report.representation(own)
+    t.record(move report)
+}
+
+fn sees_users(t: Turn) -> bool { t.ward.has_role(["view-users", "manage-users"]) }
+
+fn check_reference(t: Turn, type: str) fails { Refusal } {
+    let allowed = match type {
+        "user" | "group" | "uma" => sees_users(t),
+        "client" | "client-scope" => t.ward.has_role(["view-clients", "manage-clients"]),
+        "role" => t.ward.has_role(["view-realm", "manage-realm"]) && t.ward.has_role(["view-clients", "manage-clients"]),
+        _ => true,
+    }
+    if !allowed { fail forbidden() }
+}
+
+priv fn check_import(t: Turn, own: plasma.ResourceServer) fails { Refusal } {
+    for policy in own.policies ?? [] { check_reference(t, policy.type ?? "")? }
+    if !sees_users(t) && (own.resources ?? []).any({ item => item.owner.is_some() }) { fail forbidden() }
+}
+
+fn change_authorization(mut t: Turn) -> aorta.Reply needs { Tools } fails { Refusal, sql.Error, std.os.Errno, lymph.Refused } {
+    let (realm, server) = (t.realm_id(), t.slot("client-uuid"))
+    marrow.realm.touch(realm)?
+    marrow.authorization.touch(realm, server)?
+    match t.door.act {
+        .UpdateResourceServer | .ImportAuthorization => {
+            let own = t.body<plasma.ResourceServer>("ResourceServerRepresentation")?
+            if t.door.act == .ImportAuthorization {
+                check_import(t, own)?
+                lymph.server.import_settings(realm, server, own)?
+            } else { lymph.server.change(realm, server, own)? }
+            let report = t.report(.Update, .AuthorizationResourceServer)
+            report.representation(own)
+            t.record(move report)
+        }
+        .CreateResource | .UpdateResource => {
+            let own = t.body<plasma.Resource>("ResourceRepresentation")?
+            if !sees_users(t) && own.owner.is_some() { fail forbidden() }
+            if t.door.act == .CreateResource {
+                let made = lymph.server.add_resource(realm, server, own)?
+                return created_authorization(mut t, .AuthorizationResource, made.id.clone() ?? "", made)
+            }
+            lymph.server.change_resource(realm, server, t.slot("resource-id"), own)?
+            let report = t.report(.Update, .AuthorizationResource)
+            report.representation(own)
+            t.record(move report)
+        }
+        .DeleteResource => {
+            lymph.server.delete_resource(realm, server, t.slot("resource-id"))?
+            t.record(t.report(.Delete, .AuthorizationResource))
+        }
+        .CreateAuthorizationScope | .UpdateAuthorizationScope => {
+            let own = t.body<plasma.AuthorizationScope>("ScopeRepresentation")?
+            if t.door.act == .CreateAuthorizationScope {
+                let made = lymph.server.add_scope(realm, server, own)?
+                return created_authorization(mut t, .AuthorizationScope, made.id.clone() ?? "", made)
+            }
+            lymph.server.change_scope(realm, server, t.slot("scope-id"), own)?
+            let report = t.report(.Update, .AuthorizationScope)
+            report.representation(own)
+            t.record(move report)
+        }
+        .DeleteAuthorizationScope => {
+            lymph.server.delete_scope(realm, server, t.slot("scope-id"))?
+            t.record(t.report(.Delete, .AuthorizationScope))
+        }
+        _ => return write_policy(mut t, realm, server)?,
+    }
+    done()
+}
+
+fn created_authorization<T: plasma.Redact + plasma.Transfuse>(mut t: Turn, kind: plasma.AdminResource, id: str, move value: T) -> aorta.Reply {
+    let report = t.report_new(kind, id)
+    let encoded = plasma.encode(value)
+    report.representation(move value)
+    t.record(move report)
+    json_of(201, move encoded)
+}
+
+fn view_authorization(mut t: Turn) -> aorta.Reply needs { Tools } fails { Refusal, sql.Error, lymph.Refused, lymph.Undecided } {
+    let (realm, server) = (t.realm_id(), t.slot("client-uuid"))
+    match t.door.act {
+        .GetResourceServer => show(lymph.server.show(realm, server)?),
+        .ExportAuthorization => {
+            if !sees_users(t) { fail forbidden() }
+            check_reference(t, "role")?
+            show(lymph.server.export_settings(realm, server)?)
+        }
+        .ListResources | .SearchResource => find_resources(t, realm, server)?,
+        .GetResource | .ResourceAttributes | .ResourcePermissions | .ResourceScopes => resource_links(t, realm, server)?,
+        .ListAuthorizationScopes | .SearchAuthorizationScope | .GetAuthorizationScope | .AuthorizationScopeResources | .AuthorizationScopePermissions => read_scopes(t, realm, server)?,
+        .EvaluatePolicy | .EvaluatePermission => evaluate_authorization(t, realm, server)?,
+        _ => read_policy(t, realm, server)?,
+    }
+}

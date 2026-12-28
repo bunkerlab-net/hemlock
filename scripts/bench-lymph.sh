@@ -13,10 +13,10 @@ cleanup() {
 trap cleanup EXIT
 
 mkdir -p target
-blood build treadmill.authorization.main --release -o target/bench-lymph
+scripts/heavy.sh blood build treadmill.authorization.main --release -o target/bench-lymph
 
 echo "SQLite"
-timeout 900 target/bench-lymph "$work/bench.db"
+timeout 900 target/bench-lymph "$work/bench.db" "$@"
 
 if ! docker info > /dev/null 2>&1; then
     echo "PostgreSQL 19: not measured, because Docker is not available"
@@ -36,4 +36,4 @@ until docker exec "$container" pg_isready --quiet --host 127.0.0.1 --username po
 done
 port=$(docker port "$container" 5432/tcp | sed -n '1s/.*://p')
 echo "PostgreSQL 19"
-timeout 900 target/bench-lymph "postgresql://postgres@127.0.0.1:$port/postgres?sslmode=disable"
+timeout 900 target/bench-lymph "postgresql://postgres@127.0.0.1:$port/postgres?sslmode=disable" "$@"

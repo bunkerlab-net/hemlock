@@ -4,8 +4,7 @@ Who may do what. A client can protect resources with policies, and this package 
 for them, and says what a limited administrator may do and see. The behaviour is that of Keycloak 26.8.4. The
 tests ask what `scripts/record-lymph.sh` asked a real one, and compare every answer.
 
-Nothing here has a route. UMA tickets, the grant and its tokens, the admin API and AuthZEN come later and call
-these functions.
+The [admin API](../serum/README.md#authorization-services) uses this package for the resource servers of clients.
 
 ## Use
 
@@ -147,6 +146,8 @@ That is quick enough without a cache. Give permissions for groups where there ar
   group, a role or a client that a policy of the admin permissions names. What an admin role such as `manage-users` allows
   is as in Keycloak.
 - **Times** in policies are in UTC.
+
+`scripts/bench-lymph.sh --decisions` reports the time and SQL statement count for 1,000 resources and 100 policies on each database.
 
 ## Tests
 
