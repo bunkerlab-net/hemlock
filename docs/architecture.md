@@ -194,9 +194,9 @@ The admin and account consoles are Blood compiled to WebAssembly, built on `ui` 
 
 - **Server calls.** The module may not import anything, so a view cannot reach the network itself. It queues requests, and our small JavaScript file wraps `WebAssembly.instantiate`, sends them with `fetch`, and hands each reply back as an ordinary `Msg`. While a request is open, the view schedules a timer, because the loader sleeps between frames.
 - **Secrets.** `ui` has no password field. The view must mask passwords and client secrets itself, and they must never reach the accessibility tree as readable text.
-- **Build.** The module needs Clang and `wasm-ld` from LLVM 21 or newer. LLVM 19 fails with undefined half-float helpers.
+- **Build.** Blood 0.0.25 emits LLVM 23 bitcode. `scripts/console.sh` uses the Clang and `wasm-ld` in WASI SDK 35, pinned in `console/sdk/mise.lock`. It runs in a separate Blood workspace. Only the console build needs the SDK.
 
-A small test view, with one text field and one button, is 232 KB compressed.
+Run `scripts/console.sh` after changing the console or its tools. The generated table in `packages/hemlock/src/consoles` contains each file compressed with gzip. The server decodes the table once at startup. The hash in resource addresses lets browsers keep these files across sessions. Run `scripts/console.sh --check` to rebuild and compare every byte, or `scripts/console.sh --test` for the model tests.
 
 ## Packages
 
@@ -204,7 +204,7 @@ Each package is laid out like a Rust crate: `packages/<name>/package.blood`, `sr
 
 | Package | Owns | Named for |
 |---|---|---|
-| `hemlock` | The one binary: command line, help, and nothing else | The poison itself |
+| `hemlock` | The one binary: command line, help and embedded consoles | The poison itself |
 | `heart` | Server behind `hemlock start`: settings, listeners, the list of routes from all packages, shutdown | It pumps every request |
 | `aorta` | What all endpoints share: routes, requests and replies, base URLs, proxy and origin rules, browser headers, cookies, features | Every request leaves the heart through it |
 | `pulse` | ECS logs, metrics, traces, what a log line says about its request, health state | The signs of life |

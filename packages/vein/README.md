@@ -31,6 +31,18 @@ Start a new endpoint with [`hilum`](../hilum/README.md), and get the `Address` f
 
 ### Account API
 
+Open `/realms/{realm}/account/` in a browser to edit your personal information. Select **Save** to keep changes or **Cancel** to restore your saved details. If your realm supports more than one language, select your language at the top of the page. Use HTTPS or a loopback address. The `account-console` client uses the authorization code flow with PKCE. Closing the page discards its tokens.
+
+Open **Signing in** to see your credentials or set up another way to sign in. To change your password or remove an authenticator, follow the instructions on the sign-in page.
+
+Open **Device activity** to check where you signed in and which applications use each session. Select **Sign out** for a session you don't recognize. **Sign out all devices** ends your current session too.
+
+Open **Linked accounts** to find a provider and link your login there to this account. Select **Unlink account** to remove a link. Keep another way to sign in.
+
+Open **Applications** to see which applications you use. Select an application's details to check what you shared. **Remove access** revokes your consent. **End application session** signs you out of that application.
+
+Open **Groups** to see your groups and their parent groups. Turn on **Direct membership** to see only the groups you joined directly.
+
 Send `Accept: application/json` and a bearer token for the `account` audience to `GET /realms/{realm}/account`. The token must belong to a user in this realm. The `view-profile` role of `account` lets you read your profile. To change it, send the profile as JSON with `POST` and the `manage-account` role. The user profile settings decide which fields you can read and change.
 
 Use `GET account/sessions/devices` to see the devices where you signed in. `DELETE account/sessions` signs out the other sessions. Add `?current=true` to end this session too.

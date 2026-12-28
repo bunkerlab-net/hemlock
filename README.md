@@ -15,7 +15,7 @@ Hemlock is at an early stage and is not ready for production. There is no releas
 | Area | Works today | Missing today |
 |---|---|---|
 | Login | Passwords, one-time codes, recovery codes, security keys, passkeys, OpenID Connect and OAuth 2.0 identity providers | SAML and social identity providers |
-| Self-service | Registration, password reset, required actions, [account REST API](packages/vein/README.md#account-api) | Account console |
+| Self-service | Registration, password reset, required actions, [account REST API and console](packages/vein/README.md#account-api) for personal info, credentials, devices, linked accounts, applications and groups | Organizations, shared resources and verifiable credentials |
 | OpenID Connect | Code flow, refresh tokens, client credentials, password grant, logout, DPoP, PAR, device flow, CIBA, token exchange, assertions of identity providers, client registration, client profiles and policies | Client ID metadata documents, token exchange with delegation |
 | SAML | Nothing | All of it |
 | Administration | Admin REST API for realms, users, groups, clients, client scopes, roles, authentication flows and required actions | Admin console |
@@ -64,10 +64,10 @@ curl -i http://localhost:8080/admin/realms/demo/users \
 Both answer `201 Created`. Now open this address in a browser and sign in as `ada` with the password `change-me-too`:
 
 ```text
-http://localhost:8080/realms/demo/protocol/openid-connect/auth?client_id=account&redirect_uri=http://localhost:8080/realms/demo/account/&response_type=code&scope=openid
+http://localhost:8080/realms/demo/account/
 ```
 
-After the login you see "Page not found", because the account console doesn't exist yet. The address bar then has the `code` that an application would exchange for tokens.
+After you sign in, the account console shows your personal information. Open **Device activity** to see the session you just started.
 
 Remove the container and its data with `docker rm -f hemlock`.
 

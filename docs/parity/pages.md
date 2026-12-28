@@ -136,16 +136,16 @@ A React application in Keycloak. It uses the account REST API, rows HTTP-ACCT.
 
 | ID | Page | Shows | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
-| PAGE-ACCT-01 | Personal info | Profile form from the user profile configuration, language, delete account | `js/apps/account-ui/src/routes.tsx` | default | skin | missing |
-| PAGE-ACCT-02 | Signing in | Credentials in stored order: add, remove, label | `js/apps/account-ui/src/routes.tsx` | default | skin | missing |
-| PAGE-ACCT-03 | Device activity | Sessions with sign-out | `js/apps/account-ui/src/routes.tsx` | default | skin | missing |
-| PAGE-ACCT-04 | Linked accounts | Identity provider links | `js/apps/account-ui/src/routes.tsx` | default | skin | missing |
-| PAGE-ACCT-05 | Applications | Clients, consents and offline access | `js/apps/account-ui/src/routes.tsx` | default | skin | missing |
-| PAGE-ACCT-06 | Groups | Group memberships | `js/apps/account-ui/src/routes.tsx` | default | skin | missing |
-| PAGE-ACCT-07 | Organizations | Organization memberships | `js/apps/account-ui/src/routes.tsx` | default | skin | missing |
-| PAGE-ACCT-08 | Resources | UMA resources: share, approve requests | `js/apps/account-ui/src/routes.tsx` | default | skin | missing |
-| PAGE-ACCT-09 | Verifiable credentials | Credentials that a wallet can fetch | `js/apps/account-ui/src/routes.tsx` | preview | skin | missing |
-| PAGE-ACCT-10 | Content | Extra pages from `content.json` | `js/apps/account-ui/src/routes.tsx` | default | skin | missing |
+| PAGE-ACCT-01 | Personal info | Edit profile, language, change email and delete account when enabled | `js/apps/account-ui/src/routes.tsx` | default | skin | done |
+| PAGE-ACCT-02 | Signing in | Credentials and their labels in stored order. Set up, update and remove credentials. | `js/apps/account-ui/src/routes.tsx` | default | skin | done |
+| PAGE-ACCT-03 | Device activity | Sessions with sign-out | `js/apps/account-ui/src/routes.tsx` | default | skin | done |
+| PAGE-ACCT-04 | Linked accounts | Find, link and unlink identity providers | `js/apps/account-ui/src/routes.tsx` | default | skin | done |
+| PAGE-ACCT-05 | Applications | Clients, consents and offline access | `js/apps/account-ui/src/routes.tsx` | default | skin | done |
+| PAGE-ACCT-06 | Groups | Direct and inherited memberships | `js/apps/account-ui/src/routes.tsx` | default | skin | done |
+| PAGE-ACCT-07 | Organizations | Waiting for U52. Organization memberships | `js/apps/account-ui/src/routes.tsx` | default | skin | missing |
+| PAGE-ACCT-08 | Resources | Waiting for U49. Share UMA resources and approve requests | `js/apps/account-ui/src/routes.tsx` | default | skin | missing |
+| PAGE-ACCT-09 | Verifiable credentials | Waiting for U59. Credentials that a wallet can fetch | `js/apps/account-ui/src/routes.tsx` | preview | skin | missing |
+| PAGE-ACCT-10 | Content | Extra modules in a customer theme's `content.json`. Hemlock has one theme. See CONF-10 in [decisions.md](decisions.md) | `js/apps/account-ui/src/root/Root.tsx` | default | skin | n/a |
 
 ## Admin console
 

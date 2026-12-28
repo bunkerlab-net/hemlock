@@ -1,0 +1,248 @@
+// The console's host: code flow with PKCE, then same-origin JSON requests.
+const { client, realm, api } = document.body.dataset
+const issuer = new URL(realm, location.origin), base = new URL(api, location.origin)
+const endpoint = name => new URL(`${issuer.href}/protocol/openid-connect/${name}`)
+const home = `${base.href}/`, key = `${client}:${issuer.href}`
+const redirect = new URLSearchParams(location.search).has('kc_locale')
+  ? `${home}?kc_locale=${encodeURIComponent(document.documentElement.lang)}` : home
+const pagePath = () => location.pathname.slice(base.pathname.length).replace(/\/+$/, '')
+const addressOf = page => (page ? base.href + page : home) + new URL(redirect).search
+const encode = new TextEncoder(), decode = new TextDecoder()
+const url64 = bytes => btoa(String.fromCharCode(...bytes)).replaceAll('/', '_').replaceAll('+', '-').replace(/=+$/, '')
+const random = () => url64(crypto.getRandomValues(new Uint8Array(32)))
+const failed = () => { document.querySelector('aside').hidden = false }
+let token, expires, timer, refreshing, leaving = false, retry = false
+
+async function login(action, again = false) {
+  if (leaving) return
+  leaving = true
+  clearTimeout(timer)
+  if (again && retry) return failed()
+  const state = random(), verifier = random()
+  const challenge = url64(new Uint8Array(await crypto.subtle.digest('SHA-256', encode.encode(verifier))))
+  const params = new URLSearchParams({ client_id: client, redirect_uri: redirect, response_type: 'code',
+    scope: 'openid', state, code_challenge_method: 'S256', code_challenge: challenge })
+  if (action) params.set('kc_action', action)
+  params.set('ui_locales', document.documentElement.lang)
+  sessionStorage.setItem(key, JSON.stringify({ state, verifier, page: pagePath(), retry: again }))
+  location.replace(`${endpoint('auth')}?${params}`)
+}
+
+async function exchange(fields) {
+  const response = await fetch(endpoint('token'), { method: 'POST', redirect: 'error', credentials: 'omit',
+    body: new URLSearchParams({ client_id: client, ...fields }) })
+  if (!response.ok) throw Error('Login expired')
+  token = await response.json()
+  const delay = Math.max(1000, token.expires_in * 1000 - Math.min(10000, token.expires_in * 200))
+  expires = Date.now() + delay
+  clearTimeout(timer)
+  if (!leaving) timer = setTimeout(refresh, delay)
+}
+
+function refresh() {
+  return refreshing ??= exchange({ grant_type: 'refresh_token', refresh_token: token.refresh_token })
+    .catch(() => login(null, true)).finally(() => { refreshing = null })
+}
+
+async function request({ method, path, body, action }) {
+  if (method === 'context') {
+    const { messages, locales, actions, light, dark } = document.body.dataset
+    const html = document.documentElement
+    const payload = token.access_token.split('.')[1].replaceAll('-', '+').replaceAll('_', '/')
+    const access = JSON.parse(decode.decode(Uint8Array.from(atob(payload), c => c.charCodeAt(0)))).resource_access ?? {}
+    const roles = Object.fromEntries(Object.entries(access).map(([key, value]) => [key, value.roles]))
+    return Response.json({ name: document.body.dataset.name, messages: JSON.parse(messages), locale: html.lang, rtl: html.dir === 'rtl',
+      locales: JSON.parse(locales), actions: JSON.parse(actions), roles, route: pagePath(),
+      palette: JSON.parse(matchMedia('(prefers-color-scheme: dark)').matches ? dark : light) })
+  }
+  if (method === 'language') {
+    location.replace(`${location.pathname}?kc_locale=${encodeURIComponent(path)}`)
+    return
+  }
+  if (method === 'login') return login(action)
+  if (method === 'logout') {
+    leaving = true
+    clearTimeout(timer)
+    const params = new URLSearchParams({ client_id: client, post_logout_redirect_uri: redirect })
+    token = null
+    location.replace(`${endpoint('logout')}?${params}`)
+    return
+  }
+  if (method === 'open') {
+    const url = new URL(path)
+    if (['https:', 'http:'].includes(url.protocol)) window.open(url, '_blank', 'noopener,noreferrer')
+    return
+  }
+  if (typeof path !== 'string' || !/^(?:$|\?|\/(?![\/\\]))/.test(path)) throw Error('Invalid address')
+  const url = new URL(base.href + path)
+  if (url.origin !== location.origin || !(url.pathname === base.pathname || url.pathname.startsWith(`${base.pathname}/`))) throw Error('Invalid address')
+  if (Date.now() >= expires) await refresh()
+  if (leaving) return
+  const headers = { Authorization: `Bearer ${token.access_token}`, Accept: 'application/json' }
+  if (body !== undefined) headers['Content-Type'] = 'application/json'
+  return fetch(url, { method, redirect: 'error', credentials: 'omit', headers, body: JSON.stringify(body) })
+}
+
+// The loader owns the controls in #access. The page's reading order starts just before them.
+let current, sections = []
+function labelNavigation() {
+  const buttons = [...document.querySelectorAll('#access button')]
+  const ids = []
+  for (const [path, name] of sections) {
+    const control = buttons.find(b => b.getAttribute('aria-label') === name)
+    if (!control) continue
+    control.id = `item-${control.dataset.id}`
+    if (path === current) control.setAttribute('aria-current', 'page')
+    else control.removeAttribute('aria-current')
+    ids.push(control.id)
+  }
+  document.querySelector('nav').setAttribute('aria-owns', ids.join(' '))
+}
+new MutationObserver(labelNavigation).observe(document.getElementById('access'), { childList: true })
+function describe({ description: content, navigation, route }) {
+  const reading = document.getElementById('reading'), status = document.getElementById('status')
+  reading.replaceChildren()
+  let group, message = ''
+  for (const [tag, text] of content) {
+    if (tag === 'status') { message = text; continue }
+    if (!['h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p', 'li', 'dt', 'dd'].includes(tag)) continue
+    const list = tag === 'li' ? 'ul' : tag === 'dt' || tag === 'dd' ? 'dl' : null
+    if (!list) group = null
+    else if (group?.localName !== list) {
+      group = document.createElement(list)
+      reading.append(group)
+    }
+    const node = document.createElement(tag)
+    node.textContent = text
+    ;(group ?? reading).append(node)
+  }
+  status.textContent = message
+  const changed = current !== undefined && current !== route
+  current = route
+  sections = navigation
+  if (pagePath() !== route) history[changed ? 'pushState' : 'replaceState'](null, '', addressOf(route))
+  queueMicrotask(() => {
+    labelNavigation()
+    if (changed) {
+      const heading = reading.querySelector('h1')
+      heading.tabIndex = -1
+      heading.focus({ preventScroll: true })
+    }
+  })
+}
+
+const widths = new Map(), context = document.createElement('canvas').getContext('2d')
+const calendar = new Intl.DateTimeFormat(document.documentElement.lang, { dateStyle: 'long', timeStyle: 'short' })
+
+function reply(e, handle, receive, values) {
+  const bytes = encode.encode(JSON.stringify(values))
+  const p = e.blood_alloc(bytes.length, 16)
+  try {
+    new Uint8Array(e.memory.buffer, p, bytes.length).set(bytes)
+    receive(handle, p, bytes.length)
+  } finally { e.blood_free(p, bytes.length) }
+}
+
+const words = new Intl.Segmenter(document.documentElement.lang, { granularity: 'word' })
+const letters = new Intl.Segmenter(document.documentElement.lang)
+let scale = devicePixelRatio
+document.fonts.addEventListener('loadingdone', () => { scale = 0; window.dispatchEvent(new Event('resize')) })
+window.addEventListener('popstate', () => { if (pagePath() !== current) location.reload() })
+
+function measure([size, weight, text]) {
+  if (text.length > 2048 || !(size > 0 && size <= 128 && weight >= 100 && weight <= 900)) return []
+  const key = `${size}:${weight}:${text}`
+  if (widths.has(key)) return widths.get(key)
+  context.font = `${weight} ${size}px system-ui,sans-serif`
+  const width = s => context.measureText(s).width
+  const result = [width(text)]
+  let end = 0
+  function part(s, w) {
+    end += encode.encode(s).length
+    result.push(end, w)
+  }
+  if (result[0] > 100) for (const { segment } of words.segment(text)) {
+    const w = width(segment)
+    if (w <= 100) part(segment, w)
+    else for (const letter of letters.segment(segment)) part(letter.segment, width(letter.segment))
+  }
+  if (widths.size >= 512) widths.delete(widths.keys().next().value)
+  widths.set(key, result)
+  return result
+}
+
+function take(e, handle) {
+  const n = e.console_request(handle, 0, 0)
+  if (!n) return
+  const ptr = e.blood_alloc(n, 16)
+  try {
+    e.console_request(handle, ptr, n)
+    return JSON.parse(decode.decode(new Uint8Array(e.memory.buffer, ptr, n)))
+  } finally { e.blood_free(ptr, n) }
+}
+
+async function dispatch(e, handle, data) {
+  if (data.description) describe(data)
+  if (!data.method) return
+  if (data.method !== 'open') document.querySelector('main').setAttribute('aria-busy', 'true')
+  let status = 0, bytes = new Uint8Array()
+  try {
+    const response = await request(data)
+    if (!response) return
+    if (response.status === 401) return login(null, true)
+    bytes = new Uint8Array(await response.arrayBuffer())
+    status = response.status
+    if (response.ok && response.url) retry = false
+  } catch { /* Network errors arrive as status zero. */ }
+  const n = Math.max(1, bytes.length)
+  const address = e.blood_alloc(n, 16)
+  document.querySelector('main').removeAttribute('aria-busy')
+  try {
+    new Uint8Array(e.memory.buffer, address, bytes.length).set(bytes)
+    e.console_reply(handle, status, address, bytes.length)
+  } finally { e.blood_free(address, n) }
+}
+
+async function start() {
+  if (issuer.origin !== location.origin || base.origin !== location.origin) throw Error('Invalid host')
+  const query = new URLSearchParams(location.search)
+  if (!query.has('code') && !query.has('error')) return login()
+  history.replaceState(null, '', redirect)
+  const prior = JSON.parse(sessionStorage.getItem(key))
+  sessionStorage.removeItem(key)
+  if (!prior && !query.has('state') && query.has('code')) return login()
+  if (!prior || query.get('state') !== prior.state || query.get('iss') !== issuer.href || query.has('error')) throw Error('Invalid login response')
+  retry = prior.retry
+  if (prior.page?.startsWith('/')) history.replaceState(null, '', addressOf(prior.page))
+  const [host] = await Promise.all([import('./host.js'), exchange({ grant_type: 'authorization_code', redirect_uri: redirect,
+    code: query.get('code'), code_verifier: prior.verifier })])
+  const instantiate = WebAssembly.instantiate
+  WebAssembly.instantiate = async (...args) => {
+    WebAssembly.instantiate = instantiate
+    const result = await instantiate(...args)
+    const e = result.instance.exports
+    return { module: result.module, instance: { exports: { ...e, step_surface(handle, ...args) {
+      if (scale !== devicePixelRatio) {
+        widths.clear()
+        scale = devicePixelRatio
+        e.console_metrics(handle, 0, 0)
+      }
+      let ready = e.step_surface(handle, ...args)
+      let data = ready && take(e, handle)
+      if (data?.dates) {
+        reply(e, handle, e.console_dates, data.dates.map(ms => calendar.format(ms)))
+        data = take(e, handle)
+      }
+      if (data?.measure) {
+        reply(e, handle, e.console_metrics, data.measure.slice(0, 512).map(measure))
+        ready = e.step_surface(handle, args[0], 1, 0, 0, 0, args[5], args[6])
+        data = ready && take(e, handle)
+      }
+      if (data) dispatch(e, handle, data).catch(failed)
+      return ready
+    } } } }
+  }
+  document.querySelector('main').id = 'surface'
+  await host.start({ captureScroll: true })
+}
+start().catch(failed)
