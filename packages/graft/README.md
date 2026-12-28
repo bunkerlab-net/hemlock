@@ -68,10 +68,11 @@ The mapper `saml-xpath-attribute-idp-mapper` has XPath 1.0 without variables, `i
 | Metadata | `/broker/{alias}/endpoint/descriptor` and the export in the admin API say what a SAML provider has to know about the realm |
 | Links | `kc_action=idp_link:ALIAS` asks the user, goes to the provider, and links the account that comes back, unless somebody else has it. The older address `/broker/{alias}/link` is off, as in a new Keycloak |
 
-When the first login runs `idp-add-organization-member`, the login can add the user to organizations linked to this provider.
-The link sets the type of membership. Only new accounts can become managed during the first login.
-Managed accounts created through a provider need an enabled provider linked to the organization to sign in.
+When the first login runs `idp-add-organization-member`, it adds the user to an organization. An invitation that began the login decides which one, if it has the address of the account.
+Otherwise it is the organization that the login is for: the one behind the address on the first page, the one with the domain of the address at the provider, or the only one of the provider. If none of these names one, all organizations of the provider count.
+The link sets the type of membership. An account that another organization manages does not become managed a second time.
 For an organization with domains, the address must match a domain. The user must also prove the address unless the provider has verified it.
+While an organization or the switch `organizationsEnabled` is off, the accounts that it manages count as disabled.
 
 ## To add a provider
 

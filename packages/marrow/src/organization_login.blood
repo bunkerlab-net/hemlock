@@ -5,12 +5,28 @@ pub fn any_enabled(realm_id: str) -> bool needs { sql.Db } fails { sql.Error } {
     sql"SELECT EXISTS (SELECT 1 FROM organization WHERE realm_id = $realm_id AND enabled)".scalar<bool>()?
 }
 
-/// The exact spelling wins, followed by the most specific wildcard.
-pub fn at_address(realm_id: str, email: str) -> Option<(plasma.Organization, plasma.OrganizationDomain)> needs { sql.Db } fails { sql.Error } {
-    let .Some(at) = (try email.rfind("@")).ok() else { return .None }
-    if at == 0 { return .None }
-    let .Some(name) = canonical_domain(email[at + 1..].clone()) else { return .None }
-    if name.starts_with("*.") { return .None }
+/// The managed memberships `user_group_member m` that shut an account out: the organization is off, or the realm does not
+/// use any. The caller adds whose they are.
+priv fn shut() -> sql.Query needs { sql.Db } {
+    let unused = if sql.Db.dialect() is .Postgres { sql"COALESCE(CAST(r.settings AS jsonb) ->> 'organizationsEnabled', 'false') <> 'true'" }
+        else { sql"COALESCE(json_extract(r.settings, '$$.organizationsEnabled'), 0) <> 1" }
+    sql"""
+        user_group_member m CROSS JOIN organization o CROSS JOIN realm r
+        WHERE m.membership_type = 'MANAGED' AND o.group_id = m.group_id AND r.id = o.realm_id AND (o.enabled = FALSE OR $unused)
+        """
+}
+
+/// Whether an organization that manages `user_account u` keeps the account out.
+fn shuts_out() -> sql.Query needs { sql.Db } { sql"EXISTS (SELECT 1 FROM ${shut()} AND m.user_id = u.id)" }
+
+/// Whether nobody may change the account, because the organization that manages it is off.
+pub fn is_frozen(realm_id: str, user_id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM ${shut()} AND m.user_id = $user_id AND o.realm_id = $realm_id".scalar<i64>()? > 0
+}
+
+/// The organization with the domain of an address. The exact spelling wins, followed by the most specific wildcard.
+pub fn at_address(realm_id: str, email: str) -> Option<plasma.Organization> needs { sql.Db } fails { sql.Error } {
+    let .Some(name) = host_of(email) else { return .None }
     let candidates: Vec<str> = [name.clone(), "*.$name"]
     let base = name
     while (try base.find(".")).ok() is .Some(i) {
@@ -18,57 +34,49 @@ pub fn at_address(realm_id: str, email: str) -> Option<(plasma.Organization, pla
         if !base.contains(".") { break }
         candidates.push("*.$base")
     }
-    let matches = with_domains(realm_id, candidates)?
-    for candidate in candidates {
-        for own in matches {
-            for domain in own.domains ?? [] {
-                if (domain.name ?? "") == candidate { return .Some((own.clone(), domain.clone())) }
-            }
-        }
-    }
-    .None
+    best_match(with_domains(realm_id, candidates)?, email)
 }
 
-pub fn can_sign_in(realm_id: str, user_id: str, provider: Option<str>) -> bool needs { sql.Db } fails { sql.Error } {
-    let managed = managed_ids(realm_id, user_id)?
-    if managed.is_empty() { return true }
-    if managed.len() != 1 { return false }
-    // Registration creates a local account. Only a broker account needs its provider to log in.
-    if provider.is_none() {
-        return sql"""
-            SELECT count(*) FROM organization WHERE realm_id = $realm_id AND id = ${managed[0]} AND enabled
-              AND NOT EXISTS (SELECT 1 FROM federated_identity WHERE user_id = $user_id)
-            """.scalar<i64>()? > 0
-    }
-    let alias = provider ?? ""
-    sql"""
-        SELECT count(*) FROM organization o JOIN organization_identity_provider l ON l.organization_id = o.id
-          JOIN identity_provider p ON p.id = l.identity_provider_id
-        WHERE o.realm_id = $realm_id AND o.enabled AND o.id = ${managed[0]}
-          AND p.realm_id = $realm_id AND p.enabled AND p.alias = $alias
-        """.scalar<i64>()? > 0
-}
-
-/// The most specific registered suffix wins. An exact domain beats a wildcard at the same depth.
-pub fn domain_of(organization: plasma.Organization, email: str) -> Option<str> {
+/// The domain of an address in the spelling of [[canonical_domain]].
+priv fn host_of(email: str) -> Option<str> {
     let at = (try email.rfind("@")).ok()?
     let host = canonical_domain(email[at + 1..].clone())?
-    let best: Option<str> = .None
+    if at == 0 || host.starts_with("*.") { .None } else { .Some(host) }
+}
+
+/// The domain of the organization that fits an address best, and how well. The one with the most parts wins, and an
+/// exact domain beats a wildcard with as many.
+priv fn rank(organization: plasma.Organization, host: str) -> (u64, Option<plasma.OrganizationDomain>) {
+    let best: Option<plasma.OrganizationDomain> = .None
     let depth: u64 = 0
     for domain in organization.domains ?? [] {
-        let name = canonical_domain(domain.name ?? "")?
+        let .Some(name) = canonical_domain(domain.name ?? "") else { continue }
         let is_wide = name.starts_with("*.")
         let bare = if is_wide { name[2..].clone() } else { name.clone() }
         if host != bare && !(is_wide && host.ends_with(".$bare")) { continue }
         let own = std.text.split(bare, ".").len() * 2 + if is_wide { 0 } else { 1 }
-        if own > depth { depth = own; best = domain.name.clone() }
+        if own > depth { depth = own; best = .Some(domain.clone()) }
+    }
+    (depth, best)
+}
+
+pub fn matching_domain(organization: plasma.Organization, email: str) -> Option<plasma.OrganizationDomain> { rank(organization, host_of(email)?).1 }
+
+pub fn best_match(all: Vec<plasma.Organization>, email: str) -> Option<plasma.Organization> {
+    let host = host_of(email)?
+    let best: Option<plasma.Organization> = .None
+    let depth: u64 = 0
+    for own in all {
+        let fit = rank(own, host).0
+        if fit > depth { depth = fit; best = .Some(own.clone()) }
     }
     best
 }
 
-/// The caller holds the user. If this returns true, a matching domain needs proof of the address.
-/// A later confirmation must still match the original provider, subject and account.
-pub fn enroll(realm_id: str, provider_id: str, subject: str, user: plasma.User, is_new: bool) -> bool needs { sql.Db } fails { sql.Error } {
+/// Makes somebody a member of the organizations of the provider that has just proved who they are, or only of `chosen`.
+/// The caller holds the user. If this returns true, a matching domain needs proof of the address. A later confirmation
+/// must still match the original provider, subject and account.
+pub fn enroll(realm_id: str, provider_id: str, subject: str, user: plasma.User, chosen: Option<str>) -> bool needs { sql.Db } fails { sql.Error } {
     let key = user.id ?? ""
     let .Some(provider) = marrow.broker.find(realm_id, provider_id)? else { return false }
     if !provider.enabled || (provider.link_only ?? false) { return false }
@@ -76,16 +84,17 @@ pub fn enroll(realm_id: str, provider_id: str, subject: str, user: plasma.User, 
     if !identities.any({ own => own.identity_provider == provider.alias && (own.user_id ?? "") == subject }) { return false }
     let needs_proof = false
     for link in provider.organization_links ?? [] {
-        if !(link.auto_membership ?? true) { continue }
         let id = link.organization_id ?? ""
+        if !(link.auto_membership ?? true) || (chosen.is_some() && chosen != .Some(id.clone())) { continue }
         let .Some(own) = find(realm_id, id)? else { continue }
         if !own.enabled || membership(realm_id, id, key)?.is_some() { continue }
-        let managed = link.membership_type == .Some("MANAGED")
-        if managed && !is_new { continue }
         if !(own.domains ?? []).is_empty() {
-            if domain_of(own, user.email ?? "").is_none() { continue }
+            if matching_domain(own, user.email ?? "").is_none() { continue }
             if !(user.email_verified ?? false) { needs_proof = true; continue }
         }
+        // Only one organization can manage an account.
+        let managed = link.membership_type == .Some("MANAGED")
+        if managed && !managed_ids(realm_id, key)?.is_empty() { continue }
         add_member(realm_id, id, key, if managed { .Managed } else { .Unmanaged })?
     }
     needs_proof

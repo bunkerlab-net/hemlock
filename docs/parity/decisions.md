@@ -177,9 +177,11 @@ A realm refuses these keys with a clear message (`packages/stem`), and the custo
 
 ## Organization selection
 
-Hemlock asks for proof of identity before it shows a list of organizations. A visitor who knows an email address cannot use the list to find out where the account belongs.
-If several organizations match, the choice completes the login. The client receives its code and the browser receives its session cookies at that point.
-A named organization scope selects that membership. The `organization:*` scope requests all enabled memberships.
+Hemlock lets the user choose an organization after the login has proved who they are, and before the consent page. The choice completes the login: the client receives its code and the browser its session cookies at that point.
+The page behind the address does not list the organizations. Everything else about it follows Keycloak: a managed member without a password goes to the provider that the account came from, a member with a password gets the password page, and a stranger follows the domain.
+
+An administrator who only manages organizations can invite any address. If an account has the address and the administrator may not view it, the invitation shows the name from the request instead of the name of the account. An invitation by user ID needs the right to view the user.
+Whoever deletes an organization must be allowed to manage each account that goes with it.
 
 When someone registers by invitation, Hemlock checks the password on submission. The registration page omits the empty list that a password validation script would fill in.
 

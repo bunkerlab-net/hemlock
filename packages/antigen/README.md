@@ -39,9 +39,19 @@ antigen.desk.open(stay, "LOGIN", { d, mut t =>
 })
 ```
 
-In a realm with enabled organizations, `organization` asks for the address first. The domain can send the browser to a linked provider.
+In a realm with enabled organizations, `organization` asks for the address first. The account and its organization decide what comes next:
+
+| Who | Next page |
+| --- | --- |
+| Somebody whose account is disabled, also through their organization | An error page |
+| A managed member without a password or passkey | The provider that the account came from |
+| A member with a password or passkey | The password page |
+| Anybody else, in a domain with `autoRedirect` | The provider of the domain |
+| Anybody else | The password page |
+
+The password page shows the providers of the organization that are not hidden. A login that began with an invitation can go on at any provider, and keeps the invitation.
 After authentication, `select-organization` asks which membership to use for a client that requests `organization`.
-An `ORGIVT` link lets an existing user confirm membership or a new user register. The realm's email verification policy still applies.
+An `ORGIVT` link lets an existing user confirm membership or a new user register, even if the realm has registration switched off. The realm's email verification policy still applies.
 With `requiresUserMembership` set to `true`, a user must be a member of the selected organization to finish the login.
 
 What the next units add, and where:
@@ -238,8 +248,8 @@ What callers must do for them:
 ## Two replicas at once
 
 - A TOTP code is stored when it is used, until its time is over. Only one login can store it. The time is that of the
-- Accepting an organization invitation and adding the member happen in one transaction. Only one browser can use the link, including when registration creates the account.
   database, so replicas agree on it.
+- Accepting an organization invitation and adding the member happen in one transaction. Only one browser can use the link, including when registration creates the account.
 - An HOTP counter and a list of recovery codes change only if nobody changed them since they were read.
 - `password.set` compares the stored passwords again when it has locked the user. If somebody changed them, it begins
   again.

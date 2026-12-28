@@ -1,16 +1,24 @@
 namespace antigen.step.organization
 
-/// A password page can follow without the username having selected an account.
+/// What somebody typed on the first page. The next page can follow without anybody having proved who they are.
 const ADDRESS: str = "HEMLOCK_ORGANIZATION_ADDRESS"
+/// The id of the organization that this login belongs to.
+pub const ORGANIZATION: str = "HEMLOCK_ORGANIZATION"
+/// If the address belongs to an account: the aliases of its providers, and the ids of its organizations.
+const LINKED: str = "HEMLOCK_ORGANIZATION_LINKED"
+const MEMBER_OF: str = "HEMLOCK_ORGANIZATION_MEMBER_OF"
 pub const ADMIT: str = "HEMLOCK_ORGANIZATION_PROVIDER"
 const REQUIRED: str = "HEMLOCK_ORGANIZATION_REQUIRED"
 pub const SUBJECT: str = "HEMLOCK_ORGANIZATION_SUBJECT"
+
+/// Credentials that are enough to begin a login without a provider.
+priv const FIRST_FACTORS: [str; 2] = [antigen.PASSWORD, antigen.PASSKEY]
 
 fn ready(p: antigen.passage.Passage) -> bool needs { sql.Db } fails { sql.Error } {
     p.rules.organizations && marrow.organization.any_enabled(p.rules.realm_id)?
 }
 
-fn start(mut p: antigen.passage.Passage, step: antigen.pathway.Step) -> antigen.step.Verdict needs { sql.Db } fails { sql.Error, antigen.passage.Stop } {
+fn start(mut p: antigen.passage.Passage, step: antigen.pathway.Step) -> antigen.step.Verdict needs { sql.Db, phenotype.kin.Kin } fails { sql.Error, antigen.Busy, antigen.passage.Stop } {
     if !ready(p)? || p.tab.state.authenticated_user_id.is_some() || p.note(ADDRESS).is_some() { return .Passed }
     if antigen.pathway.is_true(p.ways.setting(step, "requiresUserMembership")) { p.set_note(REQUIRED, "true") }
     let hint = p.wish("login_hint") ?? ""
@@ -18,7 +26,7 @@ fn start(mut p: antigen.passage.Passage, step: antigen.pathway.Step) -> antigen.
     antigen.step.form.open_username(mut p)
 }
 
-fn send(mut p: antigen.passage.Passage) -> antigen.step.Verdict needs { sql.Db } fails { sql.Error, antigen.passage.Stop } {
+fn send(mut p: antigen.passage.Passage) -> antigen.step.Verdict needs { sql.Db, phenotype.kin.Kin } fails { sql.Error, antigen.Busy, antigen.passage.Stop } {
     if p.request.has("cancel") { return antigen.step.form.cancel(mut p) }
     let address = plasma.java.trim(p.request.field("username") ?? "").to_owned()
     if address.is_empty() || plasma.java.length(address) > antigen.passage.MAX_USERNAME {
@@ -28,17 +36,127 @@ fn send(mut p: antigen.passage.Passage) -> antigen.step.Verdict needs { sql.Db }
     select(mut p, address)?
 }
 
-/// Decide from the domain alone. The next page must not depend on an account lookup.
-priv fn select(mut p: antigen.passage.Passage, address: str) -> antigen.step.Verdict needs { sql.Db } fails { sql.Error } {
+/// Goes to a provider if the account came from one or the domain says so. Everybody else gets the next step of the flow.
+/// The login of a disabled account ends here.
+priv fn select(mut p: antigen.passage.Passage, address: str) -> antigen.step.Verdict needs { sql.Db, phenotype.kin.Kin } fails { sql.Error, antigen.Busy, antigen.passage.Stop } {
     p.set_note(ADDRESS, address)
     p.set_note(antigen.passage.ATTEMPTED_USERNAME, address)
-    if !p.rules.organizations || p.note(antigen.passage.FORWARDED_ERROR).is_some() { return .Passed }
-    let .Some((own, domain)) = marrow.organization.at_address(p.rules.realm_id, address)? else { return .Passed }
-    if !own.enabled || !domain.auto_redirect { return .Passed }
+    let realm = p.rules.realm_id.clone()
+    let user: Option<plasma.User> = match antigen.passage.lookup(p.profile, address)? { .One(own) => .Some(own.clone()), .Nobody | .Several => .None }
+    let members: Vec<plasma.Organization> = []
+    let managed: Vec<str> = []
+    let linked: Vec<str> = []
+    if user is .Some(own) {
+        p.validate(own)?
+        let id = own.id ?? ""
+        members = [group.clone() for group in marrow.organization.of_user(realm, id, true)? if group.enabled]
+        if !members.is_empty() { managed = marrow.organization.managed_ids(realm, id)? }
+        linked = [link.identity_provider.clone() ?? "" for link in marrow.credential.identities(realm, id)?]
+        p.set_note(LINKED, std.json.encode(linked))
+        p.set_note(MEMBER_OF, std.json.encode([group.id.clone() ?? "" for group in members]))
+    }
+    let email = if address.contains("@") || user.is_none() { address.clone() } else if user is .Some(own) { own.email.clone() ?? "" } else { "" }
+    let .Some(own) = belongs_to(p, user.is_some(), members, managed, email)? else { return .Passed }
+    let id = own.id.clone() ?? ""
+    p.set_note(ORGANIZATION, id)
+    if p.note(antigen.passage.FORWARDED_ERROR).is_some() { return .Passed }
+    if user is .Some(known) {
+        let held = marrow.credential.list(realm, known.id ?? "", "")?
+        if held.any({ one => FIRST_FACTORS.any({ type => antigen.is_type(one, type) }) }) { return .Passed }
+        let homes: Vec<str> = []
+        for group in members {
+            if !managed.contains(group.id ?? "") { continue }
+            for provider in marrow.organization.providers(realm, group.id ?? "")? {
+                if provider.enabled && linked.contains(provider.alias ?? "") { homes.push(provider.alias.clone() ?? "") }
+            }
+        }
+        if homes.len() == 1 { return leave_for(homes[0], known.email ?? address) }
+    }
+    let .Some(domain) = marrow.organization.matching_domain(own, email) else { return .Passed }
+    if !domain.auto_redirect { return .Passed }
     let .Some(alias) = domain.identity_provider_alias else { return .Passed }
-    let .Some(provider) = marrow.broker.find_by_alias(p.rules.realm_id, alias)? else { return .Passed }
+    let .Some(provider) = marrow.broker.find_by_alias(realm, alias)? else { return .Passed }
     if !provider.enabled || (provider.link_only ?? false) || !(provider.organization_links ?? []).any({ link => link.organization_id == own.id }) { return .Passed }
-    .Ask { screen: antigen.screen.page(.Broker { alias, login_hint: .Some(address.clone()), is_silent: false }) }
+    leave_for(alias, address)
+}
+
+priv fn leave_for(alias: str, hint: str) -> antigen.step.Verdict {
+    .Ask { screen: antigen.screen.page(.Broker { alias: alias.clone(), login_hint: .Some(hint.clone()), is_silent: false }) }
+}
+
+/// The aliases of the organizations that the client names in its scopes. A scope without a name is an empty one, and
+/// `*` stands for all. `.None` if the client asks for no organization.
+priv fn asked(p: antigen.passage.Passage) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    for scope in (p.wish("scope") ?? "").split(" ") {
+        if scope == "organization" { out.push("") }
+        if scope.starts_with("organization:") { out.push(scope[13..].clone()) }
+    }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+/// The organization of a login: the one that the client asks for, the only one of the account, the one that manages the
+/// account, or the one with the domain.
+priv fn belongs_to(p: antigen.passage.Passage, is_known: bool, members: Vec<plasma.Organization>, managed: Vec<str>, email: str) -> Option<plasma.Organization>
+    needs { sql.Db } fails { sql.Error }
+{
+    let realm = p.rules.realm_id
+    if asked(p) is .Some(names) {
+        let wanted: Vec<plasma.Organization> = if names[0] == "*" { members } else if names[0].is_empty() { if members.len() == 1 { members } else { [] } }
+            else if is_known { [own.clone() for own in members if names.contains(own.alias ?? "")] } else { named(realm, names)? }
+        if wanted.len() == 1 { return .Some(wanted[0].clone()) }
+        if is_known { return marrow.organization.best_match(wanted, email) }
+    }
+    if members.len() == 1 { return .Some(members[0].clone()) }
+    if members.is_empty() { return at_domain(realm, email)? }
+    for own in members { if managed.contains(own.id ?? "") { return .Some(own.clone()) } }
+    marrow.organization.best_match(members, email)
+}
+
+priv fn named(realm: str, aliases: Vec<str>) -> Vec<plasma.Organization> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<plasma.Organization> = []
+    for alias in aliases { if marrow.organization.find_by_alias(realm, alias)? is .Some(own) && own.enabled { out.push(own.clone()) } }
+    out
+}
+
+priv fn at_domain(realm: str, email: str) -> Option<plasma.Organization> needs { sql.Db } fails { sql.Error } {
+    let own = marrow.organization.at_address(realm, email)?
+    if own is .Some(found) && found.enabled { own } else { .None }
+}
+
+priv fn is_of(gate: antigen.Gate, organization: Option<str>) -> bool { if organization is .Some(id) { gate.organizations.contains(id) } else { false } }
+
+/// The providers next to the form behind the address. Whoever has accounts at providers sees those. A stranger sees the
+/// providers of the organization alone if it shows any.
+fn offers(p: antigen.passage.Passage, all: Vec<antigen.Gate>, linked: Option<Vec<str>>) -> Vec<antigen.Gate> {
+    let organization = p.note(ORGANIZATION)
+    let accounts = linked ?? []
+    if !accounts.is_empty() {
+        let groups = (try std.json.decode<Vec<str>>(p.note(MEMBER_OF) ?? "[]")).ok() ?? []
+        return [own.clone() for own in all if (accounts.contains(own.alias) || own.shows_elsewhere && own.organizations.any({ id => groups.contains(id) }))
+            && (own.organizations.is_empty() || is_of(own, organization) || organization.is_none())]
+    }
+    if linked.is_none() && organization.is_some() {
+        let own = [gate.clone() for gate in all if is_of(gate, organization)]
+        return if own.is_empty() { [gate.clone() for gate in all if gate.organizations.is_empty()] } else { own }
+    }
+    [own.clone() for own in all if own.organizations.is_empty() || is_of(own, organization) || organization.is_none() && !own.needs_organization]
+}
+
+/// The accounts at providers of whoever has the address, or `.None` for a stranger.
+fn linked(p: antigen.passage.Passage) -> Option<Vec<str>> { if p.note(LINKED) is .Some(text) { (try std.json.decode<Vec<str>>(text)).ok() } else { .None } }
+
+/// Whether the client asks for one organization in which this user is no member. An earlier login does not do for it, and
+/// the page then belongs to that organization.
+fn is_outside(mut p: antigen.passage.Passage, user_id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    if !p.rules.organizations { return false }
+    let .Some(names) = asked(p) else { return false }
+    if names.len() != 1 || names[0].is_empty() || names[0] == "*" { return false }
+    let .Some(own) = marrow.organization.find_by_alias(p.rules.realm_id, names[0])? else { return false }
+    let id = own.id ?? ""
+    if !own.enabled || marrow.organization.membership(p.rules.realm_id, id, user_id)?.is_some() { return false }
+    p.set_note(ORGANIZATION, id)
+    true
 }
 
 /// The provider is checked again when its identity and the membership are stored together.
@@ -47,23 +165,30 @@ fn add(mut p: antigen.passage.Passage) -> antigen.step.Verdict {
     antigen.step.done()
 }
 
+/// The organization in which a first login through a provider can make somebody a member. `.None` stands for every
+/// organization of the provider whose domains fit.
+pub fn chosen(realm: str, tab: plasma.AuthenticationSession, provider: plasma.IdentityProvider, email: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    if tab.state.auth_notes.get_cloned(ORGANIZATION) is .Some(id) { return .Some(id) }
+    if at_domain(realm, email)? is .Some(own) { return own.id.clone() }
+    let links = provider.organization_links ?? []
+    if links.len() == 1 { return links[0].organization_id.clone() }
+    for scope in (tab.state.client_notes.get_cloned("scope") ?? "").split(" ") {
+        if scope.starts_with("organization:") && marrow.organization.find_by_alias(realm, scope[13..].clone())? is .Some(own) { return own.id.clone() }
+    }
+    .None
+}
+
 /// Check membership after authentication, when a refusal can name the selected organization.
 fn required(p: antigen.passage.Passage, user_id: str) -> Option<(str, str)> needs { sql.Db } fails { sql.Error } {
     if !p.has_flag(REQUIRED) { return .None }
     let realm = p.rules.realm_id
     let available = marrow.organization.of_user(realm, user_id, true)?
-    let selected = p.wish("kc.org")
-    let organization: Option<plasma.Organization> = if selected is .Some(id) { marrow.organization.find(realm, id)? } else { .None }
-    if organization.is_none() && p.note(ADDRESS) is .Some(address) {
-        if marrow.organization.at_address(realm, address)? is .Some((own, _domain)) { organization = .Some(own.clone()) }
+    let organization: Option<plasma.Organization> = .None
+    for note in [p.wish("kc.org"), p.note(ORGANIZATION)] {
+        if organization.is_none() && note is .Some(id) { organization = marrow.organization.find(realm, id)? }
     }
-    if organization.is_none() {
-        for scope in (p.wish("scope") ?? "").split(" ") {
-            if scope.starts_with("organization:") && scope != "organization:*" {
-                organization = marrow.organization.find_by_alias(realm, scope[13..].clone())?
-                break
-            }
-        }
+    if organization.is_none() && asked(p) is .Some(names) && !["", "*"].any({ name => names[0] == name }) {
+        organization = marrow.organization.find_by_alias(realm, names[0])?
     }
     if organization is .Some(own) {
         if own.enabled && available.any({ member => member.id == own.id }) { return .None }

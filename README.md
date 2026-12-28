@@ -78,17 +78,17 @@ For Kubernetes, use the Helm chart as the [deployment guide](docs/deployment.md#
 Set `organizationsEnabled` to `true` in the realm. Use `/admin/realms/{realm}/organizations` to add an organization and its domains.
 Link its identity provider before you set `identityProviderAlias` and `autoRedirect` on a domain. A wildcard such as `*.example.org` matches `example.org` and its subdomains.
 
-Give administrators separate permissions for users, groups and identity providers.
+An administrator with `manage-organizations` manages organizations, their groups and invitations. Memberships, roles and providers need the rights for users, roles and identity providers as well.
 Set `requiresUserMembership` on the `organization` step to require membership for login.
 If the client requests `organization`, a user with several memberships chooses one after authentication.
 
 Removing a managed member or deleting the organization deletes the managed account. Unmanaged accounts stay.
+While an organization is disabled, its managed members cannot sign in, and administrators cannot edit their accounts.
 
 To invite someone, configure SMTP for the realm. Send `email` as form data to `POST /admin/realms/{realm}/organizations/{org-id}/members/invite-user`.
-Enable registration for new accounts. To revoke the invitation, delete it at `organizations/{org-id}/invitations/{id}`.
-An existing account joins as an unmanaged member. A new account is managed and can sign in with its local password.
+To revoke the invitation, delete it at `organizations/{org-id}/invitations/{id}`.
+An existing account joins as an unmanaged member. A new account is managed. It can register even if the realm has registration switched off, or sign in with an identity provider.
 Registration leaves the address unverified. Enable `verifyEmail` in the realm to require verification.
-A managed account created through an identity provider must sign in through the organization's provider.
 
 Clients can request `organization` for one membership, `organization:alias` for a named one or `organization:*` for all enabled memberships.
 A refresh keeps the selected membership. After the user leaves that organization, the client must ask the user to sign in again.
