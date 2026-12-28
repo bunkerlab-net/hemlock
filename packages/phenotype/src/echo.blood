@@ -1,0 +1,131 @@
+/// Changes of users that a directory has to hear of.
+///
+/// A directory cannot take part in a transaction, so a change goes in three steps:
+///
+/// 1. The transaction runs once as a rehearsal and is rolled back. That shows what would change, after every check.
+/// 2. [[reflect]] sends the difference to the directory, or refuses it because the store may not write.
+/// 3. The transaction runs for real, with [[Root.settle]] at its end.
+///
+/// From just before the first write until the end of step 3 the row is in doubt, and whoever finds the user then reads the
+/// whole entry again. So a step that fails or never comes leaves nothing that stays different.
+namespace phenotype.echo
+
+/// A user at one moment, with their roles and groups.
+pub struct Figure { pub user: plasma.User, pub bond: marrow.kin.Bond }
+
+pub fn Figure.of(realm_id: str, id: str) -> Option<Figure> needs { sql.Db } fails { sql.Error } {
+    let user = marrow.user.find(realm_id, id)? ?? return .None
+    let bonds = marrow.kin.bonds(realm_id, [id.clone()])?
+    .Some(Figure { user, bond: bonds.remove(id) ?? marrow.kin.Bond {} })
+}
+
+/// What a transaction would do to a user.
+pub struct Rehearsed { pub before: Option<Figure>, pub after: Option<Figure> }
+
+/// Runs `change` in a transaction that is always rolled back, and returns what it did to the user with this id. `change`
+/// gets the transaction for `provide { sql.InTx(tx) }`, and its failures are the ones that the real change would have.
+///
+/// Blood wants the call in a function of its own, outside of any other block.
+@inline
+pub fn rehearse(realm_id: str, id: str, change: |u64| -> () fails E) -> Rehearsed needs { sql.Db } fails { sql.Error, E } {
+    let tx_id = sql.Db.begin(.Immediate)?
+    defer { let _ = (try sql.Db.rollback(tx_id)).ok() }
+    let before = provide { sql.InTx(tx_id) } { Figure.of(realm_id, id)? }
+    change(tx_id)?
+    let after = provide { sql.InTx(tx_id) } { Figure.of(realm_id, id)? }
+    Rehearsed { before, after }
+}
+
+/// A new password in plain text. `is_own` says that the user chose it, and no administrator.
+pub struct NewPassword { pub text: str, pub is_own: bool }
+
+/// Why a directory keeps what it has. Nothing was changed here either.
+@derive(Eq, Show)
+pub enum Unwritten {
+    /// The store or a mapper may not write what changed.
+    ReadOnly,
+    /// The directory said no. `why` is for the log and for administrators.
+    Refused { why: str },
+    /// The directory does not accept this password.
+    BadPassword { why: str },
+    /// Somebody else in a directory has the username or the address.
+    Taken,
+}
+
+/// What a transaction writes down once the directory has a change.
+pub struct Root {
+    pub user_id: str,
+    pub store_id: str,
+    /// What [[marrow.kin.doubt]] left in the row, or 0 for a new user.
+    pub token: i64,
+    pub directory_id: str,
+    pub dn: str,
+    pub is_new: bool = false,
+    pub is_copy: bool = false,
+    /// Whether the directory has the password, so that none may stay here.
+    pub holds_password: bool = false,
+    /// Roles and groups that the directory has now, with the mappers that bring them.
+    pub roles: Vec<marrow.kin.Link> = [],
+    pub groups: Vec<marrow.kin.Link> = [],
+}
+
+/// Tells the directory of the user about a change that a rehearsal has shown, and about a new password. `.None` says that
+/// no directory has a part in it. Never call it inside of a transaction.
+pub fn reflect(plan: phenotype.plan.Plan, seen: Rehearsed, password: Option<NewPassword>) -> Option<Root>
+    needs { sql.Db, phenotype.kin.Kin } fails { sql.Error, phenotype.kin.Away, Unwritten }
+{
+    if plan.stores.is_empty() { return .None }
+    if seen.after is .Some(after) { if seen.before is .Some(before) { reserve(plan, .Some(before.user), after.user)? } else { reserve(plan, .None, after.user)? } }
+    phenotype.kin.Kin.reflect(plan, seen, password)?
+}
+
+/// Writes down what the directory has, in the transaction of the change and at its end.
+pub fn Root.settle(r: Root, realm_id: str, now: i64) needs { sql.Db } fails { sql.Error } {
+    marrow.kin.anchor(realm_id, marrow.kin.Anchor {
+        id: r.user_id.clone(), store_id: r.store_id.clone(), token: r.token, directory_id: r.directory_id.clone(), dn: r.dn.clone(), is_new: r.is_new, is_copy: r.is_copy,
+        drops_password: r.holds_password, roles: r.roles.clone(), groups: r.groups.clone(),
+    }, now)?
+}
+
+/// Call it when the transaction failed after [[reflect]]. A new entry goes away again, and the row of a known user is in
+/// doubt already.
+pub fn undo(plan: phenotype.plan.Plan, root: Option<Root>) needs { phenotype.kin.Kin } {
+    if root is .Some(own) { if own.is_new { phenotype.kin.Kin.uproot(plan, own) } }
+}
+
+/// Whether a password for this user is stored here. A store that writes nothing back may keep passwords of its own.
+pub fn keeps_password_here(plan: phenotype.plan.Plan, user: plasma.User) -> bool {
+    let .Some(store) = phenotype.kin.store_of(plan, user) else { return true }
+    phenotype.kin.setting(store.component, "editMode") == .Some("UNSYNCED")
+}
+
+/// Whether the password policy of the realm counts for this user. A directory that takes passwords has its own.
+pub fn follows_policy(plan: phenotype.plan.Plan, user: plasma.User) -> bool {
+    let .Some(store) = phenotype.kin.store_of(plan, user) else { return true }
+    phenotype.kin.setting(store.component, "editMode") != .Some("WRITABLE") || (phenotype.kin.setting(store.component, "validatePasswordPolicy") ?? "").eq_ignore_ascii_case("true")
+}
+
+/// The store that new users of this realm go into.
+pub fn nursery(plan: phenotype.plan.Plan) -> Option<view marrow.kin.Store> from { plan } {
+    let place = plan.stores.find_index { own =>
+        marrow.component.is_open(own.component) && phenotype.kin.setting(own.component, "editMode") == .Some("WRITABLE")
+            && (phenotype.kin.setting(own.component, "syncRegistrations") ?? "").eq_ignore_ascii_case("true")
+    } ?? return .None
+    plan.stores.get_view(place)
+}
+
+/// The id of a new user. Someone whom a store does not import has the name in it.
+pub fn id_for(plan: phenotype.plan.Plan, username: str, fresh: str) -> str {
+    let .Some(store) = nursery(plan) else { return fresh.clone() }
+    if (phenotype.kin.setting(store.component, "importEnabled") ?? "true").eq_ignore_ascii_case("true") { return fresh.clone() }
+    "f:${store.component.id ?? ""}:$username"
+}
+
+/// Refuses a new name or address that somebody in a directory has, whether they have been here or not.
+priv fn reserve(plan: phenotype.plan.Plan, before: Option<view plasma.User>, after: plasma.User) needs { sql.Db, phenotype.kin.Kin } fails { sql.Error, phenotype.kin.Away, Unwritten } {
+    let (old_name, old_address) = if before is .Some(own) { (own.username.clone() ?? "", own.email.clone() ?? "") } else { ("", "") }
+    let name = after.username ?? ""
+    if !name.is_empty() && plasma.java.lower(name) != plasma.java.lower(old_name) { if phenotype.kin.find_by_username(plan, name)? is .Some(other) { if other.id != after.id { fail Unwritten.Taken } } }
+    let address = after.email ?? ""
+    if !address.is_empty() && !plan.rules.duplicate_emails && plasma.java.lower(address) != plasma.java.lower(old_address) { for other in phenotype.kin.find_by_email(plan, address)? { if other.id != after.id { fail Unwritten.Taken } } }
+}

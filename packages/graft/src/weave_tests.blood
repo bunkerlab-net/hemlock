@@ -1,0 +1,198 @@
+namespace graft
+
+/// A store that writes, with the attributes that people change.
+fn add_writing_store(realm: str, id: str, more: [(str, str)]) needs { sql.Db } fails { sql.Error } {
+    let config = settings([
+        ("connectionUrl", "ldap://directory"), ("usersDn", PEOPLE), ("bindDn", "cn=admin"), ("bindCredential", "secret"), ("uuidLDAPAttribute", "entryUUID"), ("editMode", "WRITABLE"),
+        ("usernameLDAPAttribute", "uid"), ("rdnLDAPAttribute", "uid"), ("userObjectClasses", "inetOrgPerson"), ("syncRegistrations", "true"),
+    ])
+    for (name, value) in more { config.insert(name.clone(), [value.clone()]) }
+    marrow.component.create(realm, id, plasma.Component { name: .Some(id.clone()), provider_id: .Some("ldap"), provider_type: .Some(marrow.component.USER_STORAGE), config: .Some(move config) })?
+    for own in [("username", "uid", "true"), ("email", "mail", "false"), ("firstName", "givenName", "true"), ("lastName", "sn", "true"), ("phone", "telephoneNumber", "false")] {
+        add_mapper(realm, id, "user-attribute-ldap-mapper", own.0, [("user.model.attribute", own.0.clone()), ("ldap.attribute", own.1.clone()), ("is.mandatory.in.ldap", own.2.clone()), ("read.only", "false")])?
+    }
+}
+
+priv fn rehearse(realm: str, id: str, patch: plasma.User) -> phenotype.echo.Rehearsed needs { sql.Db } fails { sql.Error } {
+    phenotype.echo.rehearse(realm, id, { tx => provide { sql.InTx(tx) } { marrow.user.update(realm, id, patch)? } })?
+}
+
+/// Changes a user in the three steps. Without `finishes` the last one never comes, as when a replica dies. It says
+/// `done`, `here`, `read-only`, `refused` or `away`.
+fn change(realm: str, id: str, patch: plasma.User, finishes: bool) -> str needs { sql.Db, phenotype.kin.Kin } fails { sql.Error, phenotype.Refused } {
+    let plan = phenotype.plan.load(realm)?
+    let root = phenotype.echo.reflect(plan, rehearse(realm, id, patch)?, .None) catch {
+        phenotype.kin.Away {} => return "away",
+        phenotype.echo.Unwritten.ReadOnly => return "read-only",
+        phenotype.echo.Unwritten.Refused { .. } | phenotype.echo.Unwritten.BadPassword { .. } | phenotype.echo.Unwritten.Taken => return "refused",
+        e => fail e,
+    }
+    if !finishes { return "lost" }
+    marrow.user.update(realm, id, patch)?
+    if root is .Some(own) { own.settle(realm, 1_000)?; return "done" }
+    "here"
+}
+
+fn words(grove: std.sync.Shared<std.sync.Mutex<vial.Orchard>>, uid: str, name: str) -> str { std.sync.Shared.with_mutex(grove) { mut o => std.text.join(o.values("uid=$uid,$PEOPLE", name), ",") } }
+
+fn set_password(realm: str, id: str, text: str) -> str needs { sql.Db, phenotype.kin.Kin } fails { sql.Error, phenotype.Refused } {
+    let plan = phenotype.plan.load(realm)?
+    let own = phenotype.echo.Figure.of(realm, id)? ?? fail sql.Error.NotFound
+    let root = phenotype.echo.reflect(plan, phenotype.echo.Rehearsed { before: .Some(own.clone()), after: .Some(own) }, .Some(phenotype.echo.NewPassword { text: text.clone(), is_own: true })) catch {
+        phenotype.kin.Away {} => return "away",
+        phenotype.echo.Unwritten.ReadOnly => return "read-only",
+        phenotype.echo.Unwritten.Refused { .. } | phenotype.echo.Unwritten.BadPassword { .. } | phenotype.echo.Unwritten.Taken => return "refused",
+        e => fail e,
+    }
+    if root is .Some(done) { done.settle(realm, 1_000)?; return "done" }
+    "here"
+}
+
+test "each edit mode lets through what it may" {
+    let grove = plant_grove()
+    defer std.sync.Shared.release_mutex(move grove)
+    plant_person(grove, "ann", "pw", [])
+    provide { std.sys.Host, std.Log.Null, spleen.Vault.Empty, InGrove(grove) } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } {
+            provide { graft.kinship.Live } {
+                let _ = marrow.migrate()?
+                for (realm, mode) in [("read", "READ_ONLY"), ("write", "WRITABLE"), ("keep", "UNSYNCED")] {
+                    plant_realm(realm)?
+                    add_writing_store(realm, "hall-$realm", [("editMode", mode.clone())])?
+                    assert log_in(realm, "ann", "pw")? == "right"
+                }
+                let new_name = plasma.User { last_name: .Some("Bell") }
+
+                let reader = row_of("read", "ann")?.id ?? ""
+                assert change("read", reader, new_name, true)? == "read-only" && row_of("read", "ann")?.last_name == .Some("Person")
+                assert set_password("read", reader, "new")? == "read-only"
+                // What no mapper knows belongs to this server.
+                assert change("read", reader, plasma.User { enabled: .Some(false) }, true)? == "here"
+
+                let keeper = row_of("keep", "ann")?.id ?? ""
+                assert change("keep", keeper, new_name, true)? == "here" && row_of("keep", "ann")?.last_name == .Some("Bell") && words(grove, "ann", "sn") == "Person"
+                assert set_password("keep", keeper, "new")? == "here"
+
+                let writer = row_of("write", "ann")?.id ?? ""
+                assert change("write", writer, new_name, true)? == "done" && words(grove, "ann", "sn") == "Bell"
+                assert set_password("write", writer, "new")? == "done" && log_in("write", "ann", "new")? == "right" && log_in("write", "ann", "pw")? == "wrong"
+
+                // A name that is part of the DN renames the entry, and the user stays the same.
+                assert change("write", writer, plasma.User { username: .Some("anna") }, true)? == "done" && words(grove, "anna", "sn") == "Bell"
+                assert log_in("write", "anna", "new")? == "right" && row_of("write", "anna")?.id == .Some(writer.clone()) && value_of(row_of("write", "anna")?, "LDAP_ENTRY_DN") == "uid=anna,$PEOPLE"
+
+                // Nobody moves a user to another entry by hand.
+                let forged = std.BTreeMap.new<str, Vec<str>>()
+                forged.insert("LDAP_ID", ["00000000-0000-4000-8000-000000000000"])
+                assert change("write", writer, plasma.User { attributes: .Some(forged) }, true)? == "read-only"
+            }
+        }
+    }
+}
+
+test "a change that stops halfway is settled by the next reading" {
+    let grove = plant_grove()
+    defer std.sync.Shared.release_mutex(move grove)
+    plant_person(grove, "ann", "pw", [])
+    provide { std.sys.Host, std.Log.Null, spleen.Vault.Empty, InGrove(grove) } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } {
+            provide { graft.kinship.Live } {
+                let _ = marrow.migrate()?
+                plant_realm("r1")?
+                add_writing_store("r1", "hall", [])?
+                assert log_in("r1", "ann", "pw")? == "right"
+                let id = row_of("r1", "ann")?.id ?? ""
+                let plan = phenotype.plan.load("r1")?
+
+                // Nothing changes on either side while the directory is away.
+                sky(grove, .Storm)
+                assert change("r1", id, plasma.User { last_name: .Some("Lost") }, true)? == "away" && row_of("r1", "ann")?.last_name == .Some("Person")
+                assert set_password("r1", id, "new")? == "away"
+                sky(grove, .Fair)
+                assert words(grove, "ann", "sn") == "Person" && log_in("r1", "ann", "pw")? == "right"
+
+                // The directory has it and the row does not, so whoever finds the user reads all of the entry.
+                assert change("r1", id, plasma.User { last_name: .Some("Bell") }, false)? == "lost"
+                assert words(grove, "ann", "sn") == "Bell" && row_of("r1", "ann")?.last_name == .Some("Person")
+                assert (phenotype.kin.find(plan, id, stem.key.wall_ms())? ?? plasma.User {}).last_name == .Some("Bell")
+
+                // Two changes at once: the row believes neither, and asks.
+                let first = phenotype.echo.reflect(plan, rehearse("r1", id, plasma.User { last_name: .Some("One") })?, .None)? ?? fail sql.Error.NotFound
+                let second = phenotype.echo.reflect(plan, rehearse("r1", id, plasma.User { last_name: .Some("Two") })?, .None)? ?? fail sql.Error.NotFound
+                marrow.user.update("r1", id, plasma.User { last_name: .Some("Two") })?
+                second.settle("r1", stem.key.wall_ms())?
+                marrow.user.update("r1", id, plasma.User { last_name: .Some("One") })?
+                first.settle("r1", stem.key.wall_ms())?
+                assert (phenotype.kin.find(plan, id, stem.key.wall_ms())? ?? plasma.User {}).last_name == .Some("Two")
+            }
+        }
+    }
+}
+
+test "a new user gets an entry, and none is left behind" {
+    let grove = plant_grove()
+    defer std.sync.Shared.release_mutex(move grove)
+    plant_person(grove, "taken", "pw", [])
+    provide { std.sys.Host, std.Log.Null, spleen.Vault.Empty, InGrove(grove) } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } {
+            provide { graft.kinship.Live } {
+                let _ = marrow.migrate()?
+                plant_realm("r1")?
+                add_writing_store("r1", "hall", [])?
+                let plan = phenotype.plan.load("r1")?
+                let bea = plasma.User { id: .Some("bea-id"), username: .Some("bea"), email: .Some("bea@example.org"), first_name: .Some("Bea"), enabled: .Some(true) }
+                let seen = phenotype.echo.Rehearsed { before: .None, after: .Some(phenotype.echo.Figure { user: bea.clone(), bond: marrow.kin.Bond {} }) }
+                let password: Option<phenotype.echo.NewPassword> = .Some(phenotype.echo.NewPassword { text: "secret", is_own: true })
+
+                let root = phenotype.echo.reflect(plan, seen, password)? ?? fail sql.Error.NotFound
+                // Without a family name the directory still gets the one that it insists on.
+                assert words(grove, "bea", "givenName") == "Bea" && words(grove, "bea", "sn") == " "
+                phenotype.echo.undo(plan, .Some(root))
+                assert words(grove, "bea", "givenName") == ""
+
+                let again = phenotype.echo.reflect(plan, seen, password)? ?? fail sql.Error.NotFound
+                marrow.user.create("r1", "bea-id", bea, 0)?
+                again.settle("r1", stem.key.wall_ms())?
+                assert row_of("r1", "bea")?.federation_link == .Some("hall") && log_in("r1", "bea", "secret")? == "right" && marrow.credential.list("r1", "bea-id", "")?.is_empty()
+
+                // A name in the directory is taken, also before its owner has logged in here.
+                let thief = phenotype.echo.Rehearsed { before: .None, after: .Some(phenotype.echo.Figure { user: plasma.User { id: .Some("t"), username: .Some("taken") }, bond: marrow.kin.Bond {} }) }
+                let is_taken = try { let _ = phenotype.echo.reflect(plan, thief, .None)?; false } catch { phenotype.echo.Unwritten.Taken => true, _ => false }
+                assert is_taken && row_of("r1", "taken")?.id != .Some("t") && words(grove, "taken", "mail") == "taken@example.org"
+            }
+        }
+    }
+}
+
+test "groups that only the directory decides about change there" {
+    let grove = plant_grove()
+    defer std.sync.Shared.release_mutex(move grove)
+    plant_person(grove, "ann", "pw", [])
+    provide { std.sys.Host, std.Log.Null, spleen.Vault.Empty, InGrove(grove) } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } {
+            provide { graft.kinship.Live } {
+                let _ = marrow.migrate()?
+                plant_realm("r1")?
+                add_writing_store("r1", "hall", [])?
+                add_mapper("r1", "hall", "group-ldap-mapper", "groups", [("groups.dn", CIRCLES), ("mode", "LDAP_ONLY"), ("membership.ldap.attribute", "member"), ("membership.attribute.type", "DN")])?
+                marrow.group.create("r1", .None, "desk", plasma.Group { name: .Some("desk") })?
+                assert log_in("r1", "ann", "pw")? == "right"
+                let id = row_of("r1", "ann")?.id ?? ""
+                let plan = phenotype.plan.load("r1")?
+                let member = "uid=ann,$PEOPLE"
+
+                let joining = phenotype.echo.rehearse("r1", id, { tx => provide { sql.InTx(tx) } { marrow.user.join_group("r1", id, "desk", .Unmanaged)? } })?
+                let root = phenotype.echo.reflect(plan, joining, .None)? ?? fail sql.Error.NotFound
+                marrow.user.join_group("r1", id, "desk", .Unmanaged)?
+                root.settle("r1", stem.key.wall_ms())?
+                assert std.sync.Shared.with_mutex(grove, { mut o => o.values("cn=desk,$CIRCLES", "member") }).contains(member)
+                assert log_in("r1", "ann", "pw")? == "right" && marrow.group.of_user("r1", id, marrow.Page.all())?.len() == 1
+
+                let leaving = phenotype.echo.rehearse("r1", id, { tx => provide { sql.InTx(tx) } { marrow.user.leave_group("r1", id, "desk")? } })?
+                let _ = phenotype.echo.reflect(plan, leaving, .None)?
+                assert !std.sync.Shared.with_mutex(grove, { mut o => o.values("cn=desk,$CIRCLES", "member") }).contains(member)
+                assert log_in("r1", "ann", "pw")? == "right" && marrow.group.of_user("r1", id, marrow.Page.all())?.is_empty()
+            }
+        }
+    }
+}

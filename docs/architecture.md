@@ -81,7 +81,7 @@ A browser finds its login by a signed cookie, and its session by a signed token 
 
 ## Users from directories
 
-A realm can take users from LDAP directories and Kerberos servers. Each is a component of the kind `UserStorageProvider`, a *store*, and each user of one has a row in `user_account` like everybody else. So sessions, tokens, groups, roles, policies and searches read one table, and only a few places know that stores exist.
+A realm can take users from LDAP directories. Each is a component of the kind `UserStorageProvider`, a *store*, and each user of one has a row in `user_account` like everybody else. So sessions, tokens, groups, roles, policies and searches read one table, and only a few places know that stores exist.
 
 **One way to find a user.** `phenotype.kin` finds users by name, address or id, and nothing outside of `phenotype` and `marrow` may look for a username or an address in the table itself. It reads the database first. If the plan of the realm has no store, that is the end, and nothing costs more than before. Otherwise it asks the service `phenotype.Kin`, which `graft` answers:
 
@@ -98,11 +98,25 @@ A row remembers when it was read (`seen_at`). `cachePolicy` says how old it may 
 
 **What a login costs.** With an imported user, in one directory that has no group mapper: one search and one bind. The search uses a connection that is kept. The bind has a connection of its own, because a connection with a user's rights must serve nothing else. Each mapper for groups or roles adds one search, and none if it reads `memberOf` for a user without groups. In the database it is one round trip more than for a local user if nothing has changed, and one transaction if something has. An unknown name costs one search for each store.
 
-**Changes** go to the directory first and to the database after it, never inside of a transaction. If the second half fails, the next reading brings the row in line, because the directory is right about what it holds. The password of such a user is only in the directory, unless `editMode` is `UNSYNCED` and somebody has set one here.
+**Changes** go to the directory first and to the database after it, never inside of a transaction. `phenotype.echo` has the only way to do it, in three steps:
 
-**Several replicas.** Two of them can meet a new user at the same moment. Both insert a row, the unique username lets one of them win, and the other one reads that row. Connections, and what a replica knows about a directory that is down, are in memory and can be lost at any time. A sync holds the lease `sync:STORE` and renews it with each page, so one runs at a time, by hand or on schedule. If its replica dies, the next one begins within a minute.
+1. The transaction runs as a rehearsal and is rolled back. Every check of rights, names and the user profile has its say here, before a directory hears of anything.
+2. The user before and after it are compared, with their roles and groups. The difference goes to the directory, or is refused if the store or a mapper may not write.
+3. The transaction runs for real.
 
-**A directory that is slow or down.** A login that waits for one holds a worker, so it takes a place of `trocar.Clamp` first, like those that wait for identity providers. One directory gets half of the places, all other servers together three quarters, and a quarter of the workers never waits for any. Everything that a login asks of one directory has 10 seconds together. A directory that did not answer is left alone for 5 seconds, so the next logins hear at once that it is away.
+Just before the first write the row gets a random mark, and step 3 removes the mark only if it is still the same. A row with a mark is read again as a whole by whoever finds the user next. So a replica that dies halfway, a directory that stops answering and two changes at once all end with what the directory has. The caller hears of every failure. An entry for a new user whom the database then refuses is deleted again, and the log names it if that fails too.
+
+| `editMode` | A field that a mapper knows | The password |
+|---|---|---|
+| `READ_ONLY` | Cannot change | Cannot change |
+| `WRITABLE` | Changes in the directory | Is only in the directory, which has its own policy unless `validatePasswordPolicy` is on |
+| `UNSYNCED` | Changes here, until a sync | Is stored here from the first change on, and counts alone from then on |
+
+New users go into the first store that has `syncRegistrations` and `WRITABLE`. A role or a group goes to the directory if its mapper is in the mode `LDAP_ONLY`.
+
+**Several replicas.** Two of them can meet a new user at the same moment. Both insert a row, the unique username lets one of them win, and the other one reads that row. Connections, and what a replica knows about a directory that is down, are in memory and can be lost at any time.
+
+**A directory that is slow or down.** A login that waits for one holds a worker, so it takes a place of `trocar.Clamp` first, like those that wait for identity providers. One directory gets half of the places, all other servers together three quarters, and a quarter of the workers never waits for any. A login waits 5 seconds at most for one answer. Changes have the same limits. A directory that did not answer is left alone for 5 seconds, so the next logins hear at once that it is away.
 
 | Who logs in while a directory is away | What happens |
 |---|---|
@@ -111,7 +125,7 @@ A row remembers when it was read (`seen_at`). `cachePolicy` says how old it may 
 | A user of another directory with a lower priority | The same, because the name could belong to the first one |
 | Somebody who has a session | Goes on with the row as it is |
 
-**Secrets.** The bind password is a setting of the component, or `${vault.key}`. No answer of the admin API and no log line has it, and it goes only to the address and the account that it was stored for.
+**Secrets.** The bind password is a setting of the component, or `${vault.key}`. No log line has it.
 
 ## Admin API
 

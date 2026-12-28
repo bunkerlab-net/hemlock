@@ -1,0 +1,399 @@
+/// Turns changes of users into changes of their entries. [[phenotype.echo]] says when.
+///
+/// Every refusal comes before the first write, as far as it can be known. A directory that fails in the middle leaves the
+/// row in doubt, and the next reading of the entry settles it.
+namespace graft.weave
+
+/// The changes of one entry while the mappers add to them. The key is the attribute in lower case.
+priv struct Skein { of: std.BTreeMap<str, trocar.Attribute> }
+
+priv fn Skein.put(mut s: Skein, move attribute: trocar.Attribute) { s.of.insert(std.text.ascii_lower_str(attribute.name), move attribute) }
+
+priv fn same(a: str, b: str) -> bool { std.text.eq_ignore_ascii_case(a, b) }
+
+priv fn text_of(own: Option<str>) -> Vec<str> { if own is .Some(text) && !text.is_empty() { [text.clone()] } else { [] } }
+
+/// The fields of a user that are no attributes, by the names that mappers have for them.
+priv const FIELDS: [str; 6] = ["username", "email", "firstName", "lastName", "enabled", "emailVerified"]
+
+/// The values of a field or an attribute. Case counts for attributes only.
+priv fn values_of(user: plasma.User, name: str) -> Vec<str> {
+    match plasma.java.lower(name) {
+        "username" => text_of(user.username),
+        "email" => text_of(user.email),
+        "firstname" => text_of(user.first_name),
+        "lastname" => text_of(user.last_name),
+        "enabled" => ["${user.enabled ?? false}"],
+        "emailverified" => ["${user.email_verified ?? false}"],
+        _ => (user.attributes ?? std.BTreeMap.new()).get_cloned(name) ?? [],
+    }
+}
+
+/// The names of what differs between two versions of a user.
+priv fn differences(before: plasma.User, after: plasma.User) -> Vec<str> {
+    let out = [name.clone() for name in FIELDS if values_of(before, name) != values_of(after, name)]
+    let names = std.BTreeSet.new<str>()
+    for user in [before.clone(), after.clone()] { if user.attributes is .Some(all) { for name in all.keys_cloned() { names.insert(name.clone()) } } }
+    for name in names.to_vec_cloned() { if values_of(before, name) != values_of(after, name) { out.push(name.clone()) } }
+    out
+}
+
+/// Attributes that only a directory may set.
+priv fn is_internal(name: str) -> bool { name == marrow.kin.DIRECTORY_ID || name == marrow.kin.ENTRY_DN || name == graft.mapper.KERBEROS_PRINCIPAL }
+
+/// Changes a list of members. `done` is the answer that says that there is nothing to do. Returns whether the directory
+/// insists on a member and this was the last one.
+fn touch(o: graft.kinship.Opened, dn: trocar.Dn, changes: Vec<trocar.Change>, done: trocar.ResultCode) -> bool needs { graft.Conduit } fails { graft.store.Misfit, phenotype.echo.Unwritten } {
+    let _ = graft.Conduit.stitch(o.line, .Modify { dn: dn.clone(), changes: changes.clone() }) catch {
+        trocar.Busy {} => fail graft.store.Misfit { why: "too many logins wait for other servers" }
+        fault => {
+            let code = fault.code() ?? fail graft.store.Misfit { why: "$fault" }
+            if code == done { return false }
+            if code.is_schema_violation() && done == .NoSuchAttribute { return true }
+            fail phenotype.echo.Unwritten.Refused { why: "$fault" }
+        }
+    }
+    false
+}
+
+/// Runs a change, and tells a refusal of the directory from a directory that is away.
+fn sew(o: graft.kinship.Opened, stitch: graft.Stitch) -> trocar.Dn needs { graft.Conduit } fails { graft.store.Misfit, phenotype.echo.Unwritten } {
+    graft.Conduit.stitch(o.line, stitch) catch {
+        trocar.Busy {} => fail graft.store.Misfit { why: "too many logins wait for other servers" }
+        fault => if fault.code().is_some() || fault is .BadName | .EmptyCredential { fail phenotype.echo.Unwritten.Refused { why: "$fault" } } else { fail graft.store.Misfit { why: "$fault" } }
+    }
+}
+
+/// A random number that no other change has.
+priv fn new_token() -> i64 needs { std.sys.Random } fails { graft.store.Misfit } {
+    let bytes = try std.sys.Random.bytes(7)
+    let .Ok(own) = bytes else { fail graft.store.Misfit { why: "the operating system gave no random bytes" } }
+    let out: i64 = 0
+    for byte in own { out = out * 256 + byte.to_i64() }
+    out + 2
+}
+
+/// The entry of a user as it is now.
+priv fn entry_of(o: graft.kinship.Opened, user: plasma.User) -> Option<graft.store.Leaf> needs { graft.Conduit } fails { graft.store.Misfit } {
+    let id = values_of(user, marrow.kin.DIRECTORY_ID).get_cloned(0) ?? ""
+    let search = o.rules.by_id(id) ?? return .None
+    let found = graft.store.look_up(o.line, search)?
+    if found.cut_short && found.entries.is_empty() { fail graft.store.Misfit { why: "the server stopped before it answered" } }
+    let entry = found.entries.get_cloned(0) ?? return .None
+    .Some(o.rules.leaf(entry)?)
+}
+
+/// The values that a mapper writes for a user. An attribute that the directory insists on gets its usual value.
+priv fn mapped_attribute(mapper: plasma.Component, user: plasma.User) -> trocar.Attribute {
+    let texts = values_of(user, graft.store.setting(mapper, "user.model.attribute") ?? "")
+    if texts.is_empty() && graft.store.is_on(mapper, "is.mandatory.in.ldap") {
+        if graft.store.filled(mapper, "attribute.default.value") is .Some(usual) { texts.push(usual) } else if trocar.is_true(.Some(graft.store.setting(mapper, "attribute.force.default") ?? "true")) { texts.push(" ") }
+    }
+    trocar.Attribute.from_texts(graft.store.setting(mapper, "ldap.attribute") ?? "", texts, graft.store.is_on(mapper, "is.binary.attribute"))
+}
+
+priv fn full_name(o: graft.kinship.Opened, mapper: plasma.Component, user: plasma.User) -> trocar.Attribute {
+    let attribute = graft.mapper.full_name_attribute(mapper)
+    let is_name = same(attribute, o.rules.rdn_attribute) && !graft.store.is_on(mapper, "read.only")
+    let name = trocar.FullName { first: user.first_name.clone(), last: user.last_name.clone() }
+    trocar.Attribute.from_texts(attribute, [name.to_text(if is_name { user.username.clone() } else { .None })], false)
+}
+
+/// Refuses changes that a store without the right to write cannot take.
+priv fn check_reading_store(o: graft.kinship.Opened, plan: phenotype.plan.Plan, changed: Vec<str>) fails { phenotype.echo.Unwritten } {
+    let is_ours = o.rules.mode == .Unsynced && o.rules.imports
+    if is_ours { return }
+    if !o.rules.imports && !changed.is_empty() { fail phenotype.echo.Unwritten.ReadOnly }
+    let held: Vec<str> = ["username"]
+    for mapper in o.rules.mappers {
+        match graft.mapper.Kind.of(mapper) {
+            .Attribute | .FixedAttribute => held.push(graft.store.setting(mapper, "user.model.attribute") ?? ""),
+            .FullName => held.append_move(["firstName", "lastName"]),
+            _ => (),
+        }
+    }
+    // A confirmed address belongs to who confirmed it, and a username that is an address follows it.
+    if plan.rules.email_as_username || held.any({ name => same(name, "emailVerified") }) { held.push("email") }
+    for name in changed { if held.any({ own => same(own, name) }) { fail phenotype.echo.Unwritten.ReadOnly } }
+}
+
+/// What a writable store has to change in the entry.
+priv fn spin(o: graft.kinship.Opened, leaf: graft.store.Leaf, before: plasma.User, after: plasma.User, changed: Vec<str>) -> Skein fails { phenotype.echo.Unwritten } {
+    let out = Skein { of: std.BTreeMap.new() }
+    let written: Vec<str> = []
+    for mapper in o.rules.mappers {
+        match graft.mapper.Kind.of(mapper) {
+            .Attribute => {
+                let name = graft.store.setting(mapper, "user.model.attribute") ?? ""
+                if !changed.any({ own => same(own, name) }) { continue }
+                if graft.store.is_on(mapper, "read.only") {
+                    // The next reading would take the change back.
+                    if graft.mapper.follows(o.rules, mapper) { fail phenotype.echo.Unwritten.ReadOnly }
+                    continue
+                }
+                out.put(mapped_attribute(mapper, after))
+                written.push(name)
+            }
+            .FixedAttribute => {
+                let name = graft.store.setting(mapper, "user.model.attribute") ?? ""
+                if changed.any({ own => same(own, name) }) { fail phenotype.echo.Unwritten.ReadOnly }
+            }
+            .FullName => if !graft.store.is_on(mapper, "read.only") && changed.any({ own => own == "firstName" || own == "lastName" }) {
+                out.put(full_name(o, mapper, after))
+                written.append_move(["firstName", "lastName"])
+            },
+            .AccountControl => {
+                if changed.contains("enabled") {
+                    let control = trocar.UserAccountControl.parse(leaf.first("userAccountControl")) catch { trocar.BadNumber {} => fail phenotype.echo.Unwritten.Refused { why: "userAccountControl is no number" } }
+                    let next = if after.enabled ?? false { control.without(trocar.UAC_ACCOUNT_DISABLED) } else { control.with(trocar.UAC_ACCOUNT_DISABLED) }
+                    out.put(trocar.Attribute.of_text("userAccountControl", next.to_text()))
+                    written.push("enabled")
+                }
+                put_password_time(mut out, before, after)
+            }
+            .LdsAccountControl => {
+                if changed.contains("enabled") {
+                    out.put(trocar.Attribute.of_text("msDS-UserAccountDisabled", if after.enabled ?? false { "FALSE" } else { "TRUE" }))
+                    written.push("enabled")
+                }
+                put_password_time(mut out, before, after)
+            }
+            _ => (),
+        }
+    }
+    if !o.rules.imports { for name in changed { if !written.any({ own => same(own, name) }) { fail phenotype.echo.Unwritten.ReadOnly } } }
+    out
+}
+
+/// Active Directory asks for a new password at the next login when this time is 0.
+priv fn put_password_time(mut into: Skein, before: plasma.User, after: plasma.User) {
+    let (had, has) = ((before.required_actions ?? []).contains("UPDATE_PASSWORD"), (after.required_actions ?? []).contains("UPDATE_PASSWORD"))
+    if had != has { into.put(trocar.Attribute.of_text("pwdLastSet", if has { "0" } else { "-1" })) }
+}
+
+/// One role or group that comes to an entry or leaves it.
+priv struct Tie { circle: graft.rights.Circle, id: str, name: str, is_new: bool }
+
+/// What changes in the groups and roles that only the directory decides about. It refuses to take away what a mapper keeps
+/// giving.
+priv fn ties(o: graft.kinship.Opened, before: marrow.kin.Bond, after: marrow.kin.Bond) -> Vec<Tie> needs { sql.Db } fails { sql.Error, graft.store.Misfit, phenotype.echo.Unwritten } {
+    let out: Vec<Tie> = []
+    for mapper in o.rules.mappers {
+        let kind = graft.mapper.Kind.of(mapper)
+        let is_group = kind == .Groups || kind == .FixedGroup
+        if !is_group && kind != .Roles && kind != .FixedRole { continue }
+        let (old, new) = if is_group { (before.groups.clone(), after.groups.clone()) } else { (before.roles.clone(), after.roles.clone()) }
+        let lost = [link.id.clone() for link in old if link.mapper_id == mapper.id && !new.any({ own => own.id == link.id })]
+        if kind == .FixedGroup || kind == .FixedRole {
+            if !lost.is_empty() { fail phenotype.echo.Unwritten.Refused { why: "a mapper gives this to every user of the store" } }
+            continue
+        }
+        let circle = graft.rights.Circle.of(o.rules, mapper)?
+        if circle.mode != .LdapOnly {
+            if !lost.is_empty() { fail phenotype.echo.Unwritten.Refused { why: "Not possible to delete LDAP ${if is_group { "group" } else { "role" }} mappings as mapper mode is READ_ONLY" } }
+            continue
+        }
+        let given = [link.id.clone() for link in new if link.is_own && !old.any({ own => own.id == link.id && own.is_own })]
+        if lost.is_empty() && given.is_empty() { continue }
+        if o.rules.mode != .Writable { fail phenotype.echo.Unwritten.ReadOnly }
+        for (id, name) in graft.circles.named_in(o.realm_id, circle, given)? { out.push(Tie { circle: circle.clone(), id: id.clone(), name: name.clone(), is_new: true }) }
+        for (id, name) in graft.circles.named_in(o.realm_id, circle, lost)? { out.push(Tie { circle: circle.clone(), id: id.clone(), name: name.clone(), is_new: false }) }
+    }
+    out
+}
+
+/// Brings groups and roles to the entry, and notes them for the row.
+priv fn tie(o: graft.kinship.Opened, leaf: graft.store.Leaf, all: Vec<Tie>, mut root: phenotype.echo.Root) needs { graft.kinship.Tools } fails { sql.Error, graft.store.Misfit, phenotype.echo.Unwritten } {
+    for own in all {
+        let c = own.circle
+        let member = c.member_value(leaf) ?? fail phenotype.echo.Unwritten.Refused { why: "the entry of the user has no ${c.user_attribute}" }
+        if !own.is_new {
+            if graft.circles.entry_named(o, c, own.name)? is .Some(dn) { graft.circles.drop_member(o, c, dn, member)? }
+            continue
+        }
+        let dn = graft.circles.plant(o, c, own.id, own.name)?
+        graft.circles.add_member(o, c.membership_attribute, dn, member)?
+        let link = marrow.kin.Link { id: own.id.clone(), mapper_id: .Some(c.id.clone()) }
+        if c.is_group { root.groups.push(link) } else { root.roles.push(link) }
+    }
+}
+
+/// Sets the password of an entry, and what Active Directory wants to know about it.
+priv fn set_password(o: graft.kinship.Opened, leaf: graft.store.Leaf, user: plasma.User, own: phenotype.echo.NewPassword) needs { graft.Conduit } fails { graft.store.Misfit, phenotype.echo.Unwritten } {
+    let control: Option<graft.mapper.Kind> = .None
+    let hints = false
+    for mapper in o.rules.mappers {
+        let kind = graft.mapper.Kind.of(mapper)
+        if kind != .AccountControl && kind != .LdsAccountControl { continue }
+        control = .Some(kind)
+        // An administrator may set a password that the policy of the directory would refuse.
+        hints = own.is_own && graft.store.is_on(mapper, "ldap.password.policy.hints.enabled")
+    }
+    let _ = sew(o, .Password { dn: leaf.dn.clone(), password: own.text.clone(), way: o.rules.password_way, hints }) catch {
+        phenotype.echo.Unwritten.Refused { why } => fail phenotype.echo.Unwritten.BadPassword { why }
+        e => fail e,
+    }
+    let .Some(kind) = control else { return }
+    let must_change = (user.required_actions ?? []).contains("UPDATE_PASSWORD")
+    let changes: Vec<trocar.Change> = [trocar.Change.replace(trocar.Attribute.of_text("pwdLastSet", if must_change { "0" } else { "-1" }))]
+    let is_enabled = user.enabled ?? false
+    if kind == .AccountControl {
+        let old = trocar.UserAccountControl.parse(leaf.first("userAccountControl")) catch { trocar.BadNumber {} => trocar.UserAccountControl { bits: trocar.UAC_NORMAL_ACCOUNT } }
+        changes.push(trocar.Change.replace(trocar.Attribute.of_text("userAccountControl", old.after_password_change(is_enabled).to_text())))
+    } else if is_enabled { changes.push(trocar.Change.replace(trocar.Attribute.of_text("msDS-UserAccountDisabled", "FALSE"))) }
+    let _ = sew(o, .Modify { dn: leaf.dn.clone(), changes })?
+}
+
+/// Changes the entry of a known user.
+priv fn change(plan: phenotype.plan.Plan, o: graft.kinship.Opened, before: phenotype.echo.Figure, after: phenotype.echo.Figure, password: Option<phenotype.echo.NewPassword>) -> Option<phenotype.echo.Root>
+    needs { graft.kinship.Tools } fails { sql.Error, graft.store.Misfit, phenotype.echo.Unwritten }
+{
+    let changed = differences(before.user, after.user)
+    if changed.any({ name => is_internal(name) }) { fail phenotype.echo.Unwritten.ReadOnly }
+    if o.rules.mode != .Writable { check_reading_store(o, plan, changed)? }
+    if password.is_some() && o.rules.mode == .ReadOnly { fail phenotype.echo.Unwritten.ReadOnly }
+    let sets_password = password.is_some() && o.rules.mode == .Writable
+    let all = ties(o, before.bond, after.bond)?
+    let may_write = o.rules.mode == .Writable
+    let acts = (before.user.required_actions ?? []).contains("UPDATE_PASSWORD") != (after.user.required_actions ?? []).contains("UPDATE_PASSWORD")
+    if !may_write || (changed.is_empty() && all.is_empty() && !sets_password && !acts) { return .None }
+    let leaf = entry_of(o, before.user)? ?? fail phenotype.echo.Unwritten.Refused { why: "the user is gone from the directory" }
+    let skein = spin(o, leaf, before.user, after.user, changed)?
+    if skein.of.is_empty() && all.is_empty() && !sets_password { return .None }
+    // The id of a copy has the name.
+    if !o.rules.imports && changed.contains("username") { fail phenotype.echo.Unwritten.ReadOnly }
+
+    let user_id = before.user.id.clone() ?? ""
+    let token = new_token()?
+    let root = phenotype.echo.Root { user_id: user_id.clone(), store_id: o.rules.id.clone(), token, directory_id: leaf.id.clone(), dn: "" }
+    let first = skein.of.remove(std.text.ascii_lower_str(o.rules.rdn_attribute))
+    let target = leaf.dn.clone()
+    if first is .Some(attribute) {
+        let name = attribute.to_texts(false).get_cloned(0) ?? fail phenotype.echo.Unwritten.Refused { why: "the entry needs a value for ${o.rules.rdn_attribute}" }
+        let old = leaf.dn.first() ?? fail phenotype.echo.Unwritten.Refused { why: "the entry has no name" }
+        if old.value(o.rules.rdn_attribute) != .Some(name.clone()) {
+            let rdn = old.to_owned()
+            rdn.set(o.rules.rdn_attribute, name) catch { trocar.BadDn { .. } => fail phenotype.echo.Unwritten.Refused { why: "the name cannot be part of a DN" } }
+            target = (leaf.dn.parent() ?? trocar.Dn.root()).with_first(move rdn)
+        }
+    }
+    marrow.kin.doubt(o.realm_id, user_id, token)?
+    if target != leaf.dn {
+        let got = sew(o, .Rename { old: leaf.dn.clone(), new: target.clone() })?
+        // The name was taken, so the directory chose another one. The next reading brings it here.
+        if got != target { root.token = 0 }
+        leaf.dn = got
+    }
+    let changes = [trocar.Change.replace(skein.of.get_cloned(key) ?? trocar.Attribute.new(key, [])) for key in skein.of.keys_cloned()]
+    if !changes.is_empty() { let _ = sew(o, .Modify { dn: leaf.dn.clone(), changes })? }
+    tie(o, leaf, all, mut root)?
+    if sets_password { if password is .Some(own) { set_password(o, leaf, after.user, own)?; root.holds_password = true } }
+    root.dn = leaf.dn.as_text().to_owned()
+    .Some(root)
+}
+
+/// The text of a fixed value for new entries. `RANDOM` in it becomes one that nobody guesses.
+priv fn fixed_text(pattern: str) -> str needs { std.sys.Random } fails { graft.store.Misfit } {
+    let out = ""
+    let rest = pattern.clone()
+    loop {
+        let start = rest.find("$${") ?? break
+        let end = rest.find_from("}", start) ?? break
+        out.push(rest[..start])
+        let word = rest[start + 2..end].clone()
+        if word == "RANDOM" {
+            let bytes = try std.sys.Random.bytes(24)
+            let .Ok(own) = bytes else { fail graft.store.Misfit { why: "the operating system gave no random bytes" } }
+            out.push(std.enc.base64_str(own, .Url))
+        } else { out.push(word) }
+        rest = rest[end + 1..].clone()
+    }
+    out.push(rest)
+    out
+}
+
+/// Makes an entry for a new user.
+priv fn enrol(o: graft.kinship.Opened, own: phenotype.echo.Figure, password: Option<phenotype.echo.NewPassword>) -> phenotype.echo.Root
+    needs { graft.kinship.Tools } fails { sql.Error, graft.store.Misfit, phenotype.echo.Unwritten }
+{
+    let all = ties(o, marrow.kin.Bond {}, own.bond)?
+    let skein = Skein { of: std.BTreeMap.new() }
+    for mapper in o.rules.mappers {
+        match graft.mapper.Kind.of(mapper) {
+            .Attribute => skein.put(mapped_attribute(mapper, own.user)),
+            .FullName => skein.put(full_name(o, mapper, own.user)),
+            .FixedEntryAttribute => skein.put(trocar.Attribute.from_texts(graft.store.setting(mapper, "ldap.attribute.name") ?? "", [fixed_text(graft.store.setting(mapper, "ldap.attribute.value") ?? "")?], false)),
+            _ => (),
+        }
+    }
+    let first = skein.of.get_cloned(std.text.ascii_lower_str(o.rules.rdn_attribute)) ?? fail phenotype.echo.Unwritten.Refused { why: "no mapper gives a new entry its ${o.rules.rdn_attribute}" }
+    let name = first.to_texts(false).get_cloned(0) ?? fail phenotype.echo.Unwritten.Refused { why: "a new entry needs a value for ${o.rules.rdn_attribute}" }
+    let dn = o.rules.nursery_dn.child(o.rules.rdn_attribute, name) catch { trocar.BadDn { .. } => fail phenotype.echo.Unwritten.Refused { why: "the name cannot be part of a DN" } }
+    let attributes: Vec<trocar.Attribute> = [trocar.Attribute.new("objectClass", [std.bytes.of_str(name) for name in o.rules.object_classes])]
+    for key in skein.of.keys_cloned() { if skein.of.get_cloned(key) is .Some(attribute) { if !attribute.values.is_empty() { attributes.push(attribute) } } }
+    let _ = sew(o, .Add { dn: dn.clone(), attributes })?
+    // From here on the entry goes away again if anything fails.
+    try { finish_entry(o, own, dn, all, password)? } catch {
+        graft.store.Misfit { why } => { cut_down(o, dn); fail graft.store.Misfit { why } }
+        phenotype.echo.Unwritten.ReadOnly => { cut_down(o, dn); fail phenotype.echo.Unwritten.ReadOnly }
+        phenotype.echo.Unwritten.Refused { why } => { cut_down(o, dn); fail phenotype.echo.Unwritten.Refused { why } }
+        phenotype.echo.Unwritten.BadPassword { why } => { cut_down(o, dn); fail phenotype.echo.Unwritten.BadPassword { why } }
+        phenotype.echo.Unwritten.Taken => { cut_down(o, dn); fail phenotype.echo.Unwritten.Taken }
+        problem => { cut_down(o, dn); fail problem }
+    }
+}
+
+priv fn finish_entry(o: graft.kinship.Opened, own: phenotype.echo.Figure, dn: trocar.Dn, all: Vec<Tie>, password: Option<phenotype.echo.NewPassword>) -> phenotype.echo.Root
+    needs { graft.kinship.Tools } fails { sql.Error, graft.store.Misfit, phenotype.echo.Unwritten }
+{
+    let search = o.rules.search([])
+    search.base = dn.clone()
+    search.scope = .Base
+    let entry = graft.store.look_up(o.line, search)?.entries.get_cloned(0) ?? fail phenotype.echo.Unwritten.Refused { why: "the store does not find its own new users, so its filter does not fit" }
+    let leaf = o.rules.leaf(entry)?
+    let root = phenotype.echo.Root {
+        user_id: own.user.id.clone() ?? "", store_id: o.rules.id.clone(), token: 0, directory_id: leaf.id.clone(), dn: leaf.dn.as_text().to_owned(), is_new: true, is_copy: !o.rules.imports,
+    }
+    if password is .Some(text) { set_password(o, leaf, own.user, text)?; root.holds_password = true }
+    tie(o, leaf, all, mut root)?
+    root
+}
+
+/// Deletes an entry that nobody got to use. If that fails, the log says which one is left.
+priv fn cut_down(o: graft.kinship.Opened, dn: trocar.Dn) needs { graft.Conduit, std.Log } {
+    let why: str = try { let _ = sew(o, .Delete { dn: dn.clone() })?; return } catch {
+        graft.store.Misfit { why } => why
+        phenotype.echo.Unwritten.Refused { why } => why
+        phenotype.echo.Unwritten.BadPassword { why } => why
+        phenotype.echo.Unwritten.ReadOnly | phenotype.echo.Unwritten.Taken => "it may not write"
+    }
+    std.Log.error("the entry of a user who was not created is left in a directory", [.Str("hemlock.realm_id", o.realm_id), .Str("hemlock.store", o.rules.name), .Str("ldap.dn", dn.as_text().to_owned()), .Str("error.message", why)])
+}
+
+/// What [[phenotype.echo.reflect]] asks. The store of a known user takes part, and for a new one the store that registers.
+pub fn reflect_in(plan: phenotype.plan.Plan, store: marrow.kin.Store, seen: phenotype.echo.Rehearsed, password: Option<phenotype.echo.NewPassword>) -> Option<phenotype.echo.Root>
+    needs { graft.kinship.Tools } fails { sql.Error, graft.store.Misfit, phenotype.echo.Unwritten }
+{
+    let .Some(before) = seen.before else {
+        let .Some(own) = seen.after else { return .None }
+        return .Some(enrol(graft.kinship.open(plan, store)?, own, password)?)
+    }
+    let is_open = marrow.component.is_open(store.component)
+    let .Some(after) = seen.after else {
+        if !is_open { return .None }
+        let o = graft.kinship.open(plan, store)?
+        if o.rules.mode != .Writable { return .None }
+        if entry_of(o, before.user)? is .Some(leaf) { let _ = sew(o, .Delete { dn: leaf.dn.clone() })? }
+        return .None
+    }
+    if !is_open {
+        if password.is_some() || !differences(before.user, after.user).is_empty() { fail phenotype.echo.Unwritten.ReadOnly }
+        return .None
+    }
+    change(plan, graft.kinship.open(plan, store)?, before, after, password)?
+}
+
+pub fn uproot_in(plan: phenotype.plan.Plan, store: marrow.kin.Store, root: phenotype.echo.Root) needs { graft.kinship.Tools } fails { graft.store.Misfit } {
+    let o = graft.kinship.open(plan, store)?
+    cut_down(o, graft.store.dn(root.dn, "the name of a new user")?)
+}
