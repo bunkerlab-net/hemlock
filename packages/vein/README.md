@@ -31,6 +31,7 @@ Start a new endpoint with [`hilum`](../hilum/README.md), and get the `Address` f
 
 An invitation for a new account uses `GET /realms/{realm}/protocol/openid-connect/registrations`.
 The `token` parameter binds the address on the form to the invitation.
+The new account is a managed member with a local password. Registration leaves `emailVerified` set to `false`.
 
 ### Account API
 

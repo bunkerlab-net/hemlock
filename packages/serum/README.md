@@ -117,6 +117,7 @@ An administrator cannot change a client whose service account has admin rights t
 
 The realm switch `organizationsEnabled` opens `/organizations` for administrators with organization permissions.
 Membership lists also require access to users. Linking a provider requires `manage-identity-providers`.
+Mapping realm and client roles to an organization group also requires access to the group.
 `GET /organizations/{org-id}/invitations` lists invitations without the links that recipients use to join.
 
 ## What is not there yet

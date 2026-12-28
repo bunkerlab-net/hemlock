@@ -28,6 +28,7 @@ The functions are grouped by entity, for example `marrow.client.find`. They decl
 - `organization.of_user` lists the organizations of one account, including disabled ones.
   Pass `true` as its third argument to omit their attributes.
 - Call `organization.accept` in the transaction that checks the account or creates it. The invitation is good for one address and one organization.
+  Pass `.Managed` for an account created during registration. Existing accounts join as unmanaged members.
 
 ## Transactions
 

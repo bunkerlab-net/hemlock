@@ -40,7 +40,8 @@ antigen.desk.open(stay, "LOGIN", { d, mut t =>
 ```
 
 In a realm with enabled organizations, `organization` asks for the address first. The domain can send the browser to a linked provider.
-The required action `select-organization` lets a user choose a membership for the client. `ORGIVT` links require confirmation or registration.
+After authentication, `select-organization` asks which membership to use for a client that requests `organization`.
+An `ORGIVT` link lets an existing user confirm membership or a new user register. The realm's email verification policy still applies.
 With `requiresUserMembership` set to `true`, a user must be a member of the selected organization to finish the login.
 
 What the next units add, and where:

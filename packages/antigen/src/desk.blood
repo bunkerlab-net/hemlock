@@ -87,17 +87,21 @@ pub fn Tray.report(mut t: Tray, error: str) {
 }
 
 /// Opens a desk for a request, runs `body`, and sends the events and the cookies. An event is stored before
-/// the answer goes out.
-pub fn open(stay: hilum.Stay, type: str, body: |Desk, mut Tray| -> Result<aorta.Reply, aorta.Fault> from { body }) -> aorta.Reply
-    needs { sql.Db, aorta.Genome, hilum.Memory, hilum.Trail, antigen.Library, std.Log, std.sys.Clock, std.sys.Random } fails { aorta.Fault }
-{
-    let volume = antigen.open(stay.realm(), stay.estate.version) catch {
+priv fn volume_of(stay: hilum.Stay) -> std.sync.Shared<antigen.Volume> needs { sql.Db, antigen.Library, aorta.Genome, std.Log } fails { aorta.Fault } {
+    antigen.open(stay.realm(), stay.estate.version) catch {
         antigen.Unreadable { what } => {
             std.Log.error("nobody can log in because a setting cannot be read: $what", [.Str("hemlock.realm", stay.estate.name), .Str("http.request.id", stay.visit.request_id)])
             fail aorta.Fault.internal()
         }
         problem => fail hilum.trouble(stay.visit, problem),
     }
+}
+
+/// the answer goes out.
+pub fn open(stay: hilum.Stay, type: str, body: |Desk, mut Tray| -> Result<aorta.Reply, aorta.Fault> from { body }) -> aorta.Reply
+    needs { sql.Db, aorta.Genome, hilum.Memory, hilum.Trail, antigen.Library, std.Log, std.sys.Clock, std.sys.Random } fails { aorta.Fault }
+{
+    let volume = volume_of(stay)?
     defer std.sync.Shared.release(move volume)
     let ring = ring_of(stay)?
     defer ring.release()
@@ -291,7 +295,7 @@ pub fn Desk.known(d: Desk, mut t: Tray) -> Option<antigen.passage.Known> needs {
     if t.has_looked { return t.known.clone() }
     t.has_looked = true
     let .Some(cookie) = t.crumbs.get(.Identity) else { return .None }
-    t.known = d.known_by(cookie)?
+    t.known = known_by(d.stay, d.volume, d.ring, d.now, cookie)?
     if t.known.is_none() {
         t.crumbs.expire(.Identity)
         t.crumbs.expire(.Session)
@@ -299,32 +303,52 @@ pub fn Desk.known(d: Desk, mut t: Tray) -> Option<antigen.passage.Known> needs {
     t.known.clone()
 }
 
-priv fn Desk.known_by(d: Desk, cookie: str) -> Option<antigen.passage.Known> needs { sql.Db, phenotype.kin.Kin } fails { sql.Error } {
-    let realm = d.stay.realm()
-    let realm_id = d.volume.rules.realm_id
-    let .Some(id) = antigen.identity.open(d.ring, d.stay.issuer(), cookie, d.now) else { return .None }
+priv fn known_by(stay: hilum.Stay, volume: antigen.Volume, ring: stem.key.Ring, now: i64, cookie: str) -> Option<antigen.passage.Known> needs { sql.Db, phenotype.kin.Kin } fails { sql.Error } {
+    let realm = stay.realm()
+    let realm_id = volume.rules.realm_id
+    let .Some(id) = antigen.identity.open(ring, stay.issuer(), cookie, now) else { return .None }
     if id.issued_at < (realm.not_before ?? 0).to_i64() { return .None }
-    let life = marrow.session.Lifetimes { limits: realm.session_limits(), now: d.now }
+    let life = marrow.session.Lifetimes { limits: realm.session_limits(), now: now }
     let .Some(session) = marrow.session.find(realm_id, id.session_id, false, life)? else { return .None }
     // A login through a provider that is gone does not count any more.
     if session.notes.get_cloned("identity_provider") is .Some(alias) { if marrow.broker.find_by_alias(realm_id, alias)?.is_none() { return .None } }
     if session.user_id != id.user_id || session.state != .LoggedIn { return .None }
-    let .Some(user) = phenotype.kin.find(d.volume.profile, session.user_id, d.now)? else { return .None }
+    let .Some(user) = phenotype.kin.find(volume.profile, session.user_id, now)? else { return .None }
     if !(user.enabled ?? false) || id.issued_at < (user.not_before ?? 0).to_i64() { return .None }
     let clients = [own.client_id.clone() for own in marrow.session.clients(session)?]
     .Some(antigen.passage.Known { session, user, clients })
 }
 
+/// A bearer token alone cannot sign the browser in to the account console.
+pub fn account_browser(stay: hilum.Stay, move reply: aorta.Reply) -> aorta.Reply
+    needs { sql.Db, aorta.Genome, hilum.Memory, antigen.Library, phenotype.kin.Kin, std.Log, std.sys.Clock, std.sys.Random } fails { aorta.Fault }
+{
+    let t = Tray { crumbs: stay.crumbs(), event: antigen.passage.Happening { type: "LOGIN" } }
+    let .Some(cookie) = t.crumbs.get(.Identity) else { return move reply }
+    let volume = volume_of(stay)?
+    defer std.sync.Shared.release(move volume)
+    let ring = ring_of(stay)?
+    defer ring.release()
+    let now = stem.key.wall_ms()
+    let read: Result<Option<antigen.passage.Known>, sql.Error> = std.sync.Shared.with(volume, { own => try known_by(stay, own, ring, now, cookie) })
+    match move read {
+        .Ok(.Some(known)) => issue_identity(stay, ring, now, mut t, known.session) catch { _ => fail aorta.Fault.internal() },
+        .Ok(.None) => { t.crumbs.expire(.Identity); t.crumbs.expire(.Session) },
+        .Err(error) => fail hilum.trouble(stay.visit, error),
+    }
+    (move reply).with_crumbs(t.crumbs)
+}
+
 /// Sets the cookies of a finished login.
-fn Desk.set_identity(d: Desk, mut t: Tray, session: plasma.UserSession) needs { std.sys.Random } fails { clot.Error } {
-    let limits = d.stay.realm().session_limits()
+priv fn issue_identity(stay: hilum.Stay, ring: stem.key.Ring, now: i64, mut t: Tray, session: plasma.UserSession) needs { std.sys.Random } fails { clot.Error } {
+    let limits = stay.realm().session_limits()
     let most = if session.remember_me && limits.remember_me_max > 0 { limits.remember_me_max } else { limits.max }
     let id = antigen.identity.Identity {
-        session_id: session.id.clone(), user_id: session.user_id.clone(), issued_at: d.now / 1_000, expires_at: if most > 0 { .Some(d.now / 1_000 + most) } else { .None },
+        session_id: session.id.clone(), user_id: session.user_id.clone(), issued_at: now / 1_000, expires_at: if most > 0 { .Some(now / 1_000 + most) } else { .None },
         state_checker: clot.random_token(16)?,
     }
     let seconds: aorta.Lifetime = .Seconds(std.num.max(most, 0).to_u64())
-    t.set(.Identity, antigen.identity.seal(d.ring, d.stay.issuer(), id, d.now)?, if session.remember_me { seconds } else { .BrowserSession })
+    t.set(.Identity, antigen.identity.seal(ring, stay.issuer(), id, now)?, if session.remember_me { seconds } else { .BrowserSession })
     t.set(.Session, antigen.identity.session_hash(session.id), seconds)
     if session.remember_me {
         t.set(.LoginHint, "username:${escaped(session.login_username)}", .Seconds(31_536_000))
@@ -703,7 +727,7 @@ pub fn Desk.finish(d: Desk, mut t: Tray, mut p: antigen.passage.Passage) -> aort
     t.events = []
     // A login that went through at once was never stored.
     if is_last || p.tab.version < 0 && !t.has_others { t.crumbs.expire(.AuthRestart) }
-    d.set_identity(mut t, session)?
+    issue_identity(d.stay, d.ring, d.now, mut t, session)?
     reply.with_header("Cache-Control", NO_STORE)
 }
 

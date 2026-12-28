@@ -175,6 +175,12 @@ A realm refuses these keys with a clear message (`packages/stem`), and the custo
 - Else the certificates of an attestation have to lead to one that the server trusts. Keycloak uses the trust store of Java and `truststore-paths` for that. The certificates of most makers are not in the store of a system, so an administrator has to add them before a realm can ask for `direct` attestation.
 - The policies take `Ed448`, `ML-DSA-44`, `ML-DSA-65` and `ML-DSA-87` as further names of algorithms. Keycloak ignores names that it does not know, so an export with them can be imported there. A policy with no other name then offers ES256 and RS256 there.
 
+## Organization selection
+
+Hemlock asks for proof of identity before it shows a list of organizations. A visitor who knows an email address cannot use the list to find out where the account belongs.
+If several organizations match, the choice completes the login. The client receives its code and the browser receives its session cookies at that point.
+A named organization scope selects that membership. The `organization:*` scope requests all enabled memberships.
+
 ## Post-quantum cryptography
 
 The customer wants Ed448, which Keycloak has, and post-quantum algorithms, which Keycloak plans for version 27. `clot` contains both, because Blood has neither.
