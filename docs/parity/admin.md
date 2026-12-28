@@ -51,7 +51,7 @@ Every field of `RealmRepresentation` is in one of these rows. The same JSON is t
 | ADM-MODEL-10 | Role | Realm and client roles, composites, attributes | `core/src/main/java/org/keycloak/representations/idm/RoleRepresentation.java` | default | plasma | done |
 | ADM-MODEL-11 | Consent | Granted client scopes for each user and client | `core/src/main/java/org/keycloak/representations/idm/UserConsentRepresentation.java` | default | marrow | done |
 | ADM-MODEL-12 | Localization | Text changes for each realm, theme type and locale | `services/src/main/java/org/keycloak/services/resources/admin/RealmLocalizationResource.java` | default | skin | done |
-| ADM-MODEL-13 | Impersonation | Start a session as another user; notes `IMPERSONATOR_ID` and `IMPERSONATOR_USERNAME` | `services/src/main/java/org/keycloak/services/resources/admin/UserResource.java` | default | serum | missing |
+| ADM-MODEL-13 | Impersonation | Start a session as another user; notes `IMPERSONATOR_ID` and `IMPERSONATOR_USERNAME` | `services/src/main/java/org/keycloak/services/resources/admin/UserResource.java` | default | serum | done |
 
 ## User profile validators
 
@@ -185,6 +185,9 @@ A profile is a list of executors. A policy applies profiles to clients that meet
 ## Fine-grained admin permissions
 
 Version 2 is on per realm with `adminPermissionsEnabled`. It uses the internal client `admin-permissions`. All role checks run first; a permission can only add rights.
+A permission for one object takes precedence over permissions for its type on the same scope. A group can also give rights over its members, including members of child groups. The permission for a user takes precedence over one through a group.
+
+The six version 1 switches for users, clients and groups return `501` by default. Realm files keep policies on `realm-management` without treating them as version 2 grants.
 
 | ID | Resource type | Scopes | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|

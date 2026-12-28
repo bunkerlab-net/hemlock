@@ -67,7 +67,7 @@ Descriptions are message keys such as `${role_view-profile}`.
 | DEF-CLI-05 | `realm-management` | Bearer only; full scope off; not in master | `services/src/main/java/org/keycloak/services/managers/RealmManager.java` | default | stem | done |
 | DEF-CLI-06 | `security-admin-console` | Public; root `${authAdminUrl}`; base `/admin/{realm}/console/`; redirect `/admin/{realm}/console/*`; web origins `+`; PKCE `S256`; full scope on; lightweight access token on; mapper `locale` | `services/src/main/java/org/keycloak/services/managers/RealmManager.java` | default | stem | done |
 | DEF-CLI-07 | `{realm}-realm` | In master, one for each realm; bearer only; name `{realm} Realm` | `services/src/main/java/org/keycloak/services/managers/RealmManager.java` | default | stem | done |
-| DEF-CLI-08 | `admin-permissions` | Only after `adminPermissionsEnabled` is on | `server-spi-private/src/main/java/org/keycloak/authorization/fgap/AdminPermissionsSchema.java` | default | lymph | missing |
+| DEF-CLI-08 | `admin-permissions` | Only after `adminPermissionsEnabled` is on | `server-spi-private/src/main/java/org/keycloak/authorization/fgap/AdminPermissionsSchema.java` | default | lymph | done |
 
 `admin-cli` and `security-admin-console` also have the default scope `kc-admin-api`. Client names are message keys such as `${client_account}`.
 

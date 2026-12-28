@@ -114,6 +114,14 @@ The role `view-authorization` lets an administrator read all of this, and `manag
 
 An administrator cannot change a client whose service account has admin rights that he lacks. He sees the client without its secret.
 
+## Fine-grained admin permissions
+
+Set `adminPermissionsEnabled` to `true` on a realm. Read `adminPermissionsClient.id` from the realm and use that ID in the [authorization API](#authorization-services). Define a policy for the administrators, then create a scope permission that names the policy. Set `resourceType` to `Users`, `Groups`, `Clients`, `Roles` or `Organizations`. An empty `resources` list means all objects of that type. For example, `view-members` on one group lets an administrator see members of that group and its children.
+
+Use `POST policy/evaluate` with `userId`, `resourceType` and `resources` to check the decision. List requests filter the rows before pagination. A realm role still grants access even if a policy denies it. Turning off the realm switch stops applying the policies but keeps them for the next time you enable it.
+
+To sign in as a user, send `POST /admin/realms/{realm}/users/{user-id}/impersonation` with the `impersonation` role or an `impersonate` permission. Keep the response cookies and open the URL in `redirect`. If `sameRealm` is `true`, the new login replaces your session. An administrator from `master` keeps the original login when switching to another realm. The new session records the administrator's ID and username.
+
 ## Organizations
 
 The realm switch `organizationsEnabled` opens `/organizations` for administrators with organization permissions.
@@ -124,7 +132,7 @@ To change the mappings, the administrator must be able to manage the organizatio
 
 ## What is not there yet
 
-- Users: links to a user store, and impersonation.
+- Users: links to a user store.
 - Clients: Java key stores under `certificates`, example SAML responses and Docker installation files.
 - `serverinfo` does not describe the settings of component types and mappers.
 - keycloak-config-cli and `hemlock apply` also ask for components that store users.

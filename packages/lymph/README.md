@@ -141,8 +141,8 @@ That is quick enough without a cache. Give permissions for groups where there ar
 - **Patterns** have the limits of [`phenotype.pattern`](../phenotype/README.md#differences-from-keycloak).
 - **When the last resource of a permission is deleted**, a permission for scopes goes too. One for the resource stays and says
   nothing.
-- **Lists and counts** for an administrator are worked out from the same permissions as the answer for a single object. This
-  includes permissions that depend on the client or the time, and those for a group above.
+- **User searches** match direct membership for grants on groups. Denials also cover child groups. When you
+  open a user by ID, a grant on a parent group can give access even if the search omits the user.
 - **Rights that come from permissions are not enough to get more rights.** Such an administrator cannot manage a
   user, set his password or act for him, if an admin role or a permission gives that user a right that he does not have.
   The same holds for a client with such a service account, and for roles and groups that he gives away. He cannot delete a
