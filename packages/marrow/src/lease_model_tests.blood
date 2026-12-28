@@ -1,0 +1,120 @@
+/// Bits 1 and 2 are two acquisitions by the same process; bit 4 is a different process.
+/// Old handles survive a pause. The set of handles that pass `guard` must be a singleton or empty.
+namespace marrow.lease
+
+@derive(Copy, Eq, Hash)
+priv struct Job { handles: u8 = 0, valid: u8 = 0, recovering: bool = false, renewed: bool = false }
+@derive(Copy, Eq, Hash, Show)
+priv enum JobStep { Acquire(u8), Release(u8), Renew(u8), Crash, Expire, TakeOver }
+@derive(Copy, Eq)
+priv enum Progress { Clock, Worker }
+priv struct Fences { ignore_fence: bool = false, stuck: bool = false }
+
+impl vial.Observation for Job { fn owned(s: Self) -> Self { s } }
+impl verify.Named<JobStep> for Fences { fn action_name(m: Self, a: JobStep) -> str { "$a" } }
+
+impl verify.Model<Job, JobStep> for Fences {
+    fn init(m: Self, mut out: Vec<Job>) { out.push(Job {}) }
+    fn actions(m: Self, s: Job, mut out: Vec<JobStep>) {
+        if s.valid != 0 { out.push(.Expire) }
+        if s.recovering { out.push(.TakeOver); return }
+        if s.valid != 0 { out.push(.Crash) }
+        for bit in [1u8, 2, 4] {
+            if s.handles & bit == 0 { out.push(.Acquire(bit)) } else { out.push(.Release(bit)); out.push(.Renew(bit)) }
+        }
+    }
+    fn step(m: Self, s: Job, a: JobStep) -> Option<Job> {
+        let next = s
+        next.renewed = false
+        match a {
+            .Acquire(bit) => if s.valid == 0 || (bit < 4 && s.valid < 4) {
+                next.handles |= bit
+                next.valid = if m.ignore_fence && bit < 4 { next.handles & 3 } else { bit }
+            },
+            .Release(bit) => if s.valid == bit { next.valid = 0 },
+            .Renew(bit) => next.renewed = s.valid == bit,
+            .Expire => next.valid = 0,
+            .Crash => next.recovering = true,
+            // A fresh process has a distinct holder name. Start a new round after takeover.
+            .TakeOver => if s.valid == 0 && !m.stuck { next = Job { handles: 4, valid: 4 } },
+        }
+        .Some(next)
+    }
+    fn check(m: Self, s: Job, mut broken: Vec<verify.FailureId>) {
+        if s.valid != 0 && s.valid & (s.valid - 1) != 0 { broken.push(verify.FailureId.invariant("guard", .Custom("two holders"))) }
+    }
+}
+
+impl verify.Temporal<Job, JobStep, bool, Progress> for Fences {
+    fn holds(m: Self, p: bool, s: Job) -> bool { s.recovering == p }
+    fn law(m: Self, a: JobStep) -> Option<Progress> { match a { .Expire => .Some(.Clock), .TakeOver => .Some(.Worker), _ => .None } }
+    fn law_bit(m: Self, law: Progress) -> u8 { if law == .Clock { 0 } else { 1 } }
+    fn properties(m: Self, mut props: Vec<verify.Property<bool>>, mut fair: Vec<verify.Fairness<Progress>>) {
+        props.push(.LeadsTo { trigger: true, response: false })
+        fair.push(.Weak { law: .Clock })
+        fair.push(.Weak { law: .Worker })
+    }
+}
+
+priv fn guard_all(handles: Map<u8, Lease>) -> u8 needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> u8 {
+        let valid: u8 = 0
+        for bit in [1u8, 2, 4] {
+            if handles.get_cloned(bit) is .Some(lease) {
+                guard(tx, lease) catch { Lost {} => continue, e => fail e }
+                valid |= bit
+            }
+        }
+        valid
+    })?
+}
+
+priv fn work(path: Vec<JobStep>) -> Vec<Job> needs { sql.Db, std.sys.Clock.TestControl } fails { sql.Error } {
+    std.sys.Clock.Test.reset()
+    let handles = Map.new<u8, Lease>()
+    let s = Job {}
+    let out = [s].to_vec()
+    for action in path {
+        s.renewed = false
+        match action {
+            .Acquire(bit) => {
+                if acquire("job", if bit == 4 { "B" } else { "A" }, 1_000)? is .Some(lease) {
+                    handles.insert(bit, lease.clone())
+                    s.handles |= bit
+                }
+            },
+            .Release(bit) => release(handles.get_cloned(bit) ?? fail sql.Error.NotFound)?,
+            .Renew(bit) => {
+                s.renewed = true
+                renew(handles.get_cloned(bit) ?? fail sql.Error.NotFound, 1_000) catch { Lost {} => s.renewed = false, e => fail e }
+            },
+            .Expire => std.sys.Clock.Test.advance(std.time.nanos(1_000_000_000)),
+            .Crash => s.recovering = true,
+            .TakeOver => if acquire("job", "replacement", 1_000)? is .Some(lease) {
+                handles = Map.new()
+                handles.insert(4, lease.clone())
+                s = Job { handles: 4 }
+            },
+        }
+        s.valid = guard_all(handles)?
+        out.push(s)
+    }
+    out
+}
+
+test "model: only a current fence passes and a crashed job is taken over" {
+    let spec = verify.spec<Fences, Job, JobStep>(Fences {})
+    let space = spec.explore(.{ name: "job" })
+    spec.liveness(space, .{})
+    let bad = verify.spec<Fences, Job, JobStep>(Fences { ignore_fence: true }).try_explore(.{}).verdict
+    verify.breaks("holder name alone", bad, op: .Some("guard")).assert_caught()
+    let stuck = verify.spec<Fences, Job, JobStep>(Fences { stuck: true })
+    verify.breaks("no takeover", stuck.try_liveness(stuck.explore(.{}), .{}), kind: .Some(.Liveness)).assert_caught()
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test, sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } {
+            vial.replay(spec, space, |tx: u64, path: Vec<JobStep>| -> Vec<Job> {
+                provide { sql.InTx(tx) } { work(path)? }
+            })?
+        }
+    }
+}

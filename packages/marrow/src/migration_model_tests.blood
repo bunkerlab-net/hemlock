@@ -1,0 +1,89 @@
+/// The migration and its journal entry commit with the transaction that owns the lock. SQLite
+/// has a single writer; the PostgreSQL equivalent is the transaction advisory lock in `migrate_to`.
+namespace marrow
+
+@derive(Copy, Eq, Hash)
+priv struct Schema { writers: u8 = 0, pending: u64 = 0, applied: u64 = 0, retry: bool = false }
+@derive(Copy, Eq, Hash, Show)
+priv enum MigrationStep { Start(u8), Commit, Crash }
+priv struct MigrationLock { unlocked: bool = false }
+
+impl vial.Observation for Schema { fn owned(s: Self) -> Self { s } }
+impl verify.Named<MigrationStep> for MigrationLock { fn action_name(m: Self, a: MigrationStep) -> str { "$a" } }
+impl verify.Model<Schema, MigrationStep> for MigrationLock {
+    fn init(m: Self, mut out: Vec<Schema>) { out.push(Schema {}) }
+    fn actions(m: Self, s: Schema, mut out: Vec<MigrationStep>) {
+        for bit in [1u8, 2, 4] { if bit != s.writers { out.push(.Start(bit)) } }
+        if s.writers != 0 { out.push(.Commit); out.push(.Crash) }
+    }
+    fn step(m: Self, s: Schema, a: MigrationStep) -> Option<Schema> {
+        let next = s
+        match a {
+            .Start(bit) => if s.writers == 0 || m.unlocked {
+                next.writers |= bit
+                next.pending = 1 - s.applied
+                next.retry = false
+            },
+            .Commit => next = Schema { applied: s.applied + s.pending },
+            .Crash => next = Schema { applied: s.applied, retry: true },
+        }
+        .Some(next)
+    }
+    fn check(m: Self, s: Schema, mut broken: Vec<verify.FailureId>) {
+        if s.writers != 0 && s.writers & (s.writers - 1) != 0 { broken.push(verify.FailureId.invariant("migrate", .Custom("two writers"))) }
+        if s.applied + s.pending > 1 { broken.push(verify.FailureId.invariant("schema", .Custom("repeated step"))) }
+    }
+}
+
+impl verify.Temporal<Schema, MigrationStep, bool, bool> for MigrationLock {
+    fn holds(m: Self, waiting: bool, s: Schema) -> bool { if waiting { s.retry } else { s.writers != 0 } }
+    fn properties(m: Self, mut props: Vec<verify.Property<bool>>, mut fair: Vec<verify.Fairness<bool>>) {
+        props.push(.LeadsTo { trigger: true, response: false })
+    }
+}
+
+priv fn install(path: Vec<MigrationStep>, steps: Vec<sql.Migration>) -> Vec<Schema> needs { sql.Db } fails { sql.Error } {
+    let s = Schema {}
+    let out = [s].to_vec()
+    let tx: u64 = 0
+    for action in path {
+        match action {
+            .Start(bit) => {
+                if s.writers == 0 {
+                    tx = sql.Db.begin(.Immediate)?
+                    s.pending = provide { sql.InTx(tx) } { migrate_to(steps)? }
+                    s.writers = bit
+                    s.retry = false
+                } else {
+                    // A second top-level caller has no access to the first caller's transaction.
+                    migrate_to(steps) catch { sql.Error.Busy => { out.push(s); continue }, e => fail e }
+                    s.writers |= bit
+                }
+            },
+            .Crash | .Commit => {
+                if action == .Crash { sql.Db.rollback(tx)? } else { sql.Db.commit(tx)? }
+                let applied = sql"SELECT COUNT(*) FROM schema_migrations WHERE version = 2".scalar<i64>()?
+                s = Schema { applied: applied.to_u64(), retry: action == .Crash }
+            },
+        }
+        out.push(s)
+    }
+    if s.writers != 0 { sql.Db.rollback(tx)? }
+    out
+}
+
+test "model: a migration holds the writer until commit or crash" {
+    let spec = verify.spec<MigrationLock, Schema, MigrationStep>(MigrationLock {})
+    let space = spec.explore(.{ name: "migration" })
+    spec.liveness(space, .{})
+    let bad = verify.spec<MigrationLock, Schema, MigrationStep>(MigrationLock { unlocked: true }).try_explore(.{}).verdict
+    verify.breaks("no transaction lock", bad, op: .Some("migrate")).assert_caught()
+    provide { std.sys.Host } {
+        let base = [sql.Migration { version: 1, name: "base", up: "CREATE TABLE base (id TEXT);" }].to_vec()
+        let steps = base.clone()
+        steps.push(sql.Migration { version: 2, name: "next", up: "CREATE TABLE next_step (id TEXT);" })
+        vial.conform(spec, space, |path: Vec<MigrationStep>| -> Vec<Schema> {
+            provide { sql.sqlite.Open(vial.sqlite(base)?, trusted: true, busy_ms: 0) } { install(path, steps)? }
+        })?
+    }
+}
