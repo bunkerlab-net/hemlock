@@ -91,6 +91,9 @@ The tests take 31 recorded walks through a login of Keycloak 26.8.4, with its re
 | A SAML logout request without a signature | If the provider's settings ask for no signature, the request ends the session in the browser that brings it. With `validateSignature`, it ends every session that it names. |
 | Events of SAML identity providers | Every logout leaves the event `LOGOUT`, also one that a provider begins. An answer with a `RelayState` that belongs to no login gets status 400 and the event `IDENTITY_PROVIDER_LOGIN_ERROR`. |
 | Encryption for a SAML identity provider | The realm opens RSA-OAEP with every key that is not disabled. Its metadata has no keys for RSA 1.5. |
+| Addresses of a known provider | `google`, `github` and the others are asked at their own addresses only, whatever the settings have as `tokenUrl` or `userInfoUrl`. The ID tokens of Google always need a right signature. |
+| An address from GitHub, Bitbucket or GitLab | If the provider says that the user has not confirmed it, it counts like `email_verified: false`. From Bitbucket comes the main address, and not the first one in its list. |
+| A login at Twitter | The token that the browser brings back has to be the one that this login got. |
 | `/broker/{alias}/link` | Always answers as in a Keycloak without `allow-client-initiated-account-linking`: status 400 and the error `not_allowed`. |
 | reCAPTCHA | If Google does not answer, nobody can register. |
 

@@ -14,7 +14,7 @@ Hemlock is at an early stage and is not ready for production. There is no releas
 
 | Area | Works today | Missing today |
 |---|---|---|
-| Login | Passwords, one-time codes, recovery codes, security keys, passkeys, OpenID Connect, OAuth 2.0 and SAML identity providers | Social identity providers |
+| Login | Passwords, one-time codes, recovery codes, security keys, passkeys, OpenID Connect, OAuth 2.0 and SAML identity providers, and the known ones such as Google, GitHub and Microsoft | Wallets (OpenID for Verifiable Presentations) |
 | Self-service | Registration, password reset, required actions, [account REST API and console](packages/vein/README.md#account-api) for personal info, credentials, devices, linked accounts, applications and groups | Organizations, shared resources and verifiable credentials |
 | OpenID Connect | Code flow, refresh tokens, client credentials, password grant, logout, DPoP, PAR, device flow, CIBA, token exchange, assertions of identity providers, client registration, client profiles and policies | Client ID metadata documents, token exchange with delegation |
 | SAML | Browser and ECP login, artifact resolution, shared logout, metadata, signed and encrypted assertions, installation files for clients | SAML 1.1, which is off by default |

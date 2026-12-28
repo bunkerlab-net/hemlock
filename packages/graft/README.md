@@ -47,6 +47,11 @@ A login that waits for a provider holds a worker, so it takes a place of `trocar
 | `keycloak-oidc` | The access token is a JWT and is checked too, so mappers can read its claims and roles |
 | `oauth2` | There is no ID token. The answer of `userInfoUrl` says who it is, and the settings name its claims |
 | `saml` | SAML 2.0, with redirects, forms and artifacts. `vein.saml` signs, reads metadata and keeps keys for it, as it does for SAML clients. `principalType` says which part of the assertion is the user |
+| `google`, `linkedin-openid-connect`, `gitlab` | Their addresses are fixed, and they send an ID token. The signature of the first two always counts. Google lets in only the domains in `hostedDomain`. GitLab says who somebody is at an endpoint of its own |
+| `github`, `facebook`, `paypal`, `microsoft`, `stackoverflow`, `bitbucket`, `openshift-v4`, `instagram` | Their addresses are fixed, or follow from `baseUrl`, `apiUrl`, `tenantId` or `sandbox`. Each has a profile in a form of its own. `instagram` is off unless the feature `instagram-broker` is on |
+| `twitter` | OAuth 1.0a. The realm signs each request, and the login remembers the token that it got before the browser left |
+
+Whatever is stored as an address of a known provider does not count: `Brand.settle` puts the right ones over it for each login.
 
 Mappers run twice: before anybody looks for the user, and in the transaction that stores the login. `FORCE` follows the provider at each login, `IMPORT` only fills a new user, and `LEGACY` takes roles away without giving any. A role or group with rights over the realm needs `allowAdminRoleMapping`. A mapper cannot give a user the name or the address of somebody else: the old one stays, and the log says so. If a mapper sets another address, the provider's word that it has checked an address does not count for it.
 
@@ -84,10 +89,12 @@ Add its kind to `graft.broker.Kind`, and say in `graft.broker.voyage` where the 
 | `broker_saml.blood` | What a SAML provider is asked, and which answers count |
 | `broker_saml_counter.blood` | Where SAML messages arrive |
 | `broker_saml_parting.blood` | Logouts with a SAML provider |
+| `broker_social.blood` | The known providers: addresses, and who somebody is |
+| `broker_twitter.blood` | OAuth 1.0a for Twitter |
 | `xpath.blood` | XPath for a mapper |
 
 ## Tests
 
-`packages/heart/src/graft_tests.blood` has a provider that says whatever a test wants. `graft_address_tests.blood` is about addresses, `graft_seal_tests.blood` about `clientAuthMethod` and new keys, and `graft_farewell_tests.blood` about what follows a login. The walks `graft`, `guest`, `kinship`, `heirloom` and `severance` come from a real Keycloak, with one realm as the provider of another: see `scripts/walks-grafts.sh`.
+`packages/heart/src/graft_tests.blood` has a provider that says whatever a test wants. `graft_address_tests.blood` is about addresses, `graft_seal_tests.blood` about `clientAuthMethod` and new keys, `graft_social_tests.blood` about the known providers, and `graft_farewell_tests.blood` about what follows a login. The walks `graft`, `guest`, `kinship`, `heirloom` and `severance` come from a real Keycloak, with one realm as the provider of another: see `scripts/walks-grafts.sh`.
 
 For SAML, `graft_saml_tests.blood` has two realms that log in and out at each other over every binding, and `graft_saml_refusal_tests.blood` has a provider with answers that must not count. `scripts/test-saml-broker.sh` uses SimpleSAMLphp as the provider.

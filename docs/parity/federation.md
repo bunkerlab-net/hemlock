@@ -17,25 +17,23 @@ Two ways to use users from elsewhere. An identity provider sends the user to ano
 | FED-IDP-08 | `jwt-authorization-grant` | Trust for assertions in the JWT bearer grant; not a login | `services/src/main/java/org/keycloak/broker/jwtauthorizationgrant/JWTAuthorizationGrantIdentityProviderFactory.java` | default | graft | done |
 | FED-IDP-09 | `default-trust` | Trust material (JWKS URL, key or X.509 certificates) that others refer to | `services/src/main/java/org/keycloak/broker/trust/DefaultTrustIdentityProviderFactory.java` | preview | graft | missing |
 
-`oidc` and `keycloak-oidc` are partly there. Users can log in with them, and the mappers work. The logout at the provider, `k_logout` and the refresh of stored tokens are missing.
-
 ## Social providers
 
 
 | ID | Provider id | Does | Special options | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|
-| FED-SOC-01 | `facebook` | Facebook | `fetchedFields` | `services/src/main/java/org/keycloak/social/facebook/FacebookIdentityProviderFactory.java` | default | graft | missing |
-| FED-SOC-02 | `paypal` | PayPal | `sandbox` | `services/src/main/java/org/keycloak/social/paypal/PayPalIdentityProviderFactory.java` | default | graft | missing |
-| FED-SOC-03 | `github` | GitHub and GitHub Enterprise | `baseUrl`, `apiUrl`, `githubJsonFormat` | `services/src/main/java/org/keycloak/social/github/GitHubIdentityProviderFactory.java` | default | graft | missing |
-| FED-SOC-04 | `google` | Google | `prompt`, `hostedDomain`, `userIp`, `offlineAccess` | `services/src/main/java/org/keycloak/social/google/GoogleIdentityProviderFactory.java` | default | graft | missing |
-| FED-SOC-05 | `linkedin-openid-connect` | LinkedIn through OpenID Connect |  | `services/src/main/java/org/keycloak/social/linkedin/LinkedInOIDCIdentityProviderFactory.java` | default | graft | missing |
-| FED-SOC-06 | `stackoverflow` | Stack Overflow | `key` | `services/src/main/java/org/keycloak/social/stackoverflow/StackoverflowIdentityProviderFactory.java` | default | graft | missing |
-| FED-SOC-07 | `twitter` | Twitter with OAuth 1.0a |  | `services/src/main/java/org/keycloak/social/twitter/TwitterIdentityProviderFactory.java` | deprecated | graft | missing |
-| FED-SOC-08 | `microsoft` | Microsoft Entra ID and personal accounts | `prompt`, `tenantId` | `services/src/main/java/org/keycloak/social/microsoft/MicrosoftIdentityProviderFactory.java` | default | graft | missing |
-| FED-SOC-09 | `openshift-v4` | OpenShift 4 | `baseUrl` | `services/src/main/java/org/keycloak/social/openshift/OpenshiftV4IdentityProviderFactory.java` | default | graft | missing |
-| FED-SOC-10 | `gitlab` | GitLab |  | `services/src/main/java/org/keycloak/social/gitlab/GitLabIdentityProviderFactory.java` | default | graft | missing |
-| FED-SOC-11 | `bitbucket` | Bitbucket |  | `services/src/main/java/org/keycloak/social/bitbucket/BitbucketIdentityProviderFactory.java` | default | graft | missing |
-| FED-SOC-12 | `instagram` | Instagram |  | `services/src/main/java/org/keycloak/social/instagram/InstagramIdentityProviderFactory.java` | deprecated | graft | missing |
+| FED-SOC-01 | `facebook` | Facebook | `fetchedFields` | `services/src/main/java/org/keycloak/social/facebook/FacebookIdentityProviderFactory.java` | default | graft | done |
+| FED-SOC-02 | `paypal` | PayPal | `sandbox` | `services/src/main/java/org/keycloak/social/paypal/PayPalIdentityProviderFactory.java` | default | graft | done |
+| FED-SOC-03 | `github` | GitHub and GitHub Enterprise | `baseUrl`, `apiUrl`, `githubJsonFormat` | `services/src/main/java/org/keycloak/social/github/GitHubIdentityProviderFactory.java` | default | graft | done |
+| FED-SOC-04 | `google` | Google | `prompt`, `hostedDomain`, `userIp`, `offlineAccess` | `services/src/main/java/org/keycloak/social/google/GoogleIdentityProviderFactory.java` | default | graft | done |
+| FED-SOC-05 | `linkedin-openid-connect` | LinkedIn through OpenID Connect |  | `services/src/main/java/org/keycloak/social/linkedin/LinkedInOIDCIdentityProviderFactory.java` | default | graft | done |
+| FED-SOC-06 | `stackoverflow` | Stack Overflow | `key` | `services/src/main/java/org/keycloak/social/stackoverflow/StackoverflowIdentityProviderFactory.java` | default | graft | done |
+| FED-SOC-07 | `twitter` | Twitter with OAuth 1.0a |  | `services/src/main/java/org/keycloak/social/twitter/TwitterIdentityProviderFactory.java` | deprecated | graft | done |
+| FED-SOC-08 | `microsoft` | Microsoft Entra ID and personal accounts | `prompt`, `tenantId` | `services/src/main/java/org/keycloak/social/microsoft/MicrosoftIdentityProviderFactory.java` | default | graft | done |
+| FED-SOC-09 | `openshift-v4` | OpenShift 4 | `baseUrl` | `services/src/main/java/org/keycloak/social/openshift/OpenshiftV4IdentityProviderFactory.java` | default | graft | done |
+| FED-SOC-10 | `gitlab` | GitLab |  | `services/src/main/java/org/keycloak/social/gitlab/GitLabIdentityProviderFactory.java` | default | graft | done |
+| FED-SOC-11 | `bitbucket` | Bitbucket |  | `services/src/main/java/org/keycloak/social/bitbucket/BitbucketIdentityProviderFactory.java` | default | graft | done |
+| FED-SOC-12 | `instagram` | Instagram |  | `services/src/main/java/org/keycloak/social/instagram/InstagramIdentityProviderFactory.java` | deprecated | graft | done |
 
 ## Settings and behaviour
 
@@ -102,15 +100,15 @@ Two ways to use users from elsewhere. An identity provider sends the user to ano
 | FED-MAP-17 | `saml-user-attribute-idp-mapper` | SAML attribute to a user attribute | `services/src/main/java/org/keycloak/broker/saml/mappers/UserAttributeMapper.java` | default | graft | done |
 | FED-MAP-18 | `saml-xpath-attribute-idp-mapper` | Part of a SAML attribute, by XPath, to a user attribute | `services/src/main/java/org/keycloak/broker/saml/mappers/XPathAttributeMapper.java` | default | graft | done |
 | FED-MAP-19 | `saml-username-idp-mapper` | User name from a template | `services/src/main/java/org/keycloak/broker/saml/mappers/UsernameTemplateMapper.java` | default | graft | done |
-| FED-MAP-20 | `facebook-user-attribute-mapper` | Profile field to a user attribute | `services/src/main/java/org/keycloak/social/facebook/FacebookUserAttributeMapper.java` | default | graft | missing |
-| FED-MAP-21 | `github-user-attribute-mapper` | Profile field to a user attribute | `services/src/main/java/org/keycloak/social/github/GitHubUserAttributeMapper.java` | default | graft | missing |
-| FED-MAP-22 | `paypal-user-attribute-mapper` | Profile field to a user attribute | `services/src/main/java/org/keycloak/social/paypal/PayPalUserAttributeMapper.java` | default | graft | missing |
-| FED-MAP-23 | `google-user-attribute-mapper` | Profile field to a user attribute | `services/src/main/java/org/keycloak/social/google/GoogleUserAttributeMapper.java` | default | graft | missing |
-| FED-MAP-24 | `linkedin-user-attribute-mapper` | Profile field to a user attribute | `services/src/main/java/org/keycloak/social/linkedin/LinkedInUserAttributeMapper.java` | default | graft | missing |
-| FED-MAP-25 | `stackoverflow-user-attribute-mapper` | Profile field to a user attribute | `services/src/main/java/org/keycloak/social/stackoverflow/StackoverflowUserAttributeMapper.java` | default | graft | missing |
-| FED-MAP-26 | `microsoft-user-attribute-mapper` | Profile field to a user attribute | `services/src/main/java/org/keycloak/social/microsoft/MicrosoftUserAttributeMapper.java` | default | graft | missing |
-| FED-MAP-27 | `instagram-user-attribute-mapper` | Profile field to a user attribute | `services/src/main/java/org/keycloak/social/instagram/InstagramUserAttributeMapper.java` | deprecated | graft | missing |
-| FED-MAP-28 | `openshift-v4-user-attribute-mapper` | Profile field to a user attribute | `services/src/main/java/org/keycloak/social/openshift/OpenshiftV4AttributeMapper.java` | default | graft | missing |
+| FED-MAP-20 | `facebook-user-attribute-mapper` | Profile field to a user attribute | `services/src/main/java/org/keycloak/social/facebook/FacebookUserAttributeMapper.java` | default | graft | done |
+| FED-MAP-21 | `github-user-attribute-mapper` | Profile field to a user attribute | `services/src/main/java/org/keycloak/social/github/GitHubUserAttributeMapper.java` | default | graft | done |
+| FED-MAP-22 | `paypal-user-attribute-mapper` | Profile field to a user attribute | `services/src/main/java/org/keycloak/social/paypal/PayPalUserAttributeMapper.java` | default | graft | done |
+| FED-MAP-23 | `google-user-attribute-mapper` | Profile field to a user attribute | `services/src/main/java/org/keycloak/social/google/GoogleUserAttributeMapper.java` | default | graft | done |
+| FED-MAP-24 | `linkedin-user-attribute-mapper` | Profile field to a user attribute | `services/src/main/java/org/keycloak/social/linkedin/LinkedInUserAttributeMapper.java` | default | graft | done |
+| FED-MAP-25 | `stackoverflow-user-attribute-mapper` | Profile field to a user attribute | `services/src/main/java/org/keycloak/social/stackoverflow/StackoverflowUserAttributeMapper.java` | default | graft | done |
+| FED-MAP-26 | `microsoft-user-attribute-mapper` | Profile field to a user attribute | `services/src/main/java/org/keycloak/social/microsoft/MicrosoftUserAttributeMapper.java` | default | graft | done |
+| FED-MAP-27 | `instagram-user-attribute-mapper` | Profile field to a user attribute | `services/src/main/java/org/keycloak/social/instagram/InstagramUserAttributeMapper.java` | deprecated | graft | done |
+| FED-MAP-28 | `openshift-v4-user-attribute-mapper` | Profile field to a user attribute | `services/src/main/java/org/keycloak/social/openshift/OpenshiftV4AttributeMapper.java` | default | graft | done |
 
 ## User storage providers
 
