@@ -78,6 +78,14 @@ The tests in `gate_tests.blood` walk through all doors. They check that none ope
 
 Use `/admin/realms/{realm}/client-policies/profiles` to manage profiles and `/admin/realms/{realm}/client-policies/policies` to select the clients they apply to. Pass `include-global-profiles=true` to read the built-in profiles too. Their definitions are shared by all realms. The `secret-rotation` executor sets the life of a secret and how long the previous one works after renewal.
 
+## Realm search and profile settings
+
+The admin console uses these endpoints under `/admin/realms/{realm}/ui-ext`:
+
+- `GET /realms/names` lists the realms you can administer. `search` matches the name or display name. `first` skips results and `max` limits the page size to 10 by default.
+- `GET /info` tells realm administrators whether the realm has an enabled user storage provider.
+- `PUT` on `ui-ext` saves realm settings and an optional user profile together. To include the profile, put the contents of `GET /admin/realms/{realm}/users/profile` in `upConfig`. You need `manage-realm`.
+
 ## Authorization services
 
 To protect a client, set `authorizationServicesEnabled` to `true`. Hemlock makes the client confidential, enables its service account and grants that account the client's `uma_protection` role. A new resource server starts empty and enforces its permissions.
