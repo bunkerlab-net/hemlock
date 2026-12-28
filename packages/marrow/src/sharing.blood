@@ -1,0 +1,88 @@
+/// Pending and granted permissions. The resource determines the owner and the resource server.
+namespace marrow.sharing
+
+@derive(sql.Row)
+pub struct Ticket {
+    pub id: str,
+    pub server: str,
+    pub resource: str,
+    pub resource_name: str,
+    pub owner: str,
+    pub owner_name: str,
+    pub requester: str,
+    pub requester_name: str,
+    pub scope: Option<str>,
+    pub scope_name: Option<str>,
+    pub created_at: i64,
+    pub granted_at: Option<i64>,
+}
+
+pub struct Filter {
+    pub id: Option<str> = .None,
+    pub owner: Option<str> = .None,
+    pub requester: Option<str> = .None,
+    pub resource: Option<str> = .None,
+    pub scope: Option<str> = .None,
+    pub granted: Option<bool> = .None,
+}
+
+priv fn selection(realm: str, server: str, f: Filter) -> sql.Query {
+    let conditions = sql.where_all([
+        sql"c.realm_id = $realm AND r.owner_managed AND u.realm_id = $realm",
+        if server.is_empty() && (f.owner.is_some() || f.requester.is_some()) { sql.frag("") } else { sql"c.id = $server" },
+        sql.opt(f.id) { id => sql"t.id = $id" }, sql.opt(f.owner) { id => sql"r.owner_id = $id" },
+        sql.opt(f.requester) { id => sql"t.requester_id = $id" }, sql.opt(f.resource) { id => sql"r.id = $id" },
+        sql.opt(f.scope) { id => sql"(s.id = $id OR s.name = $id)" },
+        sql.opt(f.granted) { granted => if granted { sql"t.granted_at IS NOT NULL" } else { sql"t.granted_at IS NULL" } },
+    ])
+    sql"""
+        FROM permission_ticket t JOIN resource r ON r.id = t.resource_id JOIN client c ON c.id = r.server_id
+        JOIN user_account u ON u.id = t.requester_id LEFT JOIN user_account o ON o.id = r.owner_id AND o.realm_id = c.realm_id
+        LEFT JOIN authorization_scope s ON s.id = t.scope_id AND s.server_id = r.server_id $conditions
+        """
+}
+
+/// Across servers, an account page must select the current owner or requester.
+pub fn list(realm: str, server: str, filter: Filter, page: marrow.Page) -> Vec<Ticket> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT t.id, c.id AS server, r.id AS resource, r.name AS resource_name, r.owner_id AS owner,
+        COALESCE(o.username, c.client_id) AS owner_name, u.id AS requester, u.username AS requester_name,
+        t.scope_id AS scope, s.name AS scope_name, t.created_at, t.granted_at
+        ${selection(realm, server, filter)} ORDER BY t.created_at, t.id ${page.clause()}
+        """.query_as<Ticket>()?
+}
+
+pub fn count(realm: str, server: str, filter: Filter) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COUNT(*) ${selection(realm, server, filter)}".scalar<i64>()?
+}
+
+/// A second request leaves an existing grant alone, also when it arrives on another replica.
+pub fn offer(realm: str, server: str, resource: str, owner: str, requester: str, scope: Option<str>, granted: bool) -> bool
+    needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let id = plasma.new_id()?
+    let bound = if scope is .Some(key) {
+        sql"r.id IN (SELECT l.resource_id FROM resource_scope l JOIN authorization_scope s ON s.id = l.scope_id WHERE s.id = $key AND s.server_id = $server)"
+    } else { sql"r.id NOT IN (SELECT l.resource_id FROM resource_scope l WHERE l.resource_id = $resource)" }
+    sql"""
+        INSERT INTO permission_ticket (id, resource_id, scope_id, requester_id, created_at, granted_at)
+        SELECT $id, r.id, $scope, u.id, ${marrow.clock()}, CASE WHEN $granted THEN ${marrow.clock()} ELSE NULL END
+        FROM resource r JOIN client c ON c.id = r.server_id JOIN user_account u ON u.realm_id = c.realm_id
+        WHERE r.id = $resource AND r.owner_id = $owner AND r.owner_managed AND c.id = $server AND c.realm_id = $realm AND u.id = $requester AND $bound
+        ON CONFLICT DO NOTHING
+        """.exec()? == 1
+}
+
+pub fn change(realm: str, server: str, id: str, owner: str, granted: bool) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"""
+        UPDATE permission_ticket SET granted_at = CASE WHEN $granted THEN ${marrow.clock()} ELSE NULL END
+        WHERE id = $id AND resource_id IN (SELECT r.id FROM resource r JOIN client c ON c.id = r.server_id
+            WHERE c.realm_id = $realm AND c.id = $server AND r.owner_managed AND r.owner_id = $owner)
+        """.exec()? == 1
+}
+
+pub fn remove(realm: str, server: str, id: str, actor: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"""
+        DELETE FROM permission_ticket WHERE id = $id AND resource_id IN (SELECT r.id FROM resource r JOIN client c ON c.id = r.server_id
+            WHERE c.realm_id = $realm AND c.id = $server AND r.owner_managed AND (r.owner_id = $actor OR c.id = $actor OR permission_ticket.requester_id = $actor))
+        """.exec()? == 1
+}

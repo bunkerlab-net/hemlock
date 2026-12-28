@@ -112,6 +112,19 @@ several conditions joined by `OR`. Where a table grows with the number of users 
 the list: `FROM ${marrow.given(ids)} CROSS JOIN user_role l WHERE l.user_id = w.value`. For 20 of 100,000
 users that takes 0.03 ms, and `IN` takes 28 ms. PostgreSQL is quick with both.
 
+## Sharing resources
+
+Account pages call `marrow.sharing.list(realm, server, filter, page)` and `count(realm, server, filter)`.
+Use the internal client ID as `server`. For a list across clients, pass an empty server ID and set
+`filter.owner` or `filter.requester` to the signed-in user's ID. Set `filter.granted` to `false` for
+requests and `true` for grants. A ticket identifies the resource, owner, requester, scope and server.
+
+Use `offer(realm, server, resource, owner, requester, scope, granted)` once per scope. Pass `.None`
+for a resource without scopes. A duplicate returns `false` and leaves the existing decision alone.
+Only the owner can call `change(realm, server, id, owner, granted)` to approve or withdraw a grant.
+The owner or requester can call `remove(realm, server, id, actor)`. Pass the signed-in user's ID as
+`owner` or `actor`. These writes require an owner-managed resource.
+
 ## Secrets
 
 This package stores the bytes it gets. It does not encrypt, and it cannot tell what is secret.
