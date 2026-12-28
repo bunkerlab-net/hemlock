@@ -42,6 +42,8 @@ The first five have no default, so a door without a right or without a deed does
 
 A door with `need: .Later` decides itself, because its right depends on the body. It has to call `turn.allow(...)`. If it does not, nothing is committed and the answer is 500. The same happens to a `Change` that records no event, unless it says with `turn.leave()` that nothing changed.
 
+Use `GET /admin/realms/{realm}/clients/{id}/installation/providers/{provider}` to download a service provider configuration. SAML clients can request `saml-sp-descriptor` for metadata, `keycloak-saml` for adapter XML, or `keycloak-saml-subsystem` and `keycloak-saml-subsystem-cli` for WildFly. Only administrators who can manage the client get its private keys.
+
 ## Files
 
 `import_realms`, `export_realms` and `import_at_start` in `bank.blood` serve the commands. `POST /admin/realms` takes the same way in:
@@ -91,7 +93,7 @@ An administrator cannot change a client whose service account has admin rights t
 ## What is not there yet
 
 - Users: links to a user store, and impersonation.
-- Clients: Java key stores under `certificates`, example SAML responses, and installation files for SAML and Docker.
+- Clients: Java key stores under `certificates`, example SAML responses, the mod_auth_mellon archive and Docker installation files.
 - `serverinfo` does not describe the settings of component types and mappers.
 - Groups and roles of organizations.
 - keycloak-config-cli and `hemlock apply` also ask for components that store users.

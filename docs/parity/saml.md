@@ -9,10 +9,10 @@ This file covers Keycloak as a SAML identity provider. Keycloak as a service pro
 |---|---|---|---|---|---|---|
 | SAML-BIND-01 | HTTP-Redirect | Deflated message in the query; the signature covers the query string (`SigAlg`, `Signature`) | `services/src/main/java/org/keycloak/protocol/saml/SamlService.java` | default | vein | done |
 | SAML-BIND-02 | HTTP-POST | Base64 message in a form that posts itself; signature inside the XML; see [conflicts.md](conflicts.md) | `services/src/main/java/org/keycloak/protocol/saml/SamlService.java` | default | vein | done |
-| SAML-BIND-03 | HTTP-Artifact | `SAMLart` in the browser, then `ArtifactResolve` over SOAP; artifacts are single use | `services/src/main/java/org/keycloak/protocol/saml/SamlService.java` | default | artery | missing |
-| SAML-BIND-04 | SOAP | Artifact resolution and back-channel logout | `services/src/main/java/org/keycloak/protocol/saml/SamlService.java` | default | artery | missing |
-| SAML-BIND-05 | PAOS and ECP | Enhanced client profile: AuthnRequest over SOAP with HTTP Basic, flow `saml ecp` | `services/src/main/java/org/keycloak/protocol/saml/profile/ecp/SamlEcpProfileService.java` | default | artery | missing |
-| SAML-BIND-06 | Artifact format | Type 4 artifact with SHA-1 of the entity id, or `saml.artifact.binding.identifier` | `services/src/main/java/org/keycloak/protocol/saml/DefaultSamlArtifactResolverFactory.java` | default | artery | missing |
+| SAML-BIND-03 | HTTP-Artifact | `SAMLart` in the browser, then `ArtifactResolve` over SOAP; artifacts are single use | `services/src/main/java/org/keycloak/protocol/saml/SamlService.java` | default | vein | done |
+| SAML-BIND-04 | SOAP | Artifact resolution and back-channel logout | `services/src/main/java/org/keycloak/protocol/saml/SamlService.java` | default | vein | done |
+| SAML-BIND-05 | PAOS and ECP | Enhanced client profile: AuthnRequest over SOAP with HTTP Basic, flow `saml ecp` | `services/src/main/java/org/keycloak/protocol/saml/profile/ecp/SamlEcpProfileService.java` | default | vein | done |
+| SAML-BIND-06 | Artifact format | Type 4 artifact with SHA-1 of the entity id, or `saml.artifact.binding.identifier` | `services/src/main/java/org/keycloak/protocol/saml/DefaultSamlArtifactResolverFactory.java` | default | vein | done |
 
 ## Requests and responses
 
@@ -48,11 +48,11 @@ This file covers Keycloak as a SAML identity provider. Keycloak as a service pro
 
 | ID | Variant | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
-| SAML-LOGOUT-01 | Logout by the client | `LogoutRequest` over redirect, POST, artifact or SOAP; ends the whole session | `services/src/main/java/org/keycloak/protocol/saml/SamlService.java` | default | artery | missing |
-| SAML-LOGOUT-02 | Front-channel logout | Redirects the browser to each SAML client in turn | `services/src/main/java/org/keycloak/protocol/saml/SamlProtocol.java` | default | artery | missing |
-| SAML-LOGOUT-03 | Back-channel logout | SOAP `LogoutRequest` to `saml_single_logout_service_url_soap`, or POST to the client's admin URL | `services/src/main/java/org/keycloak/protocol/saml/SamlProtocol.java` | default | artery | missing |
-| SAML-LOGOUT-04 | Session index | `SessionIndex` is `{session id}::{client id}` | `services/src/main/java/org/keycloak/protocol/saml/SamlSessionUtils.java` | default | artery | missing |
-| SAML-LOGOUT-05 | Propagation order | SAML and OIDC clients of one session are logged out together | `services/src/main/java/org/keycloak/services/managers/AuthenticationManager.java` | default | artery | missing |
+| SAML-LOGOUT-01 | Logout by the client | `LogoutRequest` over redirect, POST, artifact or SOAP; ends the whole session | `services/src/main/java/org/keycloak/protocol/saml/SamlService.java` | default | vein | done |
+| SAML-LOGOUT-02 | Front-channel logout | Redirects the browser to each SAML client in turn | `services/src/main/java/org/keycloak/protocol/saml/SamlProtocol.java` | default | vein | done |
+| SAML-LOGOUT-03 | Back-channel logout | SOAP `LogoutRequest` to `saml_single_logout_service_url_soap`, or POST to the client's admin URL | `services/src/main/java/org/keycloak/protocol/saml/SamlProtocol.java` | default | vein | done |
+| SAML-LOGOUT-04 | Session index | `SessionIndex` is `{session id}::{client id}` | `services/src/main/java/org/keycloak/protocol/saml/SamlSessionUtils.java` | default | vein | done |
+| SAML-LOGOUT-05 | Propagation order | SAML and OIDC clients of one session are logged out together | `services/src/main/java/org/keycloak/services/managers/AuthenticationManager.java` | default | vein | done |
 
 ## Signature and encryption
 
@@ -105,16 +105,16 @@ This file covers Keycloak as a SAML identity provider. Keycloak as a service pro
 | ID | Attributes | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | SAML-ATTR-01 | `saml_assertion_consumer_url_post`, `saml_assertion_consumer_url_redirect`, `saml_artifact_binding_url` | Where the response goes for each binding | `services/src/main/java/org/keycloak/protocol/saml/SamlProtocol.java` | default | vein | done |
-| SAML-ATTR-02 | `saml_single_logout_service_url_post`, `..._redirect`, `..._artifact`, `..._soap` | Where logout messages go | `services/src/main/java/org/keycloak/protocol/saml/SamlProtocol.java` | default | artery | missing |
-| SAML-ATTR-03 | `saml_artifact_resolution_service_url` | Artifact resolution at the client | `services/src/main/java/org/keycloak/protocol/saml/SamlProtocol.java` | default | artery | missing |
+| SAML-ATTR-02 | `saml_single_logout_service_url_post`, `..._redirect`, `..._artifact`, `..._soap` | Where logout messages go | `services/src/main/java/org/keycloak/protocol/saml/SamlProtocol.java` | default | vein | done |
+| SAML-ATTR-03 | `saml_artifact_resolution_service_url` | Artifact resolution at the client | `services/src/main/java/org/keycloak/protocol/saml/SamlProtocol.java` | default | vein | done |
 | SAML-ATTR-04 | `saml_idp_initiated_sso_url_name`, `saml_idp_initiated_sso_relay_state` | IdP-initiated SSO | `services/src/main/java/org/keycloak/protocol/saml/SamlProtocol.java` | default | vein | done |
 | SAML-ATTR-05 | `saml_name_id_format`, `saml_force_name_id_format` | Name id | `services/src/main/java/org/keycloak/protocol/saml/SamlConfigAttributes.java` | default | vein | done |
 | SAML-ATTR-06 | `saml.server.signature`, `saml.assertion.signature`, `saml.client.signature` | Sign the document, sign the assertion, require client signatures | `services/src/main/java/org/keycloak/protocol/saml/SamlConfigAttributes.java` | default | vein | done |
 | SAML-ATTR-07 | `saml.signature.algorithm`, `saml_signature_canonicalization_method`, `saml.server.signature.keyinfo.ext`, `saml.server.signature.keyinfo.xmlSigKeyInfoKeyNameTransformer` | Signature format | `services/src/main/java/org/keycloak/protocol/saml/SamlConfigAttributes.java` | default | vein | done |
 | SAML-ATTR-08 | `saml.encrypt`, `saml.encryption.algorithm`, `saml.encryption.keyAlgorithm`, `saml.encryption.digestMethod`, `saml.encryption.maskGenerationFunction` | Encryption | `services/src/main/java/org/keycloak/protocol/saml/SamlConfigAttributes.java` | default | vein | done |
-| SAML-ATTR-09 | `saml.signing.certificate`, `saml.signing.private.key`, `saml.encryption.certificate`, `saml.encryption.private.key` | Client keys | `services/src/main/java/org/keycloak/protocol/saml/SamlConfigAttributes.java` | default | artery | missing |
+| SAML-ATTR-09 | `saml.signing.certificate`, `saml.signing.private.key`, `saml.encryption.certificate`, `saml.encryption.private.key` | Client keys | `services/src/main/java/org/keycloak/protocol/saml/SamlConfigAttributes.java` | default | vein | done |
 | SAML-ATTR-10 | `saml.useMetadataDescriptorUrl`, `saml.metadataDescriptorUrl`, `saml.descriptor.cache.seconds` | Client keys from metadata | `services/src/main/java/org/keycloak/protocol/saml/SamlConfigAttributes.java` | default | vein | done |
-| SAML-ATTR-11 | `saml.force.post.binding`, `saml.artifact.binding`, `saml.artifact.binding.identifier`, `saml.allow.ecp.flow` | Binding choice | `services/src/main/java/org/keycloak/protocol/saml/SamlConfigAttributes.java` | default | artery | missing |
+| SAML-ATTR-11 | `saml.force.post.binding`, `saml.artifact.binding`, `saml.artifact.binding.identifier`, `saml.allow.ecp.flow` | Binding choice | `services/src/main/java/org/keycloak/protocol/saml/SamlConfigAttributes.java` | default | vein | done |
 | SAML-ATTR-12 | `saml.authnstatement`, `saml.onetimeuse.condition`, `saml.assertion.lifespan` | Assertion content | `services/src/main/java/org/keycloak/protocol/saml/SamlConfigAttributes.java` | default | vein | done |
 
 ## Client installation files
@@ -124,14 +124,14 @@ The admin API offers these at HTTP-CLI-05, for SAML, OIDC and Docker clients.
 
 | ID | Provider id | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
-| SAML-INST-01 | `saml-sp-descriptor` | SP metadata XML | `services/src/main/java/org/keycloak/protocol/saml/installation/SamlSPDescriptorClientInstallation.java` | default | artery | missing |
-| SAML-INST-02 | `keycloak-saml` | `keycloak-saml.xml` for the SAML adapter | `services/src/main/java/org/keycloak/protocol/saml/installation/KeycloakSamlClientInstallation.java` | default | artery | missing |
-| SAML-INST-03 | `keycloak-saml-subsystem` | WildFly subsystem XML | `services/src/main/java/org/keycloak/protocol/saml/installation/KeycloakSamlSubsystemInstallation.java` | default | artery | missing |
-| SAML-INST-04 | `keycloak-saml-subsystem-cli` | WildFly CLI commands | `services/src/main/java/org/keycloak/protocol/saml/installation/KeycloakSamlSubsystemCliInstallation.java` | default | artery | missing |
-| SAML-INST-05 | `mod-auth-mellon` | ZIP with metadata and keys for Apache | `services/src/main/java/org/keycloak/protocol/saml/installation/ModAuthMellonClientInstallation.java` | default | artery | missing |
-| SAML-INST-06 | `keycloak-oidc-keycloak-json` | `keycloak.json` | `services/src/main/java/org/keycloak/protocol/oidc/installation/KeycloakOIDCClientInstallation.java` | default | vein | missing |
-| SAML-INST-07 | `keycloak-oidc-jboss-subsystem` | WildFly OIDC subsystem XML | `services/src/main/java/org/keycloak/protocol/oidc/installation/KeycloakOIDCJbossSubsystemClientInstallation.java` | default | vein | missing |
-| SAML-INST-08 | `keycloak-oidc-jboss-subsystem-cli` | WildFly OIDC CLI commands | `services/src/main/java/org/keycloak/protocol/oidc/installation/KeycloakOIDCJbossSubsystemClientCliInstallation.java` | default | vein | missing |
+| SAML-INST-01 | `saml-sp-descriptor` | SP metadata XML | `services/src/main/java/org/keycloak/protocol/saml/installation/SamlSPDescriptorClientInstallation.java` | default | serum | done |
+| SAML-INST-02 | `keycloak-saml` | `keycloak-saml.xml` for the SAML adapter | `services/src/main/java/org/keycloak/protocol/saml/installation/KeycloakSamlClientInstallation.java` | default | serum | done |
+| SAML-INST-03 | `keycloak-saml-subsystem` | WildFly subsystem XML | `services/src/main/java/org/keycloak/protocol/saml/installation/KeycloakSamlSubsystemInstallation.java` | default | serum | done |
+| SAML-INST-04 | `keycloak-saml-subsystem-cli` | WildFly CLI commands | `services/src/main/java/org/keycloak/protocol/saml/installation/KeycloakSamlSubsystemCliInstallation.java` | default | serum | done |
+| SAML-INST-05 | `mod-auth-mellon` | ZIP with metadata and keys for Apache. Unavailable until both client key files can be included. | `services/src/main/java/org/keycloak/protocol/saml/installation/ModAuthMellonClientInstallation.java` | default | serum | missing |
+| SAML-INST-06 | `keycloak-oidc-keycloak-json` | `keycloak.json` | `services/src/main/java/org/keycloak/protocol/oidc/installation/KeycloakOIDCClientInstallation.java` | default | serum | done |
+| SAML-INST-07 | `keycloak-oidc-jboss-subsystem` | WildFly OIDC subsystem XML | `services/src/main/java/org/keycloak/protocol/oidc/installation/KeycloakOIDCJbossSubsystemClientInstallation.java` | default | serum | done |
+| SAML-INST-08 | `keycloak-oidc-jboss-subsystem-cli` | WildFly OIDC CLI commands | `services/src/main/java/org/keycloak/protocol/oidc/installation/KeycloakOIDCJbossSubsystemClientCliInstallation.java` | default | serum | done |
 | SAML-INST-09 | `docker-v2-variable-override` | Docker registry environment variables | `services/src/main/java/org/keycloak/protocol/docker/installation/DockerVariableOverrideInstallationProvider.java` | disabled | capillary | missing |
 | SAML-INST-10 | `docker-v2-registry-config-file` | Docker registry configuration | `services/src/main/java/org/keycloak/protocol/docker/installation/DockerRegistryConfigFileInstallationProvider.java` | disabled | capillary | missing |
 | SAML-INST-11 | `docker-v2-compose-yaml` | ZIP with a Compose file and certificates | `services/src/main/java/org/keycloak/protocol/docker/installation/DockerComposeYamlInstallationProvider.java` | disabled | capillary | missing |

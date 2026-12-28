@@ -54,7 +54,11 @@ To link an identity provider, start a login with `kc_action=idp_link:ALIAS`. To 
 Use `/realms/{realm}/protocol/saml/descriptor` for the identity provider metadata. The entity ID is the realm URL.
 Register a client with protocol `saml` and the service provider's entity ID as its client ID. Register its assertion consumer URLs as redirect URIs. Set `saml_assertion_consumer_url_post` or `saml_assertion_consumer_url_redirect` for requests without a URL. Set `saml_idp_initiated_sso_url_name` to give the client a login link at `/realms/{realm}/protocol/saml/clients/{name}`.
 
-The login uses the realm's browser flow and the same session as OpenID Connect. Requests need a destination and a fresh ID. For signed requests, supply the service provider certificate in `saml.signing.certificate` or enable its metadata URL. Choose the NameID and map attributes on the client or its default scopes. The POST page has a button for browsers that block scripts.
+The login uses the realm's browser flow and the same session as OpenID Connect. Signed requests need a destination. To require signatures, set `saml.client.signature` and supply the service provider certificate in `saml.signing.certificate` or enable its metadata URL. Choose the NameID and map attributes on the client or its default scopes. The POST page has a button for browsers that block scripts.
+
+An enhanced client can use HTTP Basic with a SOAP request when `saml.allow.ecp.flow` is on. The realm's `saml ecp` flow checks its credentials. The artifact binding sends a handle through the browser. The client exchanges it once at `/realms/{realm}/protocol/saml/resolve`.
+
+Logout ends the shared session. Each SAML front-channel client receives a logout request in turn. Back-channel clients receive a SOAP request if they have a SOAP address, or a POST otherwise.
 
 ### Requests that a client signs or pushes
 

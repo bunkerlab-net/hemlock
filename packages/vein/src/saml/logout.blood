@@ -1,0 +1,183 @@
+/// The browser visits each SAML client in turn. A response can advance one matching request, once.
+namespace vein.saml
+
+priv const POST_OUT: str = "saml_single_logout_service_url_post"
+priv const GET_OUT: str = "saml_single_logout_service_url_redirect"
+priv const SOAP_OUT: str = "saml_single_logout_service_url_soap"
+priv const ART_OUT: str = "saml_single_logout_service_url_artifact"
+
+priv fn binding_for(client: plasma.Client, post: bool) -> str {
+    if vein.has_flag(client, "saml.artifact.binding") && !vein.attribute(client, ART_OUT).is_empty() { return "artifact" }
+    if vein.has_flag(client, "saml.force.post.binding") { return "post" }
+    if vein.attribute(client, GET_OUT).is_empty() && !vein.attribute(client, POST_OUT).is_empty() { return "post" }
+    if vein.attribute(client, POST_OUT).is_empty() && !vein.attribute(client, GET_OUT).is_empty() { return "get" }
+    if post { "post" } else { "get" }
+}
+
+priv fn logout_address(stay: hilum.Stay, client: plasma.Client, binding: str) -> Option<str> {
+    let field = match binding { "soap" => SOAP_OUT, "artifact" => ART_OUT, "post" => POST_OUT, _ => GET_OUT }
+    let url = vein.attribute(client, field)
+    if url.is_empty() && binding != "soap" { return configured(stay, client, client.admin_url ?? "") }
+    configured(stay, client, url)
+}
+
+priv fn outgoing(stay: hilum.Stay, to: str, notes: std.BTreeMap<str, str>, now: i64) -> artery.LogoutRequest
+    needs { std.sys.Random } fails { aorta.Fault }
+{
+    let head = artery.Head.fresh(artery.Beat.at(now), stay.issuer(), .Some(to.clone())) catch { _ => fail aorta.Fault.internal() }
+    let until = artery.Beat.at(now + (stay.realm().access_code_lifespan ?? 60).to_i64() * 1000)
+    let name = artery.NameId { value: vein.note(notes, "SAML_NAME_ID"), format: notes.get_cloned(FORMAT) }
+    artery.LogoutRequest { head, principal: .Named(move name), session_indexes: [vein.note(notes, "index")], not_on_or_after: .Some(until) }
+}
+
+fn back_notice(stay: hilum.Stay, client: plasma.Client, visit: plasma.ClientSession, now: i64) -> Option<vein.farewell.Notice>
+    needs { sql.Db, hilum.Memory, std.Log, std.sys.Random } fails { aorta.Fault }
+{
+    if !accepts(client) || (client.frontchannel_logout ?? false) || visit.action == .Some("LOGGED_OUT") { return .None }
+    let binding = if vein.attribute(client, SOAP_OUT).trim().is_empty() { "post" } else { "soap" }
+    let .Some(to) = logout_address(stay, client, binding) else { return .None }
+    let notes = visit.notes.clone()
+    notes.insert("index", "${visit.user_session_id}::${visit.client_id}")
+    let doc = artery.Document.new(outgoing(stay, to, notes, now)?.to_element())
+    if vein.has_flag(client, "saml.server.signature") {
+        let ring = stay.ring()?
+        defer ring.release()
+        doc = sign(move doc, client, ring, now, false)?
+    }
+    let notice = vein.farewell.Notice {
+        client_id: client.client_id.clone() ?? "", realm: stay.estate.name.clone(), url: to, source: vein.source_of(client),
+        media: "text/xml;charset=UTF-8", body: "", expires_at: vein.to_seconds(now) + (stay.realm().access_code_lifespan ?? 60).to_i64(),
+    }
+    if binding == "soap" { notice.body = artery.to_soap(move doc).to_str() }
+    else {
+        notice.media = "application/x-www-form-urlencoded"
+        std.url.push_query(mut notice.body, "SAMLRequest", artery.post_value(doc))
+        notice.body.push("&BACK_CHANNEL_LOGOUT=BACK_CHANNEL_LOGOUT")
+    }
+    .Some(move notice)
+}
+
+fn browser_clients(d: antigen.desk.Desk, session: plasma.UserSession, skip: str) -> Vec<plasma.ClientSession> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<plasma.ClientSession> = []
+    for visit in move marrow.session.clients(session)? {
+        if visit.protocol != PROTOCOL || visit.action == .Some("LOGGED_OUT") || visit.client_id == skip { continue }
+        let .Some(client) = marrow.client.find(d.stay.estate.id, visit.client_id)? else { continue }
+        if accepts(client) && (client.frontchannel_logout ?? false) { out.push(move visit) }
+    }
+    out
+}
+
+fn chain(d: antigen.desk.Desk, clients: Vec<plasma.ClientSession>, move finish: std.BTreeMap<str, str>) -> std.BTreeMap<str, str> {
+    let pending = 0u64
+    for client in clients {
+        pending += 1
+        finish.insert("client.$pending", client.client_id.clone())
+        finish.insert("index.$pending", "${client.user_session_id}::${client.client_id}")
+        for name in ["SAML_NAME_ID", FORMAT, BINDING] { finish.insert("$name.$pending", vein.note(client.notes, name)) }
+    }
+    finish.insert("pending", "$pending")
+    move finish
+}
+
+fn after_frames(d: antigen.desk.Desk, move finish: std.BTreeMap<str, str>) -> str
+    needs { sql.Db, std.sys.Random } fails { sql.Error, clot.Error }
+{
+    let key = clot.random_uuid()?
+    if !marrow.once.put(d.stay.estate.id, plasma.SingleUseObject { key: "saml-next:$key", expires_at: d.now + 300_000, notes: move finish })? { fail clot.Error.NoEntropy }
+    "${endpoint(d.stay.issuer())}?logout=$key"
+}
+
+fn proceed(d: antigen.desk.Desk, move finish: std.BTreeMap<str, str>) -> aorta.Reply
+    needs { sql.Db, hilum.Memory, std.Log, std.sys.Random } fails { sql.Error, aorta.Fault }
+{
+    let realm = d.stay.estate.id
+    let count = phenotype.number.parse_long(vein.note(finish, "pending")) ?? 0
+    while count > 0 {
+        let n = count
+        count -= 1
+        let id = vein.note(finish, "client.$n")
+        let .Some(client) = marrow.client.find(realm, id)? else { continue }
+        if !accepts(client) || !(client.frontchannel_logout ?? false) { continue }
+        let post = vein.note(finish, "$BINDING.$n") == "post"
+        let binding = binding_for(client, post)
+        let .Some(to) = logout_address(d.stay, client, binding) else { continue }
+        let notes = std.BTreeMap.new<str, str>()
+        for key in ["index", "SAML_NAME_ID", FORMAT] { notes.insert(key.clone(), vein.note(finish, "$key.$n")) }
+        notes.insert(BINDING.clone(), binding)
+        notes.insert("saml.artifact.transport", if post { "post" } else { "get" })
+        let request = outgoing(d.stay, to, notes, d.now)?
+        finish.insert("pending", "$count")
+        finish.insert("expect", id)
+        let item = plasma.SingleUseObject { key: "saml-return:${request.head.id}", notes: move finish, expires_at: d.now + 300_000 }
+        if !marrow.once.put(realm, item)? { fail aorta.Fault.internal() }
+        return deliver(d.stay, client, to, notes, artery.Document.new(request.to_element()), .Request, false, d.now)?
+    }
+    if finish.get_cloned("onward") is .Some(url) { return aorta.Reply.redirect(302, url) }
+    let .Some(id) = finish.get_cloned("sender") else { return vein.parting.finished(d) }
+    let .Some(client) = marrow.client.find(realm, id)? else { return vein.parting.finished(d) }
+    if !accepts(client) { return vein.parting.finished(d) }
+    let binding = vein.note(finish, BINDING)
+    let .Some(to) = logout_address(d.stay, client, binding) else { return vein.parting.finished(d) }
+    let head = artery.Head.fresh(artery.Beat.at(d.now), d.stay.issuer(), .Some(to.clone())) catch { _ => fail aorta.Fault.internal() }
+    head.in_response_to = finish.get_cloned(REQUEST)
+    let response = artery.LogoutResponse { head, status: artery.Status.success() }
+    deliver(d.stay, client, to, finish, artery.Document.new(response.to_element()), .Response, false, d.now)?
+}
+
+fn resumed(d: antigen.desk.Desk, mut t: antigen.desk.Tray, client: plasma.Client, response: artery.LogoutResponse, signed: bool) -> aorta.Reply
+    needs { sql.Db, hilum.Memory, std.Log, std.sys.Random } fails { sql.Error, aorta.Fault }
+{
+    if !accept(client, response.head, endpoint(d.stay.issuer()), signed) { return refused(d, mut t, "invalid_logout_response") }
+    let .Some(id) = response.head.in_response_to else { return refused(d, mut t, "invalid_logout_response") }
+    let key = "saml-return:$id"
+    let .Some(item) = marrow.once.peek(d.stay.estate.id, key)? else { return refused(d, mut t, "invalid_logout_response") }
+    if item.notes.get_cloned("expect") != client.id { return refused(d, mut t, "invalid_logout_response") }
+    let .Some(used) = move marrow.once.consume(d.stay.estate.id, key)? else { return refused(d, mut t, "invalid_logout_response") }
+    proceed(d, move used.notes)?
+}
+
+fn logout(d: antigen.desk.Desk, mut t: antigen.desk.Tray, client: plasma.Client, request: artery.LogoutRequest, relay: Option<str>, signed: bool, soap: bool) -> aorta.Reply
+    needs { sql.Db, hilum.Memory, hilum.Trail, vein.Shelf, antigen.Protocol, vein.farewell.Herald, pulse.Vitals, std.Log, std.sys.Clock, std.sys.Random }
+    fails { sql.Error, clot.Error, aorta.Fault }
+{
+    let realm = d.stay.estate.id
+    let id = client.id ?? ""
+    if !accept(client, request.head, endpoint(d.stay.issuer()), signed) { return refused(d, mut t, "invalid_saml_logout_request") }
+    let binding = if soap { "soap" } else { binding_for(client, d.request.is_post) }
+    let finish = std.BTreeMap.new<str, str>()
+    finish.insert("sender", id.clone())
+    finish.insert(REQUEST.clone(), request.head.id.clone())
+    finish.insert(BINDING.clone(), binding.clone())
+    finish.insert("saml.artifact.transport", if d.request.is_post { "post" } else { "get" })
+    if relay is .Some(value) { finish.insert(RELAY.clone(), value.clone()) }
+    let sessions: Vec<plasma.UserSession> = []
+    let browser = false
+    if !soap && move d.known(mut t)? is .Some(known) {
+        browser = true
+        sessions.push(move known.session)
+    } else if !request.session_indexes.is_empty() {
+        if !vein.has_flag(client, "saml.client.signature") { return refused(d, mut t, "invalid_saml_logout_request") }
+        for index in request.session_indexes {
+            let pair = index.split("::")
+            if pair.len() != 2 || pair[1] != id { return refused(d, mut t, "invalid_saml_logout_request") }
+            let life = marrow.session.Lifetimes { limits: d.stay.realm().session_limits(), now: d.now }
+            let .Some((session, .Some(_))) = move marrow.session.find_with_client(realm, pair[0], false, id, life)? else { continue }
+            sessions.push(move session)
+        }
+    }
+    for session in sessions {
+        let clients = if browser { browser_clients(d, session, id)? } else { [] }
+        let frames = if browser { vein.parting.frames_of(d, session)? } else { [] }
+        let report = d.stay.event(.Logout)
+        report.client(client.client_id ?? "")
+        report.detail("response_mode", binding)
+        report.detail("SAML_LOGOUT_REQUEST_ID", request.head.id)
+        if !vein.farewell.end_except(d.stay, session, mut report, d.now, id)? { continue }
+        if !browser { continue }
+        t.forget()
+        if d.root(t) is .Some(root) { let _ = marrow.login.delete_root(realm, root)? }
+        finish = chain(d, clients, move finish)
+        if !frames.is_empty() { return vein.parting.through_frames(d, frames, after_frames(d, move finish)?) }
+    }
+    proceed(d, move finish)?
+}
