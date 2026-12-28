@@ -117,7 +117,7 @@ Two ways to use users from elsewhere. An identity provider sends the user to ano
 
 | ID | Provider id | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
-| FED-UST-01 | `ldap` | LDAP v3 directories, Active Directory included | `federation/ldap/src/main/java/org/keycloak/storage/ldap/LDAPStorageProviderFactory.java` | default | graft | missing |
+| FED-UST-01 | `ldap` | LDAP v3 directories, Active Directory included | `federation/ldap/src/main/java/org/keycloak/storage/ldap/LDAPStorageProviderFactory.java` | default | graft | done |
 | FED-UST-02 | `kerberos` | Kerberos tickets without a directory | `federation/kerberos/src/main/java/org/keycloak/federation/kerberos/KerberosFederationProviderFactory.java` | default | graft | missing |
 | FED-UST-03 | `sssd` | Users of the host's SSSD, over D-Bus and PAM | `federation/sssd/src/main/java/org/keycloak/federation/sssd/SSSDFederationProviderFactory.java` | default | graft | missing |
 | FED-UST-04 | `ipatuura` | Users of an IPA-Tuura bridge, over SCIM | `federation/ipatuura/src/main/java/org/keycloak/ipatuura_user_spi/IpatuuraUserStorageProviderFactory.java` | experimental | graft | missing |
@@ -127,7 +127,7 @@ Two ways to use users from elsewhere. An identity provider sends the user to ano
 |---|---|---|---|---|---|---|
 | FED-STOR-01 | Several providers | Local users first, then the providers by priority; the id of a user that is not imported starts with `f:` | `model/storage-private/src/main/java/org/keycloak/storage/UserStorageManager.java` | default | graft | done |
 | FED-STOR-02 | Import mode | `importEnabled` copies users into the database; without it, users are read each time and extra data goes to federated storage | `model/storage/src/main/java/org/keycloak/storage/UserStorageProviderModel.java` | default | graft | done |
-| FED-STOR-03 | Sync | Full and changed-user sync by period or on request; `removeInvalidUsersEnabled` deletes users that are gone | `model/storage-private/src/main/java/org/keycloak/storage/UserStorageSyncTask.java` | default | graft | missing |
+| FED-STOR-03 | Sync | Full and changed-user sync by period or on request; `removeInvalidUsersEnabled` deletes users that are gone | `model/storage-private/src/main/java/org/keycloak/storage/UserStorageSyncTask.java` | default | graft | done |
 | FED-STOR-04 | Cache policy | `DEFAULT`, `EVICT_DAILY`, `EVICT_WEEKLY`, `MAX_LIFESPAN`, `NO_CACHE` | `model/storage/src/main/java/org/keycloak/storage/CacheableStorageProviderModel.java` | default | graft | done |
 | FED-STOR-05 | Java user storage SPI | Custom providers in JAR files, see [conflicts.md](conflicts.md) | `model/storage/src/main/java/org/keycloak/storage/UserStorageProviderFactory.java` | default | graft | missing |
 
@@ -146,7 +146,7 @@ Two ways to use users from elsewhere. An identity provider sends the user to ano
 | FED-LDAP-08 | Password check | LDAP bind; `validatePasswordPolicy` applies the realm policy to changes | `federation/ldap/src/main/java/org/keycloak/storage/ldap/idm/store/ldap/LDAPIdentityStore.java` | default | graft | done |
 | FED-LDAP-09 | Password change | `usePasswordModifyExtendedOp`, or `unicodePwd` for Active Directory | `federation/ldap/src/main/java/org/keycloak/storage/ldap/idm/store/ldap/LDAPOperationManager.java` | default | graft | done |
 | FED-LDAP-10 | Password policy control | `enableLdapPasswordPolicy` reads "must change password" from the directory | `federation/ldap/src/main/java/org/keycloak/storage/ldap/idm/store/ldap/LDAPIdentityStore.java` | default | graft | done |
-| FED-LDAP-11 | Sync | `batchSizeForSync`; changed users by `createTimestamp` and `modifyTimestamp` | `federation/ldap/src/main/java/org/keycloak/storage/ldap/LDAPStorageProviderFactory.java` | default | graft | missing |
+| FED-LDAP-11 | Sync | `batchSizeForSync`; changed users by `createTimestamp` and `modifyTimestamp` | `federation/ldap/src/main/java/org/keycloak/storage/ldap/LDAPStorageProviderFactory.java` | default | graft | done |
 | FED-LDAP-12 | Trust | `trustEmail` marks the email address as verified | `federation/ldap/src/main/java/org/keycloak/storage/ldap/LDAPStorageProviderFactory.java` | default | graft | done |
 | FED-LDAP-13 | Test calls | Connection, bind and server capability tests (HTTP-IDP-25 to HTTP-IDP-27) | `federation/ldap/src/main/java/org/keycloak/services/managers/LDAPServerCapabilitiesManager.java` | default | graft | done |
 | FED-LDAP-14 | Kerberos with LDAP | `allowKerberosAuthentication` and the Kerberos settings below | `federation/ldap/src/main/java/org/keycloak/storage/ldap/LDAPStorageProvider.java` | default | graft | missing |

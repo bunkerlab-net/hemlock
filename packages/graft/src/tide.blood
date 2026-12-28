@@ -53,12 +53,13 @@ priv struct Boat {
 }
 
 /// Syncs one store. `plan` is that of its realm. It fails if the directory does, and keeps what it has written until then.
-pub fn run(plan: phenotype.plan.Plan, store_id: str, span: Span) -> Outcome needs { graft.kinship.Tools } fails { sql.Error, graft.store.Misfit } {
+/// It stops between two pages when `goes_on` says no.
+pub fn run(plan: phenotype.plan.Plan, store_id: str, span: Span, goes_on: () -> bool) -> Outcome needs { graft.kinship.Tools } fails { sql.Error, graft.store.Misfit } {
     let place = plan.stores.find_index { own => own.component.id == .Some(store_id.clone()) } ?? fail sql.Error.NotFound
     let store = plan.stores[place]
     if !graft.kinship.is_ldap(store) { return Outcome {} }
     let lease = marrow.lease.acquire("sync:$store_id", graft.store.new_id()?, LEASE_MS)? ?? return Outcome { ignored: true }
-    let outcome = sail(plan, store, store_id, span, lease) catch {
+    let outcome = sail(plan, store, store_id, span, lease, goes_on) catch {
         marrow.lease.Lost {} => fail graft.store.Misfit { why: "another replica took the sync over, because this one was too slow" }
         problem => {
             // The lease ends by itself if this fails too.
@@ -70,7 +71,7 @@ pub fn run(plan: phenotype.plan.Plan, store_id: str, span: Span) -> Outcome need
     outcome
 }
 
-priv fn sail(plan: phenotype.plan.Plan, store: marrow.kin.Store, store_id: str, span: Span, lease: marrow.lease.Lease) -> Outcome
+priv fn sail(plan: phenotype.plan.Plan, store: marrow.kin.Store, store_id: str, span: Span, lease: marrow.lease.Lease, goes_on: () -> bool) -> Outcome
     needs { graft.kinship.Tools } fails { sql.Error, graft.store.Misfit, marrow.lease.Lost }
 {
     let o = graft.kinship.open(plan, store)?
@@ -94,9 +95,9 @@ priv fn sail(plan: phenotype.plan.Plan, store: marrow.kin.Store, store_id: str, 
         marrow.lease.renew(lease, LEASE_MS)?
     }
     let boat = Boat { plan: plan.clone(), opened: o, circles: move circles, rosters: move rosters, places: std.BTreeMap.new(), lease: lease.clone(), outcome: Outcome {}, seen: 0 }
-    let is_whole = boat.cross(boat.opened.rules.search(move conditions))?
+    let is_whole = boat.cross(boat.opened.rules.search(move conditions), goes_on)?
     // A directory that shows nobody at all has probably got the wrong settings.
-    if span == .All && is_whole && boat.seen > 0 { boat.look_back(started)? }
+    if span == .All && is_whole && boat.seen > 0 { boat.look_back(started, goes_on)? }
     marrow.kin.note(plan.realm_id, store_id, if span == .All { LAST_FULL } else { LAST_CHANGED }, "${started / 1_000}")?
     let outcome = boat.outcome.clone()
     std.Log.info("synced a user store", [
@@ -111,8 +112,10 @@ priv fn pull(o: graft.kinship.Opened, circle: graft.rights.Circle) -> graft.circ
     if circle.is_group { graft.circles.import_groups(o.realm_id, o.rules, circle, o.line, false)? } else { graft.circles.import_roles(o.realm_id, o.rules, circle, o.line)? }
 }
 
+priv fn halted() -> graft.store.Misfit { graft.store.Misfit { why: "the server stops" } }
+
 /// Goes through all pages of a search. Returns whether the directory gave everything.
-priv fn Boat.cross(mut b: Boat, search: trocar.Search) -> bool needs { graft.kinship.Tools } fails { sql.Error, graft.store.Misfit, marrow.lease.Lost } {
+priv fn Boat.cross(mut b: Boat, search: trocar.Search, goes_on: () -> bool) -> bool needs { graft.kinship.Tools } fails { sql.Error, graft.store.Misfit, marrow.lease.Lost } {
     let page = b.opened.rules.page
     if page == 0 {
         let found = graft.store.collect(b.opened.line, search, 0)?
@@ -123,6 +126,7 @@ priv fn Boat.cross(mut b: Boat, search: trocar.Search) -> bool needs { graft.kin
     let number = graft.Conduit.start(line, search, page) catch { fault => fail graft.store.misfit(fault) }
     defer graft.Conduit.stop(number)
     loop {
+        if !goes_on() { fail halted() }
         let part = graft.Conduit.next(number) catch { fault => fail graft.store.misfit(fault) }
         let .Some(harvest) = part else { return true }
         b.land(harvest.entries)?
@@ -188,9 +192,10 @@ priv fn Boat.land(mut b: Boat, entries: Vec<trocar.Entry>) needs { graft.kinship
 }
 
 /// Finds those whom a whole sync did not meet, and asks the directory for each of them once more before they go.
-priv fn Boat.look_back(mut b: Boat, started: i64) needs { graft.kinship.Tools } fails { sql.Error, graft.store.Misfit, marrow.lease.Lost } {
+priv fn Boat.look_back(mut b: Boat, started: i64, goes_on: () -> bool) needs { graft.kinship.Tools } fails { sql.Error, graft.store.Misfit, marrow.lease.Lost } {
     let after = ""
     loop {
+        if !goes_on() { fail halted() }
         let missing = marrow.kin.unseen(b.opened.realm_id, b.opened.rules.id, started, after, b.opened.rules.max_conditions.to_i64())?
         if missing.is_empty() { return }
         after = missing[missing.len() - 1].id.clone()
@@ -230,4 +235,49 @@ pub fn run_mapper(plan: phenotype.plan.Plan, store: marrow.kin.Store, mapper: pl
     let own = if circle.mode == .LdapOnly && o.rules.mode == .Writable { graft.circles.export(o, circle)? } else { graft.circles.Tally {} }
     let text = if circle.is_group { "${own.added} groups imported to LDAP, ${own.updated} groups updated to LDAP, ${own.removed} groups removed from LDAP" } else { "${own.added} roles imported to LDAP, ${own.updated} roles already existed in LDAP" }
     (Outcome { added: own.added, updated: own.updated, removed: own.removed }, text)
+}
+
+/// How long a store rests here after a sync that failed.
+priv const REST_MS: i64 = 60_000
+
+priv fn period_of(component: plasma.Component, name: str) -> i64 { std.num.parse_i64(graft.store.setting(component, name) ?? "") ?? 0 }
+
+/// What a schedule asks for now: a whole sync before one of what changed. A sync counts from when it began, so that a long
+/// one does not move the next.
+fn due(component: plasma.Component, now_s: i64) -> Option<Span> {
+    for (span, period, last) in [(Span.All, "fullSyncPeriod", LAST_FULL), (Span.Changed, "changedSyncPeriod", LAST_CHANGED)] {
+        let seconds = period_of(component, period)
+        if seconds > 0 && now_s - last_of(component, last) >= seconds { return .Some(span) }
+    }
+    .None
+}
+
+/// Syncs every store whose time has come. `rests` has the stores that failed a moment ago, with the time in milliseconds
+/// until which they are left alone, and is what the next call needs.
+pub fn run_due(rests: std.BTreeMap<str, i64>, goes_on: () -> bool) -> std.BTreeMap<str, i64> needs { graft.kinship.Tools } fails { sql.Error } {
+    let out = std.BTreeMap.new<str, i64>()
+    for (realm_id, store_id) in marrow.kin.all_stores()? {
+        if !goes_on() { return out }
+        let now = stem.key.wall_ms()
+        let until = rests.get_cloned(store_id) ?? 0
+        if until > now { out.insert(store_id.clone(), until); continue }
+        let component = marrow.component.find(realm_id, store_id)? ?? continue
+        if !(graft.store.setting(component, "importEnabled") ?? "true").eq_ignore_ascii_case("true") { continue }
+        let span = due(component, now / 1_000) ?? continue
+        let why = try {
+            let _ = run(phenotype.plan.load(realm_id)?, store_id, span, goes_on)?
+            ""
+        } catch {
+            graft.store.Misfit { why, .. } => why
+            phenotype.Refused.Damaged { message } => message
+            phenotype.Refused.Invalid { .. } | phenotype.Refused.Duplicate | phenotype.Refused.Unstorable { .. } => "the user profile of the realm cannot be read"
+            // Somebody deleted the store or the realm.
+            sql.Error.NotFound => ""
+            problem => fail problem
+        }
+        if why.is_empty() { continue }
+        graft.kinship.complain(realm_id, component, why)
+        out.insert(store_id.clone(), now + REST_MS)
+    }
+    out
 }
