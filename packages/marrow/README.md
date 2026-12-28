@@ -25,6 +25,8 @@ The functions are grouped by entity, for example `marrow.client.find`. They decl
   `lymph.server.restore` when everything that they name is there.
 - Lists of users, groups, clients and organizations take a `Sight`, which says what an administrator may
   see. The functions of `lymph.ward` pass it. The admin API calls those and never these.
+- `organization.of_user` lists the organizations of one account, including disabled ones.
+  Pass `true` as its third argument to omit their attributes.
 
 ## Transactions
 

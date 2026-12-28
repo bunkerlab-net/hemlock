@@ -78,7 +78,7 @@ All state goes in SQLite or PostgreSQL. Keycloak has 75 JPA entities; run `grep 
 | PRV-STORE-06 | Users | Users, attributes, credentials, consents, links | `model/jpa/src/main/java/org/keycloak/models/jpa/JpaUserProviderFactory.java` | default | marrow | done |
 | PRV-STORE-07 | Federated users | Local data of users from other sources | `model/jpa/src/main/java/org/keycloak/storage/jpa/JpaUserFederatedStorageProviderFactory.java` | default | marrow | done |
 | PRV-STORE-08 | Identity providers | Providers and mappers | `model/jpa/src/main/java/org/keycloak/models/jpa/JpaIdentityProviderStorageProviderFactory.java` | default | marrow | missing |
-| PRV-STORE-09 | Organizations | Organizations, domains, invitations | `model/jpa/src/main/java/org/keycloak/organization/jpa/JpaOrganizationProviderFactory.java` | default | marrow | missing |
+| PRV-STORE-09 | Organizations | Organizations, domains, invitations | `model/jpa/src/main/java/org/keycloak/organization/jpa/JpaOrganizationProviderFactory.java` | default | marrow | done |
 | PRV-STORE-10 | Authorization | Resource servers, resources, scopes, policies, tickets | `model/jpa/src/main/java/org/keycloak/authorization/jpa/store/JPAAuthorizationStoreFactory.java` | default | marrow | done |
 | PRV-STORE-11 | User sessions | Online and offline sessions | `model/jpa/src/main/java/org/keycloak/models/jpa/session/JpaUserSessionPersisterProviderFactory.java` | default | marrow | missing |
 | PRV-STORE-12 | Authentication sessions | Running logins; Keycloak keeps them in Infinispan | `model/infinispan/src/main/java/org/keycloak/models/sessions/infinispan/InfinispanAuthenticationSessionProviderFactory.java` | default | marrow | missing |

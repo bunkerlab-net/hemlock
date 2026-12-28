@@ -45,6 +45,8 @@ Open **Groups** to see your groups and their parent groups. Turn on **Direct mem
 
 Send `Accept: application/json` and a bearer token for the `account` audience to `GET /realms/{realm}/account`. The token must belong to a user in this realm. The `view-profile` role of `account` lets you read your profile. To change it, send the profile as JSON with `POST` and the `manage-account` role. The user profile settings decide which fields you can read and change.
 
+If the realm has `organizationsEnabled` set to `true`, `GET account/organizations` lists your organizations and their domains. You need `view-profile` or `manage-account`.
+
 Use `GET account/sessions/devices` to see the devices where you signed in. `DELETE account/sessions` signs out the other sessions. Add `?current=true` to end this session too.
 
 To link an identity provider, start a login with `kc_action=idp_link:ALIAS`. To remove a credential, use `kc_action=delete_credential:ID`. The sign-in pages ask for the proof the realm requires. `GET account/credentials` lists the actions for adding and updating credentials.
