@@ -82,9 +82,17 @@ Use `/admin/realms/{realm}/client-policies/profiles` to manage profiles and `/ad
 
 Open `/admin/` to sign in to the `master` realm. To sign in to another realm, open `/admin/REALM/console/` with its name in place of `REALM`.
 
-If you administer several realms, choose **Select realm**. Enter part of the name or display name to narrow the list. Selecting a realm changes which realm you work on. You stay signed in to the same account.
+Choose your name to manage your account or sign out. If you sign in to `master`, choose the realm name to search for a realm or return to a recent one. You stay in the same area if your roles in the new realm allow it. Otherwise, the console opens its home page.
 
 You can bookmark a page or share its address. Each administrator sees only the areas that their roles allow.
+
+### Find and create users
+
+Choose **Users**. Enter part of a username, name or email address in **Search user**. Choose **Next** or **Previous** to see another page. **Refresh** keeps your search.
+
+Choose **Create user**, fill in the required fields and choose **Save**. The realm's user profile determines which fields you can fill in.
+
+To delete one user, choose **Delete** on that row. To delete several users, select their rows and choose **Delete** above the table. **Select all** selects the current page. Your selections stay in place when you search or change pages. Check the names before you confirm.
 
 ## Realm search and profile settings
 

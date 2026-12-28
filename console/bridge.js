@@ -79,6 +79,7 @@ async function request({ method, path, body, action }) {
     location.replace(`${endpoint('logout')}?${params}`)
     return
   }
+  if (method === 'account') return window.open(`${issuer.href}/account/`, '_blank', 'noopener,noreferrer')
   if (method === 'open') {
     const url = new URL(path)
     if (['https:', 'http:'].includes(url.protocol)) window.open(url, '_blank', 'noopener,noreferrer')
@@ -113,8 +114,29 @@ new MutationObserver(labelNavigation).observe(document.getElementById('access'),
 function describe({ description: content, navigation, route }) {
   const reading = document.getElementById('reading'), status = document.getElementById('status')
   reading.replaceChildren()
-  let group, message = ''
-  for (const [tag, text] of content) {
+  let group, table, message = ''
+  for (const [tag, text, ...rest] of content) {
+    if (tag === 'thead' || (tag === 'tr' && table)) {
+      if (tag === 'thead') {
+        table = document.createElement('table')
+        reading.append(table)
+        group = null
+      }
+      const row = table.insertRow()
+      for (const value of [text, ...rest]) {
+        const cell = document.createElement(tag === 'thead' ? 'th' : 'td')
+        if (tag === 'thead') cell.scope = 'col'
+        cell.textContent = value
+        row.append(cell)
+      }
+      continue
+    }
+    if (tag === 'range') {
+      const range = document.createElement('p')
+      range.textContent = text
+      reading.append(range)
+      continue
+    }
     if (tag === 'status') { message = text; continue }
     if (!['h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p', 'li', 'dt', 'dd'].includes(tag)) continue
     const list = tag === 'li' ? 'ul' : tag === 'dt' || tag === 'dd' ? 'dl' : null
