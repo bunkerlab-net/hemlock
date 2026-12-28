@@ -14,7 +14,8 @@ source_hash=$(
 case "${1:-}" in
     --test)
         cd console
-        blood pkg fetch --frozen
+        blood pkg fetch
+        git diff --exit-code package.lock
         blood check
         blood test account
         exit 0 ;;
@@ -35,7 +36,8 @@ mkdir "$work/files" "$work/packed"
     # The SDK's linker must never shadow the native linker in another shell.
     sdk_home="$PWD/../.tmp/sdk"
     (cd sdk && MISE_DATA_DIR="$sdk_home" mise install --locked github:WebAssembly/wasi-sdk)
-    blood pkg fetch --frozen
+    blood pkg fetch
+    git diff --exit-code package.lock
     sdk=$(cd sdk && MISE_DATA_DIR="$sdk_home" mise where github:WebAssembly/wasi-sdk)
     bin=("$sdk"/*/bin)
     cc="${bin[0]}/clang"
