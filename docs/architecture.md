@@ -250,7 +250,7 @@ The admin and account consoles are Blood compiled to WebAssembly, built on `ui` 
 
 - **Server calls.** The module may not import anything, so a view cannot reach the network itself. It queues requests, and our small JavaScript file wraps `WebAssembly.instantiate`, sends them with `fetch`, and hands each reply back as an ordinary `Msg`. While a request is open, the view schedules a timer, because the loader sleeps between frames.
 - **Secrets.** `ui` has no password field. The view must mask passwords and client secrets itself, and they must never reach the accessibility tree as readable text.
-- **Build.** Blood 0.0.25 emits LLVM 23 bitcode. `scripts/console.sh` uses the Clang and `wasm-ld` in WASI SDK 35, pinned in `console/sdk/mise.lock`. It runs in a separate Blood workspace. Only the console build needs the SDK.
+- **Build.** Blood 0.0.26 emits LLVM 23 bitcode. `scripts/console.sh` uses the Clang and `wasm-ld` in WASI SDK 35, pinned in `console/sdk/mise.lock`. It runs in a separate Blood workspace. Only the console build needs the SDK.
 
 Run `scripts/console.sh` after changing the console or its tools. The generated table in `packages/hemlock/src/consoles` contains each file compressed with gzip. The server decodes the table once at startup. The hash in resource addresses lets browsers keep these files across sessions. Run `scripts/console.sh --check` to rebuild and compare every byte, or `scripts/console.sh --test` for the model tests.
 
