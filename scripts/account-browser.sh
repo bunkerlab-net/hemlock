@@ -2,21 +2,9 @@
 # Exercise a local Hemlock binary and read Chromium's accessibility tree over its DevTools pipe.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-export LC_ALL=C
-chrome=${CHROME:-chromium}
-server=${HEMLOCK_BINARY:-target/hemlock}
-port=${PORT:-18937}
-url=http://127.0.0.1:$port/realms
-mkdir -p .tmp/shots
-run=$(mktemp -d "$PWD/.tmp/account-browser.XXXXXXXX")
-cleanup() {
-    if [[ -n ${browser_pid:-} ]]; then kill "$browser_pid" 2>/dev/null || true; wait "$browser_pid" || true; fi
-    if [[ -n ${server_pid:-} ]]; then kill "$server_pid" 2>/dev/null || true; wait "$server_pid" || true; fi
-    rm -r "$run"
-}
-trap cleanup EXIT
-password=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
-mkdir "$run/import"
+declare run url password
+# shellcheck disable=SC1091 # The driver is checked as a file of its own.
+. scripts/console-browser.sh
 for lang in en ar de; do
     PASSWORD="$password" jq -n --arg lang "$lang" --slurpfile seed packages/stem/testdata/master.json \
         --slurpfile keys packages/heart/testdata/walks/keys.json --slurpfile codes packages/heart/testdata/walks/choice.json '
@@ -49,91 +37,13 @@ for lang in en ar de; do
         ]
     }' >"$run/import/$lang-realm.json"
 done
-HEMLOCK_IMPORT_DIR="$run/import" HEMLOCK_IMPORT_REALM=true \
-HEMLOCK_HOSTNAME_STRICT=false HEMLOCK_DB_URL="sqlite:$run/realm.db" HEMLOCK_HTTP_HOST=127.0.0.1 HEMLOCK_HTTP_PORT="$port" \
-    HEMLOCK_HTTP_MANAGEMENT_PORT=$((port+1)) HEMLOCK_SHUTDOWN_DELAY_MS=0 timeout 120 "$server" start >"$run/server.log" 2>&1 &
-server_pid=$!
-curl -fs --retry-connrefused --retry 5 --retry-max-time 10 -o /dev/null "$url/en/account/"
-
-# Chrome reads fd 3 and writes fd 4. Each message ends with a zero byte.
-mkfifo "$run/in" "$run/out"
-exec 5<>"$run/in" 6<>"$run/out"
-timeout 90 "$chrome" --headless --disable-background-networking --no-first-run --no-default-browser-check --disable-renderer-backgrounding \
-    --user-data-dir="$run/chrome" --remote-debugging-pipe 3<"$run/in" 4>"$run/out" 5>&- 6>&- >"$run/chrome.log" 2>&1 &
-browser_pid=$!
-id=0 session='' reply=''
-call() {
-    local message args=${2:-'{}'}
-    id=$((id+1))
-    printf '{"id":%s,"method":"%s","params":%s%s}\0' "$id" "$1" "$args" "$session" >&5
-    while IFS= read -t 10 -r -d '' message <&6; do
-        [[ $message == "{\"id\":$id,"* ]] || continue
-        if [[ $message == *'"error":{'* ]]; then
-            if [[ $1 == DOM.querySelector && $message == *'Could not find node'* ]]; then return 1; fi
-            printf '%s was rejected: %s\n' "$1" "$(jq -r '.error.message' <<<"$message")" >&2
-            exit 1
-        fi
-        reply=$message
-        return
-    done
-    printf 'Timed out waiting for %s\n' "$1" >&2
-    exit 1
-}
-field() { jq -er ".result.$1" <<<"$reply"; }
-focus() {
-    local root node
-    call DOM.getDocument
-    root=$(field root.nodeId)
-    call DOM.querySelector "{\"nodeId\":$root,\"selector\":\"input[name=$1]\"}" || return 1
-    node=$(field nodeId)
-    [[ $node != 0 ]] || return 1
-    call DOM.focus "{\"nodeId\":$node}"
-}
-key() {
-    local params="\"key\":\"$1\",\"code\":\"$1\",\"windowsVirtualKeyCode\":$2"
-    if [[ $1 == Enter ]]; then call Input.dispatchKeyEvent "{\"type\":\"keyDown\",\"text\":\"\\r\",$params}"
-    else call Input.dispatchKeyEvent "{\"type\":\"rawKeyDown\",$params}"; fi
-    call Input.dispatchKeyEvent "{\"type\":\"keyUp\",$params}"
-}
-tree() {
-    call Accessibility.getFullAXTree
-    jq -r '
-        .result.nodes | INDEX(.nodeId) as $nodes |
-        def visit: (if .ignored or .role.value == "InlineTextBox" then empty
-                    else [.role.value,.name.value,.value.value,([.properties[]? | select(.name == "focused") | .value.value] | first)] | @tsv end),
-                   (.childIds[]? | $nodes[.] | visit);
-        .[0] | visit
-    ' <<<"$reply"
-}
-shot() {
-    local output=.tmp/shots/$1
-    call Page.captureScreenshot '{"format":"png"}'
-    field data | base64 -d >"$output.png"
-    tree >"$output.txt"
-}
-await_text() {
-    local start=$SECONDS
-    until tree >"$run/tree" && grep -Eq "$1" "$run/tree"; do
-        if (( SECONDS - start >= 12 )); then
-            printf 'Did not find %s\n' "$1" >&2
-            shot failure
-            return 1
-        fi
-    done
-}
+launch en
 login() {
-    local start=$SECONDS
     local page="$url/$1/account/?kc_locale=$1"
     if [[ ${2:-} == account ]]; then
         page="$url/$1/protocol/openid-connect/auth?client_id=account&response_type=code&scope=openid&redirect_uri=$url/$1/account/"
     fi
-    call Page.navigate "{\"url\":\"$page\"}"
-    until focus username; do (( SECONDS - start < 10 )) || return 1; done
-    call Input.insertText '{"text":"ada"}'
-    focus password
-    call Input.insertText "{\"text\":\"$password\"}"
-    local entered=$EPOCHREALTIME
-    key Enter 13
+    sign_in "$page" ada
     if [[ ${2:-} == offline ]]; then
         local event request
         while IFS= read -r -d '' -t 10 event <&6; do
@@ -152,29 +62,8 @@ login() {
     fi
     await_text $'^textbox\t.*\tada@example.org\t'
     if [[ ${2:-} == account ]]; then
-        awk -v s="$entered" -v e="$EPOCHREALTIME" 'BEGIN {printf "Password to ready: %.0f ms\n", (e - s) * 1000}'
+        report_ready Account
     fi
-}
-tab_to() {
-    for _ in {1..32}; do
-        key Tab 9
-        tree >"$run/tree"
-        if grep -Eq "$1.*true$" "$run/tree"; then return; fi
-    done
-    shot failure
-    printf 'Keyboard could not reach %s\n' "$1" >&2
-    return 1
-}
-replace_text() {
-    call Input.dispatchKeyEvent '{"type":"rawKeyDown","key":"a","code":"KeyA","windowsVirtualKeyCode":65,"modifiers":2}'
-    call Input.insertText "{\"text\":\"$1\"}"
-}
-zoom() {
-    local width
-    for width in 1280 853 640; do
-        call Emulation.setDeviceMetricsOverride "{\"width\":$width,\"height\":800,\"deviceScaleFactor\":$(jq -n "1280/$width"),\"mobile\":false}"
-        shot "$1-$width"
-    done
 }
 confirm() {
     tab_to "^button.*$1"
@@ -190,24 +79,7 @@ navigate() {
     await_text "^heading.*$1.*true$"
     await_text "$2"
 }
-desktop() {
-    call Emulation.setDeviceMetricsOverride '{"width":1280,"height":800,"deviceScaleFactor":1,"mobile":false}'
-}
-tall() {
-    call Emulation.setDeviceMetricsOverride '{"width":1280,"height":1960,"deviceScaleFactor":1,"mobile":false}'
-}
-screen_pair() {
-    tall
-    shot "$1-desktop"
-    call Emulation.setDeviceMetricsOverride '{"width":390,"height":844,"deviceScaleFactor":2,"mobile":true}'
-    shot "$1-phone"
-    desktop
-}
-
-call Target.createTarget '{"url":"about:blank"}'
-call Target.attachToTarget "{\"targetId\":\"$(field targetId)\",\"flatten\":true}"
-session=",\"sessionId\":\"$(field sessionId)\""
-call Page.bringToFront
+attach
 for agent in 'X11; Linux x86_64) Firefox/148.0' 'iPhone; CPU iPhone OS 18_0) Version/18.0 Mobile Safari/604.1' \
              'Windows NT 10.0) Edg/148.0' 'Android 15) Chrome/150.0 Mobile'; do
     call Emulation.setUserAgentOverride "{\"userAgent\":\"Mozilla/5.0 ($agent\"}"

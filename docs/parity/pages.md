@@ -153,6 +153,7 @@ A React application in Keycloak. It uses the admin REST API. One row for each `r
 
 | ID | Area | Pages | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
+| PAGE-ADMIN-00 | Frame | Sign in, navigation and realm selection | `js/apps/admin-ui/src` | default | skin | done |
 | PAGE-ADMIN-01 | Dashboard | Server info, provider list, realm overview | `js/apps/admin-ui/src/dashboard/routes.ts` | default | skin | missing |
 | PAGE-ADMIN-02 | Realms | List and create | `js/apps/admin-ui/src/realm/routes.ts` | default | skin | missing |
 | PAGE-ADMIN-03 | Realm settings | All tabs of the realm, keys, user profile, localization, client policies, themes | `js/apps/admin-ui/src/realm-settings/routes.ts` | default | skin | missing |

@@ -78,6 +78,14 @@ The tests in `gate_tests.blood` walk through all doors. They check that none ope
 
 Use `/admin/realms/{realm}/client-policies/profiles` to manage profiles and `/admin/realms/{realm}/client-policies/policies` to select the clients they apply to. Pass `include-global-profiles=true` to read the built-in profiles too. Their definitions are shared by all realms. The `secret-rotation` executor sets the life of a secret and how long the previous one works after renewal.
 
+## Admin console
+
+Open `/admin/` to sign in to the `master` realm. To sign in to another realm, open `/admin/REALM/console/` with its name in place of `REALM`.
+
+If you administer several realms, choose **Select realm**. Enter part of the name or display name to narrow the list. Selecting a realm changes which realm you work on. You stay signed in to the same account.
+
+You can bookmark a page or share its address. Each administrator sees only the areas that their roles allow.
+
 ## Realm search and profile settings
 
 The admin console uses these endpoints under `/admin/realms/{realm}/ui-ext`:

@@ -7,6 +7,7 @@ assets=packages/hemlock/src/consoles
 source_hash=$(
     git ls-files --cached --others --exclude-standard -- console scripts/console.sh mise.lock mise.toml |
         LC_ALL=C sort | while IFS= read -r file; do
+            [[ -f $file ]] || continue
             printf '%s ' "$file"
             git hash-object "$file"
         done | git hash-object --stdin
@@ -18,6 +19,7 @@ case "${1:-}" in
         git diff --exit-code package.lock
         blood check
         blood test account
+        blood test office
         exit 0 ;;
     --sources)
         grep -qx "// Sources: $source_hash" "$assets/index.blood" && exit 0
@@ -46,7 +48,11 @@ mkdir "$work/files" "$work/packed"
     web=$(blood pkg info ui.web | awk '/^ *cached:/ {print $2}')
     cp "$ui/linux/shaders.wgsl.inc" "$work/files/ui.wgsl"
     cp "$web"/js/{abi,editor,host,render,trap,window}.js bridge.js surface.css "$work/files/"
-    CC="$cc" BLOOD_WASM_LD="$ld" PATH="${bin[0]}:$PATH" ../scripts/heavy.sh blood build account --emit cdylib --target wasm32-unknown-unknown --release --opt z -o "$work/files/surface.wasm"
+    for module in account admin directory; do
+        name=$module
+        if [[ $module == account ]]; then name=surface; fi
+        CC="$cc" BLOOD_WASM_LD="$ld" PATH="${bin[0]}:$PATH" ../scripts/heavy.sh blood build "$module" --emit cdylib --target wasm32-unknown-unknown --release --opt z -o "$work/files/$name.wasm"
+    done
     blood build press.main -o "$work/press"
 )
 (

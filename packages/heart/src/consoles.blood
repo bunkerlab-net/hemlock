@@ -38,12 +38,19 @@ priv fn gzip_allowed(header: str) -> bool {
 }
 
 fn Consoles.asset(c: Consoles, visit: aorta.Visit) -> aorta.Reply needs { aorta.Genome } fails { aorta.Fault } {
-    if !aorta.Genome.is_on(.AccountV3) || visit.param(0) != .Some(c.version.clone()) || visit.param(2) != .Some("hemlock") { fail aorta.Fault.not_found() }
-    let name = visit.param(3) ?? ""
+    let admin = visit.param(1) == .Some("admin")
+    if !aorta.Genome.is_on(if admin { .AdminV2 } else { .AccountV3 }) || visit.param(0) != .Some(c.version.clone()) || visit.param(2) != .Some("hemlock") { fail aorta.Fault.not_found() }
+    let requested = visit.param(3) ?? ""
+    let name = match requested {
+        "surface.wasm" if admin => "admin.wasm",
+        "directory/surface.wasm" if admin => "directory.wasm",
+        "directory.wasm" | "admin.wasm" => fail aorta.Fault.not_found(),
+        _ => requested.clone(),
+    }
     let .Some(file) = c.files.get_view(name) else { fail aorta.Fault.not_found() }
     let reply = aorta.Reply.empty(200)
     reply.media = match name {
-        "surface.wasm" => "application/wasm",
+        "surface.wasm" | "admin.wasm" | "directory.wasm" => "application/wasm",
         "surface.css" => "text/css;charset=utf-8",
         "ui.wgsl" => "text/plain;charset=utf-8",
         _ => "text/javascript;charset=utf-8",
@@ -67,32 +74,113 @@ fn wants_console(visit: aorta.Visit) -> bool {
     true
 }
 
-fn Consoles.account(c: Consoles, visit: aorta.Visit) -> aorta.Reply needs { sql.Db, hilum.Memory, pulse.Chart, std.Log, aorta.Genome } fails { aorta.Fault } {
-    if !aorta.Genome.is_on(.AccountV3) || c.version.is_empty() { fail aorta.Fault.not_found() }
-    hilum.within(visit, { stay => try c.page(stay) })?
+priv const ADMIN_ROOT: u32 = 1
+priv const ADMIN_INDEX: u32 = 2
+priv const ADMIN_PAGE: u32 = 3
+priv const ADMIN_HTML: u32 = 4
+priv const ADMIN_LOGOUT: u32 = 5
+priv const ADMIN_MESSAGES: u32 = 6
+
+priv fn admin_link(id: u32, path: str, name: str, summary: str) -> aorta.Route {
+    let parameters: Vec<aorta.Parameter> = []
+    let responses: Vec<aorta.Response> = []
+    if path.contains("{realm}") {
+        parameters.push(aorta.Parameter { name: "realm", place: .Path, description: "The realm used to sign in", required: true })
+    }
+    if id == ADMIN_MESSAGES {
+        parameters.push(aorta.Parameter { name: "lang", place: .Query, description: "The language of the messages" })
+        responses.push(aorta.Response { description: "Messages by key", content: [aorta.Content { schema: .Table(Box.new(aorta.Schema.Text)) }] })
+    } else {
+        if id == ADMIN_PAGE {
+            responses.push(aorta.Response { description: "The console", content: [aorta.Content { media: "text/html", schema: .Text }] })
+        }
+        responses.push(aorta.Response { status: 302, description: if id == ADMIN_LOGOUT { "The logout address" } else { "The console address" } })
+    }
+    aorta.Route {
+        id, method: .Get, pattern: path.clone(), gene: .Some(.AdminV2),
+        operation: .Some(aorta.Operation { id: name.clone(), tag: "Admin console", summary: summary.clone(), access: .Open, parameters, responses }),
+    }
 }
 
-priv fn Consoles.page(c: Consoles, stay: hilum.Stay) -> aorta.Reply needs { sql.Db, std.Log, aorta.Genome } fails { aorta.Fault } {
-    if !stay.is_enabled() || stay.lacks_https() { fail aorta.Fault.not_found() }
-    let client = marrow.client.glance(stay.estate.id, "account-console") catch { error => fail hilum.trouble(stay.visit, error) }
+fn admin_routes() -> Vec<aorta.Route> {
+    let realm = "/admin/{realm}/console"
+    [
+        admin_link(ADMIN_ROOT, "/admin", "adminRoot", "Opens the console of the master realm"),
+        admin_link(ADMIN_INDEX, "/admin/index.html", "adminIndex", "Opens the console of the master realm"),
+        admin_link(ADMIN_PAGE, realm, "adminConsole", "Shows the admin console"),
+        admin_link(ADMIN_HTML, "$realm/index.html", "adminConsoleIndex", "Opens the console of this realm"),
+        admin_link(ADMIN_LOGOUT, "$realm/logout", "adminConsoleLogout", "Starts logout from the console"),
+        admin_link(ADMIN_MESSAGES, "$realm/messages.json", "adminConsoleMessages", "Lists messages from extensions"),
+    ]
+}
+
+/// An administrative origin can be private even when the login origin is public.
+fn Consoles.admin(c: Consoles, visit: aorta.Visit) -> aorta.Reply needs { sql.Db, hilum.Memory, pulse.Chart, std.Log, aorta.Genome } fails { aorta.Fault } {
+    if !aorta.Genome.is_on(.AdminV2) { fail aorta.Fault.not_found() }
+    if visit.route == ADMIN_ROOT || visit.route == ADMIN_INDEX {
+        let admin = visit.administration(.None)
+        let here = visit.caller.base
+        let ip = visit.caller.address
+        let local = (ip == "::1" || ip.starts_with("127.")) && (here.host == "localhost" || here.host == "127.0.0.1" || here.host == "::1")
+        if admin.text() != visit.frontend(.None).text() && here.text() != admin.text() && !local { fail aorta.Fault.not_found() }
+        return aorta.Reply.redirect(302, admin.join("admin/master/console/"))
+    }
+    hilum.within(visit, { stay => try c.admin_page(stay) })?
+}
+
+priv fn Consoles.admin_page(c: Consoles, stay: hilum.Stay) -> aorta.Reply needs { sql.Db, std.Log, aorta.Genome } fails { aorta.Fault } {
+    let admin = stay.visit.administration(.None)
+    let realm = ""
+    std.url.encode_component(mut realm, stay.estate.name)
+    let root = admin.join("admin/$realm/console")
+    if stay.visit.route == ADMIN_LOGOUT {
+        let to = ""
+        std.url.encode_component(mut to, root)
+        let path = admin.join("realms/$realm/protocol/openid-connect/logout?post_logout_redirect_uri=$to")
+        return stay.guarded(aorta.Reply.redirect(302, path))
+    }
+    if stay.visit.route == ADMIN_MESSAGES {
+        // Supplementary provider bundles use a different name from the console's own messages.
+        return stay.guarded(aorta.Reply.json(200, "{}"))
+    }
+    if stay.visit.route == ADMIN_HTML || !stay.visit.path_below().ends_with("/") {
+        let query = std.bytes.to_str(stay.visit.request.query()) ?? ""
+        let url = if query.is_empty() { "$root/" } else { "$root/?$query" }
+        return stay.guarded(aorta.Reply.redirect(302, url))
+    }
+    c.page(stay, true)?
+}
+
+fn Consoles.account(c: Consoles, visit: aorta.Visit) -> aorta.Reply needs { sql.Db, hilum.Memory, pulse.Chart, std.Log, aorta.Genome } fails { aorta.Fault } {
+    if !aorta.Genome.is_on(.AccountV3) || c.version.is_empty() { fail aorta.Fault.not_found() }
+    hilum.within(visit, { stay => try c.page(stay, false) })?
+}
+
+priv fn Consoles.page(c: Consoles, stay: hilum.Stay, admin: bool) -> aorta.Reply needs { sql.Db, std.Log, aorta.Genome } fails { aorta.Fault } {
+    if c.version.is_empty() || !stay.is_enabled() || stay.lacks_https() { fail aorta.Fault.not_found() }
+    let client = marrow.client.glance(stay.estate.id, if admin { "security-admin-console" } else { "account-console" }) catch { error => fail hilum.trouble(stay.visit, error) }
     let .Some(own) = client else { fail aorta.Fault.not_found() }
     if !(own.enabled ?? true) { fail aorta.Fault.not_found() }
     let home = stay.issuer()
-    if stay.visit.path_below().ends_with("/account/index.html") { return stay.guarded(aorta.Reply.redirect(302, "$home/account/")) }
+    if !admin && stay.visit.path_below().ends_with("/account/index.html") { return stay.guarded(aorta.Reply.redirect(302, "$home/account/")) }
     let (offered, usual) = hilum.tongues_of(stay.realm())
     let locale = skin.choose_tongue(offered, usual, skin.TongueWishes {
         picked: vein.badge.first(stay.visit.query(), "kc_locale"), cookie: stay.crumbs().get(.Locale), accept_language: stay.visit.header("Accept-Language"),
     })
     let language = skin.Tongue.new(locale, usual, stay.realm().localization_texts)
-    let base = stay.frontend().join("resources/${c.version}/account/hemlock/")
-    let enabled = marrow.flow.required_actions(stay.estate.id) catch { error => fail hilum.trouble(stay.visit, error) }
+    let base = if admin { stay.visit.administration(.None).join("resources/${c.version}/admin/hemlock/") } else { stay.frontend().join("resources/${c.version}/account/hemlock/") }
+    let api: Option<str> = if admin { .Some(stay.visit.administration(.None).join("admin")) } else { .None }
+    let enabled = if admin { [] } else { marrow.flow.required_actions(stay.estate.id) catch { error => fail hilum.trouble(stay.visit, error) } }
     let update = aorta.Genome.is_on(.UpdateEmail) && (!(stay.realm().registration_email_as_username ?? false) || (stay.realm().edit_username_allowed ?? false))
     let actions = [action.alias.clone() ?? "" for action in enabled if action.enabled && (update || action.alias != .Some("UPDATE_EMAIL"))]
     let name = stay.realm().display_name.clone() ?? ""
-    let page = skin.console_page(language, if name.is_empty() { stay.estate.name.clone() } else { name }, home, base, actions, offered)
+    let page = skin.console_page(language, if name.is_empty() { stay.estate.name.clone() } else { name }, home, base, actions, offered, api)
     let shield = stay.estate.shield.clone()
     shield.x_frame_options = "DENY"
     shield.referrer_policy = "no-referrer"
     shield.content_security_policy = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; style-src 'self' 'unsafe-inline'; form-action 'self';"
+    if admin && stay.frontend().origin() != stay.visit.administration(.None).origin() {
+        shield.content_security_policy = shield.content_security_policy.replace("connect-src 'self';", "connect-src 'self' ${stay.frontend().origin()};")
+    }
     aorta.Reply.html(200, move page).with_header("Cache-Control", "no-store").with_header("Content-Language", locale).with_shield(move shield, .None)
 }

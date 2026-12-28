@@ -1,12 +1,14 @@
 // The console's host: code flow with PKCE, then same-origin JSON requests.
-const { client, realm, api } = document.body.dataset
+const { client, realm, api, modules } = document.body.dataset
+const areas = modules ? JSON.parse(modules) : null
 const issuer = new URL(realm, location.origin), base = new URL(api, location.origin)
 const endpoint = name => new URL(`${issuer.href}/protocol/openid-connect/${name}`)
-const home = `${base.href}/`, key = `${client}:${issuer.href}`
+const home = areas ? new URL(location.pathname, location.origin).href : `${base.href}/`, key = `${client}:${issuer.href}`
 const redirect = new URLSearchParams(location.search).has('kc_locale')
   ? `${home}?kc_locale=${encodeURIComponent(document.documentElement.lang)}` : home
-const pagePath = () => location.pathname.slice(base.pathname.length).replace(/\/+$/, '')
-const addressOf = page => (page ? base.href + page : home) + new URL(redirect).search
+const pagePath = () => areas ? location.hash.slice(1) : location.pathname.slice(base.pathname.length).replace(/\/+$/, '')
+const area = page => areas && Object.hasOwn(areas, page.split('/')[2]) ? areas[page.split('/')[2]] : ''
+const addressOf = page => areas ? redirect + '#' + page : (page ? base.href + page : home) + new URL(redirect).search
 const encode = new TextEncoder(), decode = new TextDecoder()
 const url64 = bytes => btoa(String.fromCharCode(...bytes)).replaceAll('/', '_').replaceAll('+', '-').replace(/=+$/, '')
 const random = () => url64(crypto.getRandomValues(new Uint8Array(32)))
@@ -52,11 +54,20 @@ async function request({ method, path, body, action }) {
     const access = JSON.parse(decode.decode(Uint8Array.from(atob(payload), c => c.charCodeAt(0)))).resource_access ?? {}
     const roles = Object.fromEntries(Object.entries(access).map(([key, value]) => [key, value.roles]))
     return Response.json({ name: document.body.dataset.name, messages: JSON.parse(messages), locale: html.lang, rtl: html.dir === 'rtl',
-      locales: JSON.parse(locales), actions: JSON.parse(actions), roles, route: pagePath(),
+      locales: JSON.parse(locales), actions: JSON.parse(actions), roles, route: pagePath(), loginRealm: decodeURIComponent(issuer.pathname.split('/').at(-1)),
+
       palette: JSON.parse(matchMedia('(prefers-color-scheme: dark)').matches ? dark : light) })
   }
   if (method === 'language') {
     location.replace(`${location.pathname}?kc_locale=${encodeURIComponent(path)}`)
+    return
+  }
+  if (method === 'navigate') {
+    warning = ''
+    if (path.startsWith('/')) {
+      history.pushState(null, '', addressOf(path))
+      location.reload()
+    }
     return
   }
   if (method === 'login') return login(action)
@@ -147,7 +158,16 @@ const words = new Intl.Segmenter(document.documentElement.lang, { granularity: '
 const letters = new Intl.Segmenter(document.documentElement.lang)
 let scale = devicePixelRatio
 document.fonts.addEventListener('loadingdone', () => { scale = 0; window.dispatchEvent(new Event('resize')) })
-window.addEventListener('popstate', () => { if (pagePath() !== current) location.reload() })
+let warning = ''
+window.addEventListener('beforeunload', event => {
+  if (warning && !leaving) { event.preventDefault(); event.returnValue = true }
+})
+window.addEventListener('popstate', () => {
+  if (pagePath() === current) return
+  if (warning && !confirm(warning)) { history.pushState(null, '', addressOf(current)); return }
+  warning = ''
+  location.reload()
+})
 
 function measure([size, weight, text]) {
   if (text.length > 2048 || !(size > 0 && size <= 128 && weight >= 100 && weight <= 900)) return []
@@ -181,19 +201,28 @@ function take(e, handle) {
   } finally { e.blood_free(ptr, n) }
 }
 
+let pending, generation = 0
 async function dispatch(e, handle, data) {
+  const turn = ++generation
+  clearTimeout(pending)
+  if (data.delay) {
+    pending = setTimeout(() => dispatch(e, handle, { ...data, delay: 0 }), data.delay)
+    return
+  }
+  if (data.warning !== undefined) warning = data.warning
   if (data.description) describe(data)
   if (!data.method) return
   if (data.method !== 'open') document.querySelector('main').setAttribute('aria-busy', 'true')
   let status = 0, bytes = new Uint8Array()
   try {
     const response = await request(data)
-    if (!response) return
+    if (!response || turn !== generation) return
     if (response.status === 401) return login(null, true)
     bytes = new Uint8Array(await response.arrayBuffer())
     status = response.status
     if (response.ok && response.url) retry = false
   } catch { /* Network errors arrive as status zero. */ }
+  if (turn !== generation) return
   const n = Math.max(1, bytes.length)
   const address = e.blood_alloc(n, 16)
   document.querySelector('main').removeAttribute('aria-busy')
@@ -216,6 +245,8 @@ async function start() {
   if (prior.page?.startsWith('/')) history.replaceState(null, '', addressOf(prior.page))
   const [host] = await Promise.all([import('./host.js'), exchange({ grant_type: 'authorization_code', redirect_uri: redirect,
     code: query.get('code'), code_verifier: prior.verifier })])
+  const module = area(pagePath())
+  if (module) document.querySelector('base').href = new URL(`${module}/`, import.meta.url).href
   const instantiate = WebAssembly.instantiate
   WebAssembly.instantiate = async (...args) => {
     WebAssembly.instantiate = instantiate
