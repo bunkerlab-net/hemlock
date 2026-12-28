@@ -217,14 +217,14 @@ Version 2 is on per realm with `adminPermissionsEnabled`. It uses the internal c
 
 | ID | Feature | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
-| ADM-ORG-01 | Organization | Name, alias (fixed after creation), description, redirect URL, attributes, enabled | `model/jpa/src/main/java/org/keycloak/organization/jpa/JpaOrganizationProviderFactory.java` | default | plasma | missing |
-| ADM-ORG-02 | Domains | Email domains with a `verified` mark; wildcard domains | `core/src/main/java/org/keycloak/representations/idm/OrganizationDomainRepresentation.java` | default | plasma | missing |
-| ADM-ORG-03 | Members | `MANAGED` members live and die with the organization, `UNMANAGED` members do not | `core/src/main/java/org/keycloak/representations/idm/MembershipType.java` | default | plasma | missing |
-| ADM-ORG-04 | Invitations | Email link to register or to join; state and expiry are stored | `services/src/main/java/org/keycloak/authentication/actiontoken/inviteorg/InviteOrgActionTokenHandler.java` | default | antigen | missing |
-| ADM-ORG-05 | Identity providers | Linked providers with domain, automatic redirect and membership settings | `services/src/main/java/org/keycloak/organization/admin/resource/OrganizationIdentityProvidersResource.java` | default | graft | missing |
-| ADM-ORG-06 | Groups | Groups inside an organization with role mappings | `services/src/main/java/org/keycloak/organization/admin/resource/OrganizationGroupsResource.java` | default | plasma | missing |
-| ADM-ORG-07 | Identity-first login | User name first, then the provider or the password | `services/src/main/java/org/keycloak/organization/authentication/authenticators/browser/OrganizationAuthenticatorFactory.java` | default | antigen | missing |
-| ADM-ORG-08 | Tokens | Scope `organization`, `organization:<alias>`, `organization:*` | `services/src/main/java/org/keycloak/organization/protocol/mappers/oidc/OrganizationMembershipMapper.java` | default | vein | missing |
+| ADM-ORG-01 | Organization | Name, alias (fixed after creation), description, redirect URL, attributes, enabled | `model/jpa/src/main/java/org/keycloak/organization/jpa/JpaOrganizationProviderFactory.java` | default | plasma | done |
+| ADM-ORG-02 | Domains | Email domains with a `verified` mark; wildcard domains | `core/src/main/java/org/keycloak/representations/idm/OrganizationDomainRepresentation.java` | default | plasma | done |
+| ADM-ORG-03 | Members | `MANAGED` members live and die with the organization, `UNMANAGED` members do not | `core/src/main/java/org/keycloak/representations/idm/MembershipType.java` | default | plasma | done |
+| ADM-ORG-04 | Invitations | Email link to register or to join; state and expiry are stored | `services/src/main/java/org/keycloak/authentication/actiontoken/inviteorg/InviteOrgActionTokenHandler.java` | default | antigen | done |
+| ADM-ORG-05 | Identity providers | Linked providers with domain, automatic redirect and membership settings | `services/src/main/java/org/keycloak/organization/admin/resource/OrganizationIdentityProvidersResource.java` | default | graft | done |
+| ADM-ORG-06 | Groups | Groups inside an organization with role mappings | `services/src/main/java/org/keycloak/organization/admin/resource/OrganizationGroupsResource.java` | default | plasma | done |
+| ADM-ORG-07 | Identity-first login | User name first, then the provider or the password | `services/src/main/java/org/keycloak/organization/authentication/authenticators/browser/OrganizationAuthenticatorFactory.java` | default | antigen | done |
+| ADM-ORG-08 | Tokens | Scope `organization`, `organization:<alias>`, `organization:*` | `services/src/main/java/org/keycloak/organization/protocol/mappers/oidc/OrganizationMembershipMapper.java` | default | vein | done |
 
 ## Workflows
 

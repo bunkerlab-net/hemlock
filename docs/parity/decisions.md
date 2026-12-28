@@ -181,6 +181,8 @@ Hemlock asks for proof of identity before it shows a list of organizations. A vi
 If several organizations match, the choice completes the login. The client receives its code and the browser receives its session cookies at that point.
 A named organization scope selects that membership. The `organization:*` scope requests all enabled memberships.
 
+When someone registers by invitation, Hemlock checks the password on submission. The registration page omits the empty list that a password validation script would fill in.
+
 ## Post-quantum cryptography
 
 The customer wants Ed448, which Keycloak has, and post-quantum algorithms, which Keycloak plans for version 27. `clot` contains both, because Blood has neither.

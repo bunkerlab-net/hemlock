@@ -31,7 +31,7 @@ Everything Keycloak shows to people. Templates are FreeMarker files in `themes/s
 | PAGE-LOGIN-23 | `login-oauth2-device-verify-user-code.ftl` | Enter the device code | `themes/src/main/resources/theme/base/login/login-oauth2-device-verify-user-code.ftl` | default | skin | done |
 | PAGE-LOGIN-24 | `login-page-expired.ftl` | Restart or continue the login | `themes/src/main/resources/theme/base/login/login-page-expired.ftl` | default | skin | done |
 | PAGE-LOGIN-25 | `select-authenticator.ftl` | Choose another authentication method | `themes/src/main/resources/theme/base/login/select-authenticator.ftl` | default | skin | done |
-| PAGE-LOGIN-26 | `select-organization.ftl` | Choose an organization | `themes/src/main/resources/theme/base/login/select-organization.ftl` | default | skin | missing |
+| PAGE-LOGIN-26 | `select-organization.ftl` | Choose an organization | `themes/src/main/resources/theme/base/login/select-organization.ftl` | default | skin | done |
 | PAGE-LOGIN-27 | `login-x509-info.ftl` | Confirm the certificate identity | `themes/src/main/resources/theme/base/login/login-x509-info.ftl` | default | skin | missing |
 | PAGE-LOGIN-28 | `webauthn-authenticate.ftl` | Log in with a security key | `themes/src/main/resources/theme/base/login/webauthn-authenticate.ftl` | default | skin | done |
 | PAGE-LOGIN-29 | `webauthn-register.ftl` | Register a security key | `themes/src/main/resources/theme/base/login/webauthn-register.ftl` | default | skin | done |

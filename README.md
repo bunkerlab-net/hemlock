@@ -91,6 +91,8 @@ Registration leaves the address unverified. Enable `verifyEmail` in the realm to
 A managed account created through an identity provider must sign in through the organization's provider.
 
 Clients can request `organization` for one membership, `organization:alias` for a named one or `organization:*` for all enabled memberships.
+A refresh keeps the selected membership. After the user leaves that organization, the client must ask the user to sign in again.
+Use `GET /realms/{realm}/account/organizations` with the user's access token to list memberships.
 
 ## Settings
 

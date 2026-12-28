@@ -33,6 +33,13 @@ An invitation for a new account uses `GET /realms/{realm}/protocol/openid-connec
 The `token` parameter binds the address on the form to the invitation.
 The new account is a managed member with a local password. Registration leaves `emailVerified` set to `false`.
 
+### Organization scopes
+
+Ask for `organization` to let a member choose one organization after signing in. If a choice is needed, `prompt=none` returns `interaction_required`.
+Use `organization:alias` to name one membership, or `organization:*` for all enabled memberships.
+The default mapper puts a list of aliases in the `organization` claim of access and ID tokens.
+A refresh token identifies the selected organization by alias. The server checks membership again on refresh.
+
 ### Account API
 
 Open `/realms/{realm}/account/` in a browser to edit your personal information. Select **Save** to keep changes or **Cancel** to restore your saved details. If your realm supports more than one language, select your language at the top of the page. Use HTTPS or a loopback address. The `account-console` client uses the authorization code flow with PKCE. Closing the page discards its tokens.

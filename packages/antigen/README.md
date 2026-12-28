@@ -238,6 +238,7 @@ What callers must do for them:
 ## Two replicas at once
 
 - A TOTP code is stored when it is used, until its time is over. Only one login can store it. The time is that of the
+- Accepting an organization invitation and adding the member happen in one transaction. Only one browser can use the link, including when registration creates the account.
   database, so replicas agree on it.
 - An HOTP counter and a list of recovery codes change only if nobody changed them since they were read.
 - `password.set` compares the stored passwords again when it has locked the user. If somebody changed them, it begins
