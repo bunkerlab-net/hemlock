@@ -19,6 +19,8 @@ This page describes the target design. It does not report what works today.
 
 PostgreSQL 19 is the production database, and high availability requires it. SQLite is one local file, so it supports exactly one replica and is for development and single-node use. The server keeps its connections to the file open, one for each worker and at most 16, and opens them when a request first needs the database. The connection that was used last is used next, because it still knows the statements. Requests that write wait for each other before they take a connection, so the others stay free for readers.
 
+For a list of keys in a large table, put `marrow.given` on the left of a `CROSS JOIN` and match each key against an indexed column so SQLite can look up rows by key.
+
 Replicas may start, stop and fail in any order:
 
 - One replica at a time applies migrations, under a PostgreSQL advisory lock. The others wait and stay unready.
