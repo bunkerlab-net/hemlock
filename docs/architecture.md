@@ -125,7 +125,11 @@ New users go into the first store that has `syncRegistrations` and `WRITABLE`. A
 | A user of another directory with a lower priority | The same, because the name could belong to the first one |
 | Somebody who has a session | Goes on with the row as it is |
 
-**Secrets.** The bind password is a setting of the component, or `${vault.key}`. No log line has it.
+**Syncs** go through all users of a directory in pages, and write each page in one transaction. Groups and roles take one search for each mapper, whatever the number of users. A sync holds the lease `sync:STORE` and renews it with each page, so one runs at a time. If its replica dies, the next one can begin two minutes later. After a full sync, the directory is asked once more about everybody whom it did not name, and who is really gone is removed. If a directory shows nobody at all, that is taken for a wrong setting, and nobody is removed.
+
+**Who may change a store.** A store says who somebody is, like an identity provider does, so `serum` guards both in the same way. If an administrator comes from a store, only an administrator with every right in the realm changes whom it lets in. And a mapper that could give admin roles takes the same right, whether anybody has got one through it or not.
+
+**Secrets.** The bind password is a setting of the component, or `${vault.key}`. No answer of the admin API and no log line has it. A request that keeps it cannot change the address or the account that it was stored for, and neither can a test of a connection.
 
 ## Admin API
 

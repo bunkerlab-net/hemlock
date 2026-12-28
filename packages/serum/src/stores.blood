@@ -1,0 +1,509 @@
+/// User stores: their settings and mappers, tests of a connection, and syncs.
+///
+/// A store decides who logs in, like an identity provider does, and its mappers can hand out roles. So whoever has not
+/// every right in the realm cannot change a store that an administrator comes from, nor let one give admin roles.
+namespace serum
+
+const STORE_DOORS: [Door; 7] = [
+    Door { act: .GetStoreName, method: .Get, path: "/realms/{realm}/user-storage/{id}/name", need: .ListUsers, deed: .Look, summary: "The id and the name of a user store", gives: .Any },
+    Door { act: .SyncStore, method: .Post, path: "/realms/{realm}/user-storage/{id}/sync", need: .ManageUsers, deed: .Change, summary: "Brings the users of a directory here", query: "action", gives: .Any },
+    Door { act: .RemoveStoreUsers, method: .Post, path: "/realms/{realm}/user-storage/{id}/remove-imported-users", need: .ManageUsers, deed: .Silent, summary: "Deletes all users that came from a store. The store stays" },
+    Door { act: .UnlinkStoreUsers, method: .Post, path: "/realms/{realm}/user-storage/{id}/unlink-users", need: .ManageUsers, deed: .Silent, summary: "Makes all users that came from a store local ones" },
+    Door { act: .SyncStoreMapper, method: .Post, path: "/realms/{realm}/user-storage/{parent-id}/mappers/{id}/sync", need: .ManageUsers, deed: .Change, summary: "Brings the roles or groups of a mapper here or to the directory", query: "direction", gives: .Any },
+    Door { act: .TestStore, method: .Post, path: "/realms/{realm}/testLDAPConnection", need: .ManageRealm, deed: .Look, summary: "Tests whether a directory can be reached, and whether the account may log in", takes: .One("TestLdapConnection") },
+    Door { act: .DescribeDirectory, method: .Post, path: "/realms/{realm}/ldap-server-capabilities", need: .ManageRealm, deed: .Look, summary: "What a directory says about its extensions, controls and features", takes: .One("TestLdapConnection"), gives: .Any },
+]
+
+priv const LDAP_MAPPER: str = "org.keycloak.storage.ldap.mappers.LDAPStorageMapper"
+
+/// Settings of every user store, which the description of a type leaves out.
+priv const COMMON_SETTINGS: [str; 9] = ["enabled", "priority", "fullSyncPeriod", "changedSyncPeriod", "cachePolicy", "maxLifespan", "evictionHour", "evictionMinute", "evictionDay"]
+
+/// Whether the component is a directory or one of its mappers.
+fn is_store_part(component: plasma.Component) -> bool {
+    (component.provider_type == .Some(marrow.component.USER_STORAGE) && component.provider_id == .Some("ldap")) || (component.provider_type == .Some(LDAP_MAPPER) && kind_row(component).is_some())
+}
+
+/// Keycloak's description of the type of a component.
+priv fn kind_row(component: plasma.Component) -> Option<str> {
+    let start = "{\"type\":\"${component.provider_type ?? ""}\",\"id\":\"${component.provider_id ?? ""}\","
+    for row in KIND_ROWS { if row.starts_with(start) { return .Some(row.clone()) } }
+    .None
+}
+
+/// Whether an administrator chooses this setting of a store or a mapper.
+fn is_store_choice(component: plasma.Component, name: str) -> bool {
+    let row = kind_row(component) ?? return false
+    (component.provider_type == .Some(marrow.component.USER_STORAGE) && is_one_of(COMMON_SETTINGS, name)) || (!name.contains("\"") && row.contains("\"name\":\"$name\""))
+}
+
+// Checks
+
+/// The first value of a setting.
+priv fn store_value(component: plasma.Component, name: str) -> str { phenotype.kin.setting(component, name) ?? "" }
+
+priv fn is_store_on(component: plasma.Component, name: str) -> bool { store_value(component, name).eq_ignore_ascii_case("true") }
+
+priv fn check_filter(text: str) fails { Refusal } {
+    let own = text.trim()
+    if own.is_empty() { return }
+    if !own.starts_with("(") || !own.ends_with(")") { fail wrong("Custom configured LDAP filter does not start with \"(\" or does not end with \")\".") }
+    // A filter that nobody can read would stop every login of the store.
+    if (try trocar.Filter.parse_custom(own)).is_err() { fail wrong("The custom LDAP filter cannot be read.") }
+}
+
+/// The addresses of a store as Keycloak compares them.
+priv fn addresses(component: plasma.Component) -> Vec<str> { [own.clone() for own in std.text.split(store_value(component, "connectionUrl").trim(), " ") if !own.is_empty()] }
+
+/// Whether the bind password of `old` goes to the same place with the settings of `new`, and is as safe on its way.
+priv fn goes_to_same_directory(old: plasma.Component, new: plasma.Component) -> bool {
+    addresses(old) == addresses(new) && store_value(old, "bindDn").eq_ignore_ascii_case(store_value(new, "bindDn")) && (!is_store_on(old, "startTls") || is_store_on(new, "startTls"))
+}
+
+/// Refuses settings of a directory with the words of Keycloak.
+priv fn check_store(component: plasma.Component) fails { Refusal } {
+    check_filter(store_value(component, "customUserSearchFilter"))?
+    for (name, message) in [("connectionTimeout", "Connection Timeout must be a number"), ("readTimeout", "Read Timeout must be a number")] {
+        let text = store_value(component, name)
+        let number: Option<i64> = try std.num.parse_i64(text)
+        if !text.is_empty() && number.is_none() { fail wrong(message) }
+    }
+    let url = store_value(component, "connectionUrl")
+    if url.contains(",") { fail wrong("Connection URL must not contain commas. Use spaces to separate multiple LDAP URLs (e.g. \"ldap://host1:389 ldap://host2:389\").") }
+    for own in addresses(component) {
+        let scheme = std.text.ascii_lower_str(own[..own.find(":") ?? 0].clone())
+        if scheme != "ldap" && scheme != "ldaps" { fail wrong("Connection URL contains a URL with an unsupported scheme. Each URL must use the ldap:// or ldaps:// scheme.") }
+    }
+    if !url.trim().is_empty() && (try trocar.Endpoint.parse_all(url)).is_err() { fail wrong("Connection URL contains an invalid LDAP URL.") }
+    if is_store_on(component, "startTls") && is_store_on(component, "connectionPooling") { fail wrong("Can not enable both StartTLS and connection pooling.") }
+    let mode = store_value(component, "editMode")
+    if mode.is_empty() { fail wrong("Edit Mode is mandatory") }
+    if !is_one_of(["READ_ONLY", "WRITABLE", "UNSYNCED"], mode) { fail wrong("Edit Mode is mandatory") }
+    if mode != "WRITABLE" && is_store_on(component, "validatePasswordPolicy") { fail wrong("Validate Password Policy is applicable only with WRITABLE edit mode") }
+    if mode == "UNSYNCED" && !imports(component) { fail wrong("Can not disable Importing users when LDAP provider mode is UNSYNCED") }
+}
+
+priv fn imports(store: plasma.Component) -> bool { (phenotype.kin.setting(store, "importEnabled") ?? "true").eq_ignore_ascii_case("true") }
+
+priv fn require(component: plasma.Component, name: str, label: str) fails { Refusal } { if is_blank(.Some(store_value(component, name))) { fail wrong("Missing configuration for '$label'") } }
+
+/// Refuses a mapper with the words of Keycloak.
+priv fn check_store_mapper(realm_id: str, mapper: plasma.Component, store: plasma.Component) needs { sql.Db } fails { Refusal, sql.Error } {
+    match mapper.provider_id ?? "" {
+        "user-attribute-ldap-mapper" | "certificate-ldap-mapper" => {
+            require(mapper, "user.model.attribute", "User Model Attribute")?
+            require(mapper, "ldap.attribute", "LDAP Attribute")?
+            if is_store_on(mapper, "is.binary.attribute") && !is_store_on(mapper, "always.read.value.from.ldap") { fail wrong("With Binary attribute enabled, the 'Always read value from LDAP' must be enabled too") }
+            if mapper.provider_id == .Some("certificate-ldap-mapper") && is_store_on(mapper, "is.der.formatted") && !is_store_on(mapper, "is.binary.attribute") {
+                fail wrong("With DER formatted certificate enabled, the 'Is Binary Attribute' option must be enabled too")
+            }
+        }
+        "full-name-ldap-mapper" => {
+            require(mapper, "ldap.full.name.attribute", "LDAP Full Name Attribute")?
+            if is_store_on(mapper, "write.only") && store_value(store, "editMode") != "WRITABLE" { fail wrong("Can not set write only when LDAP provider mode is not WRITABLE") }
+            if is_store_on(mapper, "write.only") && is_store_on(mapper, "read.only") { fail wrong("Can not set write-only and read-only together") }
+        }
+        "hardcoded-attribute-mapper" => {
+            for (name, label) in [("user.model.attribute", "Attribute Name"), ("attribute.value", "Attribute Value")] { if store_value(mapper, name).is_empty() { fail wrong("'$label' is required") } }
+            if is_one_of(["username", "email"], std.text.ascii_lower_str(store_value(mapper, "user.model.attribute"))) { fail wrong("Attribute Name cannot be set to username or email") }
+        }
+        "hardcoded-ldap-attribute-mapper" => for (name, label) in [("ldap.attribute.name", "LDAP Attribute Name"), ("ldap.attribute.value", "LDAP Attribute Value")] { if store_value(mapper, name).is_empty() { fail wrong("'$label' is required") } },
+        "hardcoded-ldap-group-mapper" => {
+            let path = phenotype.kin.setting(mapper, "group") ?? fail wrong("Group can't be null")
+            if marrow.group.find_by_path(realm_id, path)?.is_none() { fail wrong("There is no group corresponding to configured value") }
+        }
+        "hardcoded-ldap-role-mapper" => {
+            let name = phenotype.kin.setting(mapper, "role") ?? fail wrong("Role can't be null")
+            if graft.broker.mapper.role_called(realm_id, name)?.is_none() { fail wrong("There is no role corresponding to configured value") }
+        }
+        "group-ldap-mapper" => {
+            require(mapper, "groups.dn", "LDAP Groups DN")?
+            check_mode(mapper, store)?
+            if is_store_on(mapper, "preserve.group.inheritance") && store_value(mapper, "membership.attribute.type") == "UID" { fail wrong("Not possible to preserve group inheritance and use UID membership type together.") }
+            check_filter(store_value(mapper, "groups.ldap.filter"))?
+            let path = store_value(mapper, "groups.path").trim()
+            if !path.is_empty() && path != "/" && marrow.group.find_by_path(realm_id, path)?.is_none() { fail wrong("Groups path group does not exist - please create the group on specified path first") }
+        }
+        "role-ldap-mapper" => {
+            require(mapper, "roles.dn", "LDAP Roles DN")?
+            check_mode(mapper, store)?
+            if !is_store_on(mapper, "use.realm.roles.mapping") && is_blank(.Some(store_value(mapper, "client.id"))) { fail wrong("Client ID needs to be provided in config when Realm Roles Mapping is not used.") }
+            check_filter(store_value(mapper, "roles.ldap.filter"))?
+        }
+        _ => {}
+    }
+}
+
+/// A mapper that writes to a directory needs a store that may.
+priv fn check_mode(mapper: plasma.Component, store: plasma.Component) fails { Refusal } {
+    require(mapper, "mode", "Mode")?
+    if !is_one_of(["LDAP_ONLY", "IMPORT", "READ_ONLY"], store_value(mapper, "mode")) { fail wrong("Missing configuration for 'Mode'") }
+    if store_value(mapper, "mode") == "LDAP_ONLY" && store_value(store, "editMode") != "WRITABLE" { fail wrong("The mode LDAP_ONLY needs a provider with the WRITABLE edit mode") }
+}
+
+// The guard
+
+/// Settings that say how and when a directory is asked, and nothing about whom it lets in.
+priv const QUIET: [str; 16] = [
+    "cachePolicy", "maxLifespan", "evictionHour", "evictionMinute", "evictionDay", "fullSyncPeriod", "changedSyncPeriod", "batchSizeForSync", "pagination", "connectionTimeout",
+    "readTimeout", "connectionPooling", "connectionTrace", "debug", "lastSync", "maxConditions",
+]
+
+/// Everything in a store that decides who comes in. Nobody comes in through a store that is off, so turning one off is no
+/// matter of trust.
+priv fn voice(component: plasma.Component, ignores_switch: bool) -> str {
+    let config = component.config.clone() ?? std.BTreeMap.new()
+    if ignores_switch { let _ = config.remove("enabled") }
+    for name in config.keys_cloned() { if is_one_of(QUIET, name) || name.starts_with("lastSync_") { let _ = config.remove(name) } }
+    plasma.encode(plasma.Component { config: .Some(move config), provider_id: component.provider_id.clone() })
+}
+
+/// Refuses to change whom a store lets in if an administrator comes from it, as [[guard_voice]] does for identity
+/// providers.
+priv fn guard_store(t: Turn, store_id: str, is_change: bool) needs { sql.Db } fails { Refusal, sql.Error } {
+    if !is_change || t.ward.is_realm_admin() { return }
+    let _ = marrow.kin.hold(t.realm_id(), store_id)?
+    if t.ward.has_administrators_from(store_id)? { fail told(403, "An administrator comes from this user store. Only an administrator with every right in the realm can change whom it lets in.") }
+}
+
+/// Refuses a mapper that could give roles or groups which this administrator may not give himself. What the directory
+/// says is beyond our reach, so everything counts that it could name.
+priv fn guard_gifts(mut t: Turn, mapper: plasma.Component) needs { sql.Db } fails { Refusal, sql.Error, lymph.Undecided } {
+    if t.ward.is_realm_admin() { return }
+    let realm_id = t.realm_id()
+    let (roles, groups): (Vec<str>, Vec<str>) = ([], [])
+    match mapper.provider_id ?? "" {
+        "hardcoded-ldap-role-mapper" => if graft.broker.mapper.role_called(realm_id, store_value(mapper, "role"))? is .Some(own) { roles.push(own.id ?? "") },
+        "hardcoded-ldap-group-mapper" => if marrow.group.find_by_path(realm_id, store_value(mapper, "group"))? is .Some(own) { groups.push(own.id ?? "") },
+        "role-ldap-mapper" => {
+            let client: Option<str> = .None
+            if !is_store_on(mapper, "use.realm.roles.mapping") {
+                // A client that comes later could be anything.
+                let own = marrow.client.find_by_client_id(realm_id, store_value(mapper, "client.id"))? ?? fail forbidden()
+                client = own.id.clone()
+            }
+            for own in marrow.role.list(realm_id, client, "", marrow.Page.all())? { roles.push(own.id.clone() ?? "") }
+        }
+        "group-ldap-mapper" => {
+            let path = store_value(mapper, "groups.path").trim()
+            let tops: Vec<str> = if path.is_empty() || path == "/" { [own.id.clone() ?? "" for own in marrow.group.list(realm_id, .None, "", false, marrow.Page.all())?] } else {
+                if marrow.group.find_by_path(realm_id, path)? is .Some(own) { [own.id ?? ""] } else { [] }
+            }
+            groups = marrow.group.with_descendants(realm_id, tops)?
+        }
+        _ => return,
+    }
+    if !t.ward.may_hand_out(roles, groups, [])? { fail told(403, "This mapper could give admin roles to users of the directory. Only an administrator with every right in the realm can do that.") }
+}
+
+/// The same for all mappers of a store whose directory changes.
+priv fn guard_all_gifts(mut t: Turn, store_id: str) needs { sql.Db } fails { Refusal, sql.Error, lymph.Undecided } {
+    if t.ward.is_realm_admin() { return }
+    for own in marrow.component.list(t.realm_id(), .Some(store_id.clone()), .Some(LDAP_MAPPER), .None)? { guard_gifts(mut t, own)? }
+}
+
+// Changing stores and mappers
+
+/// The store of a mapper.
+priv fn store_of(realm_id: str, mapper: plasma.Component) -> plasma.Component needs { sql.Db } fails { Refusal, sql.Error } {
+    let own = marrow.component.find(realm_id, mapper.parent_id ?? "")? ?? fail wrong("can't find parent component model")
+    if own.provider_type != .Some(marrow.component.USER_STORAGE) { fail wrong("can't find parent component model") }
+    own
+}
+
+/// Keycloak's short form of a random id. It is part of the ids of users who are not imported.
+fn short_id() -> str needs { std.sys.Random } fails { Refusal } {
+    let .Ok(bytes) = try std.sys.Random.bytes(16) else { fail broken() }
+    std.enc.base64_str(bytes, .UrlNoPad)
+}
+
+/// Checks and stores a new store or mapper.
+fn create_store_part(mut t: Turn, id: str, mut ready: plasma.Component) needs { Tools } fails { Refusal, sql.Error, lymph.Undecided } {
+    let realm_id = t.realm_id()
+    let config = ready.config.clone() ?? std.BTreeMap.new()
+    if ready.provider_type == .Some(LDAP_MAPPER) {
+        let store = store_of(realm_id, ready)?
+        if !imports(store) && store_value(ready, "mode") == "IMPORT" { config.insert("mode", ["READ_ONLY"]) }
+        if ready.provider_id == .Some("group-ldap-mapper") && is_blank(.Some(store_value(ready, "groups.path"))) { config.insert("groups.path", ["/"]) }
+        ready.config = .Some(move config)
+        check_store_mapper(realm_id, ready, store)?
+        guard_store(t, store.id ?? "", true)?
+        guard_gifts(mut t, ready)?
+        marrow.component.create(realm_id, id, ready)?
+        return
+    }
+    if store_value(ready, "bindCredential") == plasma.MASK { let _ = config.remove("bindCredential") }
+    let vendor = trocar.Vendor.from_config(phenotype.kin.setting(ready, "vendor"))
+    if is_blank(.Some(store_value(ready, "krbPrincipalAttribute"))) && !vendor.kerberos_principal_attribute().is_empty() { config.insert("krbPrincipalAttribute", [vendor.kerberos_principal_attribute()]) }
+    ready.config = .Some(move config)
+    check_store(ready)?
+    ready.parent_id = .Some(realm_id.clone())
+    marrow.component.create(realm_id, id, ready)?
+    let mappers = first_mappers(ready, vendor)
+    for own in mut mappers {
+        own.parent_id = .Some(id.clone())
+        marrow.component.create(realm_id, short_id()?, own)?
+    }
+}
+
+/// The mappers that a new store begins with (`LDAPStorageProviderFactory.onCreate`).
+priv fn first_mappers(store: plasma.Component, vendor: trocar.Vendor) -> Vec<plasma.Component> {
+    let mode = store_value(store, "editMode")
+    let (is_written, is_ad) = (mode == "WRITABLE", vendor == .ActiveDirectory)
+    let read_only = if is_written { "false" } else { "true" }
+    let always = if mode == "UNSYNCED" { "false" } else { "true" }
+    let username = if store_value(store, "usernameLDAPAttribute").is_empty() { vendor.username_attribute() } else { store_value(store, "usernameLDAPAttribute") }
+    let rdn = if store_value(store, "rdnLDAPAttribute").is_empty() { trocar.default_rdn_attribute(username) } else { store_value(store, "rdnLDAPAttribute") }
+    let (is_cn, is_named_by_cn) = (rdn.eq_ignore_ascii_case("cn"), username.eq_ignore_ascii_case("cn"))
+    let out: Vec<plasma.Component> = [attribute_mapper("username", "username", username, read_only, "false", "true")]
+    if !is_cn { out.push(attribute_mapper("first name", "firstName", "cn", read_only, always, "true")) } else if is_named_by_cn || is_written {
+        out.push(attribute_mapper("first name", "firstName", "givenName", read_only, always, "true"))
+        if !is_named_by_cn { out.push(attribute_mapper("username-cn", "username", "cn", read_only, "false", "true")) }
+    } else { out.push(plain_mapper("full name", "full-name-ldap-mapper", [("ldap.full.name.attribute", "cn"), ("read.only", read_only.clone()), ("write.only", "false")])) }
+    out.push(attribute_mapper("last name", "lastName", "sn", read_only, always, "true"))
+    out.push(attribute_mapper("email", "email", "mail", read_only, "false", "false"))
+    out.push(attribute_mapper("creation date", "createTimestamp", vendor.created_attribute(), "true", always, "false"))
+    out.push(attribute_mapper("modify date", "modifyTimestamp", vendor.modified_attribute(), "true", always, "false"))
+    if is_ad { out.push(plain_mapper("MSAD account controls", "msad-user-account-control-mapper", [("always.read.enabled.value.from.ldap", always.clone())])) }
+    if !store_value(store, "krbPrincipalAttribute").is_empty() { out.push(plain_mapper("Kerberos principal attribute mapper", "kerberos-principal-attribute-mapper", [])) }
+    // Without a first password, an entry would not take a new one through the operation for that.
+    if !is_ad && is_store_on(store, "syncRegistrations") && is_store_on(store, "usePasswordModifyExtendedOp") {
+        out.push(plain_mapper("random initial password", "hardcoded-ldap-attribute-mapper", [("ldap.attribute.name", "userPassword"), ("ldap.attribute.value", "$${RANDOM}")]))
+    }
+    out
+}
+
+priv fn attribute_mapper(name: str, field: str, attribute: str, read_only: str, always: str, mandatory: str) -> plasma.Component {
+    plain_mapper(name, "user-attribute-ldap-mapper", [
+        ("user.model.attribute", field.clone()), ("ldap.attribute", attribute.clone()), ("read.only", read_only.clone()), ("always.read.value.from.ldap", always.clone()), ("is.mandatory.in.ldap", mandatory.clone()),
+    ])
+}
+
+priv fn plain_mapper(name: str, kind: str, settings: [(str, str)]) -> plasma.Component {
+    let config = std.BTreeMap.new<str, Vec<str>>()
+    for (key, value) in settings { config.insert(key.clone(), [value.clone()]) }
+    plasma.Component { name: .Some(name.clone()), provider_id: .Some(kind.clone()), provider_type: .Some(LDAP_MAPPER), config: .Some(move config) }
+}
+
+/// Checks a change of a store or a mapper, and stores it. `keeps_password` says that the request brings no new one.
+fn update_store_part(mut t: Turn, id: str, stored: plasma.Component, next: plasma.Component, keeps_password: bool) needs { Tools } fails { Refusal, sql.Error, lymph.Undecided } {
+    let realm_id = t.realm_id()
+    if stored.provider_type == .Some(LDAP_MAPPER) {
+        let store = store_of(realm_id, stored)?
+        check_store_mapper(realm_id, next, store)?
+        let is_change = voice(stored, false) != voice(next, false)
+        guard_store(t, store.id ?? "", is_change)?
+        if is_change { guard_gifts(mut t, next)? }
+        return marrow.component.update(realm_id, id, next)?
+    }
+    check_store(next)?
+    if keeps_password && !store_value(stored, "bindCredential").is_empty() && !goes_to_same_directory(stored, next) {
+        fail wrong("Bind credentials must be re-entered when the Connection URL or Bind DN is changed.")
+    }
+    let goes_off = store_value(next, "enabled").eq_ignore_ascii_case("false")
+    if voice(stored, goes_off) != voice(next, goes_off) {
+        guard_store(t, id, true)?
+        guard_all_gifts(mut t, id)?
+    }
+    marrow.component.update(realm_id, id, next)?
+    let (was_named, is_named) = (store_value(stored, "usernameLDAPAttribute"), store_value(next, "usernameLDAPAttribute"))
+    for own in marrow.component.list(realm_id, .Some(id.clone()), .Some(LDAP_MAPPER), .None)? {
+        let config = own.config.clone() ?? std.BTreeMap.new()
+        if was_named != is_named && own.name == .Some("username") { config.insert("ldap.attribute", [is_named.clone()]) }
+        if !imports(next) && store_value(own, "mode") == "IMPORT" { config.insert("mode", ["READ_ONLY"]) }
+        if own.config != .Some(config.clone()) { marrow.component.update(realm_id, own.id ?? "", plasma.Component { config: .Some(config) })? }
+    }
+}
+
+/// Whether a mapper may go. A store may always go, together with its users.
+fn check_removal(t: Turn, stored: plasma.Component) needs { sql.Db } fails { Refusal, sql.Error } {
+    if stored.provider_type == .Some(LDAP_MAPPER) { guard_store(t, stored.parent_id ?? "", true)? }
+}
+
+// Tests of a connection
+
+/// What somebody wants to try out.
+@derive(plasma.Transfuse)
+struct TestLdapConnection {
+    action: Option<str> = .None,
+    connection_url: Option<str> = .None,
+    bind_dn: Option<str> = .None,
+    bind_credential: Option<str> = .None,
+    use_truststore_spi: Option<str> = .None,
+    connection_timeout: Option<str> = .None,
+    component_id: Option<str> = .None,
+    start_tls: Option<str> = .None,
+    auth_type: Option<str> = .None,
+}
+
+impl plasma.Redact for TestLdapConnection { fn redact(mut x: Self) { if x.bind_credential.is_some() { x.bind_credential = .Some(plasma.MASK.clone()) } } }
+
+/// How long a test waits when it does not say.
+priv const TEST_LIMIT_MS: i64 = 30_000
+
+/// How to reach the directory that somebody tries out. A stored password is used only for the address and the account that
+/// it was stored for.
+priv fn line_to_try(t: Turn, own: TestLdapConnection, logs_in: bool) -> graft.Line needs { Tools } fails { Refusal, sql.Error } {
+    let config = std.BTreeMap.new<str, Vec<str>>()
+    let limit = std.num.parse_i64(own.connection_timeout ?? "") ?? 0
+    if limit <= 0 || limit > TEST_LIMIT_MS { limit = TEST_LIMIT_MS }
+    let is_anonymous = !logs_in || own.auth_type == .Some("none")
+    for (name, value) in [
+        ("connectionUrl", own.connection_url.clone()), ("bindDn", own.bind_dn.clone()), ("bindCredential", own.bind_credential.clone()), ("startTls", own.start_tls.clone()),
+        ("authType", .Some(if is_anonymous { "none" } else { "simple" })), ("connectionTimeout", .Some("$limit")), ("readTimeout", .Some("$limit")), ("connectionPooling", .Some("false")),
+    ] { if value is .Some(text) { config.insert(name.clone(), [text.clone()]) } }
+    let wanted = plasma.Component { config: .Some(config) }
+    if !is_anonymous {
+        if store_value(wanted, "bindDn").is_empty() { fail wrong("InvalidBindDN") }
+        if store_value(wanted, "bindCredential") == plasma.MASK {
+            let stored = marrow.component.find(t.realm_id(), own.component_id ?? "")? ?? fail wrong("CredentialReentryRequired")
+            if !is_store_part(stored) || stored.provider_type != .Some(marrow.component.USER_STORAGE) || !goes_to_same_directory(stored, wanted) { fail wrong("CredentialReentryRequired") }
+            let filled = wanted.config.clone() ?? std.BTreeMap.new()
+            filled.insert("bindCredential", [store_value(stored, "bindCredential")])
+            wanted.config = .Some(move filled)
+        }
+    }
+    graft.store.line_of(wanted, t.stay.estate.name) catch { graft.store.Misfit { why, .. } => fail wrong(if why.contains("URL") { "MalformedURL" } else { "InvalidBindDN" }) }
+}
+
+priv fn field_of(form: Vec<(str, str)>, name: str) -> Option<str> {
+    for own in form { if own.0 == name { return .Some(own.1.clone()) } }
+    .None
+}
+
+/// Keycloak takes this as JSON and, from old clients, as a form.
+priv fn sent_test(t: Turn) -> TestLdapConnection fails { Refusal } {
+    if !t.has_media("application/x-www-form-urlencoded") { return t.body<TestLdapConnection>("TestLdapConnectionRepresentation")? }
+    let form = t.stay.visit.form() catch { _ => fail wrong("NamingError") }
+    TestLdapConnection {
+        action: field_of(form, "action"), connection_url: field_of(form, "connectionUrl"), bind_dn: field_of(form, "bindDn"), bind_credential: field_of(form, "bindCredential"), connection_timeout: field_of(form, "connectionTimeout"),
+        component_id: field_of(form, "componentId"), start_tls: field_of(form, "startTls"), auth_type: .Some("simple"),
+    }
+}
+
+priv fn probe(t: Turn, line: graft.Line, asks: bool) -> Option<trocar.Entry> needs { Tools } fails { Refusal } {
+    graft.Conduit.probe(line, asks) catch {
+        trocar.Busy {} => fail told(503, "Too many requests wait for directories already.")
+        fault => {
+            let why = "$fault"
+            std.Log.info("a test of a directory failed", [.Str("hemlock.realm", t.stay.estate.name), .Str("error.message", why)])
+            fail wrong(graft.store.code_of(fault))
+        }
+    }
+}
+
+fn test_store(t: Turn) -> aorta.Reply needs { Tools } fails { Refusal, sql.Error } {
+    let own = sent_test(t)?
+    let logs_in = own.action == .Some("testAuthentication")
+    if !logs_in && own.action != .Some("testConnection") { fail wrong("NamingError") }
+    let _ = probe(t, line_to_try(t, own, logs_in)?, false)?
+    done()
+}
+
+@derive(plasma.Transfuse)
+priv struct LdapCapability { oid: Option<str> = .None, type: Option<str> = .None }
+
+fn describe_directory(t: Turn) -> aorta.Reply needs { Tools } fails { Refusal, sql.Error } {
+    let own = t.body<TestLdapConnection>("TestLdapConnectionRepresentation")?
+    let out: Vec<LdapCapability> = []
+    if own.action != .Some("queryServerCapabilities") { return show(out) }
+    let entry = probe(t, line_to_try(t, own, true)?, true)? ?? fail wrong("ldapServerCapabilities error")
+    for (attribute, kind) in [("supportedControl", "CONTROL"), ("supportedExtension", "EXTENSION"), ("supportedFeatures", "FEATURE")] {
+        if entry.attribute(attribute) is .Some(found) { for oid in found.to_texts(false) { out.push(LdapCapability { oid: .Some(oid.clone()), type: .Some(kind.clone()) }) } }
+    }
+    show(out)
+}
+
+// Users of a store
+
+/// The store that the path names.
+priv fn find_store(t: Turn, id: str) -> plasma.Component needs { sql.Db } fails { Refusal, sql.Error } {
+    let own = marrow.component.find(t.realm_id(), id)? ?? fail not_found("Could not find component")
+    if own.provider_type != .Some(marrow.component.USER_STORAGE) { fail not_found("found, but not a UserStorageProvider") }
+    own
+}
+
+fn get_store_name(t: Turn) -> aorta.Reply needs { sql.Db } fails { Refusal, sql.Error } {
+    let own = find_store(t, t.slot("id"))?
+    let out = single<str>("id", own.id ?? "")
+    out.insert("name", own.name ?? "")
+    show(out)
+}
+
+/// What a sync did, for the answer and the event.
+@derive(plasma.Transfuse)
+struct SyncResult { ignored: bool = false, added: i64 = 0, updated: i64 = 0, removed: i64 = 0, failed: i64 = 0, status: str = "" }
+
+impl plasma.Redact for SyncResult { fn redact(mut _x: Self) {} }
+
+@derive(plasma.Transfuse)
+struct SyncNote { action: str = "", result: SyncResult = SyncResult {} }
+
+impl plasma.Redact for SyncNote { fn redact(mut _x: Self) {} }
+
+/// Syncs before the transaction of the event, because it can take minutes.
+fn prepare_sync(mut t: Turn) needs { Tools } fails { Refusal, sql.Error } {
+    let is_mapper = t.door.act == .SyncStoreMapper
+    let word = t.text(if is_mapper { "direction" } else { "action" }) ?? ""
+    let store_id = t.slot(if is_mapper { "parent-id" } else { "id" })
+    let realm_id = t.realm_id()
+    let mapper = plasma.Component {}
+    if is_mapper {
+        if marrow.component.find(realm_id, store_id)?.is_none() { fail not_found("Parent model not found") }
+        mapper = marrow.component.find(realm_id, t.slot("id"))? ?? fail not_found("Mapper model not found")
+        if mapper.parent_id != .Some(store_id.clone()) { fail not_found("Mapper model not found") }
+        if word != "fedToKeycloak" && word != "keycloakToFed" { fail thrown(400, "Unknown direction: ${if word.is_empty() { "null" } else { word }}") }
+    } else {
+        let _ = find_store(t, store_id)?
+        if word.is_empty() { fail thrown(400, "Missing action") }
+        if word != "triggerFullSync" && word != "triggerChangedUsersSync" { fail thrown(400, "Unknown action: $word") }
+    }
+    let plan = plan_with_stores(t)? ?? fail broken()
+    let (outcome, status) = try {
+        if is_mapper {
+            let place = plan.stores.find_index { own => own.component.id == .Some(store_id.clone()) } ?? fail not_found("Parent model not found")
+            graft.tide.run_mapper(plan, plan.stores[place], mapper, word == "keycloakToFed")?
+        } else {
+            let own = graft.tide.run(plan, store_id, if word == "triggerFullSync" { .All } else { .Changed })?
+            let text = own.status()
+            (own, text)
+        }
+    } catch {
+        graft.store.Misfit { why, code } => {
+            graft.kinship.complain(realm_id, plasma.Component { name: .Some(store_id.clone()) }, why)
+            fail wrong(code)
+        }
+        phenotype.echo.Unwritten.ReadOnly | phenotype.echo.Unwritten.Refused { .. } | phenotype.echo.Unwritten.BadPassword { .. } | phenotype.echo.Unwritten.Taken => fail wrong("NamingError"),
+        problem => fail problem,
+    }
+    t.prepared = .Synced { action: word, result: SyncResult { ignored: outcome.ignored, added: outcome.added, updated: outcome.updated, removed: outcome.removed, failed: outcome.failed, status } }
+}
+
+fn sync_done(mut t: Turn) -> aorta.Reply fails { Refusal } {
+    let .Synced { action, result } = std.mem.replace(mut t.prepared, .Nothing) else { fail broken() }
+    let report = t.report(.Action, if t.door.act == .SyncStoreMapper { .UserFederationMapper } else { .UserFederationProvider })
+    report.representation(SyncNote { action, result: result.clone() })
+    t.record(move report)
+    show(result)
+}
+
+fn remove_store_users(t: Turn) -> aorta.Reply needs { sql.Db } fails { Refusal, sql.Error } {
+    let _ = marrow.kin.remove_all(t.realm_id(), find_store(t, t.slot("id"))?.id ?? "")?
+    done()
+}
+
+fn unlink_store_users(t: Turn) -> aorta.Reply needs { sql.Db } fails { Refusal, sql.Error } {
+    let _ = marrow.kin.unlink_all(t.realm_id(), find_store(t, t.slot("id"))?.id ?? "")?
+    done()
+}
+
+/// Brings users here whom a search is about, before the search looks at the database.
+fn gather_users(t: Turn) needs { Tools } fails { Refusal, sql.Error } {
+    let text = t.text("search")
+    if text is .Some(own) { if own.starts_with("id:") || own.starts_with("username:") || own.starts_with("email:") { return } }
+    let exact = t.flag("exact")
+    if text is .Some(own) { if own.len() > 1 && own.starts_with("\"") && own.ends_with("\"") { text = .Some(own[1..own.len() - 1].clone()); exact = true } }
+    let wanted = phenotype.kin.Glimpse { text, username: t.text("username"), email: t.text("email"), first_name: t.text("firstName"), last_name: t.text("lastName"), exact }
+    if is_blank(wanted.text) && is_blank(wanted.username) && is_blank(wanted.email) && is_blank(wanted.first_name) && is_blank(wanted.last_name) { return }
+    if plan_with_stores(t)? is .Some(plan) { phenotype.kin.Kin.gather(plan, wanted)? }
+}

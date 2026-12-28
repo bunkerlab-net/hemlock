@@ -1,0 +1,233 @@
+/// Syncs: they bring all users of a directory here, or those that changed, with their roles and groups.
+///
+/// One replica at a time syncs a store, and holds a lease meanwhile. The users of a page are written in one transaction.
+namespace graft.tide
+
+@derive(Copy, Eq, Show)
+pub enum Span { All, Changed }
+
+/// What a sync did, as the admin API tells it.
+pub struct Outcome {
+    /// Somebody else was syncing the store.
+    pub ignored: bool = false,
+    pub added: i64 = 0,
+    pub updated: i64 = 0,
+    pub removed: i64 = 0,
+    /// Each of them has a line in the log.
+    pub failed: i64 = 0,
+}
+
+/// The sentence of Keycloak for administrators.
+pub fn Outcome.status(o: Outcome) -> str {
+    if o.ignored { return "Synchronization ignored as it's already in progress" }
+    let out = "${o.added} imported users, ${o.updated} updated users"
+    if o.removed > 0 { out.push(", ${o.removed} removed users") }
+    if o.failed != 0 { out.push(", ${o.failed} users failed sync! See server log for more details") }
+    out
+}
+
+/// How long a replica may take for one page.
+priv const LEASE_MS: i64 = 120_000
+
+/// The settings that say when the last sync began, in seconds since 1970.
+pub const LAST_FULL: str = "lastSync_FULL"
+pub const LAST_CHANGED: str = "lastSync_CHANGED"
+
+/// When a sync of this kind began for the last time, or 0.
+pub fn last_of(component: plasma.Component, name: str) -> i64 {
+    let text = graft.store.setting(component, name) ?? graft.store.setting(component, "lastSync") ?? return 0
+    std.num.parse_i64(text) ?? 0
+}
+
+/// What a sync keeps in memory from page to page.
+priv struct Boat {
+    plan: phenotype.plan.Plan,
+    opened: graft.kinship.Opened,
+    circles: Vec<graft.rights.Circle>,
+    rosters: Vec<graft.rights.Roster>,
+    places: std.BTreeMap<str, graft.kinship.Place>,
+    lease: marrow.lease.Lease,
+    outcome: Outcome,
+    /// How many entries came.
+    seen: u64,
+}
+
+/// Syncs one store. `plan` is that of its realm. It fails if the directory does, and keeps what it has written until then.
+pub fn run(plan: phenotype.plan.Plan, store_id: str, span: Span) -> Outcome needs { graft.kinship.Tools } fails { sql.Error, graft.store.Misfit } {
+    let place = plan.stores.find_index { own => own.component.id == .Some(store_id.clone()) } ?? fail sql.Error.NotFound
+    let store = plan.stores[place]
+    if !graft.kinship.is_ldap(store) { return Outcome {} }
+    let lease = marrow.lease.acquire("sync:$store_id", graft.store.new_id()?, LEASE_MS)? ?? return Outcome { ignored: true }
+    let outcome = sail(plan, store, store_id, span, lease) catch {
+        marrow.lease.Lost {} => fail graft.store.Misfit { why: "another replica took the sync over, because this one was too slow" }
+        problem => {
+            // The lease ends by itself if this fails too.
+            let _ = (try marrow.lease.release(lease)).ok()
+            fail problem
+        }
+    }
+    marrow.lease.release(lease)?
+    outcome
+}
+
+priv fn sail(plan: phenotype.plan.Plan, store: marrow.kin.Store, store_id: str, span: Span, lease: marrow.lease.Lease) -> Outcome
+    needs { graft.kinship.Tools } fails { sql.Error, graft.store.Misfit, marrow.lease.Lost }
+{
+    let o = graft.kinship.open(plan, store)?
+    let started = stem.key.wall_ms()
+    let conditions: Vec<trocar.Filter> = []
+    if span == .Changed {
+        // The plan can be older than the last sync.
+        let fresh = marrow.component.find(plan.realm_id, store_id)? ?? fail sql.Error.NotFound
+        let since = trocar.ldap_time(std.time.Timestamp { ns: std.num.max(last_of(fresh, LAST_FULL), last_of(fresh, LAST_CHANGED)) * 1_000_000_000 })
+        conditions.push(.Any([trocar.Filter.at_least(o.rules.vendor.created_attribute(), since), trocar.Filter.at_least(o.rules.vendor.modified_attribute(), since)]))
+    }
+    let circles: Vec<graft.rights.Circle> = []
+    let rosters: Vec<graft.rights.Roster> = []
+    for mapper in o.rules.mappers {
+        let kind = graft.mapper.Kind.of(mapper)
+        if kind != .Roles && kind != .Groups { continue }
+        let circle = graft.rights.Circle.of(o.rules, mapper)?
+        let _ = pull(o, circle)?
+        rosters.push(graft.rights.Roster.load(circle, o.rules, o.line)?)
+        circles.push(move circle)
+        marrow.lease.renew(lease, LEASE_MS)?
+    }
+    let boat = Boat { plan: plan.clone(), opened: o, circles: move circles, rosters: move rosters, places: std.BTreeMap.new(), lease: lease.clone(), outcome: Outcome {}, seen: 0 }
+    let is_whole = boat.cross(boat.opened.rules.search(move conditions))?
+    // A directory that shows nobody at all has probably got the wrong settings.
+    if span == .All && is_whole && boat.seen > 0 { boat.look_back(started)? }
+    marrow.kin.note(plan.realm_id, store_id, if span == .All { LAST_FULL } else { LAST_CHANGED }, "${started / 1_000}")?
+    let outcome = boat.outcome.clone()
+    std.Log.info("synced a user store", [
+        .Str("hemlock.realm_id", plan.realm_id), .Str("hemlock.store", boat.opened.rules.name), .Int("hemlock.added", outcome.added), .Int("hemlock.updated", outcome.updated),
+        .Int("hemlock.removed", outcome.removed), .Int("hemlock.failed", outcome.failed),
+    ])
+    outcome
+}
+
+/// Brings the roles or groups of a mapper here.
+priv fn pull(o: graft.kinship.Opened, circle: graft.rights.Circle) -> graft.circles.Tally needs { sql.Db, graft.Conduit, std.sys.Random } fails { sql.Error, graft.store.Misfit } {
+    if circle.is_group { graft.circles.import_groups(o.realm_id, o.rules, circle, o.line, false)? } else { graft.circles.import_roles(o.realm_id, o.rules, circle, o.line)? }
+}
+
+/// Goes through all pages of a search. Returns whether the directory gave everything.
+priv fn Boat.cross(mut b: Boat, search: trocar.Search) -> bool needs { graft.kinship.Tools } fails { sql.Error, graft.store.Misfit, marrow.lease.Lost } {
+    let page = b.opened.rules.page
+    if page == 0 {
+        let found = graft.store.collect(b.opened.line, search, 0)?
+        b.land(found.entries)?
+        return !found.cut_short
+    }
+    let line = b.opened.line.clone()
+    let number = graft.Conduit.start(line, search, page) catch { fault => fail graft.store.misfit(fault) }
+    defer graft.Conduit.stop(number)
+    loop {
+        let part = graft.Conduit.next(number) catch { fault => fail graft.store.misfit(fault) }
+        let .Some(harvest) = part else { return true }
+        b.land(harvest.entries)?
+        if harvest.cut_short { return false }
+        marrow.lease.renew(b.lease, LEASE_MS)?
+    }
+}
+
+priv fn Boat.miss(mut b: Boat, who: str, why: str) needs { std.Log } {
+    b.outcome.failed += 1
+    graft.kinship.note(b.opened, "a user of a directory was not synced", who, why)
+}
+
+/// Writes the users of one page.
+priv fn Boat.land(mut b: Boat, entries: Vec<trocar.Entry>) needs { graft.kinship.Tools } fails { sql.Error, graft.store.Misfit } {
+    b.seen += entries.len()
+    let leaves: Vec<graft.store.Leaf> = []
+    for entry in entries {
+        let leaf = b.opened.rules.leaf(entry) catch { graft.store.Misfit { why, .. } => { b.miss(entry.dn, why); continue } }
+        leaves.push(leaf)
+    }
+    let store_id = b.opened.rules.id.clone()
+    let known = std.BTreeMap.new<str, plasma.User>()
+    let ids: Vec<str> = []
+    for user in marrow.kin.find_by_directory_id(b.opened.realm_id, [leaf.id.clone() for leaf in leaves])? {
+        if user.federation_link != .Some(store_id.clone()) { continue }
+        let id = ((user.attributes ?? std.BTreeMap.new()).get_cloned(marrow.kin.DIRECTORY_ID) ?? []).get_cloned(0) ?? ""
+        known.insert(plasma.java.lower(id), user.clone())
+        ids.push(user.id.clone() ?? "")
+    }
+    let bonds = marrow.kin.bonds(b.opened.realm_id, ids)?
+    let changes: Vec<marrow.kin.Change> = []
+    let names: Vec<str> = []
+    for leaf in leaves {
+        let user = known.get_cloned(plasma.java.lower(leaf.id))
+        let shares: Vec<graft.rights.Share> = []
+        for i in 0..b.circles.len() {
+            if b.circles[i].mode == .Import && user.is_some() { continue }
+            shares.push(graft.rights.Share { circle: b.circles[i].clone(), names: b.rosters[i].names_of(b.circles[i], leaf) })
+        }
+        let wanted = graft.kinship.want(b.opened, shares, mut b.places, false)?
+        let change = if user is .Some(own) {
+            graft.kinship.update(b.opened, leaf, own, bonds.remove(own.id ?? "") ?? marrow.kin.Bond {}, wanted, true)?
+        } else { graft.kinship.newcomer(b.plan, b.opened, leaf, mut wanted)? }
+        changes.push(change)
+        names.push(leaf.username.clone())
+    }
+    let now = stem.key.wall_ms()
+    let is_done = try { marrow.kin.settle(b.opened.realm_id, changes, now)?; true } catch { sql.Error.UniqueViolation => false, sql.Error.NotFound => false, e => fail e }
+    for i in 0..changes.len() {
+        let own = changes[i]
+        // Somebody on this page has a name that is taken, so each one goes alone.
+        if !is_done {
+            let why = try { marrow.kin.settle(b.opened.realm_id, [own.clone()], now)?; "" } catch {
+                sql.Error.UniqueViolation => "somebody else has this name or email address"
+                sql.Error.NotFound => "the user was deleted a moment ago"
+                e => fail e
+            }
+            if !why.is_empty() { b.miss(names[i], why); continue }
+        }
+        if own.is_new { b.outcome.added += 1 } else { b.outcome.updated += 1 }
+    }
+}
+
+/// Finds those whom a whole sync did not meet, and asks the directory for each of them once more before they go.
+priv fn Boat.look_back(mut b: Boat, started: i64) needs { graft.kinship.Tools } fails { sql.Error, graft.store.Misfit, marrow.lease.Lost } {
+    let after = ""
+    loop {
+        let missing = marrow.kin.unseen(b.opened.realm_id, b.opened.rules.id, started, after, b.opened.rules.max_conditions.to_i64())?
+        if missing.is_empty() { return }
+        after = missing[missing.len() - 1].id.clone()
+        let conditions: Vec<trocar.Filter> = []
+        let form = trocar.UuidForm.of(b.opened.rules.vendor, b.opened.rules.uuid_attribute)
+        for own in missing {
+            let stored = form.to_stored(own.directory_id) catch { trocar.BadGuid {} => continue }
+            conditions.push(trocar.Filter.equal(b.opened.rules.uuid_attribute, stored))
+        }
+        let there = std.BTreeSet.new<str>()
+        if !conditions.is_empty() {
+            let found = graft.store.collect(b.opened.line, b.opened.rules.search([.Any(move conditions)]), 0)?
+            if found.cut_short { return }
+            for entry in found.entries { if (try b.opened.rules.leaf(entry)) is .Ok(leaf) { let _ = there.insert(plasma.java.lower(leaf.id)) } }
+        }
+        for own in missing {
+            if there.contains(plasma.java.lower(own.directory_id)) { continue }
+            if marrow.user.find(b.opened.realm_id, own.id)? is .Some(user) { if graft.kinship.leave(b.opened, user, stem.key.wall_ms())?.is_none() { b.outcome.removed += 1 } }
+        }
+        marrow.lease.renew(b.lease, LEASE_MS)?
+    }
+}
+
+/// Syncs what one mapper brings, in one direction. Mappers of single users have nothing to do.
+pub fn run_mapper(plan: phenotype.plan.Plan, store: marrow.kin.Store, mapper: plasma.Component, is_export: bool) -> (Outcome, str)
+    needs { graft.kinship.Tools } fails { sql.Error, graft.store.Misfit, phenotype.echo.Unwritten }
+{
+    let kind = graft.mapper.Kind.of(mapper)
+    if kind != .Roles && kind != .Groups { return (Outcome {}, Outcome {}.status()) }
+    let o = graft.kinship.open(plan, store)?
+    let circle = graft.rights.Circle.of(o.rules, mapper)?
+    if !is_export {
+        let own = pull(o, circle)?
+        let text = if circle.is_group { "${own.added} imported groups, ${own.updated} updated groups, ${own.removed} removed groups" } else { "${own.added} imported roles, ${own.updated} roles already exists in Keycloak" }
+        return (Outcome { added: own.added, updated: own.updated, removed: own.removed }, text)
+    }
+    let own = if circle.mode == .LdapOnly && o.rules.mode == .Writable { graft.circles.export(o, circle)? } else { graft.circles.Tally {} }
+    let text = if circle.is_group { "${own.added} groups imported to LDAP, ${own.updated} groups updated to LDAP, ${own.removed} groups removed from LDAP" } else { "${own.added} roles imported to LDAP, ${own.updated} roles already existed in LDAP" }
+    (Outcome { added: own.added, updated: own.updated, removed: own.removed }, text)
+}

@@ -125,10 +125,10 @@ Two ways to use users from elsewhere. An identity provider sends the user to ano
 
 | ID | Feature | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
-| FED-STOR-01 | Several providers | Local users first, then the providers by priority; the id of a user that is not imported starts with `f:` | `model/storage-private/src/main/java/org/keycloak/storage/UserStorageManager.java` | default | graft | missing |
-| FED-STOR-02 | Import mode | `importEnabled` copies users into the database; without it, users are read each time and extra data goes to federated storage | `model/storage/src/main/java/org/keycloak/storage/UserStorageProviderModel.java` | default | graft | missing |
+| FED-STOR-01 | Several providers | Local users first, then the providers by priority; the id of a user that is not imported starts with `f:` | `model/storage-private/src/main/java/org/keycloak/storage/UserStorageManager.java` | default | graft | done |
+| FED-STOR-02 | Import mode | `importEnabled` copies users into the database; without it, users are read each time and extra data goes to federated storage | `model/storage/src/main/java/org/keycloak/storage/UserStorageProviderModel.java` | default | graft | done |
 | FED-STOR-03 | Sync | Full and changed-user sync by period or on request; `removeInvalidUsersEnabled` deletes users that are gone | `model/storage-private/src/main/java/org/keycloak/storage/UserStorageSyncTask.java` | default | graft | missing |
-| FED-STOR-04 | Cache policy | `DEFAULT`, `EVICT_DAILY`, `EVICT_WEEKLY`, `MAX_LIFESPAN`, `NO_CACHE` | `model/storage/src/main/java/org/keycloak/storage/CacheableStorageProviderModel.java` | default | graft | missing |
+| FED-STOR-04 | Cache policy | `DEFAULT`, `EVICT_DAILY`, `EVICT_WEEKLY`, `MAX_LIFESPAN`, `NO_CACHE` | `model/storage/src/main/java/org/keycloak/storage/CacheableStorageProviderModel.java` | default | graft | done |
 | FED-STOR-05 | Java user storage SPI | Custom providers in JAR files, see [conflicts.md](conflicts.md) | `model/storage/src/main/java/org/keycloak/storage/UserStorageProviderFactory.java` | default | graft | missing |
 
 ## LDAP
@@ -137,36 +137,36 @@ Two ways to use users from elsewhere. An identity provider sends the user to ano
 | ID | Feature | Settings | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | FED-LDAP-01 | Connection | `connectionUrl`, `startTls`, `useTruststoreSpi`, `connectionTimeout`, `readTimeout`, `connectionPooling`, `referral` | `federation/ldap/src/main/java/org/keycloak/storage/ldap/LDAPStorageProviderFactory.java` | default | trocar | missing |
-| FED-LDAP-02 | Bind | `authType` `simple` or `none`, `bindDn`, `bindCredential` with vault values | `federation/ldap/src/main/java/org/keycloak/storage/ldap/LDAPStorageProviderFactory.java` | default | trocar | missing |
-| FED-LDAP-03 | Vendor defaults | `vendor`: `ad`, `rhds`, `tivoli`, `edirectory`, `other` | `server-spi-private/src/main/java/org/keycloak/models/LDAPConstants.java` | default | trocar | missing |
-| FED-LDAP-04 | User search | `usersDn`, `relativeCreateDn`, `searchScope`, `userObjectClasses`, `customUserSearchFilter`, `usernameLDAPAttribute`, `rdnLDAPAttribute`, `uuidLDAPAttribute` | `federation/ldap/src/main/java/org/keycloak/storage/ldap/LDAPStorageProviderFactory.java` | default | graft | missing |
-| FED-LDAP-05 | Paging | `pagination` with the simple paged results control; `maxConditions` limits a filter | `federation/ldap/src/main/java/org/keycloak/storage/ldap/LDAPStorageProviderFactory.java` | default | trocar | missing |
-| FED-LDAP-06 | Edit mode | `READ_ONLY`, `WRITABLE`, `UNSYNCED` | `model/storage/src/main/java/org/keycloak/storage/UserStorageProvider.java` | default | graft | missing |
-| FED-LDAP-07 | New users | `syncRegistrations` creates them in the directory | `federation/ldap/src/main/java/org/keycloak/storage/ldap/LDAPStorageProvider.java` | default | graft | missing |
-| FED-LDAP-08 | Password check | LDAP bind; `validatePasswordPolicy` applies the realm policy to changes | `federation/ldap/src/main/java/org/keycloak/storage/ldap/idm/store/ldap/LDAPIdentityStore.java` | default | graft | missing |
-| FED-LDAP-09 | Password change | `usePasswordModifyExtendedOp`, or `unicodePwd` for Active Directory | `federation/ldap/src/main/java/org/keycloak/storage/ldap/idm/store/ldap/LDAPOperationManager.java` | default | graft | missing |
-| FED-LDAP-10 | Password policy control | `enableLdapPasswordPolicy` reads "must change password" from the directory | `federation/ldap/src/main/java/org/keycloak/storage/ldap/idm/store/ldap/LDAPIdentityStore.java` | default | graft | missing |
+| FED-LDAP-02 | Bind | `authType` `simple` or `none`, `bindDn`, `bindCredential` with vault values | `federation/ldap/src/main/java/org/keycloak/storage/ldap/LDAPStorageProviderFactory.java` | default | trocar | done |
+| FED-LDAP-03 | Vendor defaults | `vendor`: `ad`, `rhds`, `tivoli`, `edirectory`, `other` | `server-spi-private/src/main/java/org/keycloak/models/LDAPConstants.java` | default | trocar | done |
+| FED-LDAP-04 | User search | `usersDn`, `relativeCreateDn`, `searchScope`, `userObjectClasses`, `customUserSearchFilter`, `usernameLDAPAttribute`, `rdnLDAPAttribute`, `uuidLDAPAttribute` | `federation/ldap/src/main/java/org/keycloak/storage/ldap/LDAPStorageProviderFactory.java` | default | graft | done |
+| FED-LDAP-05 | Paging | `pagination` with the simple paged results control; `maxConditions` limits a filter | `federation/ldap/src/main/java/org/keycloak/storage/ldap/LDAPStorageProviderFactory.java` | default | trocar | done |
+| FED-LDAP-06 | Edit mode | `READ_ONLY`, `WRITABLE`, `UNSYNCED` | `model/storage/src/main/java/org/keycloak/storage/UserStorageProvider.java` | default | graft | done |
+| FED-LDAP-07 | New users | `syncRegistrations` creates them in the directory | `federation/ldap/src/main/java/org/keycloak/storage/ldap/LDAPStorageProvider.java` | default | graft | done |
+| FED-LDAP-08 | Password check | LDAP bind; `validatePasswordPolicy` applies the realm policy to changes | `federation/ldap/src/main/java/org/keycloak/storage/ldap/idm/store/ldap/LDAPIdentityStore.java` | default | graft | done |
+| FED-LDAP-09 | Password change | `usePasswordModifyExtendedOp`, or `unicodePwd` for Active Directory | `federation/ldap/src/main/java/org/keycloak/storage/ldap/idm/store/ldap/LDAPOperationManager.java` | default | graft | done |
+| FED-LDAP-10 | Password policy control | `enableLdapPasswordPolicy` reads "must change password" from the directory | `federation/ldap/src/main/java/org/keycloak/storage/ldap/idm/store/ldap/LDAPIdentityStore.java` | default | graft | done |
 | FED-LDAP-11 | Sync | `batchSizeForSync`; changed users by `createTimestamp` and `modifyTimestamp` | `federation/ldap/src/main/java/org/keycloak/storage/ldap/LDAPStorageProviderFactory.java` | default | graft | missing |
-| FED-LDAP-12 | Trust | `trustEmail` marks the email address as verified | `federation/ldap/src/main/java/org/keycloak/storage/ldap/LDAPStorageProviderFactory.java` | default | graft | missing |
-| FED-LDAP-13 | Test calls | Connection, bind and server capability tests (HTTP-IDP-25 to HTTP-IDP-27) | `federation/ldap/src/main/java/org/keycloak/services/managers/LDAPServerCapabilitiesManager.java` | default | graft | missing |
+| FED-LDAP-12 | Trust | `trustEmail` marks the email address as verified | `federation/ldap/src/main/java/org/keycloak/storage/ldap/LDAPStorageProviderFactory.java` | default | graft | done |
+| FED-LDAP-13 | Test calls | Connection, bind and server capability tests (HTTP-IDP-25 to HTTP-IDP-27) | `federation/ldap/src/main/java/org/keycloak/services/managers/LDAPServerCapabilitiesManager.java` | default | graft | done |
 | FED-LDAP-14 | Kerberos with LDAP | `allowKerberosAuthentication` and the Kerberos settings below | `federation/ldap/src/main/java/org/keycloak/storage/ldap/LDAPStorageProvider.java` | default | graft | missing |
 | FED-LDAP-15 | Metrics | LDAP request metrics | `federation/ldap/src/main/java/org/keycloak/storage/ldap/idm/store/ldap/LDAPContextManager.java` | experimental | trocar | missing |
 
 
 | ID | LDAP mapper id | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
-| FED-LMAP-01 | `user-attribute-ldap-mapper` | LDAP attribute to a user attribute; default value, read-only, binary with base64 or UUID | `federation/ldap/src/main/java/org/keycloak/storage/ldap/mappers/UserAttributeLDAPStorageMapperFactory.java` | default | graft | missing |
-| FED-LMAP-02 | `full-name-ldap-mapper` | One attribute to first and last name | `federation/ldap/src/main/java/org/keycloak/storage/ldap/mappers/FullNameLDAPStorageMapperFactory.java` | default | graft | missing |
-| FED-LMAP-03 | `group-ldap-mapper` | LDAP groups to groups, with hierarchy, modes `READ_ONLY`, `LDAP_ONLY`, `IMPORT`, and sync both ways | `federation/ldap/src/main/java/org/keycloak/storage/ldap/mappers/membership/group/GroupLDAPStorageMapperFactory.java` | default | graft | missing |
-| FED-LMAP-04 | `role-ldap-mapper` | LDAP groups to realm or client roles | `federation/ldap/src/main/java/org/keycloak/storage/ldap/mappers/membership/role/RoleLDAPStorageMapperFactory.java` | default | graft | missing |
-| FED-LMAP-05 | `hardcoded-ldap-role-mapper` | Fixed role for all LDAP users | `federation/ldap/src/main/java/org/keycloak/storage/ldap/mappers/HardcodedLDAPRoleStorageMapperFactory.java` | default | graft | missing |
-| FED-LMAP-06 | `hardcoded-ldap-group-mapper` | Fixed group for all LDAP users | `federation/ldap/src/main/java/org/keycloak/storage/ldap/mappers/HardcodedLDAPGroupStorageMapperFactory.java` | default | graft | missing |
-| FED-LMAP-07 | `hardcoded-attribute-mapper` | Fixed user attribute | `federation/ldap/src/main/java/org/keycloak/storage/ldap/mappers/HardcodedAttributeMapperFactory.java` | default | graft | missing |
-| FED-LMAP-08 | `hardcoded-ldap-attribute-mapper` | Fixed LDAP attribute for new users; `${RANDOM}` gives a random value | `federation/ldap/src/main/java/org/keycloak/storage/ldap/mappers/HardcodedLDAPAttributeMapperFactory.java` | default | graft | missing |
-| FED-LMAP-09 | `certificate-ldap-mapper` | LDAP certificate to a user attribute, DER or PEM | `federation/ldap/src/main/java/org/keycloak/storage/ldap/mappers/CertificateLDAPStorageMapperFactory.java` | default | graft | missing |
+| FED-LMAP-01 | `user-attribute-ldap-mapper` | LDAP attribute to a user attribute; default value, read-only, binary with base64 or UUID | `federation/ldap/src/main/java/org/keycloak/storage/ldap/mappers/UserAttributeLDAPStorageMapperFactory.java` | default | graft | done |
+| FED-LMAP-02 | `full-name-ldap-mapper` | One attribute to first and last name | `federation/ldap/src/main/java/org/keycloak/storage/ldap/mappers/FullNameLDAPStorageMapperFactory.java` | default | graft | done |
+| FED-LMAP-03 | `group-ldap-mapper` | LDAP groups to groups, with hierarchy, modes `READ_ONLY`, `LDAP_ONLY`, `IMPORT`, and sync both ways | `federation/ldap/src/main/java/org/keycloak/storage/ldap/mappers/membership/group/GroupLDAPStorageMapperFactory.java` | default | graft | done |
+| FED-LMAP-04 | `role-ldap-mapper` | LDAP groups to realm or client roles | `federation/ldap/src/main/java/org/keycloak/storage/ldap/mappers/membership/role/RoleLDAPStorageMapperFactory.java` | default | graft | done |
+| FED-LMAP-05 | `hardcoded-ldap-role-mapper` | Fixed role for all LDAP users | `federation/ldap/src/main/java/org/keycloak/storage/ldap/mappers/HardcodedLDAPRoleStorageMapperFactory.java` | default | graft | done |
+| FED-LMAP-06 | `hardcoded-ldap-group-mapper` | Fixed group for all LDAP users | `federation/ldap/src/main/java/org/keycloak/storage/ldap/mappers/HardcodedLDAPGroupStorageMapperFactory.java` | default | graft | done |
+| FED-LMAP-07 | `hardcoded-attribute-mapper` | Fixed user attribute | `federation/ldap/src/main/java/org/keycloak/storage/ldap/mappers/HardcodedAttributeMapperFactory.java` | default | graft | done |
+| FED-LMAP-08 | `hardcoded-ldap-attribute-mapper` | Fixed LDAP attribute for new users; `${RANDOM}` gives a random value | `federation/ldap/src/main/java/org/keycloak/storage/ldap/mappers/HardcodedLDAPAttributeMapperFactory.java` | default | graft | done |
+| FED-LMAP-09 | `certificate-ldap-mapper` | LDAP certificate to a user attribute, DER or PEM | `federation/ldap/src/main/java/org/keycloak/storage/ldap/mappers/CertificateLDAPStorageMapperFactory.java` | default | graft | done |
 | FED-LMAP-10 | `kerberos-principal-attribute-mapper` | Keeps the Kerberos principal of the user current | `federation/ldap/src/main/java/org/keycloak/storage/ldap/mappers/KerberosPrincipalAttributeMapperFactory.java` | default | graft | missing |
-| FED-LMAP-11 | `msad-user-account-control-mapper` | Active Directory account state: disabled, password expired, password policy hints | `federation/ldap/src/main/java/org/keycloak/storage/ldap/mappers/msad/MSADUserAccountControlStorageMapperFactory.java` | default | graft | missing |
-| FED-LMAP-12 | `msad-lds-user-account-control-mapper` | The same for Active Directory LDS | `federation/ldap/src/main/java/org/keycloak/storage/ldap/mappers/msadlds/MSADLDSUserAccountControlStorageMapperFactory.java` | default | graft | missing |
+| FED-LMAP-11 | `msad-user-account-control-mapper` | Active Directory account state: disabled, password expired, password policy hints | `federation/ldap/src/main/java/org/keycloak/storage/ldap/mappers/msad/MSADUserAccountControlStorageMapperFactory.java` | default | graft | done |
+| FED-LMAP-12 | `msad-lds-user-account-control-mapper` | The same for Active Directory LDS | `federation/ldap/src/main/java/org/keycloak/storage/ldap/mappers/msadlds/MSADLDSUserAccountControlStorageMapperFactory.java` | default | graft | done |
 
 ## Kerberos
 

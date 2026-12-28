@@ -34,6 +34,7 @@ priv const POLICIES: [(str, str); 9] = [
 priv fn is_choice(component: plasma.Component, name: str) -> bool {
     let id = component.provider_id ?? ""
     if component.provider_type == .Some(marrow.component.KEY_PROVIDER) { return stem.key.is_setting(id, name) }
+    if is_store_part(component) { return is_store_choice(component, name) }
     if component.provider_type == .Some(USER_PROFILE) { return name == "kc.user.profile.config" }
     if component.provider_type != .Some(REGISTRATION_POLICY) { return false }
     for own in POLICIES { if own.0 == id { return " ${own.1} ".contains(" $name ") } }
@@ -47,6 +48,8 @@ priv fn shown_component(component: plasma.Component) -> plasma.Component {
     (component.config ?? std.BTreeMap.new()).for_each { name, values => if is_choice(component, name) { config.insert(name.clone(), values.clone()) } }
     // The database keeps the private half of a key apart from its settings.
     if component.provider_type == .Some(marrow.component.KEY_PROVIDER) && is_choice(component, "privateKey") { config.insert("privateKey", [plasma.MASK.clone()]) }
+    // The name of a secret in the vault is none itself.
+    if first(component, "bindCredential") is .Some(secret) && is_store_part(component) && !is_from_vault(secret) { config.insert("bindCredential", [plasma.MASK.clone()]) }
     out.config = .Some(move config)
     out
 }
@@ -104,28 +107,31 @@ fn prepare_component(mut t: Turn) needs { Tools } fails { Refusal, sql.Error, st
     t.prepared = .Component(sent)
 }
 
-fn create_component(mut t: Turn) -> aorta.Reply needs { Tools } fails { Refusal, sql.Error, std.os.Errno } {
+fn create_component(mut t: Turn) -> aorta.Reply needs { Tools } fails { Refusal, sql.Error, lymph.Undecided, std.os.Errno } {
     let .Component(ready) = std.mem.replace(mut t.prepared, .Nothing) else { fail broken() }
     let realm_id = t.stay.estate.id.clone()
-    let id = if is_blank(ready.id) { plasma.new_id()? } else { ready.id.clone() ?? "" }
+    let is_part = is_store_part(ready)
+    let id = if !is_blank(ready.id) { ready.id.clone() ?? "" } else if is_part { short_id()? } else { plasma.new_id()? }
     if marrow.component.find(realm_id, id)?.is_some() { fail .Thrown(aorta.Fault.conflict("Duplicate resource error")) }
     if ready.parent_id is .Some(parent) && parent != realm_id && marrow.component.find(realm_id, parent)?.is_none() { fail not_found("Could not find parent component") }
     if ready.provider_type == .Some(marrow.component.KEY_PROVIDER) { stem.key.store(realm_id, id, ready.clone())? } else {
         let is_profile = ready.provider_type == .Some(USER_PROFILE)
-        if !is_profile && ready.provider_type != .Some(REGISTRATION_POLICY) { fail thrown(400, "Invalid provider type or no such provider") }
+        if !is_part && !is_profile && ready.provider_type != .Some(REGISTRATION_POLICY) { fail thrown(400, "Invalid provider type or no such provider") }
         let config = std.BTreeMap.new<str, Vec<str>>()
         (ready.config ?? std.BTreeMap.new()).for_each { name, values =>
             let kept = [value.clone() for value in values if !is_blank(.Some(value.clone()))]
             if !kept.is_empty() { config.insert(name.clone(), move kept) }
         }
         ready.config = .Some(move config)
-        if is_profile {
+        if is_part { create_store_part(mut t, id, mut ready)? } else if is_profile {
             check_profile(realm_id, ready)?
             // A realm has one document about users, so the new one takes the place of the old one.
             for old in marrow.component.list(realm_id, .None, .Some(USER_PROFILE), .None)? { let _ = marrow.component.delete(realm_id, old.id ?? "")? }
         } else { check_policy(ready)? }
-        ready.parent_id = .Some(realm_id.clone())
-        marrow.component.create(realm_id, id, ready)?
+        if !is_part {
+            ready.parent_id = .Some(realm_id.clone())
+            marrow.component.create(realm_id, id, ready)?
+        }
     }
     let report = t.report_new(.Component, id)
     ready.id = .Some(id.clone())
@@ -141,7 +147,7 @@ priv fn check_profile(realm_id: str, component: plasma.Component) needs { Tools 
     let _ = phenotype.document.save(realm_id, .Some(document)) catch { phenotype.document.Rejected { message } => fail wrong(message), e => fail e }
 }
 
-fn update_component(mut t: Turn) -> aorta.Reply needs { Tools } fails { Refusal, sql.Error, stem.Refused, clot.Error, std.os.Errno } {
+fn update_component(mut t: Turn) -> aorta.Reply needs { Tools } fails { Refusal, sql.Error, lymph.Undecided, stem.Refused, clot.Error, std.os.Errno } {
     let .Component(sent) = std.mem.replace(mut t.prepared, .Nothing) else { fail broken() }
     let (realm_id, id) = (t.stay.estate.id.clone(), t.slot("component-id"))
     marrow.realm.touch(realm_id)?
@@ -161,7 +167,10 @@ fn update_component(mut t: Turn) -> aorta.Reply needs { Tools } fails { Refusal,
         let next = plasma.Component { name: sent.name.clone(), sub_type: sent.sub_type.clone(), config: .Some(config), provider_id: stored.provider_id.clone(), provider_type: stored.provider_type.clone() }
         if stored.provider_type == .Some(REGISTRATION_POLICY) { check_policy(next)? }
         if stored.provider_type == .Some(USER_PROFILE) { check_profile(realm_id, next)? }
-        marrow.component.update(realm_id, id, next)?
+        if is_store_part(stored) {
+            let secrets = (sent.config ?? std.BTreeMap.new()).get_cloned("bindCredential") ?? []
+            update_store_part(mut t, id, stored, next, secrets.is_empty() || secrets.contains(plasma.MASK))?
+        } else { marrow.component.update(realm_id, id, next)? }
     }
     let report = t.report(.Update, .Component)
     report.representation(sent)
@@ -170,6 +179,7 @@ fn update_component(mut t: Turn) -> aorta.Reply needs { Tools } fails { Refusal,
 }
 
 fn delete_component(mut t: Turn) -> aorta.Reply needs { Tools } fails { Refusal, sql.Error } {
+    if marrow.component.find(t.stay.estate.id, t.slot("component-id"))? is .Some(own) { check_removal(t, own)? }
     if !marrow.component.delete(t.stay.estate.id, t.slot("component-id"))? { fail not_found("Could not find component") }
     t.record(t.report(.Delete, .Component))
     done()
