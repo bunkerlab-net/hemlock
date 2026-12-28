@@ -1,25 +1,35 @@
-/// A binding names one of the addresses which the service provider registered.
+/// What a client's settings say about its addresses, bindings, names and levels.
 namespace vein.saml
 
 const PROTOCOL: str = "saml"
 const POST: str = "saml_assertion_consumer_url_post"
 const REDIRECT: str = "saml_assertion_consumer_url_redirect"
 const ARTIFACT: str = "saml_artifact_binding_url"
+/// How the answer travels: `post`, `get` or `soap`. An artifact travels by one of the first two.
 const BINDING: str = "saml_binding"
+/// `true` when the browser takes an artifact instead of the message.
+const BY_ARTIFACT: str = "urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Artifact"
 const RELAY: str = "RelayState"
 const REQUEST: str = "SAML_REQUEST_ID"
+const INITIATED: str = "saml_idp_initiated_login"
 const FORMAT: str = "SAML_NAME_ID_FORMAT"
 const CONTEXT: str = "saml_authn_context_class_ref"
 const FORCE: str = "SAML_LOGIN_REQUEST_FORCEAUTHN"
 
+/// Whether this is an enabled client of the protocol. A login that starts here needs no more than that.
+fn speaks(client: plasma.Client) -> bool { client.protocol == .Some(PROTOCOL) && (client.enabled ?? true) }
+
+/// Whether the client may send requests.
 fn accepts(client: plasma.Client) -> bool {
-    client.protocol == .Some(PROTOCOL) && (client.enabled ?? true) && !(client.bearer_only ?? false) && (client.standard_flow_enabled ?? true)
+    speaks(client) && !(client.bearer_only ?? false) && (client.standard_flow_enabled ?? true)
 }
 
+/// Whether a browser may take a message to this address. With any other scheme, such as `javascript:`, the form
+/// would run the client's code in our pages.
 fn safe(url: str) -> bool {
     let u = phenotype.uri.parse(url) catch { _ => return false }
     let scheme = std.text.ascii_lower_str(u.scheme ?? "")
-    u.host.is_some() && u.user_info.is_none() && u.fragment.is_none() && (scheme == "https" || scheme == "http")
+    u.host.is_some() && u.user_info.is_none() && (scheme == "https" || scheme == "http")
 }
 
 fn configured(stay: hilum.Stay, client: plasma.Client, value: str) -> Option<str> {
@@ -28,25 +38,53 @@ fn configured(stay: hilum.Stay, client: plasma.Client, value: str) -> Option<str
     if safe(uri) { .Some(move uri) } else { .None }
 }
 
+/// The address if it is one of the client's redirect URIs.
+priv fn redirectable(stay: hilum.Stay, client: plasma.Client, uri: str) -> Option<str> {
+    let found = vein.redirect.resolve(vein.realm.address_of(stay), client, .Some(uri.clone()), true)
+    if found is .Some(own) && safe(own) { found } else { .None }
+}
+
+/// Whether the client still has this address, in any setting.
 fn registered(stay: hilum.Stay, client: plasma.Client, uri: str) -> bool {
-    if !safe(uri) { return false }
-    if vein.redirect.resolve(vein.realm.address_of(stay), client, .Some(uri.clone()), true) == .Some(uri.clone()) { return true }
-    if configured(stay, client, client.admin_url ?? "") == .Some(uri.clone()) { return true }
+    if redirectable(stay, client, uri).is_some() || configured(stay, client, client.admin_url ?? "") == .Some(uri.clone()) { return true }
     for key in [POST, REDIRECT, ARTIFACT] {
         if configured(stay, client, vein.attribute(client, key)) == .Some(uri.clone()) { return true }
     }
     false
 }
 
-fn destination(stay: hilum.Stay, client: plasma.Client, binding: str, asked: Option<str>) -> Option<str> {
-    if asked is .Some(uri) {
-        if !registered(stay, client, uri) { return .None }
-        return .Some(uri.clone())
+/// Where the answer to a login goes, and how.
+struct Way { to: str, binding: str, by_artifact: bool = false }
+
+/// The way for a login that starts here: by POST if there is an address for it.
+fn way_out(stay: hilum.Stay, client: plasma.Client) -> Option<Way> {
+    for own in [vein.attribute(client, POST), client.admin_url.clone() ?? ""] {
+        if configured(stay, client, own) is .Some(to) { return .Some(Way { to: to.clone(), binding: "post" }) }
     }
-    let key = match binding { "artifact" => ARTIFACT, "post" | "soap" => POST, _ => REDIRECT }
-    let url = vein.attribute(client, key)
-    if url.trim().is_empty() { return configured(stay, client, client.admin_url ?? "") }
-    configured(stay, client, url)
+    let .Some(to) = configured(stay, client, vein.attribute(client, REDIRECT)) else { return .None }
+    .Some(Way { to, binding: if vein.has_flag(client, "saml.force.post.binding") { "post" } else { "get" } })
+}
+
+/// The way for the answer to `request`, which came by `arrival`. Like Keycloak, this takes any binding that it does
+/// not know for a redirect, and ignores `AssertionConsumerServiceIndex`.
+fn way_back(stay: hilum.Stay, client: plasma.Client, request: artery.AuthnRequest, arrival: str) -> Option<Way> {
+    let wanted = request.protocol_binding.clone() ?? ""
+    let by_artifact = wanted == artery.BINDING_ARTIFACT || vein.has_flag(client, "saml.artifact.binding")
+    let binding = if vein.has_flag(client, "saml.force.post.binding") || wanted == artery.BINDING_POST { "post" }
+        else if wanted.is_empty() || wanted == artery.BINDING_ARTIFACT { arrival.clone() }
+        else { "get" }
+    let to = if request.assertion_consumer_url is .Some(asked) { redirectable(stay, client, asked)? } else {
+        let own = vein.attribute(client, if by_artifact { ARTIFACT } else if binding == "post" { POST } else { REDIRECT })
+        configured(stay, client, if own.trim().is_empty() { client.admin_url.clone() ?? "" } else { own })?
+    }
+    if arrival == "soap" { return .Some(Way { to, binding: "soap" }) }
+    .Some(Way { to, binding, by_artifact })
+}
+
+/// Whether the answer to `request` would go through the address bar, which a client policy can forbid.
+fn is_redirected(request: artery.AuthnRequest, arrival: str) -> bool {
+    let wanted = request.protocol_binding.clone() ?? ""
+    wanted == artery.BINDING_REDIRECT || (arrival == "get" && (wanted.is_empty() || wanted == artery.BINDING_ARTIFACT))
 }
 
 fn format_of(client: plasma.Client, requested: Option<str>) -> Option<str> {
@@ -66,29 +104,34 @@ fn format_of(client: plasma.Client, requested: Option<str>) -> Option<str> {
 /// The subject format advertised to a service provider.
 pub fn default_format(client: plasma.Client) -> str { format_of(client, .None) ?? artery.NAMEID_UNSPECIFIED }
 
+/// The first level that the request accepts, or an empty text if there is none.
+priv fn chosen_level(context: artery.RequestedAuthnContext, levels: std.BTreeMap<str, i64>, minimum: str) -> str {
+    let floor = levels.get_cloned(minimum) ?? -1
+    let comparison = context.comparison ?? .Exact
+    for name in context.class_refs {
+        let .Some(level) = levels.get_cloned(name) else { continue }
+        if level < floor {
+            // The client's own minimum is stronger than what it asked for.
+            if comparison is .Minimum || comparison is .Better { return minimum.clone() }
+            continue
+        }
+        if !(comparison is .Better) { return name.clone() }
+        let next = ""
+        levels.for_each { candidate, rank =>
+            if rank > level && (next.is_empty() || rank < (levels.get_cloned(next) ?? 0)) { next = candidate.clone() }
+        }
+        if !next.is_empty() { return next }
+    }
+    ""
+}
+
+/// Notes the level that the login must reach. Returns false when the request names only levels that nobody can.
 fn choose_context(plan: vein.plan.Plan, requested: Option<artery.RequestedAuthnContext>, mut state: plasma.AuthenticationState) -> bool {
     let levels = vein.acr.uri_levels(plan)
     if levels.len() == 0 { return true }
-    let minimum = vein.attribute(plan.client, "minimum.acr.value")
-    let floor = levels.get_cloned(minimum) ?? -1
-    let choice = minimum.clone()
+    let choice = vein.attribute(plan.client, "minimum.acr.value")
     if requested is .Some(context) && !context.class_refs.is_empty() {
-        choice = ""
-        for name in context.class_refs {
-            let .Some(level) = levels.get_cloned(name) else { continue }
-            let comparison = context.comparison ?? .Exact
-            if level < floor {
-                if comparison is .Minimum || comparison is .Better { choice = minimum.clone(); break }
-                continue
-            }
-            if comparison is .Better {
-                levels.for_each { candidate, rank =>
-                    if rank > level && (choice.is_empty() || rank < (levels.get_cloned(choice) ?? 0)) { choice = candidate.clone() }
-                }
-                if choice.is_empty() { continue }
-            } else { choice = name.clone() }
-            break
-        }
+        choice = chosen_level(context, levels, choice)
         if choice.is_empty() { return false }
     }
     if levels.get_cloned(choice) is .Some(level) {

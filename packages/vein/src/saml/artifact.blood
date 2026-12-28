@@ -1,35 +1,44 @@
 /// The handle belongs to one client of one realm. Only the replica that took it may send the message.
 namespace vein.saml
 
-fn take_artifact(realm: str, client: str, value: str, life: marrow.session.Lifetimes) -> Option<artery.Element> needs { sql.Db } fails { sql.Error } {
-    let key = "saml-artifact:$value"
-    let .Some(item) = marrow.once.peek(realm, key)? else { return .None }
-    if vein.note(item.notes, "client") != client { return .None }
-    let .Some(taken) = move marrow.once.consume(realm, key)? else { return .None }
-    if vein.note(taken.notes, "client") != client { return .None }
-    if taken.notes.get_cloned("session") is .Some(id) {
-        let .Some((_, .Some(_))) = marrow.session.find_with_client(realm, id, false, client, life)? else { return .None }
-    }
-    let doc = artery.parse(vein.note(taken.notes, "xml"), artery.Limits {}) catch { _ => return .None }
-    .Some(doc.into_unverified())
+/// The answer to `request`. Whoever has no right to a message gets an answer without one, as in Keycloak: a success for
+/// an artifact that is unknown or used up, and `RequestDenied` for one of another client.
+priv fn resolution(d: antigen.desk.Desk, request: artery.ArtifactResolve, client: Option<plasma.Client>, payload: Option<artery.Element>, is_denied: bool = false) -> aorta.Reply
+    needs { std.sys.Random } fails { aorta.Fault }
+{
+    let head = artery.Head.fresh(artery.Beat.at(d.now), d.stay.issuer(), .None) catch { _ => fail aorta.Fault.internal() }
+    head.in_response_to = .Some(request.head.id.clone())
+    let status = if is_denied { artery.Status { codes: [artery.STATUS_REQUEST_DENIED] } } else { artery.Status.success() }
+    let doc = artery.Document.new(artery.ArtifactResponse { head, status, payload: payload.clone() }.to_element())
+    if client is .Some(own) && vein.has_flag(own, "saml.server.signature") { doc = sign(move doc, own, d.ring, d.now, false)? }
+    soap(artery.to_soap(move doc))
 }
 
-fn resolve(d: antigen.desk.Desk, client: plasma.Client, request: artery.ArtifactResolve) -> aorta.Reply
-    needs { sql.Db, std.sys.Random } fails { sql.Error, aorta.Fault }
+/// Exchanges an artifact for its message, once. Keycloak does not look at `Destination` here, and many clients send none.
+fn resolve(d: antigen.desk.Desk) -> aorta.Reply
+    needs { sql.Db, vein.badge.Ward, cannula.Cannula, std.sys.Random } fails { sql.Error, aorta.Fault }
 {
-    let issuer = d.stay.issuer()
+    let .Some(doc) = move unwrap(d.stay.visit.request.body_bytes()) else { return fault() }
+    let .Ok(.ArtifactResolve(request)) = move try artery.Message.from_element(doc.unverified()) else { return fault() }
+    if artery.Artifact.from_str(request.artifact).is_none() { return resolution(d, request, .None, .None, true)? }
     let realm = d.stay.estate.id
-    let head = artery.Head.fresh(artery.Beat.at(d.now), issuer, .None) catch { _ => fail aorta.Fault.internal() }
-    head.in_response_to = .Some(request.head.id.clone())
-    let response = artery.ArtifactResponse { head, status: artery.Status.success() }
-    if artery.Artifact.from_str(request.artifact) is .Some(artifact) && artifact.endpoint_index == 0 && artifact.source_id == artery.Artifact.source_of(issuer)
-        && accept(client, request.head, "${endpoint(issuer)}/resolve", false) {
+    let key = "saml-artifact:${request.artifact}"
+    let .Some(item) = marrow.once.peek(realm, key)? else { return resolution(d, request, .None, .None)? }
+    let id = vein.note(item.notes, "client")
+    if item.notes.get_cloned("session") is .Some(session) {
         let life = marrow.session.Lifetimes { limits: d.stay.realm().session_limits(), now: d.now }
-        response.payload = take_artifact(realm, client.id ?? "", request.artifact, life)?
-    } else { response.status = artery.Status { codes: [artery.STATUS_REQUEST_DENIED] } }
-    let doc = artery.Document.new(response.to_element())
-    if response.payload.is_some() && vein.has_flag(client, "saml.server.signature") { doc = sign(move doc, client, d.ring, d.now, false)? }
-    soap(artery.to_soap(move doc))
+        let .Some((_, .Some(_))) = marrow.session.find_with_client(realm, session, false, id, life)? else { return resolution(d, request, .None, .None)? }
+    }
+    let .Some(client) = marrow.client.find(realm, id)? else { return resolution(d, request, .None, .None, true)? }
+    let is_theirs = request.head.issuer is .Some(issuer) && issuer.value == (client.client_id ?? "")
+    if !accepts(client) || !is_theirs { return resolution(d, request, .None, .None, true)? }
+    if vein.has_flag(client, "saml.client.signature") {
+        let keys = keys_of(realm, client, true, d.now)?
+        if verify(.Xml(move doc), true, keys).is_none() { return resolution(d, request, .Some(client), .None)? }
+    }
+    let .Some(taken) = move marrow.once.consume(realm, key)? else { return resolution(d, request, .None, .None)? }
+    let message = artery.parse(vein.note(taken.notes, "xml"), artery.Limits {}) catch { _ => fail aorta.Fault.internal() }
+    resolution(d, request, .Some(client), .Some(message.into_unverified()))?
 }
 
 fn soap(move doc: artery.Document) -> aorta.Reply {
@@ -49,36 +58,35 @@ fn unwrap(bytes: [u8]) -> Option<artery.Document> {
     (try artery.from_soap(move doc)).ok()
 }
 
-/// Only the configured resolution service receives an artifact. Nothing inside the message selects a URL.
-fn fetch_artifact(d: antigen.desk.Desk, value: str) -> Option<(plasma.Client, artery.Message, Option<artery.SpDescriptor>)>
-    needs { sql.Db, vein.badge.Ward, cannula.Cannula, std.sys.Random } fails { sql.Error, aorta.Fault }
-{
+/// The client that made this artifact, by the hash in it.
+fn maker_of(realm: str, value: str) -> Option<plasma.Client> needs { sql.Db } fails { sql.Error } {
     let .Some(artifact) = artery.Artifact.from_str(value) else { return .None }
-    let realm = d.stay.estate.id
     let source = std.enc.base64_str(artifact.source_id, .Standard)
     let found = marrow.client.search_by_attributes(realm, [("saml.artifact.binding.identifier", source)], marrow.Page.all())?
-    if found.len() != 1 || !accepts(found[0]) { return .None }
-    let client = found[0]
+    if found.is_empty() { .None } else { .Some(found[0].clone()) }
+}
+
+/// Asks the client for the message behind its artifact. Only the configured service receives an artifact. Nothing
+/// inside a message selects an address.
+fn fetch_artifact(d: antigen.desk.Desk, client: plasma.Client, value: str) -> Option<artery.Message>
+    needs { sql.Db, vein.badge.Ward, cannula.Cannula, std.sys.Random } fails { sql.Error, aorta.Fault }
+{
     let url = vein.attribute(client, "saml_artifact_resolution_service_url")
     if !safe(url) { return .None }
-    let sp = metadata(realm, client, d.now)?
-    let keys = public_keys(client, sp, true, d.now)
     let sent = artery.Head.fresh(artery.Beat.at(d.now), client.client_id ?? "", .Some(url.clone())) catch { _ => fail aorta.Fault.internal() }
     let id = sent.id.clone()
-    let request = artery.ArtifactResolve { head: move sent, artifact: value.clone() }
-    let doc = artery.Document.new(request.to_element())
+    let doc = artery.Document.new(artery.ArtifactResolve { head: move sent, artifact: value.clone() }.to_element())
     if vein.has_flag(client, "saml.server.signature") { doc = sign(move doc, client, d.ring, d.now, false)? }
-    let body = artery.to_soap(move doc).to_bytes()
-    let call = cannula.Request.post(url, "text/xml;charset=UTF-8", body) catch { _ => return .None }
+    let call = cannula.Request.post(url, "text/xml;charset=UTF-8", artery.to_soap(move doc).to_bytes()) catch { _ => return .None }
     call.source = vein.source_of(client)
-    let once = plasma.SingleUseObject { key: "saml-received-artifact:$value", expires_at: d.now + 360_000 }
-    if !marrow.once.put(realm, once)? { return .None }
-    let answer = cannula.Cannula.send(call.at_most(1_048_576).within(5000)) catch { _ => return .None }
+    let answer = cannula.Cannula.send(call.at_most(1_048_576).within(vein.keyring.FETCH_LIMIT_MS)) catch { _ => return .None }
     if !answer.is_ok() { return .None }
     let .Some(xml) = move unwrap(answer.body) else { return .None }
-    let .Some(.ArtifactResponse(r)) = move verify(.Xml(move xml), vein.has_flag(client, "saml.client.signature"), keys) else { return .None }
-    if !r.status.is_success() || r.head.in_response_to != .Some(id) || !accept(client, r.head, endpoint(d.stay.issuer()), false) { return .None }
+    let must_sign = vein.has_flag(client, "saml.client.signature")
+    let keys = if must_sign { keys_of(d.stay.estate.id, client, true, d.now)? } else { [] }
+    let .Some(.ArtifactResponse(r)) = move verify(.Xml(move xml), must_sign, keys) else { return .None }
+    let is_theirs = r.head.issuer is .Some(issuer) && issuer.value == (client.client_id ?? "")
+    if !r.status.is_success() || r.head.in_response_to != .Some(id) || !is_theirs { return .None }
     let .Some(payload) = r.payload else { return .None }
-    let inner = artery.Message.from_element(payload) catch { _ => return .None }
-    .Some((client.clone(), move inner, move sp))
+    (try artery.Message.from_element(payload)).ok()
 }
