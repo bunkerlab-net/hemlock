@@ -84,7 +84,9 @@ Use `/admin/realms/{realm}/clients/{client-uuid}/authz/resource-server` with the
 
 Use `resource` and `scope` for the objects to protect. For example, add a role policy at `policy/role` and bind it to a resource at `permission/resource`. `POST policy/evaluate` explains the decision for a user and resources. Policies can refer to other policies. Cycles and JavaScript policies are refused.
 
-An administrator needs permission to view the users, groups, roles and clients a policy refers to. Evaluation and export require access to those directories.
+The role `view-authorization` lets an administrator read all of this, and `manage-authorization` lets him change it. To evaluate policies for a user, he must also be allowed to view that user.
+
+An administrator cannot change a client whose service account has admin rights that he lacks. He sees the client without its secret.
 
 ## What is not there yet
 

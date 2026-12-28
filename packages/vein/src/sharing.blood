@@ -20,9 +20,17 @@ struct Sharing {
     condition: Option<str> = .None,
 }
 
+priv fn policy_at(a: Access, id: str) -> plasma.Policy needs { sql.Db } fails { sql.Error, aorta.Fault } {
+    let found = marrow.authorization.policies(a.realm, a.server, marrow.authorization.PolicyFilter { ids: .Some([id.clone()]), any_owner: true }, marrow.Page.all())?
+    if found.is_empty() { fail told(404, "invalid_request", "Policy with [$id] does not exist") }
+    found[0].clone()
+}
+
 priv fn owned(a: Access, key: str) -> plasma.Resource needs { sql.Db } fails { sql.Error, lymph.Refused, aorta.Fault } {
-    let item = lymph.server.find_resource(a.realm, a.server, key)?
-    if (item.owner ?? plasma.ResourceOwner {}).id != .Some(a.actor.clone()) || item.owner_managed_access != .Some(true) { fail aorta.Fault.not_found() }
+    let item = resource_at(a, key)? ?? fail bad("invalid_request", "Resource [$key] cannot be found")
+    if owner_of(item) != a.actor { fail bad("invalid_request", "Only resource owner can access policies for resource [$key]") }
+    if item.owner_managed_access != .Some(true) { fail bad("invalid_request", "Only resources with owner managed accessed can have policies") }
+    if !a.remote { fail told(403, "request_not_supported", "Remote Resource Management not enabled on resource server [${a.server}]") }
     item
 }
 
@@ -61,11 +69,14 @@ priv fn render(a: Access, policy: plasma.Policy) -> Sharing needs { sql.Db } fai
     out
 }
 
+/// Each condition is a policy of its own, and all of them are stored in one transaction.
+priv const MOST_CONDITIONS: u64 = 500
+
 priv fn children(a: Access, sent: Sharing) -> Vec<str> needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, lymph.Refused, aorta.Fault } {
     let out: Vec<str> = []
     for (kind, values) in [("role", sent.roles.clone() ?? []), ("group", sent.groups.clone() ?? []), ("user", sent.users.clone() ?? []), ("client", sent.clients.clone() ?? [])] {
         for value in values {
-            if out.len() >= 100 { fail bad("invalid_request", "Too many conditions") }
+            if out.len() >= MOST_CONDITIONS { fail bad("invalid_request", "A policy can name at most $MOST_CONDITIONS users, roles, groups and clients") }
             let own = plasma.PolicyForm { name: .Some(plasma.new_id()?), owner: .Some(a.actor.clone()) }
             match kind {
                 "role" => own.roles = .Some([plasma.PolicyRole { id: .Some(value.clone()) }]),
@@ -77,56 +88,65 @@ priv fn children(a: Access, sent: Sharing) -> Vec<str> needs { sql.Db, std.sys.R
             out.push(added.id.clone() ?? "")
         }
     }
-    if out.is_empty() { fail bad("invalid_request", "Choose a user, role, group or client") }
     out
 }
 
-fn policies(stay: hilum.Stay, a: Access, id: str) -> aorta.Reply needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, lymph.Refused, aorta.Fault } {
+fn policies(stay: hilum.Stay, a: Access, id: str) -> aorta.Reply needs { sql.Db, hilum.Trail, std.Log, std.sys.Random } fails { sql.Error, std.os.Errno, lymph.Refused, aorta.Fault } {
     let route = stay.visit.route
-    if !a.remote { fail aorta.Fault.of_status(403) }
     if route == Policies {
         let filter = marrow.authorization.PolicyFilter { owner: .Some(a.actor.clone()), type_search: .Some("uma"), search: a.text("name") }
         if a.text("resource") is .Some(key) { filter.resources = .Some([key.clone()]) }
         if a.text("scope") is .Some(key) { filter.scopes = .Some([key.clone()]) }
         let out: Vec<Sharing> = []
-        for own in marrow.authorization.policies(a.realm, a.server, filter, a.page()?)? { out.push(render(a, own)?) }
+        let page = a.page()?
+        // Each one takes several queries.
+        if page.max is .Some(max) && (max < 0 || max > 2000) { page.max = .Some(2000) }
+        for own in marrow.authorization.policies(a.realm, a.server, filter, page)? { out.push(render(a, own)?) }
         return json(200, plasma.encode(out))
     }
-    if route == Policy { return json(200, plasma.encode(render(a, lymph.server.find_policy(a.realm, a.server, id)?)?)) }
+    if route == Policy { return json(200, plasma.encode(render(a, policy_at(a, id)?)?)) }
     let sent = if route == DeletePolicy { Sharing {} } else { read<Sharing>(stay)? }
     if sent.condition.is_some() { fail bad("invalid_request", "Hemlock does not run policies in JavaScript.") }
-    if sent.resource_type.is_some() || sent.type != .Some("uma") { fail bad("invalid_request", "Invalid resource type") }
+    if sent.resource_type.is_some() { fail bad("invalid_request", "Resource type cannot be set on a user-managed permission") }
     if route == CreatePolicy && sent.id.is_some() { fail bad("invalid_request", "Newly created uma policies should not have an id") }
-    sql.tx_write(|mut tx: sql.Tx| -> aorta.Reply {
-        provide { sql.InTx(tx.id()) } {
-            marrow.authorization.touch(a.realm, a.server)?
-            let key = id.clone()
-            let old: Vec<plasma.Policy> = []
-            if route != CreatePolicy {
-                let own = lymph.server.find_policy(a.realm, a.server, id)?
-                let ids = own.resources ?? []
-                if own.owner != .Some(a.actor.clone()) || own.type != .Some("uma") || ids.len() != 1 { fail aorta.Fault.not_found() }
-                key = ids[0].clone()
-                old = entries(a, own)?
-            }
-            let item = owned(a, key)?
-            if route == DeletePolicy { lymph.server.delete_policy(a.realm, a.server, id)? }
-            else {
-                if !sent.resources.is_empty() && (sent.resources.len() != 1 || sent.resources[0] != key) { fail bad("invalid_request", "Uma permission resource cannot be changed") }
-                let scopes = [scope.name.clone() ?? "" for scope in item.scopes]
-                if sent.scopes.any({ scope => !scopes.contains(scope) }) { fail bad("invalid_request", "Invalid resource scope") }
-                let form = plasma.PolicyForm {
-                    name: sent.name.clone(), description: sent.description.clone(), owner: .Some(a.actor.clone()), logic: sent.logic, decision_strategy: sent.decision_strategy,
-                    resources: .Some([key.clone()]), scopes: .Some(if sent.scopes.is_empty() { scopes } else { sent.scopes.clone() }), policies: .Some(children(a, sent)?),
-                }
-                if route == CreatePolicy {
-                    let made = lymph.server.add_policy(a.realm, a.server, "uma", move form)?
-                    return json(200, plasma.encode(render(a, lymph.server.find_policy(a.realm, a.server, made.id ?? "")?)?))
-                }
-                lymph.server.change_policy(a.realm, a.server, id, move form)?
-            }
-            for child in old { lymph.server.delete_policy(a.realm, a.server, child.id ?? "")? }
-            aorta.Reply.empty(204)
-        }
+    stay.transact({ mut diary =>
+        let (made, body) = provide { sql.InTx(diary.tx()) } { change_policy(a, route, id, sent)? }
+        let report = stay.admin_event(match route { CreatePolicy => .Create, UpdatePolicy => .Update, _ => .Delete }, .AuthorizationPolicy, provide { sql.InTx(diary.tx()) } { author_of(stay, a)? })
+        report.path(["authz/protection/uma-policy", made])
+        diary.record_admin(stay, report)
+        if body.is_empty() { aorta.Reply.empty(204) } else { json(200, body) }
     })?
+}
+
+/// Changes a policy with everything that belongs to it, in the transaction of the caller. Returns its id, and what
+/// the answer shows of a new one.
+priv fn change_policy(a: Access, route: u32, id: str, sent: Sharing) -> (str, str) needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, lymph.Refused, aorta.Fault } {
+    marrow.authorization.touch(a.realm, a.server)?
+    let key = id.clone()
+    let old: Vec<plasma.Policy> = []
+    if route != CreatePolicy {
+        let own = policy_at(a, id)?
+        let ids = own.resources ?? []
+        if own.owner != .Some(a.actor.clone()) || own.type != .Some("uma") || ids.len() != 1 { fail aorta.Fault.not_found() }
+        key = ids[0].clone()
+        old = entries(a, own)?
+    }
+    let item = owned(a, key)?
+    if route == DeletePolicy { lymph.server.delete_policy(a.realm, a.server, id)? }
+    else {
+        if !sent.resources.is_empty() && (sent.resources.len() != 1 || sent.resources[0] != key) { fail bad("invalid_request", "Uma permission resource cannot be changed") }
+        let scopes = [scope.name.clone() ?? "" for scope in item.scopes]
+        if sent.scopes.any({ scope => !scopes.contains(scope) }) { fail bad("invalid_request", "Some of the scopes [${std.text.join(sent.scopes, ", ")}] are not valid for resource [$key]") }
+        let form = plasma.PolicyForm {
+            name: sent.name.clone(), description: sent.description.clone(), owner: .Some(a.actor.clone()), logic: sent.logic, decision_strategy: sent.decision_strategy,
+            resources: .Some([key.clone()]), scopes: .Some(if sent.scopes.is_empty() { scopes } else { sent.scopes.clone() }), policies: .Some(children(a, sent)?),
+        }
+        if route == CreatePolicy {
+            let made = lymph.server.add_policy(a.realm, a.server, "uma", move form)?
+            return (made.id.clone() ?? "", plasma.encode(render(a, lymph.server.find_policy(a.realm, a.server, made.id ?? "")?)?))
+        }
+        lymph.server.change_policy(a.realm, a.server, id, move form)?
+    }
+    for child in old { lymph.server.delete_policy(a.realm, a.server, child.id ?? "")? }
+    (id.clone(), "")
 }

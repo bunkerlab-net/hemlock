@@ -107,7 +107,13 @@ The tests take 31 recorded walks through a login of Keycloak 26.8.4, with its re
 | Deleting a flow that a login uses, and an unknown requirement of a step | Answer 400 with the reason. |
 | Flows that run each other | The list of their steps and a copy answer 400, and no login runs them. |
 | Key stores of Java for the key of a client | Answer 501. A certificate, a public key or a JSON Web Key Set does the same. |
-| Authorization services of a client | Creating or changing a client answers 501 and names the field, until the unit that reads them. Imports take them. |
+| Authorization services of a client | Leaving `authorizationServicesEnabled` out of an update keeps the resource server. `false` deletes it. |
+| A client whose service account has more admin rights than the administrator | He sees it without its secret and cannot change it, as with users who have more rights. |
+| Evaluating policies for a user | Takes the right to view this user, because the answer has his token. |
+| UMA permission tickets | One ticket gives one answer, as UMA 2.0 requires. A ticket that led to a request stays valid until it expires. |
+| Refreshing an RPT | The new one has the permissions of the first that the user still has, and names the same resource server. |
+| `subject_token` in the UMA grant | The answer for a token of another client has no refresh token. |
+| Pages of UMA policies | At most 2,000 for each request, and one policy names at most 500 users, roles, groups and clients. |
 | A mistake in an import | Answers 400 with the reason, and nothing of the realm stays. |
 | What an import cannot use yet | It is stored where there is a place for it. The log names what is not used and what was left out. |
 | `${NAME}` in a realm file | It takes the value of an environment variable, but never of one that starts with `HEMLOCK_`. |

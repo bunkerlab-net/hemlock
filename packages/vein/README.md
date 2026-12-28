@@ -119,6 +119,14 @@ The session of the ID token ends, and the one of the browser too if it is anothe
 
 `vein.farewell.end` removes a session and stores the event in one transaction, and hands a notice for each client in the session to `Herald`. Only the request that removed the session does that, so each client hears once. Eight tasks of the server deliver the notices, at most two at the same time to one client, and each may take 5 seconds. Nobody who signs out waits for them.
 
+Notices are kept in memory, at most 4,096 of them and at most 512 for one client. One that waits until its token has expired is not sent. A server that stops spends up to 5 seconds on those that wait, and a server that crashes loses them. The sessions are over in either case, so refresh tokens and introspection fail at once, and an access token lasts until it expires. Each notice that a client did not take is in the log with the reason, and `hemlock_logout_notices_lost_total` counts it. Nothing is sent twice, because the client may have done its work before a connection broke.
+
+### Orders of an administrator
+
+`vein.farewell.command(stay, client_id, action)` tells the admin URL of one client, or of all clients of the realm with `.None`, that all its sessions are over, that older tokens no longer count, or nothing but a test whether it answers. The order goes to each server that the client registered in time, or else to the URL itself. The administrator waits, so all calls together may take 20 seconds, and the answer has the addresses that took the order and those that did not. Store the new `notBefore` first: then Hemlock refuses the old tokens whatever the client does. The call fails inside a transaction, because it would hold the locks while it waits. Each order holds a worker of the server, so one replica sends two at the same time and answers others with status 503.
+
+An administrator who ends single sessions calls `marrow.session.end` in the transaction of the admin event, and after the commit `vein.farewell.announce`, which fails before it, with the clients that it returned.
+
 ## AuthZEN
 
 Run `HEMLOCK_FEATURES=authzen hemlock start` to try the experimental API. The discovery document at
@@ -144,12 +152,13 @@ is `execute_all`.
 To [protect a client](../serum/README.md#authorization-services), enable authorization services.
 `GET /realms/{realm}/.well-known/uma2-configuration` lists the endpoints.
 
-For example, a resource server called `books` protects a document. Its service account gets a
-protection API token with the `client_credentials` grant. Use that bearer token for the following
-requests under `/realms/{realm}/authz/protection`:
+For example, a resource server called `books` protects a document of a user. Give the user the role
+`uma_protection` of `books`, and use his access token for `books` in step 1 and 4. In step 2, `books` uses a token
+from the `client_credentials` grant. These requests go to `/realms/{realm}/authz/protection`:
 
 1. Register the document with `POST resource_set`. Send `{"name":"plan","ownerManagedAccess":true,"resource_scopes":[{"name":"read"}]}`.
-   Use the returned `_id` as `DOCUMENT_ID`.
+   Use the returned `_id` as `DOCUMENT_ID`. Whoever registers a resource owns it. Nobody is asked about resources
+   that `books` owns itself: it shares them with `POST permission/ticket`.
 2. When an application asks for the document, send `[{"resource_id":"DOCUMENT_ID","resource_scopes":["read"]}]` to `POST permission`.
    Return the `ticket` to the application in the `WWW-Authenticate: UMA` challenge.
 3. The application posts a form to `/realms/{realm}/protocol/openid-connect/token` with the user's bearer token,
@@ -164,17 +173,10 @@ requests under `/realms/{realm}/authz/protection`:
 
 To ask directly, send `audience=books` and repeat `permission=DOCUMENT_ID%23read` for each resource and scope.
 Set `response_mode=decision` for a decision or `response_mode=permissions` for a list. Omit `response_mode` for
-an RPT. Send an earlier RPT as `rpt` to request its permissions again alongside new ones. Confidential clients
+an RPT. Send an earlier RPT as `rpt` to request its permissions again alongside new ones. A refresh token from this
+grant leads to an RPT with the permissions that the user still has. Confidential clients
 can push claims as a base64url-encoded JSON object of string lists in `claim_token` with
 `claim_token_format=urn:ietf:params:oauth:token-type:jwt`.
-
-Notices are kept in memory, at most 4,096 of them and at most 512 for one client. One that waits until its token has expired is not sent. A server that stops spends up to 5 seconds on those that wait, and a server that crashes loses them. The sessions are over in either case, so refresh tokens and introspection fail at once, and an access token lasts until it expires. Each notice that a client did not take is in the log with the reason, and `hemlock_logout_notices_lost_total` counts it. Nothing is sent twice, because the client may have done its work before a connection broke.
-
-### Orders of an administrator
-
-`vein.farewell.command(stay, client_id, action)` tells the admin URL of one client, or of all clients of the realm with `.None`, that all its sessions are over, that older tokens no longer count, or nothing but a test whether it answers. The order goes to each server that the client registered in time, or else to the URL itself. The administrator waits, so all calls together may take 20 seconds, and the answer has the addresses that took the order and those that did not. Store the new `notBefore` first: then Hemlock refuses the old tokens whatever the client does. The call fails inside a transaction, because it would hold the locks while it waits. Each order holds a worker of the server, so one replica sends two at the same time and answers others with status 503.
-
-An administrator who ends single sessions calls `marrow.session.end` in the transaction of the admin event, and after the commit `vein.farewell.announce`, which fails before it, with the clients that it returned.
 
 ## What a caller does
 

@@ -1,0 +1,217 @@
+/// What people get on a resource server where others share with them, and how the protection API refuses.
+namespace heart
+
+priv const BLUE_TOKENS: str = "/realms/blue/protocol/openid-connect/token"
+priv const PROTECTION: str = "/realms/blue/authz/protection"
+priv const TICKET: str = "grant_type=urn:ietf:params:oauth:grant-type:uma-ticket"
+priv const BOOKS: str = "client_id=books&client_secret=abcdef"
+
+/// A user without a password.
+fn settle_user(name: str) -> str needs { sql.Db } fails { sql.Error } {
+    marrow.user.create("blue", "id-$name", plasma.User { username: .Some(name.clone()), enabled: .Some(true) }, 0)?
+    "id-$name"
+}
+
+/// A document that its owner shares on request.
+fn place_document(realm: str, server: str, id: str, name: str, owner: str, scopes: [str]) needs { sql.Db } fails { sql.Error } {
+    let own = plasma.Resource {
+        id: .Some(id.clone()), name: .Some(name.clone()), type: .Some("doc"), owner: .Some(plasma.ResourceOwner { id: .Some(owner.clone()) }), owner_managed_access: .Some(true),
+        scopes: [plasma.AuthorizationScope { id: .Some("$realm-books-$scope") } for scope in scopes],
+    }
+    marrow.authorization.add_resources(realm, server, [own])?
+}
+
+/// `books` with a scope to write, and its token.
+priv fn open_library() -> (str, str) needs { Server, std.test.Asserts } fails { sql.Error, aorta.Fault, http.Rejected } {
+    let pat = protect("blue", "books")?
+    let server = (marrow.client.glance("blue", "books")? ?? fail sql.Error.NotFound).id ?? ""
+    marrow.authorization.add_scopes("blue", server, [plasma.AuthorizationScope { id: .Some("blue-books-write"), name: .Some("write") }])?
+    (pat, server)
+}
+
+priv fn login_as(client: str) -> str needs { Server, std.test.Asserts } fails { http.Rejected, aorta.Fault } {
+    got(dispatch_as("", "POST", BLUE_TOKENS, "$client&grant_type=password&username=jo&password=secret", true)?, "access_token")
+}
+
+/// What somebody gets, without a token for it.
+priv fn allowed_to(token: str, more: str) -> Heard needs { Server } fails { http.Rejected, aorta.Fault } { dispatch_as(token, "POST", BLUE_TOKENS, "$TICKET&response_mode=permissions&response_include_resource_name=false&$more", true)? }
+
+/// The permissions in an RPT, as its resource server learns them.
+priv fn within(rpt: str) -> str needs { Server } fails { http.Rejected, aorta.Fault } {
+    let reply = dispatch_as("", "POST", "$BLUE_TOKENS/introspect", "$BOOKS&token_type_hint=requesting_party_token&token=$rpt", true)?
+    let shown = vein.claim.Claim.parse(reply.body) ?? .Null
+    if shown.field("active").json() != "true" { return "inactive" }
+    shown.field("permissions").json()
+}
+
+priv fn share_documents() needs { Server, std.test.Asserts } fails { sql.Error, aorta.Fault, http.Rejected } {
+    let (pat, server) = open_library()?
+    let mia = settle_user("mia")?
+    let jo = login_as("client_id=reader")?
+    for (id, name) in [("doc-plan", "plan"), ("doc-note", "note")] { place_document("blue", server, id, name, mia, ["read", "write"])? }
+    assert allowed_to(jo, "audience=books&permission=doc-plan%23read")?.status == 403
+    let share = got(dispatch_as(pat, "POST", "$PROTECTION/permission/ticket", r#"{"resource":"doc-plan","scopeName":"read","requesterName":"jo","granted":true}"#)?, "id")
+
+    // A share counts whichever way he asks, and only for its scope.
+    let expected = r#"[{"rsid":"doc-plan","scopes":["read"]}]"#
+    for wish in ["", "permission=doc-plan%23read", "permission=doc-plan", "permission=plan", "permission=plan%23read", "permission=%23read", "permission=resource-type-any:doc", "permission=doc-plan%23read,write"] {
+        let reply = allowed_to(jo, "audience=books&$wish")?
+        if reply.body != expected { std.test.fail_msg("$wish: ${reply.status} ${reply.body}") }
+    }
+    for wish in ["doc-plan%23write", "doc-note", "note%23read"] { assert allowed_to(jo, "audience=books&permission=$wish")?.status >= 400 }
+
+    // A refreshed RPT has what he still has.
+    let first = dispatch_as(jo, "POST", BLUE_TOKENS, "$TICKET&audience=books", true)?
+    let (rpt, refresh) = (got(first, "access_token"), got(first, "refresh_token"))
+    assert within(rpt)?.contains("doc-plan")
+    let again = "client_id=reader&grant_type=refresh_token&refresh_token="
+    let second = dispatch_as("", "POST", BLUE_TOKENS, "$again$refresh", true)?
+    assert within(got(second, "access_token"))?.contains("doc-plan")
+
+    // An older RPT adds to what he asks for. It is no error if some of it is gone.
+    place_document("blue", server, "doc-list", "list", mia, ["read", "write"])?
+    let _ = got(dispatch_as(pat, "POST", "$PROTECTION/permission/ticket", r#"{"resource":"doc-list","scopeName":"write","requesterName":"jo","granted":true}"#)?, "id")
+    let both = allowed_to(jo, "audience=books&permission=doc-list&rpt=$rpt")?
+    assert both.body.contains("doc-list") && both.body.contains("doc-plan")
+    let more = dispatch_as(jo, "POST", BLUE_TOKENS, "$TICKET&audience=books&permission=doc-list%23write&rpt=$rpt", true)?
+    assert more.body.contains(r#""upgraded":true"#)
+    assert allowed_to(jo, "audience=books&permission=doc-list%23write&rpt=$jo")?.status == 200
+    assert allowed_to(jo, "audience=books&permission=doc-note%23read&rpt=$rpt")?.status == 403
+    let bad = allowed_to(jo, "audience=books&permission=doc-list&rpt=${rpt}x")?
+    assert bad.status == 403 && bad.body.contains("invalid_rpt")
+
+    // The owner takes it back.
+    assert dispatch_as(pat, "PUT", "$PROTECTION/permission/ticket", "{\"id\":\"$share\",\"granted\":false}")?.status == 204
+    let third = dispatch_as("", "POST", BLUE_TOKENS, "$again${got(second, "refresh_token")}", true)?
+    assert !within(got(third, "access_token"))?.contains("doc-plan")
+    assert allowed_to(jo, "audience=books&permission=doc-plan%23read")?.status == 403
+    assert dispatch_as(pat, "DELETE", "$PROTECTION/resource_set/doc-plan")?.status == 204
+    let left = dispatch_as(jo, "POST", BLUE_TOKENS, "$TICKET&audience=books&permission=doc-list%23write&rpt=$rpt", true)?
+    assert left.status == 200 && left.body.contains(r#""upgraded":false"#)
+
+    // Everything ends with the session.
+    assert dispatch_as("", "POST", "/realms/blue/protocol/openid-connect/logout", "client_id=reader&refresh_token=$refresh", true)?.status == 204
+    assert within(rpt)? == "inactive" && within(got(third, "access_token"))? == "inactive"
+    assert dispatch_as("", "POST", BLUE_TOKENS, "$again${got(third, "refresh_token")}", true)?.status == 400
+}
+
+/// A server asks for a person who sent it a token.
+priv fn ask_for_person() needs { Server, std.test.Asserts } fails { sql.Error, aorta.Fault, http.Rejected } {
+    let (pat, server) = open_library()?
+    let mia = settle_user("mia")?
+    let jo = login_as("client_id=reader")?
+    place_document("blue", server, "doc-plan", "plan", mia, ["read"])?
+    let _ = got(dispatch_as(pat, "POST", "$PROTECTION/permission/ticket", r#"{"resource":"doc-plan","scopeName":"read","requesterName":"jo","granted":true}"#)?, "id")
+    let wish = "$BOOKS&audience=books&permission=doc-plan%23read"
+    assert allowed_to("", "$wish&subject_token=$jo")?.status == 200
+    let made = dispatch_as("", "POST", BLUE_TOKENS, "$TICKET&$wish&subject_token=$jo", true)?
+    // The server gets no way to go on without the person.
+    assert within(got(made, "access_token"))?.contains("doc-plan") && !made.body.contains("refresh_token\"")
+    let push = "claim_token_format=urn:ietf:params:oauth:token-type:jwt&claim_token=${std.enc.base64_str(r#"{"department":["art"]}"#, .UrlNoPad)}"
+    let claimed = allowed_to("", "$wish&subject_token=$jo&$push")?
+    assert claimed.status == 200 && claimed.body.contains("department")
+    // A public client says what it likes, so its claims do not count.
+    let refused = allowed_to(jo, "audience=books&permission=doc-plan%23read&$push")?
+    assert refused.status == 403 && refused.body.contains("Public clients are not allowed to send claims")
+    // The server itself has no share.
+    assert allowed_to("", wish)?.status == 403
+}
+
+priv fn protect_documents() needs { Server, std.test.Asserts } fails { sql.Error, aorta.Fault, http.Rejected } {
+    let (pat, server) = open_library()?
+    let mia = settle_user("mia")?
+    let jo = (marrow.user.find_by_username("blue", "jo")? ?? fail sql.Error.NotFound).id ?? ""
+    marrow.role.create("blue", .Some(server.clone()), "guard", plasma.Role { name: .Some("uma_protection") })?
+    marrow.user.add_role("blue", jo, "guard")?
+    let owner = login_as(BOOKS)?
+    place_document("blue", server, "doc-mine", "plan", jo, ["read"])?
+    place_document("blue", server, "doc-hers", "plan", mia, ["read"])?
+    place_document("blue", server, "doc-house", "plan", server, ["read"])?
+    let request = r#"{"resource":"ID","scopeName":"read","requesterName":"mia"}"#
+    for (token, method, path, body, says) in [
+        (owner.clone(), "GET", "resource_set/doc-hers", "", "403 forbidden"), (owner.clone(), "PUT", "resource_set/doc-hers", r#"{"name":"x"}"#, "403 forbidden"), (owner.clone(), "DELETE", "resource_set/none", "", "404 not_found"),
+        (owner.clone(), "GET", "resource_set?owner=mia", "", r#"200 ["doc-mine"]"#), (owner.clone(), "GET", "resource_set?max=-1&_id=doc-hers", "", "200 []"),
+        (owner.clone(), "PUT", "resource_set/doc-mine", "{\"name\":\"plan\",\"type\":\"doc\",\"owner\":{\"id\":\"$mia\"},\"ownerManagedAccess\":true,\"resource_scopes\":[{\"name\":\"read\"}]}", "204"),
+        (owner.clone(), "GET", "resource_set/doc-mine", "", "200 \"id\":\"$jo\""),
+        (owner.clone(), "POST", "permission/ticket", request.replace("ID", "doc-hers"), "403 not_authorised"), (pat.clone(), "POST", "permission/ticket", request.replace("ID", "none"), "400 invalid_resource_id"),
+        (pat.clone(), "POST", "permission/ticket", request.replace("ID", "doc-mine").replace("mia", "nobody"), "400 Requester does not exists in this server as user."),
+        (pat.clone(), "POST", "permission/ticket", request.replace("ID", "doc-mine").replace("read", "none"), "400 invalid_scope"), (pat.clone(), "POST", "permission/ticket", request.replace("ID", "doc-mine").replace("read", "write"), "400 does not have Scope [write]"),
+        (pat.clone(), "POST", "permission/ticket", request.replace("ID", "doc-mine").replace("\"scopeName\":\"read\",", ""), "400 created permissions should have scope or scopeName"),
+        (owner.clone(), "POST", "permission/ticket", request.replace("ID", "doc-mine"), "200 mia"), (owner.clone(), "POST", "permission/ticket", request.replace("ID", "doc-mine"), "400 Permission already exists"),
+        (pat.clone(), "GET", "permission/ticket?max=-1&returnNames=true", "", "200 mia"),
+        (owner.clone(), "GET", "uma-policy/none", "", "404 Policy with [none] does not exist"), (owner.clone(), "POST", "uma-policy/none", r#"{"name":"x"}"#, "400 cannot be found"), (owner.clone(), "POST", "uma-policy/doc-hers", r#"{"name":"x"}"#, "400 Only resource owner"),
+        (owner.clone(), "POST", "uma-policy/doc-mine", r#"{"name":"nobody yet"}"#, "200 nobody yet"), (owner.clone(), "POST", "uma-policy/doc-mine", r#"{"name":"x","scopes":["write"]}"#, "400 are not valid for resource"),
+        (pat.clone(), "POST", "uma-policy/doc-mine", r#"{"name":"x"}"#, "400 Only resource owner"), (pat.clone(), "GET", "uma-policy", "", "200 []"),
+    ] {
+        let reply = dispatch_as(token, method, "$PROTECTION/$path", body)?
+        let at = says.find(" ") ?? says.len()
+        if "${reply.status}" != says[..at] || !reply.body.contains(says[at..].trim()) { std.test.fail_msg("$method $path: ${reply.status} ${reply.body}, expected $says") }
+    }
+    // Changes are admin events of the service account.
+    let events = marrow.event.search_admin("blue", marrow.event.AdminFilter {}, marrow.Page.all())?
+    assert ["${event.operation_type ?? ""} ${event.resource_path ?? ""}" for event in events if event.resource_type == .Some("AUTHORIZATION_RESOURCE")] == ["UPDATE authz/protection/resource_set/doc-mine"]
+    assert events.any({ event => event.resource_type == .Some("AUTHORIZATION_POLICY") && (event.auth_details ?? plasma.AuthDetails {}).user_id == .Some("blue-books-bot") })
+
+    // Of two resources with one name, a ticket is for his own and for the one of the server.
+    let ticket = got(dispatch_as(owner, "POST", "$PROTECTION/permission", r#"[{"resource_id":"plan","resource_scopes":["read"]}]"#)?, "ticket")
+    let user = login_as("client_id=reader")?
+    let _ = allowed_to(user, "ticket=$ticket")?
+    let house = got(dispatch_as(pat, "POST", "$PROTECTION/permission", r#"[{"resource_id":"doc-hers","resource_scopes":["read"]},{"resource_id":"doc-house"}]"#)?, "ticket")
+    let answer = allowed_to(user, "ticket=$house")?
+    assert answer.status == 403 && answer.body.contains("request_submitted")
+    // Only somebody who owns the resource is asked. The server decides about its own.
+    assert dispatch_as(pat, "GET", "$PROTECTION/permission/ticket/count?granted=false&requester=jo")?.body == "1"
+    // Without remote management, nobody changes resources this way.
+    marrow.authorization.update_server("blue", server, plasma.ResourceServer { allow_remote_resource_management: false })?
+    let closed = dispatch_as(pat, "GET", "$PROTECTION/resource_set")?
+    assert closed.status == 400 && closed.body.contains("not_supported")
+    assert dispatch_as(owner, "POST", "$PROTECTION/uma-policy/doc-mine", r#"{"name":"y"}"#)?.status == 403
+}
+
+test "what an owner shares counts whichever way somebody asks, until he takes it back" {
+    provide { std.sys.Host, std.os.Libc } {
+        let path = vial.sqlite(marrow.migrations())?
+        let genotype = aorta.Genotype.resolve(aorta.GeneTherapy {})?
+        provide {
+            std.Log.Null, pulse.Chart.Blank, pulse.Vitals.Live([], pulse.EventMeter {}), aorta.Genome.Of(genotype), hilum.Memory.Live, hilum.Trail.Live(hilum.LogStyle {}, pulse.EventMeter {}),
+            vein.Shelf.Live, antigen.Library.Live, antigen.Hemostat.Live(antigen.HemostatOptions.fit(2, 8), places()), sql.sqlite.Open(path, trusted: true),
+        } { instances()?; share_documents()? }
+    }
+}
+
+test "a resource server can ask for a person who sent it a token" {
+    provide { std.sys.Host, std.os.Libc } {
+        let path = vial.sqlite(marrow.migrations())?
+        let genotype = aorta.Genotype.resolve(aorta.GeneTherapy {})?
+        provide {
+            std.Log.Null, pulse.Chart.Blank, pulse.Vitals.Live([], pulse.EventMeter {}), aorta.Genome.Of(genotype), hilum.Memory.Live, hilum.Trail.Live(hilum.LogStyle {}, pulse.EventMeter {}),
+            vein.Shelf.Live, antigen.Library.Live, antigen.Hemostat.Live(antigen.HemostatOptions.fit(2, 8), places()), sql.sqlite.Open(path, trusted: true),
+        } { instances()?; ask_for_person()? }
+    }
+}
+
+test "the protection API tells owners and servers what is wrong" {
+    provide { std.sys.Host, std.os.Libc } {
+        let path = vial.sqlite(marrow.migrations())?
+        let genotype = aorta.Genotype.resolve(aorta.GeneTherapy {})?
+        provide {
+            std.Log.Null, pulse.Chart.Blank, pulse.Vitals.Live([], pulse.EventMeter {}), aorta.Genome.Of(genotype), hilum.Memory.Live, hilum.Trail.Live(hilum.LogStyle {}, pulse.EventMeter {}),
+            vein.Shelf.Live, antigen.Library.Live, antigen.Hemostat.Live(antigen.HemostatOptions.fit(2, 8), places()), sql.sqlite.Open(path, trusted: true),
+        } { instances()?; protect_documents()? }
+    }
+}
+
+@tag("slow")
+test "what an owner shares counts on PostgreSQL too" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            let genotype = aorta.Genotype.resolve(aorta.GeneTherapy {})?
+            provide {
+                std.Log.Null, pulse.Chart.Blank, pulse.Vitals.Live([], pulse.EventMeter {}), aorta.Genome.Of(genotype), hilum.Memory.Live, hilum.Trail.Live(hilum.LogStyle {}, pulse.EventMeter {}),
+                vein.Shelf.Live, antigen.Library.Live, antigen.Hemostat.Live(antigen.HemostatOptions.fit(2, 8), places()), sql.pg.Pooled(pool),
+            } { let _ = marrow.migrate()?; instances()?; share_documents()? }
+        }
+    }
+}

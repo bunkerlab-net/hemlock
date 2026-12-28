@@ -108,9 +108,11 @@ priv enum Candidate {
 /// that are looked at.
 pub fn decide(realm_id: str, server: str, move who: Identity, move context: std.BTreeMap<str, Vec<str>>, wishes: Vec<Wish>, extra: [str], limit: Option<u64>) -> Vec<lymph.court.Grant>
     needs { sql.Db } fails { sql.Error, Refused, Undecided } {
-    let (candidates, ids, scopes) = look_up(realm_id, server, who.id, wishes, extra)?
+    let shares = shared_with(realm_id, server, who.user_id)?
+    let (candidates, ids, scopes) = look_up(realm_id, server, who.id, shares, wishes, extra)?
     let focus = if ids.len() > FEW { marrow.authorization.Focus.All } else { marrow.authorization.Focus.Some { holdings: ids, scopes } }
     let .Some(chart) = marrow.authorization.chart(realm_id, server, focus)? else { fail wrong("Client does not support permissions") }
+    chart.admit_shares(who.user_id)?
     let court = lymph.court.open(realm_id, server, chart, who, context)?
     let asks = expand(court, candidates, limit)?
     let grants: Vec<lymph.court.Grant> = []
@@ -122,18 +124,26 @@ pub fn decide(realm_id: str, server: str, move who: Identity, move context: std.
 pub fn decide_all(realm_id: str, server: str, move who: Identity, move context: std.BTreeMap<str, Vec<str>>, limit: Option<u64>) -> Vec<lymph.court.Grant>
     needs { sql.Db } fails { sql.Error, Refused, Undecided } {
     let id = who.id.clone()
+    let shares = shared_with(realm_id, server, who.user_id)?
     let .Some(chart) = marrow.authorization.chart(realm_id, server, .All)? else { fail wrong("Client does not support permissions") }
+    chart.admit_shares(who.user_id)?
     let court = lymph.court.open(realm_id, server, chart, who, context)?
     let grants: Vec<lymph.court.Grant> = []
-    for ask in move everything(court, id, limit) { if court.judge(ask)?.grant is .Some(grant) { grants.push(grant.clone()) } }
+    for ask in move everything(court, id, shares, limit) { if court.judge(ask)?.grant is .Some(grant) { grants.push(grant.clone()) } }
     grants
+}
+
+/// What owners of resources on this server shared with somebody by approving requests.
+fn shared_with(realm_id: str, server: str, user_id: str) -> Vec<marrow.sharing.Ticket> needs { sql.Db } fails { sql.Error } {
+    if user_id.is_empty() { return [] }
+    marrow.sharing.list(realm_id, server, marrow.sharing.Filter { requester: .Some(user_id.clone()), granted: .Some(true) }, marrow.Page.all())?
 }
 
 /// How Keycloak refuses somebody who gets nothing.
 pub fn refusal() -> Refused { Refused { status: 403, error: .Some("access_denied"), error_description: .Some("not_authorized") } }
 
-/// The resources of the server, and those of the person.
-fn everything(court: lymph.court.Court, id: str, limit: Option<u64>) -> Vec<lymph.court.Ask> {
+/// The resources of the server, those of the person, and those that others share with him.
+fn everything(court: lymph.court.Court, id: str, shares: Vec<marrow.sharing.Ticket>, limit: Option<u64>) -> Vec<lymph.court.Ask> {
     let asks: Vec<lymph.court.Ask> = []
     let owners: Vec<str> = [court.server.clone()]
     if id != court.server { owners.push(id.clone()) }
@@ -145,16 +155,33 @@ fn everything(court: lymph.court.Court, id: str, limit: Option<u64>) -> Vec<lymp
             asks.push(lymph.court.Ask { holding: .Some(i), scopes: if court.scopes[i].is_empty() { court.scopes_of(i) } else { court.scopes[i].clone() } })
         }
     }
+    let places = std.BTreeMap.new<str, u64>()
+    for share in shares {
+        if holds(owners, share.owner) { continue }
+        if places.get_cloned(share.resource) is .Some(place) {
+            if share.scope_name is .Some(scope) { asks[place].scopes.push(scope.clone()) }
+            continue
+        }
+        if asks.len() >= (limit ?? u64.MAX) { break }
+        let .Some(holding) = court.holdings.get_cloned(share.resource) else { continue }
+        places.insert(share.resource.clone(), asks.len())
+        asks.push(lymph.court.Ask { holding: .Some(holding), scopes: if share.scope_name is .Some(scope) { [scope.clone()] } else { [] } })
+    }
     asks
 }
 
 /// Finds the resources of the wishes, and every id and scope that the chart has to show.
-priv fn look_up(realm_id: str, server: str, owner: str, wishes: Vec<Wish>, extra: [str]) -> (Vec<Candidate>, Vec<str>, Vec<str>) needs { sql.Db } fails { sql.Error, Refused } {
+priv fn look_up(realm_id: str, server: str, owner: str, shares: Vec<marrow.sharing.Ticket>, wishes: Vec<Wish>, extra: [str]) -> (Vec<Candidate>, Vec<str>, Vec<str>) needs { sql.Db } fails { sql.Error, Refused } {
     let named: Vec<str> = []
     for wish in wishes { for scope in wish.scopes { named.push(scope.clone()) } }
     for scope in extra { named.push(scope.clone()) }
     if named.len() + wishes.len() > MOST { fail too_much() }
     let shelf = find_resources(realm_id, server, wishes)?
+    for share in shares {
+        let same = shelf.shares.remove(share.resource_name) ?? []
+        same.push((share.resource.clone(), share.scope_name.clone() ?? ""))
+        shelf.shares.insert(share.resource_name.clone(), same)
+    }
     let known = std.BTreeSet.new<str>()
     if !named.is_empty() {
         for scope in move marrow.authorization.scopes(realm_id, server, marrow.authorization.ScopeFilter { names: .Some(named) }, marrow.Page.all())? { let _ = known.insert(scope.name ?? "") }
@@ -176,7 +203,7 @@ priv fn look_up(realm_id: str, server: str, owner: str, wishes: Vec<Wish>, extra
             for id in ids { let _ = all.insert(id.clone()) }
             candidates.push(.Scopes { ids, scopes })
         } else {
-            let (ids, must_exist) = find_resource(realm_id, server, owner, shelf, wish.resource)?
+            let (ids, must_exist) = find_resource(realm_id, server, owner, shelf, wish.resource, scopes)?
             for id in ids { let _ = all.insert(id.clone()) }
             candidates.push(.Holdings { ids, scopes, name: if must_exist { .Some(wish.resource.clone()) } else { .None } })
         }
@@ -189,7 +216,12 @@ priv fn ids_of(realm_id: str, server: str, filter: marrow.authorization.Resource
 }
 
 /// The resources that wishes name by their id or their name.
-priv struct Named { ids: std.BTreeSet<str>, names: std.BTreeMap<str, Vec<marrow.authorization.Holding>> }
+priv struct Named {
+    ids: std.BTreeSet<str>,
+    names: std.BTreeMap<str, Vec<marrow.authorization.Holding>>,
+    /// What others share with the person: the id of the resource and the scope, by the name of the resource.
+    shares: std.BTreeMap<str, Vec<(str, str)>> = std.BTreeMap.new(),
+}
 
 priv fn find_resources(realm_id: str, server: str, wishes: Vec<Wish>) -> Named needs { sql.Db } fails { sql.Error } {
     let texts = [wish.resource.clone() for wish in wishes if !wish.resource.is_empty()]
@@ -205,7 +237,7 @@ priv fn find_resources(realm_id: str, server: str, wishes: Vec<Wish>) -> Named n
 }
 
 /// The ids that a wish names, and whether it is an error if nothing comes of them.
-priv fn find_resource(realm_id: str, server: str, owner: str, shelf: Named, name: str) -> (Vec<str>, bool) needs { sql.Db } fails { sql.Error } {
+priv fn find_resource(realm_id: str, server: str, owner: str, shelf: Named, name: str, scopes: Vec<str>) -> (Vec<str>, bool) needs { sql.Db } fails { sql.Error } {
     if shelf.ids.contains(name) { return ([name.clone()], false) }
     for prefix in ["resource-type:", "resource-type-any:", "resource-type-instance:", "resource-type-owner:"] {
         if !name.starts_with(prefix) { continue }
@@ -218,10 +250,13 @@ priv fn find_resource(realm_id: str, server: str, owner: str, shelf: Named, name
         }
         return (ids_of(realm_id, server, filter)?, false)
     }
-    // Names are unique for each owner. What the person owns comes first.
+    // Names are unique for each owner. What the person owns comes first, and then what others share with him.
     let found = shelf.names.get_cloned(name) ?? []
     let ids = [own.id.clone() for own in found if own.owner_id == owner]
-    if owner != server { for own in found { if own.owner_id == server { ids.push(own.id.clone()) } } }
+    if owner != server {
+        for (id, scope) in shelf.shares.get_cloned(name) ?? [] { if !holds(ids, id) && (scopes.is_empty() || holds(scopes, scope)) { ids.push(id.clone()) } }
+        for own in found { if own.owner_id == server && !holds(ids, own.id) { ids.push(own.id.clone()) } }
+    }
     (ids, owner != server)
 }
 
