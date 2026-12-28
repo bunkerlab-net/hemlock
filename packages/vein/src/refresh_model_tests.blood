@@ -1,0 +1,170 @@
+/// The grant between validation and signing. Two replicas can save the same login concurrently.
+/// A third brings the first successor, issued in the same second as the original.
+namespace vein.grant
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Change { None, Logout, EndOffline, Everywhere, SameSecond, UserCutoff, DisableUser, DisableClient }
+@derive(Copy, Eq, Hash, Show)
+priv enum RefreshStep { Read(u8), Crash(u8), Save(u8), ChangePolicy(Change) }
+@derive(Copy, Eq, Hash)
+priv struct Family {
+    pending: u8 = 0,
+    original: u8 = 0,
+    successor: u8 = 0,
+    changed: Change = .None,
+    live: bool = true,
+    invalid: bool = false,
+}
+@derive(Copy)
+priv struct Rotation { offline: bool, reuse: u8, race: bool, trust_snapshot: bool = false, skip_policy: bool = false }
+
+impl vial.Observation for Family { fn owned(s: Self) -> Self { s } }
+impl verify.Named<RefreshStep> for Rotation { fn action_name(m: Self, a: RefreshStep) -> str { "$a" } }
+
+impl verify.Model<Family, RefreshStep> for Rotation {
+    fn init(m: Self, mut out: Vec<Family>) { out.push(Family {}) }
+    fn actions(m: Self, s: Family, mut out: Vec<RefreshStep>) {
+        // Separate the same-family race from the administrative race. In the latter, the second
+        // replica changes policy or ends the login instead of refreshing the same token.
+        if !m.race && s.changed == .None {
+            for change in [Change.Logout, .Everywhere, .SameSecond, .UserCutoff, .DisableUser, .DisableClient] { out.push(.ChangePolicy(change)) }
+            if m.offline { out.push(.ChangePolicy(.EndOffline)) }
+        }
+        for bit in [1u8, 2, 4] {
+            if bit != 1 && !m.race { continue }
+            if bit == 4 && s.original == 0 { continue }
+            if s.pending & bit == 0 { out.push(.Read(bit)) } else { out.push(.Crash(bit)); out.push(.Save(bit)) }
+        }
+    }
+    fn step(m: Self, s: Family, a: RefreshStep) -> Option<Family> {
+        let next = s
+        match a {
+            .Read(bit) => {
+                let allowed = s.changed == .None || s.changed == .Logout || s.changed == .SameSecond
+                if s.live && (allowed || m.skip_policy) { next.pending |= bit; next.invalid = !allowed }
+            },
+            .Crash(bit) => next.pending &= ~bit,
+            .ChangePolicy(change) => {
+                next.changed = change
+                if change == .EndOffline || (!m.offline && (change == .Logout || change == .Everywhere || change == .SameSecond)) { next.live = false }
+            },
+            .Save(bit) => {
+                next.pending &= ~bit
+                // A second use of the original makes a different successor the newest one.
+                let stale = if bit == 4 { s.original != 1 } else { s.successor != 0 }
+                let used = if bit == 4 { s.successor } else { s.original }
+                if m.trust_snapshot || (s.live && !stale && used <= m.reuse) {
+                    next.invalid = !s.live || stale
+                    if bit == 4 { next.successor += 1 } else { next.original += 1 }
+                } else { next.live = false }
+            },
+        }
+        .Some(next)
+    }
+    fn check(m: Self, s: Family, mut broken: Vec<verify.FailureId>) {
+        if s.invalid { broken.push(verify.FailureId.invariant("save", .Custom("revoked"))) }
+        if s.original > 1 + m.reuse || s.successor > 1 + m.reuse { broken.push(verify.FailureId.invariant("save", .Custom("reused"))) }
+    }
+}
+
+priv const ISSUED: i64 = 10_000
+
+priv fn refresh_claims(offline: bool, bit: u8) -> vein.claim.Claims {
+    let token = vein.claim.Claims {
+        id: .Some(if bit == 4 { "first" } else { "original" }), session_id: .Some("s"), issued_at: .Some(ISSUED),
+        type: .Some(if offline { "Offline" } else { "Refresh" }),
+    }
+    token.other.insert("reuse_id", .Text("family"))
+    token
+}
+
+priv fn read_login(plan: vein.plan.Plan, token: vein.claim.Claims) -> Option<vein.mapper.Login> needs { sql.Db } fails { sql.Error } {
+    if (try check_client(plan.client)).is_err() || vein.check.is_stale(plan, token) { return .None }
+    let login = login_of(plan, token, ISSUED * 1_000) catch { vein.Refusal { .. } => return .None, e => fail e }
+    if vein.session.check_user(login, token).is_some() { return .None }
+    .Some(login)
+}
+
+priv fn change_session(change: Change) needs { sql.Db } fails { sql.Error, marrow.client.Unsupported } {
+    match change {
+        .Logout => { let _ = marrow.session.delete("r", "s", false)? },
+        .EndOffline => { let _ = marrow.session.delete("r", "s", true)? },
+        .Everywhere | .SameSecond => {
+            let _ = marrow.session.delete_of_realm("r", false)?
+            marrow.realm.update("r", plasma.Realm { not_before: .Some(if change == .SameSecond { ISSUED.to_i32() } else { ISSUED.to_i32() + 1 }) })?
+        },
+        .DisableUser => marrow.user.update("r", "u", plasma.User { enabled: .Some(false) })?,
+        .DisableClient => marrow.client.update("r", "c", plasma.Client { enabled: .Some(false) })?,
+        .UserCutoff => marrow.user.update("r", "u", plasma.User { not_before: .Some(ISSUED.to_i32() + 1) })?,
+        .None => fail sql.Error.Transaction,
+    }
+}
+
+priv fn race_refresh(path: Vec<RefreshStep>, plan: vein.plan.Plan, session: plasma.UserSession) -> Vec<Family>
+    needs { sql.Db } fails { sql.Error, marrow.client.Unsupported }
+{
+    let s = Family {}
+    let out = [s].to_vec()
+    let reads = Map.new<u8, vein.mapper.Login>()
+    for action in path {
+        match action {
+            .Read(bit) => {
+                let token = refresh_claims(session.offline, bit)
+                let found = if s.changed == .None { read_login(plan, token)? } else {
+                    let current = vein.plan.find("r", "app")? ?? fail sql.Error.NotFound
+                    read_login(current, token)?
+                }
+                if move found is .Some(login) { reads.insert(bit, move login); s.pending |= bit }
+            },
+            .Crash(bit) => { let _ = reads.remove(bit); s.pending &= ~bit },
+            .ChangePolicy(change) => { change_session(change)?; s.changed = change },
+            .Save(bit) => {
+                let .Some(login) = reads.remove(bit) else { fail sql.Error.NotFound }
+                let next = if s.original == 0 { "first" } else { "replacement" }
+                let issued = true
+                record_use(plan, login, refresh_claims(session.offline, bit), .Some(next), ISSUED * 1_000) catch {
+                    vein.Refusal { .. } => issued = false,
+                    e => fail e,
+                }
+                if issued { if bit == 4 { s.successor += 1 } else { s.original += 1 } }
+                s.pending &= ~bit
+            },
+        }
+        s.live = marrow.session.client(session, "c")?.is_some()
+        out.push(s)
+    }
+    out
+}
+
+@tag("slow")
+test "model: reuse, administrative changes and logout across replicas" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } {
+            let now = ISSUED * 1_000
+            marrow.realm.create("r", plasma.Realm { realm: .Some("realm"), revoke_refresh_token: .Some(true) })?
+            marrow.client.create("r", "c", plasma.Client { client_id: .Some("app"), enabled: .Some(true) })?
+            marrow.user.create("r", "u", plasma.User { username: .Some("ann"), enabled: .Some(true) }, now)?
+            for offline in [false, true] {
+                let session = plasma.UserSession { id: "s", realm_id: "r", user_id: "u", started_at: now, last_seen_at: now, offline }
+                marrow.session.create(session)?
+                marrow.session.enter_client("r", plasma.ClientSession { user_session_id: "s", id: "visit", client_id: "c", started_at: now, last_seen_at: now, offline })?
+                for (race, reuse) in [(true, 0u8), (true, 1u8), (false, 1u8)] {
+                    let rule = Rotation { offline, reuse, race }
+                    let plan = vein.plan.find("r", "app")? ?? fail sql.Error.NotFound
+                    plan.realm.refresh_token_max_reuse = .Some(reuse.to_i32())
+                    let spec = verify.spec<Rotation, Family, RefreshStep>(rule)
+                    let space = spec.explore(.{ name: "refresh" })
+                    let bad = verify.spec<Rotation, Family, RefreshStep>(Rotation { trust_snapshot: true, ..rule }).try_explore(.{}).verdict
+                    verify.breaks("trust stale login", bad, op: .Some("save")).assert_caught()
+                    if !race {
+                        let unchecked = verify.spec<Rotation, Family, RefreshStep>(Rotation { skip_policy: true, ..rule }).try_explore(.{}).verdict
+                        verify.breaks("skip policy", unchecked, kind: .Some(.Custom("revoked"))).assert_caught()
+                    }
+                    vial.replay(spec, space, |tx: u64, path: Vec<RefreshStep>| -> Vec<Family> {
+                        provide { sql.InTx(tx) } { race_refresh(path, plan, session)? }
+                    })?
+                }
+            }
+        }
+    }
+}
