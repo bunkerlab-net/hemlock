@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Compares a server with Keycloak 26.8.4, which runs in a container that this script starts and removes. Both
-# take users from the same OpenLDAP in another container.
+# Compares a server with Keycloak 26.8.4, which runs in a container that this script starts and removes. Each
+# server has an OpenLDAP of its own with the same people.
 #
 # Usage: scripts/conformance.sh [hemlock | keycloak | URL] [options of assay]
 #
@@ -64,16 +64,20 @@ await_keycloak() {
     return 1
 }
 
-# Both servers need the same address, so this is the one of the container and no published port.
+# A port that nobody has, at which every server finds its directory on its own 127.0.0.1.
+directory_port=$(shuf -i 20000-30000 -n 1)
+while (: < "/dev/tcp/127.0.0.1/$directory_port") 2> /dev/null; do directory_port=$((directory_port + 1)); done
+
+# Starts a directory for the container of a server, or for this machine without one: start_directory [CONTAINER].
 start_directory() {
-    local ldap
-    ldap=$(docker run -d --rm --memory 512m --entrypoint sleep "$ldap_image" 7200)
+    local ldap place=(--publish "127.0.0.1:$directory_port:$directory_port")
+    if [ $# -gt 0 ]; then place=(--network "container:$1"); fi
+    ldap=$(docker run -d --rm --memory 512m "${place[@]}" --entrypoint sleep "$ldap_image" 7200)
     containers+=("$ldap")
     docker cp --quiet scripts/openldap-people.sh "$ldap:/people.sh"
-    docker exec -d "$ldap" sh -c "sh /people.sh 30 > /people.log 2>&1"
-    directory=ldap://$(docker inspect --format '{{.NetworkSettings.Networks.bridge.IPAddress}}' "$ldap")
+    docker exec -d "$ldap" sh -c "sh /people.sh 30 $directory_port > /people.log 2>&1"
     for _ in $(seq 120); do
-        if docker exec "$ldap" bash -c ': < /dev/tcp/127.0.0.1/389' 2> /dev/null; then return; fi
+        if docker exec "$ldap" bash -c ": < /dev/tcp/127.0.0.1/$directory_port" 2> /dev/null; then return; fi
         sleep 0.5
     done
     echo "OpenLDAP did not start:" >&2
@@ -111,15 +115,18 @@ fi
 
 start_keycloak
 if [ "$candidate" = keycloak ]; then start_keycloak; fi
-start_directory
-reference=$(await_keycloak "${containers[0]}")
+servers=("${containers[@]}")
+for own in "${servers[@]}"; do start_directory "$own"; done
+reference=$(await_keycloak "${servers[0]}")
 case $candidate in
-    keycloak) candidate=$(await_keycloak "${containers[1]}") ;;
-    hemlock) start_hemlock ;;
+    keycloak) candidate=$(await_keycloak "${servers[1]}") ;;
+    hemlock) start_directory; start_hemlock ;;
+    none) ;;
+    *) start_directory ;;
 esac
 
 status=0
-target/assay --reference "$reference" --candidate "$candidate" --directory "$directory" --json target/assay-report.json "$@" || status=$?
+target/assay --reference "$reference" --candidate "$candidate" --directory "ldap://127.0.0.1:$directory_port" --json target/assay-report.json "$@" || status=$?
 if [ -n "$server" ] && ! kill -0 "$server" 2>/dev/null; then
     echo "Hemlock stopped during the run:" >&2
     tail -n 30 "$work/hemlock.log" >&2

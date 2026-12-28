@@ -86,7 +86,7 @@ A realm can take users from LDAP directories. Each is a component of the kind `U
 **One way to find a user.** `phenotype.kin` finds users by name, address or id, and nothing outside of `phenotype` and `marrow` may look for a username or an address in the table itself. It reads the database first. If the plan of the realm has no store, that is the end, and nothing costs more than before. Otherwise it asks the service `phenotype.Kin`, which `graft` answers:
 
 1. Somebody whom the database has and who came from no store is taken as they are. No directory hears of them.
-2. Somebody from a store is read again there, by the id that the directory gave the entry. Whoever is gone there is removed here, or cannot log in while `removeInvalidUsersEnabled` is off. A store that is switched off lets nobody in.
+2. Somebody from a store is read again there, by the id that the directory gave the entry. An entry with another id never takes the place of the user, whatever name it has. Whoever is gone there is removed here, or cannot log in while `removeInvalidUsersEnabled` is off. A store that is switched off lets nobody in.
 3. A name that nobody has goes to the stores of this realm, in the order of their priority, and the first one that knows it gets a new row.
 
 | Setting | What the row is |
@@ -94,7 +94,9 @@ A realm can take users from LDAP directories. Each is a component of the kind `U
 | `importEnabled` on | The user, with an id of our own and `federationLink`. Mappers decide what follows the directory at each login, and what only a sync changes |
 | `importEnabled` off | A copy, with Keycloak's id `f:STORE:NAME`. All of it follows the directory. A sweep removes it a day after it was last read, unless the user has a session, a device, a consent or something else here |
 
-A row remembers when it was read (`seen_at`). `cachePolicy` says how old it may be when a token is renewed or a login goes on, an hour by default. Roles and groups that a mapper brings are ordinary rows that also name the mapper, so the next reading can replace them and leave those of an administrator alone. A change of a store or a mapper makes all its rows count as old. The list of the members of a group shows the rows that are here, so after a new mapper it is complete once a sync has run.
+A row remembers when it was read (`seen_at`). `cachePolicy` says how old it may be when a token is renewed or a login goes on, an hour by default. Roles and groups that a mapper brings are ordinary rows that also name the mapper, so the next reading can replace them and leave those of an administrator alone. A change of a store or a mapper makes all its rows count as old. The members of a group or a role are asked for in the directory when an administrator looks at them, in the order of our lists and as many as the page needs. So a page is complete before any sync has run. If the directory is away or takes longer than 5 seconds, the page shows the rows that are here, and the log says so.
+
+A password is only checked at the entry that has the id of the user at that moment. When the name and the password come on two pages, the second one reads the entry again, because it can have another name by then.
 
 **What a login costs.** With an imported user, in one directory that has no group mapper: one search and one bind. The search uses a connection that is kept. The bind has a connection of its own, because a connection with a user's rights must serve nothing else. Each mapper for groups or roles adds one search, and none if it reads `memberOf` for a user without groups. In the database it is one round trip more than for a local user if nothing has changed, and one transaction if something has. An unknown name costs one search for each store.
 
@@ -116,7 +118,7 @@ New users go into the first store that has `syncRegistrations` and `WRITABLE`. A
 
 **Several replicas.** Two of them can meet a new user at the same moment. Both insert a row, the unique username lets one of them win, and the other one reads that row. Connections, and what a replica knows about a directory that is down, are in memory and can be lost at any time.
 
-**A directory that is slow or down.** A login that waits for one holds a worker, so it takes a place of `trocar.Clamp` first, like those that wait for identity providers. One directory gets half of the places, all other servers together three quarters, and a quarter of the workers never waits for any. A login waits 5 seconds at most for one answer. Changes have the same limits. A directory that did not answer is left alone for 5 seconds, so the next logins hear at once that it is away.
+**A directory that is slow or down.** A login that waits for one holds a worker, so it takes a place of `trocar.Clamp` first, like those that wait for identity providers. One directory gets half of the places, all other servers together three quarters, and a quarter of the workers never waits for any. A login waits 5 seconds at most for one answer. Changes have the same limits, and so has each search for an administrator. A sync that an administrator waits for takes a place as long as it runs. A directory that did not answer is left alone for 5 seconds, so the next logins hear at once that it is away.
 
 | Who logs in while a directory is away | What happens |
 |---|---|
@@ -125,7 +127,7 @@ New users go into the first store that has `syncRegistrations` and `WRITABLE`. A
 | A user of another directory with a lower priority | The same, because the name could belong to the first one |
 | Somebody who has a session | Goes on with the row as it is |
 
-**Syncs** go through all users of a directory in pages, and write each page in one transaction. Groups and roles take one search for each mapper, whatever the number of users. A sync holds the lease `sync:STORE` and renews it with each page, so one runs at a time. If its replica dies, the next one can begin two minutes later. After a full sync, the directory is asked once more about everybody whom it did not name, and who is really gone is removed. If a directory shows nobody at all, that is taken for a wrong setting, and nobody is removed.
+**Syncs** go through all users of a directory in pages, and write each page in one transaction. Groups and roles take one search for each mapper, whatever the number of users. A sync holds the lease `sync:STORE` and renews it with each page, so one runs at a time. If its replica dies, the next one can begin two minutes later. After a full sync, the directory is asked once more about everybody whom it did not name, and who is really gone is removed. If a directory shows nobody whom the settings can read, that is taken for a wrong setting, and nobody is removed. Somebody whose entry is there and cannot be read stays too.
 
 **Who may change a store.** A store says who somebody is, like an identity provider does, so `serum` guards both in the same way. If an administrator comes from a store, only an administrator with every right in the realm changes whom it lets in. And a mapper that could give admin roles takes the same right, whether anybody has got one through it or not.
 

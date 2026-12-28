@@ -130,6 +130,20 @@ expect "nobody for the name *" "$(login "$first" tree '*' pw-user1)" 400
 admin POST /tree/components "$(jq -nc --arg hall "$hall" '{name:"groups",parentId:$hall,providerId:"group-ldap-mapper",providerType:"org.keycloak.storage.ldap.mappers.LDAPStorageMapper",config:{"groups.dn":["ou=groups,dc=example,dc=org"],mode:["READ_ONLY"],
     "membership.ldap.attribute":["member"],"membership.attribute.type":["DN"],"group.name.ldap.attribute":["cn"],"group.object.classes":["groupOfNames"]}}')" > /dev/null
 
+# The members of a group, whom nobody has brought here yet.
+desk=$(admin POST /tree/groups '{"name":"group0"}' > /dev/null && admin GET "/tree/groups?search=group0&exact=true" | jq -r '.[0].id')
+members() {
+    local begin found
+    begin=$(now_ms)
+    found=$(admin GET "/tree/groups/$desk/members?first=$1&max=100" | jq -r '.[].username' | tee -a "$work/members" | wc -l)
+    echo "time    $2: $(($(now_ms) - begin)) ms, $found people"
+}
+members 0 "100 members of a group before any sync"
+members 0 "the same 100 again"
+rm "$work/members"
+for from in $(seq 0 100 $((count / 20))); do members "$from" "members from number $from on" > /dev/null; done
+expect "page after page shows everybody once" "$(sort "$work/members" | uniq | wc -l) $(wc -l < "$work/members")" "$((count / 20)) $((count / 20))"
+
 # Syncs, with the time that each takes.
 sync() {
     local begin result

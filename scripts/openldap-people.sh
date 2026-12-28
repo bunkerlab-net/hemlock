@@ -2,9 +2,10 @@
 # Runs the OpenLDAP that directory.sh needs, inside a container of vegardit/openldap: COUNT people with the
 # password `pw-UID`, twenty groups in which everybody is once, and a few people with awkward names.
 #
-# Usage: openldap-people.sh COUNT
+# Usage: openldap-people.sh COUNT [PORT]
 set -eu
 count="$1"
+port="${2:-389}"
 mkdir -p /srv/db
 cd /srv
 
@@ -51,4 +52,4 @@ awk -v count="$count" 'BEGIN {
 }' > seed.ldif
 
 slapadd -q -f slapd.conf -l seed.ldif
-exec slapd -d 0 -f slapd.conf -h "ldap:///"
+exec slapd -d 0 -f slapd.conf -h "ldap://:$port/"
