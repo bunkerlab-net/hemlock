@@ -37,7 +37,7 @@ trap 'exit 130' INT TERM
 
 start_keycloak() {
     containers+=("$(docker run -d --rm --memory 1g -p 127.0.0.1::8080 \
-        -e KC_BOOTSTRAP_ADMIN_USERNAME="$ASSAY_ADMIN_USER" -e KC_BOOTSTRAP_ADMIN_PASSWORD="$ASSAY_ADMIN_PASSWORD" \
+        -e KC_SPI_X509CERT_LOOKUP__PROVIDER=rfc9440 -e KC_BOOTSTRAP_ADMIN_USERNAME="$ASSAY_ADMIN_USER" -e KC_BOOTSTRAP_ADMIN_PASSWORD="$ASSAY_ADMIN_PASSWORD" \
         "$image" start --db=dev-file --http-enabled=true --hostname-strict=false --hostname-debug=true)")
 }
 
@@ -59,7 +59,9 @@ await_keycloak() {
 
 start_hemlock() {
     # The port is not known yet, so the server takes its URL from the request, as Keycloak does here.
-    HEMLOCK_DB_URL="sqlite:$work/hemlock.db" HEMLOCK_HOSTNAME_STRICT=false HEMLOCK_HTTP_PORT=0 HEMLOCK_HTTP_MANAGEMENT_PORT=0 HEMLOCK_HOSTNAME_DEBUG=true \
+    # Both servers take the certificate of a client from the header Client-Cert.
+    HEMLOCK_SPI_X509CERT_LOOKUP__PROVIDER=rfc9440 HEMLOCK_PROXY_HEADERS=xforwarded HEMLOCK_PROXY_TRUSTED_ADDRESSES=127.0.0.1 \
+        HEMLOCK_DB_URL="sqlite:$work/hemlock.db" HEMLOCK_HOSTNAME_STRICT=false HEMLOCK_HTTP_PORT=0 HEMLOCK_HTTP_MANAGEMENT_PORT=0 HEMLOCK_HOSTNAME_DEBUG=true \
         HEMLOCK_BOOTSTRAP_ADMIN_USERNAME=$ASSAY_ADMIN_USER HEMLOCK_BOOTSTRAP_ADMIN_PASSWORD=$ASSAY_ADMIN_PASSWORD \
         env -u HEMLOCK_KEYCLOAK_SRC -u HEMLOCK_TEST_PG_URL target/hemlock start 2>"$work/hemlock.log" &
     server=$!
