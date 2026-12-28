@@ -113,12 +113,13 @@ Use `resource` and `scope` for the objects to protect. For example, add a role p
 The role `view-authorization` lets an administrator read all of this, and `manage-authorization` lets him change it. To evaluate policies for a user, he must also be allowed to view that user.
 
 An administrator cannot change a client whose service account has admin rights that he lacks. He sees the client without its secret.
+
 ## Organizations
 
 The realm switch `organizationsEnabled` opens `/organizations` for administrators with organization permissions.
 Membership lists also require access to users. Linking a provider requires `manage-identity-providers`.
 Role mappings on an organization group list only the roles that the administrator can see. `manage-organizations` alone shows no roles.
-To change the mappings, the administrator must be able to manage the group and assign the roles.
+To change the mappings, the administrator must be able to manage the organization and assign the roles.
 `GET /organizations/{org-id}/invitations` lists invitations without the links that recipients use to join.
 
 ## What is not there yet
