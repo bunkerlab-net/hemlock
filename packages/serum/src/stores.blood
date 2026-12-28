@@ -19,9 +19,9 @@ priv const LDAP_MAPPER: str = "org.keycloak.storage.ldap.mappers.LDAPStorageMapp
 /// Settings of every user store, which the description of a type leaves out.
 priv const COMMON_SETTINGS: [str; 9] = ["enabled", "priority", "fullSyncPeriod", "changedSyncPeriod", "cachePolicy", "maxLifespan", "evictionHour", "evictionMinute", "evictionDay"]
 
-/// Whether the component is a directory or one of its mappers.
+/// Whether the component is a user store or a mapper of one.
 fn is_store_part(component: plasma.Component) -> bool {
-    (component.provider_type == .Some(marrow.component.USER_STORAGE) && component.provider_id == .Some("ldap")) || (component.provider_type == .Some(LDAP_MAPPER) && kind_row(component).is_some())
+    (component.provider_type == .Some(marrow.component.USER_STORAGE) && (component.provider_id == .Some("ldap") || component.provider_id == .Some("kerberos"))) || (component.provider_type == .Some(LDAP_MAPPER) && kind_row(component).is_some())
 }
 
 /// Keycloak's description of the type of a component.
@@ -227,9 +227,30 @@ fn short_id() -> str needs { std.sys.Random } fails { Refusal } {
     std.enc.base64_str(bytes, .UrlNoPad)
 }
 
+// Kerberos
+
+priv fn is_kerberos_store(component: plasma.Component) -> bool { component.provider_type == .Some(marrow.component.USER_STORAGE) && component.provider_id == .Some("kerberos") }
+
+/// Whether people can log in at this store with a ticket.
+priv fn takes_tickets(store: plasma.Component) -> bool { is_kerberos_store(store) || is_store_on(store, "allowKerberosAuthentication") }
+
+/// A Kerberos store as Keycloak keeps it.
+priv fn trimmed(store: plasma.Component) -> plasma.Component {
+    let config = store.config.clone() ?? std.BTreeMap.new()
+    for name in ["serverPrincipal", "kerberosRealm", "keyTab"] { if phenotype.kin.setting(store, name) is .Some(text) { config.insert(name.clone(), [std.text.trim(text)]) } }
+    plasma.Component { config: .Some(move config), ..store.clone() }
+}
+
+/// Lets the login flows ask for tickets once a store takes them, unless an administrator has chosen something else.
+priv fn ask_for_tickets(realm_id: str) needs { sql.Db } fails { sql.Error } { marrow.flow.switch_steps(realm_id, "auth-spnego", .Alternative, .Some(.Disabled))? }
+
 /// Checks and stores a new store or mapper.
 fn create_store_part(mut t: Turn, id: str, mut ready: plasma.Component) needs { Tools } fails { Refusal, sql.Error, lymph.Undecided } {
     let realm_id = t.realm_id()
+    if is_kerberos_store(ready) {
+        marrow.component.create(realm_id, id, plasma.Component { parent_id: .Some(realm_id.clone()), ..trimmed(ready) })?
+        return ask_for_tickets(realm_id)?
+    }
     let config = ready.config.clone() ?? std.BTreeMap.new()
     if ready.provider_type == .Some(LDAP_MAPPER) {
         let store = store_of(realm_id, ready)?
@@ -254,6 +275,7 @@ fn create_store_part(mut t: Turn, id: str, mut ready: plasma.Component) needs { 
         own.parent_id = .Some(id.clone())
         marrow.component.create(realm_id, short_id()?, own)?
     }
+    if takes_tickets(ready) { ask_for_tickets(realm_id)? }
 }
 
 /// The mappers that a new store begins with (`LDAPStorageProviderFactory.onCreate`).
@@ -296,8 +318,9 @@ priv fn plain_mapper(name: str, kind: str, settings: [(str, str)]) -> plasma.Com
 }
 
 /// Checks a change of a store or a mapper, and stores it. `keeps_password` says that the request brings no new one.
-fn update_store_part(mut t: Turn, id: str, stored: plasma.Component, next: plasma.Component, keeps_password: bool) needs { Tools } fails { Refusal, sql.Error, lymph.Undecided } {
+fn update_store_part(mut t: Turn, id: str, stored: plasma.Component, wanted: plasma.Component, keeps_password: bool) needs { Tools } fails { Refusal, sql.Error, lymph.Undecided } {
     let realm_id = t.realm_id()
+    let next = if is_kerberos_store(stored) { trimmed(wanted) } else { wanted.clone() }
     if stored.provider_type == .Some(LDAP_MAPPER) {
         let store = store_of(realm_id, stored)?
         check_store_mapper(realm_id, next, store)?
@@ -307,7 +330,7 @@ fn update_store_part(mut t: Turn, id: str, stored: plasma.Component, next: plasm
         marrow.component.update(realm_id, id, next)?
         return marrow.kin.age(realm_id, store.id ?? "")?
     }
-    check_store(next)?
+    if !is_kerberos_store(next) { check_store(next)? }
     if keeps_password && !store_value(stored, "bindCredential").is_empty() && !goes_to_same_directory(stored, next) {
         fail wrong("Bind credentials must be re-entered when the Connection URL or Bind DN is changed.")
     }
@@ -318,6 +341,9 @@ fn update_store_part(mut t: Turn, id: str, stored: plasma.Component, next: plasm
     }
     marrow.component.update(realm_id, id, next)?
     marrow.kin.age(realm_id, id)?
+    if takes_tickets(next) { if is_kerberos_store(next) || !takes_tickets(stored) { ask_for_tickets(realm_id)? } } else if takes_tickets(stored) {
+        marrow.flow.switch_steps(realm_id, "auth-spnego", .Disabled, .Some(.Alternative))?
+    }
     let (was_named, is_named) = (store_value(stored, "usernameLDAPAttribute"), store_value(next, "usernameLDAPAttribute"))
     for own in marrow.component.list(realm_id, .Some(id.clone()), .Some(LDAP_MAPPER), .None)? {
         let config = own.config.clone() ?? std.BTreeMap.new()
@@ -333,6 +359,11 @@ fn check_removal(t: Turn, stored: plasma.Component) needs { sql.Db } fails { Ref
     if stored.provider_type != .Some(LDAP_MAPPER) { return }
     guard_store(t, stored.parent_id ?? "", true)?
     marrow.kin.age(t.realm_id(), stored.parent_id ?? "")?
+}
+
+/// Takes the step for tickets out of the login flows together with a store that took them.
+fn part_with(realm_id: str, stored: plasma.Component) needs { sql.Db } fails { sql.Error } {
+    if stored.provider_type == .Some(marrow.component.USER_STORAGE) && takes_tickets(stored) { marrow.flow.switch_steps(realm_id, "auth-spnego", .Disabled, .None)? }
 }
 
 // Tests of a connection

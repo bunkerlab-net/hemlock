@@ -70,7 +70,7 @@ The tests take 31 recorded walks through a login of Keycloak 26.8.4, with its re
 | Client registration | A client that registers itself cannot choose its login flows, and an unchanged value may come back. |
 | Too long parameters | `state`, `login_hint`, `kc_idp_hint`, `kc_action`, `display` and `ui_locales` are ignored, as in Keycloak. A request in which another one is too long is refused. |
 | `form_post` | A page in our own look with a button. The form has the attribute `data-relay`, and the script file sends such a form at once. |
-| `auth-spnego` | The check of tickets works, and Hemlock finds nobody for one until it has users from Kerberos and LDAP. The feature `kerberos` counts as off before that, and the step still asks for a ticket unless an administrator turns the feature off. |
+| `auth-spnego` | On by default, because Hemlock brings its own Kerberos. A store hears of a ticket only if it allows the realm of the user, also when another store accepted the ticket. The Kerberos principal of an LDAP user follows the directory at every read. |
 | A ticket that takes several steps | What the first step left is in the database under the login in progress, for one answer. |
 | A browser that has not proved itself to `auth-spnego` | The page to go on has our own look. If the flow has no other way, it says that Kerberos is not set up. |
 | A required action that has no page yet | The login stops and the page names the action. |

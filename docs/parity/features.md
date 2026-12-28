@@ -45,7 +45,7 @@ How Keycloak decides what is on:
 | FEAT-29 | `client-auth-abca:v1` | `CLIENT_AUTH_ABCA` | Attestation-Based Client Authentication. | EXPERIMENTAL | 1 | off |  | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | experimental | vein | missing |
 | FEAT-30 | `spiffe:v1` | `SPIFFE` | SPIFFE trust relationship provider. | PREVIEW | 1 | off; on with `features=preview` |  | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | preview | graft | missing |
 | FEAT-31 | `kubernetes-service-accounts:v1` | `KUBERNETES_SERVICE_ACCOUNTS` | Kubernetes service accounts trust relationship provider. | DEFAULT | 1 | on |  | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | default | graft | missing |
-| FEAT-32 | `kerberos:v1` | `KERBEROS` | Kerberos. | DEFAULT | 1 | on if the Java runtime has Kerberos |  | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | default | graft | missing |
+| FEAT-32 | `kerberos:v1` | `KERBEROS` | Kerberos. | DEFAULT | 1 | on if the Java runtime has Kerberos, and always on in Hemlock |  | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | default | graft | done |
 | FEAT-33 | `recovery-codes:v1` | `RECOVERY_CODES` | Recovery codes. | DEFAULT | 1 | on |  | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | default | antigen | done |
 | FEAT-34 | `update-email:v1` | `UPDATE_EMAIL` | Update Email Action. | DEFAULT | 1 | on |  | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | default | antigen | done |
 | FEAT-35 | `fips:v1` | `FIPS` | FIPS 140-2 mode. | DISABLED_BY_DEFAULT | 1 | off |  | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | disabled | clot | missing |

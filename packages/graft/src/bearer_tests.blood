@@ -1,0 +1,136 @@
+/// Whose ticket it is, and passwords that a Kerberos server checks. `scripts/test-valve.sh` does the same with a real one.
+namespace graft
+
+/// Whom the Kerberos server in memory knows. Everybody there has the password `kdc`.
+fn named_at_kdc(settings: valve.Settings, username: str) -> Option<valve.Principal> {
+    let words = std.text.split(username, "@")
+    let realm = if words.len() > 1 { words[1].clone() } else { settings.realm.clone() }
+    if !settings.allows(realm) || !(words[0] == "john" || words[0] == "mary" || words[0] == "ann") { return .None }
+    .Some(valve.Principal { name: words[0].clone(), realm: std.text.ascii_upper_str(realm) })
+}
+
+fn vouched(settings: valve.Settings, username: str, password: str) -> valve.Verdict {
+    let principal = named_at_kdc(settings, username) ?? return .Mismatch { reason: .UnknownUser }
+    if password == "kdc" { .Match { principal } } else { .Mismatch { reason: .Wrong } }
+}
+
+priv fn kerberos_settings(more: [(str, str)]) -> std.BTreeMap<str, Vec<str>> {
+    let config = settings([("kerberosRealm", "EXAMPLE.ORG"), ("serverPrincipal", "HTTP/www.example.org@EXAMPLE.ORG"), ("keyTab", "/keytab")])
+    for (name, value) in more { config.insert(name.clone(), [value.clone()]) }
+    config
+}
+
+priv fn put_kerberos(realm: str, id: str, more: [(str, str)]) needs { sql.Db } fails { sql.Error } {
+    let own = plasma.Component { name: .Some(id.clone()), provider_id: .Some("kerberos"), provider_type: .Some(marrow.component.USER_STORAGE), config: .Some(kerberos_settings(more)) }
+    if marrow.component.find(realm, id)?.is_some() { marrow.component.update(realm, id, own)? } else { marrow.component.create(realm, id, own)? }
+}
+
+/// The username behind a ticket at one store, or `nobody`.
+priv fn bring_ticket(realm: str, store: str, name: str, of: str = "EXAMPLE.ORG") -> str needs { sql.Db, phenotype.kin.Kin } fails { sql.Error, phenotype.Refused } {
+    let plan = phenotype.plan.load(realm)?
+    for own in plan.stores {
+        if own.component.id != .Some(store.clone()) { continue }
+        let found = phenotype.kin.Kin.recognize(plan, own, phenotype.kin.Bearer { name: name.clone(), realm: of.clone() }) catch { phenotype.kin.Away {} => return "away", e => fail e }
+        return if found is .Some(user) { user.username ?? "" } else { "nobody" }
+    }
+    "no store"
+}
+
+priv fn check_kerberos_store() needs { sql.Db, phenotype.kin.Kin, std.test.Asserts } fails { sql.Error, phenotype.Refused, phenotype.kin.Away, phenotype.echo.Unwritten } {
+    for realm in ["r1", "r2"] { plant_realm(realm)? }
+    put_kerberos("r1", "kdc", [("updateProfileFirstLogin", "true"), ("allowedKerberosRealms", "SALES.EXAMPLE.ORG")])?
+    marrow.user.create("r1", "own-mary", plasma.User { username: .Some("mary"), enabled: .Some(true) }, 0)?
+
+    // The first ticket makes the user, and the next one finds them.
+    assert bring_ticket("r1", "kdc", "john")? == "john"
+    let john = row_of("r1", "john")?
+    assert john.email == .Some("john@example.org") && john.email_verified == .Some(false) && john.federation_link == .Some("kdc") && value_of(john, "KERBEROS_PRINCIPAL") == "john@EXAMPLE.ORG"
+    assert (john.required_actions ?? []).contains("UPDATE_PROFILE")
+    assert bring_ticket("r1", "kdc", "john")? == "john" && row_of("r1", "john")?.id == john.id
+    // The same name in another realm is somebody else, and whoever has the name here already keeps it.
+    assert bring_ticket("r1", "kdc", "john", "SALES.EXAMPLE.ORG")? == "john@sales.example.org"
+    assert bring_ticket("r1", "kdc", "mary")? == "nobody" && row_of("r1", "mary")?.federation_link.is_none()
+    assert marrow.user.find_by_username("r2", "john")?.is_none()
+
+    // A typed password counts only if the store allows that.
+    assert log_in("r1", "john", "kdc")? == "wrong" && !phenotype.kin.has_password(phenotype.plan.load("r1")?, john)
+    put_kerberos("r1", "kdc", [("allowPasswordAuthentication", "true")])?
+    assert log_in("r1", "john", "kdc")? == "right" && log_in("r1", "john", "no")? == "wrong" && log_in("r1", "john", "")? == "wrong"
+    // This store no longer allows the other realm, even if another store let the ticket in.
+    assert bring_ticket("r1", "kdc", "ann", "SALES.EXAMPLE.ORG")? == "nobody"
+    // Somebody new can type their name too, and a local user is no business of the store.
+    assert log_in("r1", "ann", "kdc")? == "right" && log_in("r1", "nobody", "kdc")? == "nobody" && log_in("r1", "mary", "kdc")? == "local"
+
+    // Without a mode, passwords can live here, and with READ_ONLY they cannot.
+    let plan = phenotype.plan.load("r1")?
+    assert phenotype.echo.keeps_password_here(plan, john) && phenotype.kin.has_password(plan, john)
+    put_kerberos("r1", "kdc", [("editMode", "READ_ONLY")])?
+    let closed = phenotype.plan.load("r1")?
+    let seen = phenotype.echo.rehearse("r1", john.id ?? "", { _ => () })?
+    let refused = try { let _ = phenotype.echo.reflect(closed, seen, .Some(phenotype.echo.NewPassword { text: "new", is_own: true }))?; false } catch { phenotype.echo.Unwritten.ReadOnly => true, e => fail e }
+    assert refused && !phenotype.echo.keeps_password_here(closed, john)
+
+    put_kerberos("r1", "kdc", [("enabled", "false")])?
+    assert bring_ticket("r1", "kdc", "john")? == "nobody" && log_in("r1", "john", "kdc")? == "nobody"
+}
+
+test "a Kerberos store makes one user for each principal" {
+    let grove = plant_grove()
+    defer std.sync.Shared.release_mutex(move grove)
+    provide { std.sys.Host, std.Log.Null, spleen.Vault.Empty, InGrove(grove) } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } { provide { graft.kinship.Live } { check_kerberos_store()? } }
+    }
+}
+
+priv fn check_tickets(grove: std.sync.Shared<std.sync.Mutex<vial.Orchard>>) needs { sql.Db, phenotype.kin.Kin, std.test.Asserts } fails { sql.Error, phenotype.Refused } {
+    plant_realm("r1")?
+    let tickets = [("allowKerberosAuthentication", "true"), ("kerberosRealm", "EXAMPLE.ORG"), ("serverPrincipal", "HTTP/www.example.org@EXAMPLE.ORG"), ("keyTab", "/keytab")]
+    let named: Vec<(str, str)> = [own.clone() for own in tickets]
+    named.push(("krbPrincipalAttribute", "krbPrincipalName"))
+    add_store("r1", "hall", named)?
+    add_mapper("r1", "hall", "kerberos-principal-attribute-mapper", "principal", [])?
+
+    // The attribute of the entry says whose ticket it is, and the name of the entry says nothing.
+    assert bring_ticket("r1", "hall", "ann")? == "nobody" && bring_ticket("r1", "hall", "a.smith")? == "ann"
+    assert value_of(row_of("r1", "ann")?, "KERBEROS_PRINCIPAL") == "a.smith@EXAMPLE.ORG"
+    assert bring_ticket("r1", "hall", "a.smith", "SALES.EXAMPLE.ORG")? == "nobody"
+    // The directory gives the principal to somebody else, whatever our row says.
+    std.sync.Shared.with_mutex(grove) { mut o =>
+        o.modify(trocar.Dn.parse("uid=ann,$PEOPLE") ?? trocar.Dn.root(), [trocar.Change.replace(trocar.Attribute.of_text("krbPrincipalName", "ann@EXAMPLE.ORG"))]) ?? ()
+        o.modify(trocar.Dn.parse("uid=bob,$PEOPLE") ?? trocar.Dn.root(), [trocar.Change.replace(trocar.Attribute.of_text("krbPrincipalName", "a.smith@EXAMPLE.ORG"))]) ?? ()
+    }
+    assert bring_ticket("r1", "hall", "a.smith")? == "bob" && bring_ticket("r1", "hall", "ann")? == "ann"
+    assert value_of(row_of("r1", "ann")?, "KERBEROS_PRINCIPAL") == "ann@EXAMPLE.ORG"
+    // While the directory is away, nobody is let in on the word of an old row.
+    sky(grove, .Storm)
+    assert bring_ticket("r1", "hall", "ann")? == "away"
+    sky(grove, .Fair)
+
+    // Passwords go to the directory, or to the Kerberos server if the store says so.
+    assert log_in("r1", "ann", "pw")? == "right" && log_in("r1", "ann", "kdc")? == "wrong"
+    let before = binds(grove)
+    let own = marrow.component.find("r1", "hall")? ?? fail sql.Error.NotFound
+    let config = own.config ?? std.BTreeMap.new()
+    config.insert("useKerberosForPasswordAuthentication", ["true"])
+    marrow.component.update("r1", "hall", plasma.Component { config: .Some(config.clone()) })?
+    assert log_in("r1", "ann", "kdc")? == "right" && log_in("r1", "ann", "pw")? == "wrong" && binds(grove) == before
+
+    // Somebody who lost the attribute does not keep the old name.
+    std.sync.Shared.with_mutex(grove) { mut o => o.modify(trocar.Dn.parse("uid=ann,$PEOPLE") ?? trocar.Dn.root(), [trocar.Change.replace(trocar.Attribute.new("krbPrincipalName", []))]) ?? () }
+    assert log_in("r1", "ann", "kdc")? == "right" && (row_of("r1", "ann")?.attributes ?? std.BTreeMap.new()).get_cloned("KERBEROS_PRINCIPAL").is_none()
+
+    // Without the attribute, the name of the principal is the username, and only in the realm of the store.
+    config.insert("krbPrincipalAttribute", [""])
+    marrow.component.update("r1", "hall", plasma.Component { config: .Some(config) })?
+    assert bring_ticket("r1", "hall", "ann")? == "ann" && bring_ticket("r1", "hall", "ANN")? == "ann" && bring_ticket("r1", "hall", "ann", "SALES.EXAMPLE.ORG")? == "nobody"
+}
+
+test "the directory says whose ticket it is" {
+    let grove = plant_grove()
+    defer std.sync.Shared.release_mutex(move grove)
+    plant_person(grove, "ann", "pw", [("krbPrincipalName", "a.smith@EXAMPLE.ORG")])
+    plant_person(grove, "bob", "pw", [])
+    provide { std.sys.Host, std.Log.Null, spleen.Vault.Empty, InGrove(grove) } {
+        provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } { provide { graft.kinship.Live } { check_tickets(grove)? } }
+    }
+}

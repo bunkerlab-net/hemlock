@@ -148,9 +148,9 @@ expect "code=" "$(browse john "$login=app&prompt=none")"
 expect "code=" "$(ticket john3 only)"
 # The ticket takes the place of nothing else.
 expect 'id="password"' "$(ticket john4 more)"
-# Somebody else's realm, somebody whom the server does not know, and a used token.
+# Somebody of a realm that ours trusts, somebody whose name a local user has, and a used token.
 kinit mary@SALES.EXAMPLE.ORG <<< secret > /dev/null
-expect 'id="password"' "$(ticket mary tickets)"
+expect "code=" "$(ticket mary tickets)"
 kinit lax@EXAMPLE.ORG <<< secret > /dev/null
 expect 'id="password"' "$(ticket lax tickets)"
 kinit john@EXAMPLE.ORG <<< secret > /dev/null
@@ -165,7 +165,10 @@ expect "data-relay" "$page"
 action() { sed -n 's/.*<form id="'"$1"'"[^>]* action="\([^"]*\)".*/\1/p' | sed -e 's/&amp;/\&/g' -e 1q; }
 form=$(browse nobody "$(action kc-relay-form <<< "$page")" --data continue=CONTINUE)
 expect 'id="password"' "$form"
-expect "code=" "$(browse nobody "$(action kc-form-login <<< "$form")" --data username=john --data password=pw)"
+# The Kerberos server also checks the password that somebody types.
+form=$(browse nobody "$(action kc-form-login <<< "$form")" --data username=john --data password=pw)
+expect 'id="password"' "$form"
+expect "code=" "$(browse nobody "$(action kc-form-login <<< "$form")" --data username=john --data password=secret)"
 expect "HTTP/1.1 401" "$(ticket nobody2 only)"
 touch "$dir/over"
 wait "$hall" || { cat "$dir/hall.log" >&2; exit 1; }

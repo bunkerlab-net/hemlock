@@ -102,6 +102,8 @@ A password is only checked at the entry that has the id of the user at that mome
 
 **What a login costs.** With an imported user, in one directory that has no group mapper: one search and one bind. The search uses a connection that is kept. The bind has a connection of its own, because a connection with a user's rights must serve nothing else. Each mapper for groups or roles adds one search, and none if it reads `memberOf` for a user without groups. In the database it is one round trip more than for a local user if nothing has changed, and one transaction if something has. An unknown name costs one search for each store.
 
+**Kerberos.** A browser's ticket names a *principal*, such as `john@EXAMPLE.ORG`. `valve` checks the ticket once with the key table of the first store that takes it, and then each store is asked whose principal it is, if it allows that realm. An LDAP store asks its directory every time, by `krbPrincipalAttribute` or by the name, so the row here never decides who comes in. A store of the kind `kerberos` has no directory. The first ticket or password of a principal makes a row with the attribute `KERBEROS_PRINCIPAL`, and that row is all there is. A typed password goes to the Kerberos server if the store says so, with the same places and limits as a search in a directory.
+
 **Changes** go to the directory first and to the database after it, never inside of a transaction. `phenotype.echo` has the only way to do it, in three steps:
 
 1. The transaction runs as a rehearsal and is rolled back. Every check of rights, names and the user profile has its say here, before a directory hears of anything.

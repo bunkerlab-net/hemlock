@@ -118,7 +118,7 @@ Two ways to use users from elsewhere. An identity provider sends the user to ano
 | ID | Provider id | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | FED-UST-01 | `ldap` | LDAP v3 directories, Active Directory included | `federation/ldap/src/main/java/org/keycloak/storage/ldap/LDAPStorageProviderFactory.java` | default | graft | done |
-| FED-UST-02 | `kerberos` | Kerberos tickets without a directory | `federation/kerberos/src/main/java/org/keycloak/federation/kerberos/KerberosFederationProviderFactory.java` | default | graft | missing |
+| FED-UST-02 | `kerberos` | Kerberos tickets without a directory | `federation/kerberos/src/main/java/org/keycloak/federation/kerberos/KerberosFederationProviderFactory.java` | default | graft | done |
 | FED-UST-03 | `sssd` | Users of the host's SSSD, over D-Bus and PAM | `federation/sssd/src/main/java/org/keycloak/federation/sssd/SSSDFederationProviderFactory.java` | default | graft | missing |
 | FED-UST-04 | `ipatuura` | Users of an IPA-Tuura bridge, over SCIM | `federation/ipatuura/src/main/java/org/keycloak/ipatuura_user_spi/IpatuuraUserStorageProviderFactory.java` | experimental | graft | missing |
 
@@ -149,7 +149,7 @@ Two ways to use users from elsewhere. An identity provider sends the user to ano
 | FED-LDAP-11 | Sync | `batchSizeForSync`; changed users by `createTimestamp` and `modifyTimestamp` | `federation/ldap/src/main/java/org/keycloak/storage/ldap/LDAPStorageProviderFactory.java` | default | graft | done |
 | FED-LDAP-12 | Trust | `trustEmail` marks the email address as verified | `federation/ldap/src/main/java/org/keycloak/storage/ldap/LDAPStorageProviderFactory.java` | default | graft | done |
 | FED-LDAP-13 | Test calls | Connection, bind and server capability tests (HTTP-IDP-25 to HTTP-IDP-27) | `federation/ldap/src/main/java/org/keycloak/services/managers/LDAPServerCapabilitiesManager.java` | default | graft | done |
-| FED-LDAP-14 | Kerberos with LDAP | `allowKerberosAuthentication` and the Kerberos settings below | `federation/ldap/src/main/java/org/keycloak/storage/ldap/LDAPStorageProvider.java` | default | graft | missing |
+| FED-LDAP-14 | Kerberos with LDAP | `allowKerberosAuthentication` and the Kerberos settings below | `federation/ldap/src/main/java/org/keycloak/storage/ldap/LDAPStorageProvider.java` | default | graft | done |
 | FED-LDAP-15 | Metrics | LDAP request metrics | `federation/ldap/src/main/java/org/keycloak/storage/ldap/idm/store/ldap/LDAPContextManager.java` | experimental | trocar | missing |
 
 
@@ -164,7 +164,7 @@ Two ways to use users from elsewhere. An identity provider sends the user to ano
 | FED-LMAP-07 | `hardcoded-attribute-mapper` | Fixed user attribute | `federation/ldap/src/main/java/org/keycloak/storage/ldap/mappers/HardcodedAttributeMapperFactory.java` | default | graft | done |
 | FED-LMAP-08 | `hardcoded-ldap-attribute-mapper` | Fixed LDAP attribute for new users; `${RANDOM}` gives a random value | `federation/ldap/src/main/java/org/keycloak/storage/ldap/mappers/HardcodedLDAPAttributeMapperFactory.java` | default | graft | done |
 | FED-LMAP-09 | `certificate-ldap-mapper` | LDAP certificate to a user attribute, DER or PEM | `federation/ldap/src/main/java/org/keycloak/storage/ldap/mappers/CertificateLDAPStorageMapperFactory.java` | default | graft | done |
-| FED-LMAP-10 | `kerberos-principal-attribute-mapper` | Keeps the Kerberos principal of the user current | `federation/ldap/src/main/java/org/keycloak/storage/ldap/mappers/KerberosPrincipalAttributeMapperFactory.java` | default | graft | missing |
+| FED-LMAP-10 | `kerberos-principal-attribute-mapper` | Keeps the Kerberos principal of the user current | `federation/ldap/src/main/java/org/keycloak/storage/ldap/mappers/KerberosPrincipalAttributeMapperFactory.java` | default | graft | done |
 | FED-LMAP-11 | `msad-user-account-control-mapper` | Active Directory account state: disabled, password expired, password policy hints | `federation/ldap/src/main/java/org/keycloak/storage/ldap/mappers/msad/MSADUserAccountControlStorageMapperFactory.java` | default | graft | done |
 | FED-LMAP-12 | `msad-lds-user-account-control-mapper` | The same for Active Directory LDS | `federation/ldap/src/main/java/org/keycloak/storage/ldap/mappers/msadlds/MSADLDSUserAccountControlStorageMapperFactory.java` | default | graft | done |
 
@@ -177,7 +177,7 @@ Two ways to use users from elsewhere. An identity provider sends the user to ano
 | FED-KRB-02 | Realm settings | `kerberosRealm`, `allowedKerberosRealms`, `serverPrincipal`, `keyTab`, `krbPrincipalAttribute`, `debug` | `common/src/main/java/org/keycloak/common/constants/KerberosConstants.java` | default | valve | done |
 | FED-KRB-03 | Password login | `allowPasswordAuthentication`, `useKerberosForPasswordAuthentication` | `federation/kerberos/src/main/java/org/keycloak/federation/kerberos/impl/KerberosUsernamePasswordAuthenticator.java` | default | valve | done |
 | FED-KRB-04 | Credential delegation | The ticket goes into the session note `gss_delegation_credential` for a protocol mapper. `valve` makes the value, and the login keeps it | `federation/kerberos/src/main/java/org/keycloak/federation/kerberos/KerberosFederationProvider.java` | default | valve | done |
-| FED-KRB-05 | Profile at first login | `updateProfileFirstLogin` | `federation/kerberos/src/main/java/org/keycloak/federation/kerberos/KerberosFederationProviderFactory.java` | default | graft | missing |
+| FED-KRB-05 | Profile at first login | `updateProfileFirstLogin` | `federation/kerberos/src/main/java/org/keycloak/federation/kerberos/KerberosFederationProviderFactory.java` | default | graft | done |
 
 ## Count
 

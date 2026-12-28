@@ -1,5 +1,5 @@
 /// Users from LDAP directories: it reads an entry, and brings the row of the user in line with it. This is what
-/// `phenotype.kin` asks. The chapter "Users from directories" in docs/architecture.md has the rules.
+/// `phenotype.kin` asks. [[graft.bearer]] has the part for Kerberos. The chapter "Users from directories" in docs/architecture.md has the rules.
 namespace graft.kinship
 
 pub bundle Tools = { sql.Db, graft.Conduit, spleen.Vault, std.Log, std.sys.Clock, std.sys.Random }
@@ -283,6 +283,20 @@ fn entry_with(o: Opened, id: str) -> Option<graft.store.Leaf> needs { graft.Cond
     .Some(leaf)
 }
 
+/// The user of the one entry that a search finds, who may be new here.
+fn fetch(plan: phenotype.plan.Plan, o: Opened, search: trocar.Search) -> Option<plasma.User> needs { Tools } fails { sql.Error, graft.store.Misfit } {
+    let found = graft.store.look_up(o.line, search)?
+    if found.entries.len() > 1 {
+        note(o, "a user of a directory cannot come in", "", "several entries have the same Kerberos name")
+        return .None
+    }
+    let entry = found.entries.get_cloned(0) ?? return .None
+    let leaf = o.rules.leaf(entry)?
+    let now = stem.key.wall_ms()
+    if known_as(o, leaf)? is .Some(user) { return refresh(plan, o, leaf, user, now)? }
+    adopt(plan, o, leaf, now)?
+}
+
 /// Reads somebody again.
 priv fn renew_in(plan: phenotype.plan.Plan, store: marrow.kin.Store, user: plasma.User) -> Option<plasma.User> needs { Tools }
     fails { sql.Error, graft.store.Misfit }
@@ -294,6 +308,13 @@ priv fn renew_in(plan: phenotype.plan.Plan, store: marrow.kin.Store, user: plasm
     let leaf = entry_with(o, directory_id)? ?? return leave(o, user, now)?
     // The id of a copy has the name, so somebody with another name is somebody else.
     if !o.rules.imports && id != "f:${o.rules.id}:${leaf.username}" { return leave(o, user, now)? }
+    refresh(plan, o, leaf, user, now)?
+}
+
+/// Brings somebody who is here in line with their entry.
+priv fn refresh(plan: phenotype.plan.Plan, o: Opened, leaf: graft.store.Leaf, user: plasma.User, now: i64) -> Option<plasma.User> needs { Tools }
+    fails { sql.Error, graft.store.Misfit }
+{
     try { .Some(absorb(plan, o, leaf, .Some(user.clone()), !o.rules.imports, now)?) } catch {
         sql.Error.UniqueViolation => {
             note(o, "a user of a directory keeps an old name or email address", user.username ?? "", "somebody else has the new one")
@@ -329,6 +350,7 @@ fn leave(o: Opened, user: plasma.User, now: i64) -> Option<plasma.User> needs { 
 priv fn prove_in(plan: phenotype.plan.Plan, store: marrow.kin.Store, user: plasma.User, password: str) -> phenotype.kin.Proof needs { Tools }
     fails { sql.Error, graft.store.Misfit }
 {
+    if graft.bearer.asks_kdc(store) { return graft.bearer.prove_in(plan, store, user, password)? }
     let o = open(plan, store)?
     let text = ((user.attributes ?? std.BTreeMap.new()).get_cloned(graft.mapper.ENTRY_DN) ?? []).get_cloned(0) ?? return .Wrong
     let dn = graft.store.dn(text, "the DN of a user")?
@@ -504,12 +526,16 @@ priv fn muster_in(plan: phenotype.plan.Plan, store: marrow.kin.Store, crowd: phe
 /// The attribute of the directory behind a field of users.
 priv fn attribute_of(o: Opened, name: str) -> Option<str> { if name == "username" { .Some(o.rules.username_attribute.clone()) } else { graft.mapper.attribute_for(o.rules.mappers, name) } }
 
-/// Answers for the LDAP stores of all realms.
+priv fn ask_one(plan: phenotype.plan.Plan, store: marrow.kin.Store, clue: phenotype.kin.Clue) -> Option<plasma.User> needs { Tools } fails { sql.Error, graft.store.Misfit } {
+    if is_ldap(store) { seek_in(plan, store, clue)? } else { graft.bearer.seek_in(plan, store, clue)? }
+}
+
+/// Answers for the stores of all realms.
 pub layer Live: phenotype.kin.Kin needs { Tools } {
     fn seek(plan: phenotype.plan.Plan, clue: phenotype.kin.Clue) -> Option<plasma.User> fails { sql.Error, phenotype.kin.Away } {
         for store in plan.stores {
-            if !is_ldap(store) || !marrow.component.is_open(store.component) { continue }
-            let found = seek_in(plan, store, clue) catch { graft.store.Misfit { why, .. } => fail away(plan, store, why), e => fail e }
+            if !(is_ldap(store) || graft.bearer.is_kerberos(store)) || !marrow.component.is_open(store.component) { continue }
+            let found = ask_one(plan, store, clue) catch { graft.store.Misfit { why, .. } => fail away(plan, store, why), e => fail e }
             if found is .Some(user) { return .Some(user.clone()) }
         }
         .None
@@ -523,6 +549,7 @@ pub layer Live: phenotype.kin.Kin needs { Tools } {
 
     fn prove(plan: phenotype.plan.Plan, user: plasma.User, password: str) -> phenotype.kin.Proof fails { sql.Error, phenotype.kin.Away } {
         let .Some(store) = phenotype.kin.store_of(plan, user) else { return .Wrong }
+        if graft.bearer.is_kerberos(store) { return graft.bearer.prove_in(plan, store, user, password) catch { graft.store.Misfit { why, .. } => fail away(plan, store, why) } }
         if !is_ldap(store) { return .Wrong }
         prove_in(plan, store, user, password) catch { graft.store.Misfit { why, .. } => fail away(plan, store, why), e => fail e }
     }
@@ -531,6 +558,11 @@ pub layer Live: phenotype.kin.Kin needs { Tools } {
         let .Some(store) = phenotype.kin.store_of(plan, user) else { return .None }
         if !is_ldap(store) { return .None }
         password_time_in(plan, store, user) catch { graft.store.Misfit { why, .. } => { complain(plan.realm_id, store.component, why); .None } }
+    }
+
+    fn recognize(plan: phenotype.plan.Plan, store: marrow.kin.Store, bearer: phenotype.kin.Bearer) -> Option<plasma.User> fails { sql.Error, phenotype.kin.Away } {
+        if !(is_ldap(store) || graft.bearer.is_kerberos(store)) || !marrow.component.is_open(store.component) { return .None }
+        graft.bearer.recognize_in(plan, store, bearer) catch { graft.store.Misfit { why, .. } => fail away(plan, store, why), e => fail e }
     }
 
     fn gather(plan: phenotype.plan.Plan, wanted: phenotype.kin.Glimpse) fails { sql.Error } {
@@ -554,6 +586,7 @@ pub layer Live: phenotype.kin.Kin needs { Tools } {
     fn reflect(plan: phenotype.plan.Plan, seen: phenotype.echo.Rehearsed, password: Option<phenotype.echo.NewPassword>) -> Option<phenotype.echo.Root> fails { sql.Error, phenotype.kin.Away, phenotype.echo.Unwritten } {
         let own = if seen.before is .Some(before) { phenotype.kin.store_of(plan, before.user) } else { phenotype.echo.nursery(plan) }
         let .Some(store) = own else { return .None }
+        if graft.bearer.is_kerberos(store) && password.is_some() && !phenotype.echo.takes_password_here(store.component) { fail phenotype.echo.Unwritten.ReadOnly }
         if !is_ldap(store) { return .None }
         graft.weave.reflect_in(plan, store, seen, password) catch {
             graft.store.Misfit { why, .. } => fail away(plan, store, why),

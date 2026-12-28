@@ -1,0 +1,107 @@
+/// Users who come with Kerberos: with a ticket, or with a password that the KDC checks. A store of the kind `kerberos` has
+/// no directory, so all that it knows about somebody is the principal.
+namespace graft.bearer
+
+priv fn config_of(store: marrow.kin.Store) -> std.BTreeMap<str, Vec<str>> { store.component.config.clone() ?? std.BTreeMap.new() }
+
+priv fn settings_of(store: marrow.kin.Store) -> valve.Settings fails { graft.store.Misfit } { valve.Settings.from_config(config_of(store)) catch { problem => fail graft.store.Misfit { why: "$problem" } } }
+
+fn is_kerberos(store: marrow.kin.Store) -> bool { store.component.provider_id == .Some("kerberos") }
+
+/// Whether the KDC checks the passwords of this directory.
+fn asks_kdc(store: marrow.kin.Store) -> bool { valve.Uses.of_ldap(config_of(store)).passwords }
+
+/// The user of a ticket. A directory is asked every time, because it may have given the principal to somebody else.
+fn recognize_in(plan: phenotype.plan.Plan, store: marrow.kin.Store, bearer: phenotype.kin.Bearer) -> Option<plasma.User> needs { graft.kinship.Tools }
+    fails { sql.Error, graft.store.Misfit }
+{
+    let settings = settings_of(store)?
+    // The ticket may have come in through another store, which allows other realms.
+    if !settings.allows(bearer.realm) { return .None }
+    let principal = valve.Principal { name: bearer.name.clone(), realm: bearer.realm.clone() }
+    if is_kerberos(store) { return welcome(plan, store, settings, principal)? }
+    let o = graft.kinship.open(plan, store)?
+    let filter = settings.user_filter(principal, o.rules.username_attribute) ?? return .None
+    graft.kinship.fetch(plan, o, o.rules.search([filter]))?
+}
+
+/// Asks the KDC for somebody whom the database does not have.
+fn seek_in(plan: phenotype.plan.Plan, store: marrow.kin.Store, clue: phenotype.kin.Clue) -> Option<plasma.User> needs { graft.kinship.Tools }
+    fails { sql.Error, graft.store.Misfit }
+{
+    let .Username(name) = clue else { return .None }
+    let settings = settings_of(store)?
+    let found = graft.Conduit.name_at_kdc(settings, name) catch { trocar.Busy {} => fail crowded(), problem => fail graft.store.Misfit { why: "$problem" } }
+    let principal = found ?? return .None
+    welcome(plan, store, settings, principal)?
+}
+
+priv fn crowded() -> graft.store.Misfit { graft.store.Misfit { why: "too many logins wait for other servers" } }
+
+/// The user of a store without a directory who has this principal. The first time, they get a row.
+priv fn welcome(plan: phenotype.plan.Plan, store: marrow.kin.Store, settings: valve.Settings, principal: valve.Principal) -> Option<plasma.User> needs { graft.kinship.Tools }
+    fails { sql.Error, graft.store.Misfit }
+{
+    if known_as(plan, store, principal)? is .Some(user) { return .Some(user) }
+    let change = newcomer(plan, store, settings, principal)?
+    let id = change.id.clone()
+    try { marrow.kin.settle(plan.realm_id, [change], stem.key.wall_ms())? } catch {
+        sql.Error.UniqueViolation => {
+            // Another replica may have been faster. Otherwise somebody else has the name or the address.
+            let own = known_as(plan, store, principal)?
+            if own.is_none() { graft.kinship.complain(plan.realm_id, store.component, "somebody else has the username or the email address of ${principal.to_text()}") }
+            return own
+        }
+        e => fail e,
+    }
+    marrow.user.find(plan.realm_id, id)?
+}
+
+priv fn known_as(plan: phenotype.plan.Plan, store: marrow.kin.Store, principal: valve.Principal) -> Option<plasma.User> needs { sql.Db } fails { sql.Error } {
+    for user in marrow.kin.find_by_attribute(plan.realm_id, graft.mapper.KERBEROS_PRINCIPAL, principal.to_text())? { if user.federation_link == store.component.id { return .Some(user.clone()) } }
+    .None
+}
+
+/// The row of a new user. Keycloak guesses the address, so it does not count as verified. In another realm the same name is
+/// somebody else, so the username has the realm there.
+priv fn newcomer(plan: phenotype.plan.Plan, store: marrow.kin.Store, settings: valve.Settings, principal: valve.Principal) -> marrow.kin.Change needs { sql.Db, std.sys.Random }
+    fails { sql.Error, graft.store.Misfit }
+{
+    let address = plasma.java.lower("${principal.name}@${principal.realm}")
+    let is_home = std.text.eq_ignore_ascii_case(principal.realm, settings.realm)
+    let actions = plan.default_actions.clone()
+    if graft.store.is_on(store.component, "updateProfileFirstLogin") {
+        if plan.rules.update_email && !actions.contains("UPDATE_EMAIL") { actions.push("UPDATE_EMAIL") }
+        if !actions.contains("UPDATE_PROFILE") { actions.push("UPDATE_PROFILE") }
+    }
+    let attributes = std.BTreeMap.new<str, Vec<str>>()
+    attributes.insert(graft.mapper.KERBEROS_PRINCIPAL.clone(), [principal.to_text()])
+    let id = graft.store.new_id()?
+    let user = plasma.User {
+        id: .Some(id.clone()), username: .Some(if is_home { plasma.java.lower(principal.name) } else { address.clone() }), email: .Some(address), enabled: .Some(true), email_verified: .Some(false),
+        attributes: .Some(move attributes), federation_link: store.component.id.clone(), required_actions: .Some(actions),
+    }
+    let wanted = graft.kinship.Wanted.none()
+    if plan.default_role is .Some(own) { wanted.given_roles.push(own.clone()) }
+    wanted.given_groups.append_move(plan.default_groups.clone())
+    let change = marrow.kin.Change { id, user, is_new: true }
+    graft.kinship.grant(plan.realm_id, wanted, marrow.kin.Bond {}, mut change)?
+    change
+}
+
+/// Checks a password at the KDC.
+fn prove_in(plan: phenotype.plan.Plan, store: marrow.kin.Store, user: plasma.User, password: str) -> phenotype.kin.Proof needs { graft.Conduit, std.Log } fails { graft.store.Misfit } {
+    let principal = ((user.attributes ?? std.BTreeMap.new()).get_cloned(graft.mapper.KERBEROS_PRINCIPAL) ?? []).get_cloned(0)
+    if is_kerberos(store) && (principal.is_none() || !valve.Uses.of_kerberos(config_of(store)).passwords) { return .Wrong }
+    let name = principal ?? user.username.clone() ?? return .Wrong
+    let settings = settings_of(store)?
+    let verdict = graft.Conduit.vouch(settings, name, password) catch { trocar.Busy {} => fail crowded(), problem => fail graft.store.Misfit { why: "$problem" } }
+    match verdict {
+        .Match { .. } => .Right,
+        .Mismatch { reason } => {
+            let why = "$reason"
+            if reason != .Wrong { std.Log.info("a Kerberos server refused a user", [.Str("hemlock.realm_id", plan.realm_id), .Str("hemlock.user_id", user.id ?? ""), .Str("reason", why)]) }
+            .Wrong
+        }
+    }
+}
