@@ -22,7 +22,7 @@ Hemlock is at an early stage and is not ready for production. There is no releas
 | Realm files | `hemlock import`, `hemlock export` and `start --import-realm` for whole realms, also from older Keycloak versions. `hemlock apply` with files for keycloak-config-cli, for the objects that the admin API covers | Logins with imported SAML and social identity providers, and with user stores |
 | User directories | Nothing | Users from LDAP and Kerberos |
 | Organizations | Nothing | All of it |
-| Authorization services | Resources, scopes, policies, permissions, evaluation and settings through the [admin API](packages/serum/README.md#authorization-services) and realm files | UMA, AuthZEN |
+| Authorization services | Resources, scopes, policies, permissions, evaluation and settings through the [admin API](packages/serum/README.md#authorization-services) and realm files. [UMA 2.0](packages/vein/README.md#uma-20) tickets, grants and protection API | AuthZEN |
 
 At each start, Hemlock logs the features that Keycloak has on by default and Hemlock doesn't have yet. The [parity list](docs/parity/README.md) has the status of every endpoint, option and feature.
 

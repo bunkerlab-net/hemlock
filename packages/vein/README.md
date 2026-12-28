@@ -119,6 +119,35 @@ The session of the ID token ends, and the one of the browser too if it is anothe
 
 `vein.farewell.end` removes a session and stores the event in one transaction, and hands a notice for each client in the session to `Herald`. Only the request that removed the session does that, so each client hears once. Eight tasks of the server deliver the notices, at most two at the same time to one client, and each may take 5 seconds. Nobody who signs out waits for them.
 
+## UMA 2.0
+
+To [protect a client](../serum/README.md#authorization-services), enable authorization services.
+`GET /realms/{realm}/.well-known/uma2-configuration` lists the endpoints.
+
+For example, a resource server called `books` protects a document. Its service account gets a
+protection API token with the `client_credentials` grant. Use that bearer token for the following
+requests under `/realms/{realm}/authz/protection`:
+
+1. Register the document with `POST resource_set`. Send `{"name":"plan","ownerManagedAccess":true,"resource_scopes":[{"name":"read"}]}`.
+   Use the returned `_id` as `DOCUMENT_ID`.
+2. When an application asks for the document, send `[{"resource_id":"DOCUMENT_ID","resource_scopes":["read"]}]` to `POST permission`.
+   Return the `ticket` to the application in the `WWW-Authenticate: UMA` challenge.
+3. The application posts a form to `/realms/{realm}/protocol/openid-connect/token` with the user's bearer token,
+   `grant_type=urn:ietf:params:oauth:grant-type:uma-ticket` and `ticket=TICKET`. If the user needs approval,
+   the server returns `403` with `request_submitted`. Set `submit_request=false` to ask without applying.
+4. As the owner, find the request with `GET permission/ticket?resourceId=DOCUMENT_ID&granted=false`. Check the
+   requester and scope. To approve, send `{"id":"REQUEST_ID","granted":true}` to `PUT permission/ticket`.
+5. The application repeats step 3 and presents the new access token, the requesting party token (RPT), to `books`.
+   The resource server authenticates to `/realms/{realm}/protocol/openid-connect/token/introspect` and sends
+   `token=RPT&token_type_hint=requesting_party_token`. Check `active`, the audience and `permissions` for the
+   resource ID and scope. The application needs a new ticket after a successful exchange.
+
+To ask directly, send `audience=books` and repeat `permission=DOCUMENT_ID%23read` for each resource and scope.
+Set `response_mode=decision` for a decision or `response_mode=permissions` for a list. Omit `response_mode` for
+an RPT. Send an earlier RPT as `rpt` to request its permissions again alongside new ones. Confidential clients
+can push claims as a base64url-encoded JSON object of string lists in `claim_token` with
+`claim_token_format=urn:ietf:params:oauth:token-type:jwt`.
+
 Notices are kept in memory, at most 4,096 of them and at most 512 for one client. One that waits until its token has expired is not sent. A server that stops spends up to 5 seconds on those that wait, and a server that crashes loses them. The sessions are over in either case, so refresh tokens and introspection fail at once, and an access token lasts until it expires. Each notice that a client did not take is in the log with the reason, and `hemlock_logout_notices_lost_total` counts it. Nothing is sent twice, because the client may have done its work before a connection broke.
 
 ### Orders of an administrator

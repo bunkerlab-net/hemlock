@@ -1,0 +1,251 @@
+/// UMA permission grants. A ticket names a resource server independently of the requester.
+namespace vein.uma
+
+const GRANT: str = "urn:ietf:params:oauth:grant-type:uma-ticket"
+priv const JWT: str = "urn:ietf:params:oauth:token-type:jwt"
+priv const IDENTITY: str = "http://openid.net/specs/openid-connect-core-1_0.html#IDToken"
+priv const MAX: u64 = 2000
+
+struct Guest {
+    plan: vein.plan.Plan,
+    claims: vein.claim.Claims,
+    login: vein.mapper.Login,
+    who: lymph.Identity,
+    proof: vein.proof.Proof,
+}
+
+fn ticket_key(text: str) -> str { "uma:$text" }
+
+priv fn invalid() -> vein.Refusal { vein.bad_grant("Invalid bearer token", "invalid_token") }
+priv fn bad(detail: str) -> vein.Refusal { vein.refuse("invalid_request", detail, "invalid_request") }
+priv fn denied(error: str, detail: str) -> vein.Refusal { vein.Refusal { status: 403, error: error.clone(), description: detail.clone(), event: error.clone() } }
+
+fn authenticate(stay: hilum.Stay, niche: stem.key.Niche, brought: vein.proof.Brought, now: i64) -> Guest
+    needs { sql.Db, aorta.Genome, vein.badge.Ward, std.Log, std.sys.Clock, std.sys.Random } fails { sql.Error, clot.Error, vein.Refusal } {
+    let address = vein.realm.address_of(stay)
+    let realm = stay.estate.id
+    let claims = vein.check.read(niche, address, realm, stay.estate.version, brought.token)? ?? fail invalid()
+    let plan = vein.plan.find(realm, claims.client_id ?? "")? ?? fail invalid()
+    let proof = vein.proof.of_token(stay, plan.client, claims, brought, now)?
+    let login = vein.check.accept(address, plan, claims, now, proof)?
+    let who = lymph.Identity.of_token(realm, login.bearer.user.id ?? "", std.json.Value.parse(claims.encode()) ?? fail invalid())?
+    Guest { plan, claims, login, who, proof }
+}
+
+priv fn identify(stay: hilum.Stay, niche: stem.key.Niche, form: Vec<(str, str)>, mut report: hilum.Report, now: i64) -> Guest
+    needs { Tools } fails { sql.Error, clot.Error, vein.Refusal, aorta.Fault } {
+    if vein.proof.brought_by(stay.visit) is .Some(brought) { return authenticate(stay, niche, brought, now)? }
+    let shared = vein.badge.identify(stay, form, mut report, now)?
+    defer std.sync.Shared.release(move shared)
+    let plan = std.sync.Shared.with(shared, { p => p.clone() })
+    let identity = vein.badge.first(form, "claim_token_format") ?? IDENTITY
+    let subject = if identity == IDENTITY && vein.badge.first(form, "claim_token").is_some() { vein.badge.first(form, "claim_token") } else { vein.badge.first(form, "subject_token") }
+    if subject is .Some(text) {
+        if identity == IDENTITY && vein.badge.first(form, "claim_token").is_some() {
+            let address = vein.realm.address_of(stay)
+            let claims = vein.check.read(niche, address, stay.estate.id, stay.estate.version, text)? ?? fail invalid()
+            if claims.type != .Some("ID") || !claims.audience.contains(plan.client_id()) || claims.client_id != .Some(plan.client_id()) || claims.session_id.is_none() { fail invalid() }
+            let proof = vein.proof.of_request(stay, vein.has_flag(plan.client, vein.proof.WANTS_KEY), now)?
+            let login = vein.check.accept_identity(address, plan, claims, now, proof)?
+            let who = lymph.Identity.of_token(stay.estate.id, login.session.user_id, std.json.Value.parse(claims.encode()) ?? fail invalid())?
+            return Guest { plan, login, claims, who, proof }
+        }
+        let guest = authenticate(stay, niche, vein.proof.Brought { token: text.clone(), is_signed: false }, now)?
+        if guest.plan.key() != plan.key() { fail invalid() }
+        return guest
+    }
+    let proof = vein.proof.of_request(stay, vein.has_flag(plan.client, vein.proof.WANTS_KEY), now)?
+    let address = vein.realm.address_of(stay)
+    let login = vein.session.service(address, plan, "", stay.visit.caller.address, now)?
+    let draft = vein.mapper.draft(plan, login, "", false, .None)?
+    let claims = vein.token.access(address, plan, login, mut draft, .ClientCredentials, now)?
+    let who = lymph.Identity.of_token(stay.estate.id, login.bearer.user.id ?? "", std.json.Value.parse(claims.encode()) ?? fail invalid())?
+    Guest { plan, login, claims, who, proof }
+}
+
+bundle Tools = { sql.Db, aorta.Genome, vein.Shelf, vein.badge.Ward, hilum.Memory, hilum.Trail, cannula.Cannula, spleen.Vault, std.Log, std.sys.Clock, std.sys.Random }
+
+fn answer(stay: hilum.Stay, form: Vec<(str, str)>, mut report: hilum.Report, now: i64) -> aorta.Reply needs { Tools } fails { aorta.Fault } {
+    let niche = hilum.Memory.niche()
+    defer niche.close()
+    let cors = vein.counter.open_cors()
+    try {
+        let guest = identify(stay, niche, form, mut report, now)?
+        cors = vein.counter.cors_for(stay, guest.plan.client)
+        stay.visit.check_origin(cors)?
+        report.client(guest.plan.client_id())
+        report.user(guest.who.user_id)
+        if !guest.login.is_transient { report.session(guest.login.session) }
+        let body = authorize(stay, niche, guest, form, now)?
+        stay.record(report)?
+        let reply = aorta.Reply.text(200, move body)
+        reply.media = "application/json"
+        stay.visit.with_cors(stay.guarded(move reply), cors)
+    } catch {
+        vein.Refusal { status, error, description, event } => vein.counter.refused(stay, mut report, vein.Refusal { status, error, description, event }, .None, cors)?,
+        lymph.Refused { status, error, error_message, error_description } => vein.counter.refused(stay, mut report, vein.Refusal { status: status.to_i64(), error: error ?? "invalid_request", description: error_description ?? error_message ?? "", event: "invalid_request" }, .None, cors)?,
+        lymph.Undecided { reason } => fail vein.counter.broken(stay, reason),
+        aorta.Fault { status, error, description } => fail aorta.Fault { status, error, description },
+        clot.Error.NoEntropy | clot.Error.BadKey { .. } | clot.Error.BadSignature | clot.Error.BadToken { .. } | clot.Error.Undecryptable | clot.Error.Unsupported { .. }
+            | clot.Error.BadCredential { .. } | clot.Error.Fault | std.os.Errno { .. } | stem.Refused { .. } => fail aorta.Fault.internal(),
+        problem => fail hilum.trouble(stay.visit, problem),
+    }
+}
+
+fn permissions(grants: Vec<lymph.court.Grant>, claims: std.BTreeMap<str, Vec<str>>, names: bool) -> vein.claim.Claim {
+    .List([vein.claim.Claim.parse(g.json(claims, names)) ?? .Null for g in grants])
+}
+
+priv fn pushed(guest: Guest, form: Vec<(str, str)>) -> std.BTreeMap<str, Vec<str>> fails { vein.Refusal } {
+    let .Some(text) = vein.badge.first(form, "claim_token") else { return std.BTreeMap.new() }
+    let format = vein.badge.first(form, "claim_token_format") ?? IDENTITY
+    if format == IDENTITY { return std.BTreeMap.new() }
+    if format != JWT { fail bad("Claim token format [$format] not supported") }
+    if guest.plan.client.public_client == .Some(true) { fail denied("invalid_grant", "Public clients are not allowed to send claims") }
+    let bytes = std.enc.base64_decode_vec(text, .UrlNoPad) catch { _ => fail bad("Invalid claims") }
+    let body = std.bytes.to_str(bytes) ?? fail bad("Invalid claims")
+    let claims = plasma.decode<std.BTreeMap<str, Vec<str>>>(body) ?? fail bad("Invalid claims")
+    for key in claims.keys_cloned() { if key.starts_with("kc.") { let _ = claims.remove(key) } }
+    claims
+}
+
+priv fn invalid_ticket() -> vein.Refusal { denied("invalid_ticket", "Invalid permission ticket.") }
+priv fn granted(grants: Vec<lymph.court.Grant>, wish: lymph.Wish) -> bool {
+    grants.any({ grant =>
+        (grant.id ?? "") == wish.resource && !wish.scopes.any({ scope => !grant.scopes.contains(scope) })
+    })
+}
+
+
+priv fn items(list: vein.claim.Claim) -> Vec<vein.claim.Claim> { if list is .List(values) { values.clone() } else { [] } }
+
+priv fn prior(wanted: vein.claim.Claim) -> Vec<lymph.Wish> fails { vein.Refusal } {
+    let wishes: Vec<lymph.Wish> = []
+    for item in items(wanted) {
+        if wishes.len() >= MAX { fail bad("Too many permissions") }
+        wishes.push(lymph.Wish { resource: item.field("rsid").word(), scopes: [s.word() for s in items(item.field("scopes"))] })
+    }
+    wishes
+}
+
+priv fn authorize(stay: hilum.Stay, niche: stem.key.Niche, guest: Guest, form: Vec<(str, str)>, now: i64) -> str needs { Tools }
+    fails { sql.Error, clot.Error, stem.Refused, std.os.Errno, vein.Refusal, lymph.Refused, lymph.Undecided } {
+    let realm = stay.estate.id
+    let target = vein.badge.first(form, "audience") ?? ""
+    let ticket = vein.badge.first(form, "ticket")
+    let claims = pushed(guest, form)?
+    let wishes: Vec<lymph.Wish> = []
+    let server = ""
+    let limit = MAX
+    if vein.badge.first(form, "response_permissions_limit") is .Some(text) {
+        let n = phenotype.number.parse_int(text) ?? fail bad("Invalid response_permissions_limit")
+        if n >= 0 { limit = std.num.min(MAX, n.to_u64()) }
+    }
+    if ticket is .Some(text) {
+        let slot = marrow.once.peek(realm, ticket_key(text))? ?? fail invalid_ticket()
+        let token = vein.claim.Claim.parse(vein.note(slot.notes, "ticket")) ?? fail invalid_ticket()
+        server = vein.note(slot.notes, "server")
+        let name = token.field("azp").word()
+        if !target.is_empty() && target != name { fail invalid_ticket() }
+        target = name
+        wishes = prior(token.field("permissions"))?
+        if token.field("claims") is .Map(fields) {
+            fields.for_each { key, values => claims.insert(key.clone(), [item.word() for item in items(values)]) }
+        }
+    }
+    if target.is_empty() { fail bad("You must provide the issuedFor") }
+    let client = marrow.client.glance(realm, target)? ?? fail bad("Unknown resource server id: [$target]")
+    if client.enabled == .Some(false) { fail bad("Resource server client is disabled: [$target]") }
+    if (client.protocol ?? vein.PROTOCOL) != vein.PROTOCOL { fail bad("Resource server client does not use the OpenID Connect protocol: [$target]") }
+    if ticket.is_some() && client.id != .Some(server.clone()) { fail invalid_ticket() }
+    server = client.id.clone() ?? ""
+    if ticket.is_none() {
+        let texts = [pair.1.clone() for pair in form if pair.0 == "permission"]
+        let format = vein.badge.first(form, "permission_resource_format") ?? "id"
+        wishes = match format {
+            "uri" => lymph.wishes_by_uri(realm, server, texts, vein.is_true(vein.badge.first(form, "permission_resource_matching_uri") ?? ""), .Some(limit.to_i32()))?,
+            "id" => lymph.wishes(texts)?,
+            _ => fail bad("Invalid permission_resource_format"),
+        }
+        if !texts.is_empty() && wishes.is_empty() { fail denied("access_denied", "not_authorized") }
+    }
+    let rpt = vein.badge.first(form, "rpt")
+    let requested = wishes.len()
+    let previous: Vec<lymph.Wish> = []
+    if rpt is .Some(text) {
+        let failure = denied("invalid_rpt", "Invalid requesting party token")
+        let old = vein.check.read(niche, vein.realm.address_of(stay), realm, stay.estate.version, text)? ?? fail failure
+        if !old.audience.contains(target) || old.client_id != guest.claims.client_id || !old.other.contains("authorization") { fail failure }
+        let login = vein.check.accept(vein.realm.address_of(stay), guest.plan, old, now, guest.proof)?
+        if login.bearer.user.id != guest.login.bearer.user.id { fail failure }
+        previous = prior((old.other.get_cloned("authorization") ?? .Null).field("permissions"))?
+        for own in previous {
+            if wishes.find_index({ item => item.resource == own.resource }) is .Some(i) {
+                for scope in own.scopes { if !wishes[i].scopes.contains(scope) { wishes[i].scopes.push(scope.clone()) } }
+            } else { wishes.push(own.clone()) }
+        }
+    }
+    let request = lymph.Request { realm: stay.estate.name.clone(), address: stay.visit.caller.address.clone(), user_agent: stay.visit.header("User-Agent"), now }
+    let context = request.attributes(guest.who, claims)
+    let all = wishes.is_empty() && ticket.is_none() && rpt.is_none()
+    let extra = vein.words(vein.badge.first(form, "scope") ?? "")
+    let grants = if all { lymph.decide_all(realm, server, guest.who.clone(), move context, .Some(limit))? }
+        else { lymph.decide(realm, server, guest.who.clone(), move context, wishes, extra, .Some(limit))? }
+    let submit = ticket.is_some() && vein.is_true(vein.badge.first(form, "submit_request") ?? "true")
+    if ticket.is_some() || all { resolve_shares(realm, server, guest.who.user_id, wishes, all, submit, limit, mut grants)? }
+    if grants.is_empty() || (rpt.is_some() && wishes.view_of()[..requested].any({ wish => !granted(grants, wish) })) {
+        fail denied("access_denied", if submit { "request_submitted" } else { "not_authorized" })
+    }
+    let names = vein.is_true(vein.badge.first(form, "response_include_resource_name") ?? "true")
+    let upgraded = rpt.is_some() && !previous.any({ old => !granted(grants, old) })
+    let result = match vein.badge.first(form, "response_mode") ?? "" {
+        "decision" => "{\"result\":true}",
+        "permissions" => permissions(grants, claims, names).json(),
+        "" => vein.grant.rpt(niche, vein.realm.address_of(stay), guest, target, permissions(grants, claims, names), upgraded, now)?,
+        _ => fail bad("Invalid response_mode"),
+    }
+    if ticket is .Some(text) && marrow.once.consume(realm, ticket_key(text))?.is_none() { fail invalid_ticket() }
+    result
+}
+
+priv fn resolve_shares(realm: str, server: str, user: str, wishes: Vec<lymph.Wish>, all: bool, submit: bool, limit: u64, mut grants: Vec<lymph.court.Grant>)
+    needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, vein.Refusal } {
+    let ids = [w.resource.clone() for w in wishes if !w.resource.is_empty()]
+    if !all && ids.is_empty() { return }
+    let filter = marrow.sharing.Filter { requester: .Some(user.clone()), granted: .Some(true) }
+    let known = marrow.sharing.list(realm, server, filter, marrow.Page { max: .Some(2001) })?
+    if known.len() > MAX { fail bad("Too many permissions") }
+    for own in known {
+        if !all && !wishes.any({ w => w.resource == own.resource && (w.scopes.is_empty() || w.scopes.contains(own.scope_name ?? "")) }) { continue }
+        if grants.find_index({ g => g.id == .Some(own.resource.clone()) }) is .Some(i) {
+            if own.scope_name is .Some(name) && !grants[i].scopes.contains(name) { grants[i].scopes.push(name.clone()) }
+        } else if grants.len() < limit {
+            grants.push(lymph.court.Grant { id: .Some(own.resource.clone()), name: .Some(own.resource_name.clone()), scopes: if own.scope_name is .Some(name) { [name.clone()] } else { [] } })
+        }
+    }
+    if !submit || ids.is_empty() { return }
+    let items = marrow.authorization.resources(realm, server, marrow.authorization.ResourceFilter { ids: .Some(ids) }, marrow.Page.all())?
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            let written: u64 = 0
+            for item in items {
+                if item.owner_managed_access != .Some(true) { continue }
+                let .Some(guardian) = item.owner else { continue }
+                let owner = guardian.id ?? ""
+                if owner == user { continue }
+                let key = item.id ?? ""
+                if item.scopes.is_empty() && !grants.any({ g => g.id == item.id }) {
+                    let _ = marrow.sharing.offer(realm, server, key, owner, user, .None, false)?
+                    continue
+                }
+                for scope in item.scopes {
+                    let name = scope.name ?? ""
+                    if !wishes.any({ w => w.resource == key && (w.scopes.is_empty() || w.scopes.contains(name)) }) || grants.any({ g => g.id == item.id && g.scopes.contains(name) }) { continue }
+                    written += 1
+                    if written > MAX { fail bad("Too many permissions") }
+                    let _ = marrow.sharing.offer(realm, server, key, owner, user, scope.id, false)?
+                }
+            }
+        }
+    })?
+}
