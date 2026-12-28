@@ -14,6 +14,8 @@ source_hash=$(
 )
 case "${1:-}" in
     --test)
+        # These tests link the desktop libraries of the machine, which the Clang from mise doesn't see.
+        if [ -x /usr/bin/clang ]; then export BLOOD_CC=/usr/bin/clang; fi
         cd console
         blood pkg fetch
         git diff --exit-code package.lock
