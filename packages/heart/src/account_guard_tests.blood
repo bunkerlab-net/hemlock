@@ -1,0 +1,345 @@
+/// What the account API refuses, what it writes down, and what it costs.
+namespace heart
+
+priv const RIGHTS: [str; 7] = ["view-profile", "view-groups", "view-applications", "view-consent", "manage-consent", "manage-account-links", "delete-account"]
+
+/// The realm of [[patients]] with one more user for each role, called like the role.
+priv fn wards() needs { Post } fails { sql.Error } {
+    patients()
+    let client = marrow.client.find_by_client_id("clinic", "account")? ?? plasma.Client {}
+    for role in RIGHTS {
+        marrow.user.create("clinic", "id-$role", plasma.User { username: .Some(role.clone()), email: .Some("$role@example.org"), first_name: .Some("A"), last_name: .Some("B"), enabled: .Some(true) }, stem.key.wall_ms())?
+        let own = marrow.role.find_by_name("clinic", client.id.clone(), role)? ?? plasma.Role {}
+        marrow.user.add_role("clinic", "id-$role", own.id ?? "")?
+        for stored in marrow.credential.list("clinic", "id-bea", "password")? {
+            marrow.credential.create("clinic", "id-$role", "pw-$role", plasma.Credential { type: .Some("password"), secret_data: stored.secret_data.clone(), credential_data: stored.credential_data.clone() }, stem.key.wall_ms())?
+        }
+    }
+}
+
+/// The last event of a type, as `key=value` in order. It begins with the error, if there is one.
+priv fn last_event(type: str) -> str needs { sql.Db } fails { sql.Error } {
+    let all = marrow.event.search("clinic", marrow.event.Filter { ascending: true }, marrow.Page.all())?
+    let out = "none"
+    for own in all {
+        if own.type != .Some(type.clone()) && own.type != .Some("${type}_ERROR") { continue }
+        out = own.error.clone() ?? ""
+        let details = own.details ?? std.BTreeMap.new()
+        for key in details.keys_cloned() { out.push(" $key=${(details.get_cloned(key) ?? .None) ?? ""}") }
+    }
+    out.trim().clone()
+}
+
+priv const EVERYTHING: [(str, str, str); 20] = [
+    ("GET", "", "view-profile"), ("POST", "", ""), ("GET", "/groups", "view-groups"), ("GET", "/applications", "view-applications"),
+    ("GET", "/applications/app/consent", "view-consent manage-consent"), ("POST", "/applications/app/consent", "manage-consent"), ("PUT", "/applications/app/consent", "manage-consent"),
+    ("DELETE", "/applications/nobody/consent", "manage-consent"), ("DELETE", "/applications/nobody/sessions", ""), ("GET", "/credentials", "view-profile"), ("DELETE", "/credentials/x", ""),
+    ("PUT", "/credentials/x/label", ""), ("GET", "/sessions", "view-profile"), ("GET", "/sessions/devices", "view-profile"), ("DELETE", "/sessions/x", ""), ("DELETE", "/sessions", ""),
+    ("GET", "/linked-accounts", "view-profile"), ("GET", "/linked-accounts/kin", ""), ("DELETE", "/linked-accounts/kin", ""), ("GET", "/supportedLocales", "*"),
+]
+
+/// Each role opens its own part, and nothing else.
+priv fn roles() -> Vec<str> needs { Post } fails { sql.Error } {
+    let f = Findings {}
+    wards()?
+    for role in RIGHTS {
+        let who = account_for(role)
+        for (method, path, open) in EVERYTHING {
+            let got = who.ask(method, path, if method == "POST" || method == "PUT" { "{\"grantedScopes\":[]}" } else { "" })
+            let is_open = open == "*" || std.text.split(open, " ").contains(role)
+            f.hold("$role at $method $path: ${got.status}", (got.status != 403) == is_open && got.status != 401)
+        }
+    }
+    f.all
+}
+
+/// Who is no user at a browser, or not any more.
+priv fn strangers() -> Vec<str> needs { Post } fails { sql.Error, marrow.client.Unsupported } {
+    let f = Findings {}
+    wards()?
+    f.see("no token", "${(call_outside("GET", "/realms/clinic/account", "Accept: application/json", "") ?? Heard {}).status}", "401")
+    let ada = account_for("ada")
+    f.see("a changed token", "${SelfService { token: "${ada.token[..ada.token.len() - 6]}AAAAAA" }.ask("GET", "").status}", "401")
+    marrow.client.create("clinic", "id-robot", plasma.Client {
+        client_id: .Some("robot"), enabled: .Some(true), protocol: .Some("openid-connect"), secret: .Some("s3cret"), service_accounts_enabled: .Some(true), direct_access_grants_enabled: .Some(true),
+        full_scope_allowed: .Some(true), attributes: .Some(settings_with([("standard.token.exchange.enabled", .Some("true")), ("client.use.lightweight.access.token.enabled", .Some("true"))])),
+    })?
+    // A lightweight token names no roles. The server looks them up.
+    let light = token_by("grant_type=password&username=ada&password=pw&scope=openid")
+    f.hold("no lightweight token: $light", light.contains("."))
+    f.see("a lightweight token", "${SelfService { token: light.clone() }.ask("GET", "").status}", "200")
+    f.see("a lightweight token of somebody without a role", "${SelfService { token: token_by("grant_type=password&username=delete-account&password=pw&scope=openid") }.ask("GET", "").status}", "403")
+    // The setting of the client can change while its tokens are out.
+    marrow.client.update("clinic", "id-robot", plasma.Client { attributes: .Some(settings_with([("client.use.lightweight.access.token.enabled", .Some("false"))])) })?
+    marrow.realm.touch("clinic")?
+    f.see("a lightweight token after the setting is off", "${SelfService { token: light }.ask("GET", "").status}", "200")
+    // A token that somebody made for another client is not for this API.
+    let reader = marrow.role.find_by_name("clinic", (marrow.client.find_by_client_id("clinic", "broker")? ?? plasma.Client {}).id.clone(), "read-token")? ?? plasma.Role {}
+    marrow.user.add_role("clinic", "id-ada", reader.id ?? "")?
+    let whole = token_by("grant_type=password&username=ada&password=pw&scope=openid")
+    let narrow = token_by("grant_type=urn:ietf:params:oauth:grant-type:token-exchange&subject_token=$whole&subject_token_type=urn:ietf:params:oauth:token-type:access_token&audience=broker")
+    let payload = if (try clot.Jws.parse(narrow)) is .Ok(own) { std.text.from_utf8_lossy(own.unverified_payload()) } else { "{}" }
+    let named = vein.claim.Claims.parse(payload) catch { _ => vein.claim.Claims {} }
+    f.see("the audience of a token for another client: $narrow", std.text.join(named.audience, ","), "broker")
+    f.see("a token for another client", "${SelfService { token: narrow }.ask("GET", "").status}", "401")
+    let robot = marrow.user.find_service_account("clinic", "id-robot")?
+    if robot is .None {
+        marrow.user.create("clinic", "id-service", plasma.User { username: .Some("service-account-robot"), enabled: .Some(true), service_account_client_id: .Some("id-robot") }, stem.key.wall_ms())?
+    }
+    let manager = marrow.role.find_by_name("clinic", (marrow.client.find_by_client_id("clinic", "account")? ?? plasma.Client {}).id.clone(), "manage-account")? ?? plasma.Role {}
+    if marrow.user.find_service_account("clinic", "id-robot")? is .Some(own) { marrow.user.add_role("clinic", own.id ?? "", manager.id ?? "")? }
+    f.see("a service account", "${SelfService { token: token_by("grant_type=client_credentials") }.ask("GET", "").status}", "401")
+    marrow.user.update("clinic", "id-ada", plasma.User { enabled: .Some(false) })?
+    f.see("a disabled user", "${ada.ask("GET", "").status}", "401")
+    f.all
+}
+
+priv fn settings_with(pairs: [(str, Option<str>)]) -> std.BTreeMap<str, Option<str>> {
+    let out = std.BTreeMap.new<str, Option<str>>()
+    for own in pairs { out.insert(own.0.clone(), own.1.clone()) }
+    out
+}
+
+priv fn token_by(form: str) -> str needs { Post } {
+    let body = "client_id=robot&client_secret=s3cret&$form"
+    let heard = call_outside("POST", "/realms/clinic/protocol/openid-connect/token", "Content-Type: application/x-www-form-urlencoded\nContent-Length: ${body.len()}", body) ?? Heard {}
+    let own = text_at(std.json.Value.parse(heard.body) ?? .Null, "access_token")
+    if own.is_empty() { heard.body } else { own }
+}
+
+/// Every change has an event with the facts of Keycloak, and so has a refusal about a client.
+priv fn chronicle() -> Vec<str> needs { Post } fails { sql.Error } {
+    let f = Findings {}
+    wards()?
+    let ada = account_for("ada")
+    marrow.credential.create("clinic", "id-ada", "phone", plasma.Credential {
+        type: .Some("otp"), user_label: .Some("old"), secret_data: .Some(r#"{"value":"sensitive"}"#), credential_data: .Some(r#"{"subType":"totp","digits":6,"period":30,"algorithm":"HmacSHA1"}"#),
+    }, stem.key.wall_ms())?
+    let _ = ada.ask("DELETE", "/credentials/phone")
+    f.see("a removed credential", last_event("REMOVE_CREDENTIAL")?, "credential_type=otp credential_user_label=old selected_credential_id=phone")
+    f.see("a removed device", last_event("REMOVE_TOTP")?, "credential_type=otp credential_user_label=old selected_credential_id=phone")
+    let why = "client_not_found reason=No client with clientId: nobody found."
+    for (method, path, type) in [("DELETE", "/applications/nobody/consent", "REVOKE_GRANT"), ("DELETE", "/applications/nobody/sessions", "LOGOUT"), ("POST", "/applications/nobody/consent", "GRANT_CONSENT"), ("PUT", "/applications/nobody/consent", "UPDATE_CONSENT")] {
+        let _ = ada.ask(method, path, if method == "DELETE" { "" } else { "{\"grantedScopes\":[]}" })
+        f.see("$method $path", last_event(type)?, why)
+    }
+    f.hold("a refusal without its text", ada.ask("DELETE", "/applications/nobody/consent").body.contains("\"errorMessage\":\"No client with clientId: nobody found.\""))
+    f.see("a label that is no text", "${ada.ask("PUT", "/credentials/x/label", "{").status}", "400")
+    f.see("a scope that is not there", "${ada.ask("POST", "/applications/app/consent", "{\"grantedScopes\":[{\"id\":\"nothing\"}]}").status}", "400")
+    f.hold("no event about the scope: ${last_event("GRANT_CONSENT")?}", last_event("GRANT_CONSENT")?.starts_with("invalid_scope"))
+
+    // The address of ada was verified. Nobody has verified the new one.
+    f.see("a new address", "${ada.ask("POST", "", r#"{"username":"ada","firstName":"A","lastName":"B","email":"other@example.org","emailVerified":true,"realmRoles":["admin"],"groups":["/x"],"requiredActions":[],"attributes":{"badge":["blue"]}}"#).status}", "204")
+    let own = marrow.user.find("clinic", "id-ada")? ?? plasma.User {}
+    f.hold("the address", own.email == .Some("other@example.org") && own.email_verified != .Some(true))
+    f.see("the change of the address", last_event("UPDATE_PROFILE")?, "context=ACCOUNT previous_email=ada@example.org updated_email=other@example.org")
+    f.see("the address of somebody else", "${ada.ask("POST", "", r#"{"username":"ada","firstName":"A","lastName":"B","email":"BEA@example.org","attributes":{"badge":["blue"]}}"#).status}", "409")
+    f.see("another name", "${ada.ask("POST", "", r#"{"username":"free","firstName":"A","lastName":"B","email":"other@example.org","attributes":{"badge":["blue"]}}"#).status}", "400")
+    // What only an administrator sees or sets stays as it is.
+    let after = marrow.user.find("clinic", "id-ada")? ?? plasma.User {}
+    let attributes = after.attributes ?? std.BTreeMap.new()
+    f.see("the name after that", after.username ?? "", "ada")
+    f.see("the hidden field", std.text.join(attributes.get_cloned("salary") ?? [], ","), "confidential")
+    f.see("the field of an administrator", std.text.join(attributes.get_cloned("badge") ?? [], ","), "blue")
+    for path in ["", "/linked-accounts", "/applications", "/sessions", "/credentials", "/groups"] { f.hold("a cache can keep $path", ada.ask("GET", path).header("cache-control").contains("no-")) }
+    f.all
+}
+
+priv const VISITS: u64 = 12
+
+/// The round trips of each request for a user with many sessions and applications.
+priv fn account_costs() -> Vec<str> needs { Post, Trips, std.sys.Stdio } fails { sql.Error, marrow.client.Unsupported } {
+    let f = Findings {}
+    wards()?
+    for i in 0..VISITS { marrow.client.create("clinic", "id-app$i", plasma.Client { client_id: .Some("app$i"), enabled: .Some(true), protocol: .Some("openid-connect"), always_display_in_console: .Some(true) })? }
+    let ada = account_for("ada")
+    let now = stem.key.wall_ms()
+    for i in 0..VISITS {
+        marrow.session.create(plasma.UserSession { id: "s$i", realm_id: "clinic", user_id: "id-ada", login_username: "ada", ip_address: "127.0.0.1", auth_method: "openid-connect", started_at: now, last_seen_at: now })?
+        marrow.session.enter_client("clinic", plasma.ClientSession { id: "c$i", user_session_id: "s$i", client_id: "id-app$i", started_at: now, last_seen_at: now, protocol: "openid-connect" })?
+    }
+    let _ = ada.ask("GET", "")
+    for (method, path, most) in [("GET", "", 10u64), ("GET", "/groups", 11), ("GET", "/credentials", 11), ("GET", "/sessions", 14), ("GET", "/sessions/devices", 15), ("GET", "/applications", 23), ("GET", "/linked-accounts", 13)] {
+        let before = Trips.count()
+        let status = ada.ask(method, path).status
+        let took = Trips.count() - before
+        std.sys.Stdio.eprintln("$method account$path: $took round trips")
+        f.hold("$method $path: $status with $took round trips", status == 200 && took <= most)
+    }
+    f.all
+}
+
+priv fn guard_scene(scene: str) -> Vec<str> needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, metrics.Error, aorta.Refusal, marrow.client.Unsupported, clot.Error } {
+    let genotype = aorta.Genotype.resolve(aorta.GeneTherapy {})?
+    provide {
+        std.Log.Null, pulse.Chart.Blank, pulse.Vitals.Live([], pulse.EventMeter {}), aorta.Genome.Of(genotype), hilum.Memory.Live,
+        hilum.Trail.Live(hilum.LogStyle {}, pulse.EventMeter {}), vein.Shelf.Live, antigen.Library.Live, antigen.Hemostat.Live(antigen.HemostatOptions.fit(2, 8), places()),
+        syringe.Syringe.Off, cannula.Cannula.Off,
+    } { match scene { "roles" => roles()?, "strangers" => strangers()?, "echoes" => echoes()?, "levels" => levels()?, "costs" => provide { Counting } { account_costs()? }, _ => chronicle()? } }
+}
+
+priv fn guard_account(scene: str) -> Vec<str> needs { std.sys.Host, std.os.Libc } fails { sql.Error, std.sys.IoError, std.os.Errno, metrics.Error, aorta.Refusal, marrow.client.Unsupported, clot.Error } {
+    let path = vial.sqlite(marrow.migrations())?
+    provide { sql.sqlite.Open(path, trusted: true) } { guard_scene(scene)? }
+}
+
+test "each role of the account API opens its own part" {
+    provide { std.sys.Host, std.os.Libc } { let wrong = guard_account("roles")?; if !wrong.is_empty() { std.test.fail_msg(std.text.join(wrong, "\n")) } }
+}
+
+test "the account API is for the users of its realm" {
+    provide { std.sys.Host, std.os.Libc } { let wrong = guard_account("strangers")?; if !wrong.is_empty() { std.test.fail_msg(std.text.join(wrong, "\n")) } }
+}
+
+test "the account API writes down each change and each refusal" {
+    provide { std.sys.Host, std.os.Libc } { let wrong = guard_account("chronicle")?; if !wrong.is_empty() { std.test.fail_msg(std.text.join(wrong, "\n")) } }
+}
+
+/// Who hears that ada leaves an application, while she has an offline session with it too.
+priv fn echoes() -> Vec<str> needs { Post } fails { sql.Error, marrow.client.Unsupported } {
+    let f = Findings {}
+    patients()
+    let app = (marrow.client.find_by_client_id("clinic", "app")? ?? plasma.Client {}).id ?? ""
+    marrow.client.update("clinic", app, plasma.Client { attributes: .Some(settings_with([("backchannel.logout.url", .Some("http://app.example/bye"))])) })?
+    marrow.realm.touch("clinic")?
+    let calls = std.sync.Shared.new_mutex(Vec.new<Call>())
+    defer std.sync.Shared.release_mutex(move calls)
+    // Keycloak tells nobody about an offline token that goes with a consent.
+    for (what, path, grants, want) in [("a revoked consent", "/applications/app/consent", true, "1"), ("no consent to revoke", "/applications/app/consent", false, "0"), ("the end of an application", "/applications/app/sessions", false, "2"), ("the end of all sessions", "/sessions?current=true", false, "2")] {
+        let ada = account_for("ada")
+        let now = stem.key.wall_ms()
+        marrow.session.create(plasma.UserSession { id: "far", realm_id: "clinic", user_id: "id-ada", offline: true, login_username: "ada", ip_address: "127.0.0.1", auth_method: "openid-connect", started_at: now, last_seen_at: now })?
+        marrow.session.enter_client("clinic", plasma.ClientSession { id: "far-app", user_session_id: "far", client_id: app.clone(), offline: true, started_at: now, last_seen_at: now, protocol: "openid-connect" })?
+        if grants { f.see("the consent", "${ada.ask("POST", "/applications/app/consent", "{\"grantedScopes\":[]}").status}", "200") }
+        provide { Scribe(Speech {}, calls) } { f.see(what, "${ada.ask("DELETE", path).status}", "204") }
+        let heard = std.sync.Shared.with_mutex(calls) { mut all => { let own = all.len(); all.clear(); own } }
+        f.see("the notices after $what", "$heard", want)
+        let life = marrow.session.Lifetimes { limits: (marrow.realm.settings("clinic")? ?? plasma.Realm {}).session_limits(), now }
+        f.hold("the offline session stays after $what", marrow.session.of_user("clinic", "id-ada", true, life)?.is_empty())
+        for own in marrow.session.of_user("clinic", "id-ada", false, life)? { let _ = marrow.session.delete("clinic", own.id, false)? }
+    }
+    f.all
+}
+
+/// Who may remove a device where the realm has levels, and who changes an address where that has a page of its own.
+priv fn levels() -> Vec<str> needs { Post } fails { sql.Error, clot.Error } {
+    let f = Findings {}
+    let flow = r#""browserFlow":"steps","flows":[{"alias":"steps","steps":[{"flow":"level forms","steps":[
+        {"flow":"one","is":"CONDITIONAL","steps":[{"step":"conditional-level-of-authentication","config":{"alias":"l1","loa-condition-level":"1","loa-max-age":"36000"}},{"step":"auth-username-password-form"}]},
+        {"flow":"two","is":"CONDITIONAL","steps":[{"step":"conditional-level-of-authentication","config":{"alias":"l2","loa-condition-level":"2","loa-max-age":"36000"}},{"step":"auth-otp-form"}]}]}]}],"#
+    let _ = ward("clinic", "$flow\"actions\":{\"UPDATE_EMAIL\":{\"enabled\":true}},", ["${someone("ada")},\"clientRoles\":{\"account\":[\"manage-account\"]}"])
+    for id in ["phone", "spare"] {
+        marrow.credential.create("clinic", "id-ada", id, plasma.Credential {
+            type: .Some("otp"), user_label: .Some(id.clone()), secret_data: .Some(r#"{"value":"12345678901234567890"}"#), credential_data: .Some(r#"{"subType":"totp","digits":6,"counter":0,"period":30,"algorithm":"HmacSHA1"}"#),
+        }, stem.key.wall_ms())?
+    }
+    let low = account_for("ada")
+    f.see("a device after a password alone", "${low.ask("DELETE", "/credentials/phone").status}", "403")
+    let person = Person { realm: "clinic" }
+    let _ = person.come("&acr_values=2")
+    let _ = person.fill([("username", "ada"), ("password", "pw")])
+    f.see("the login with a code", person.fill([("otp", device_code(0)?)]), "in")
+    let high = SelfService { token: person.token() }
+    f.see("the password", "${high.ask("DELETE", "/credentials/${marrow.credential.list("clinic", "id-ada", "password")?[0].id ?? ""}").status}", "400")
+    f.see("a device after a code", "${high.ask("DELETE", "/credentials/phone").status}", "204")
+    f.see("the devices", "${marrow.credential.list("clinic", "id-ada", "otp")?.len()}", "1")
+    f.see("another address", "${high.ask("POST", "", r#"{"username":"ada","firstName":"A","lastName":"B","email":"other@example.org"}"#).status}", "400")
+    f.see("the same address", "${high.ask("POST", "", r#"{"username":"ada","firstName":"Ann","lastName":"B","email":"ada@example.org"}"#).status}", "204")
+    let own = marrow.user.find("clinic", "id-ada")? ?? plasma.User {}
+    f.hold("the address after that", own.email == .Some("ada@example.org") && own.email_verified == .Some(true) && own.first_name == .Some("Ann"))
+    f.all
+}
+
+test "a device needs the login strength of its kind, and an address its own page" {
+    provide { std.sys.Host, std.os.Libc } { let wrong = guard_account("levels")?; if !wrong.is_empty() { std.test.fail_msg(std.text.join(wrong, "\n")) } }
+}
+
+test "clients hear of the sessions that a user ends in the account API" {
+    provide { std.sys.Host, std.os.Libc } { let wrong = guard_account("echoes")?; if !wrong.is_empty() { std.test.fail_msg(std.text.join(wrong, "\n")) } }
+}
+
+test "the account API takes few round trips however much a user has" {
+    provide { std.sys.Host, std.os.Libc } { let wrong = guard_account("costs")?; if !wrong.is_empty() { std.test.fail_msg(std.text.join(wrong, "\n")) } }
+}
+
+/// Sends a request with a token. `page` has the method, the path and the token, in a line each.
+fn help_myself(page: str) -> str
+    needs { sql.Db, aorta.Genome, hilum.Memory, hilum.Trail, vein.Shelf, antigen.Library, antigen.Hemostat, pulse.Vitals, std.Log, std.sys.Clock, std.sys.Random }
+{
+    let lines = page.split("\n")
+    provide { syringe.Syringe.Off, cannula.Cannula.Off } { "${SelfService { token: lines[2].clone() }.ask(lines[0], lines[1]).status}" }
+}
+
+priv const HURRY: u64 = 6
+
+/// What one user sends many times at the same moment.
+priv struct Haste { links: Vec<Visitor>, devices: Vec<Visitor>, exits: Vec<Visitor> }
+
+priv fn get_ready() -> Haste needs { Post } fails { sql.Error } {
+    patients()
+    let aunt = marrow.broker.find_by_alias("clinic", "kin")? ?? plasma.IdentityProvider {}
+    aunt.alias = .Some("aunt")
+    aunt.internal_id = .Some("id-aunt")
+    marrow.broker.create("clinic", "id-aunt", aunt)?
+    marrow.credential.link_identity("clinic", "id-ada", plasma.FederatedIdentity { identity_provider: .Some("aunt"), user_id: .Some("b"), user_name: .Some("b") }, .None)?
+    // With a device, the login would ask for its code.
+    let token = account_for("ada").token
+    marrow.credential.create("clinic", "id-ada", "phone", plasma.Credential {
+        type: .Some("otp"), user_label: .Some("old"), secret_data: .Some(r#"{"value":"sensitive"}"#), credential_data: .Some(r#"{"subType":"totp","digits":6,"period":30,"algorithm":"HmacSHA1"}"#),
+    }, stem.key.wall_ms())?
+    // Without a password, the last link is the last way to log in.
+    for own in marrow.credential.list("clinic", "id-ada", "password")? { let _ = marrow.credential.delete("clinic", "id-ada", own.id ?? "")? }
+    Haste {
+        links: [Visitor { jar: Jar {}, page: "DELETE\n/linked-accounts/${if i % 3 == 0 { "kin" } else { "aunt" }}\n$token" } for i in 0..HURRY],
+        devices: [Visitor { jar: Jar {}, page: "DELETE\n/credentials/phone\n$token" } for _ in 0..HURRY],
+        exits: [Visitor { jar: Jar {}, page: "DELETE\n/sessions?current=true\n$token" } for _ in 0..HURRY],
+    }
+}
+
+priv fn see_haste(links: Vec<str>, devices: Vec<str>, exits: Vec<str>) needs { Post, std.test.Asserts } fails { sql.Error } {
+    let told = "links ${std.text.join(links, ",")}; devices ${std.text.join(devices, ",")}; exits ${std.text.join(exits, ",")}"
+    if how_many(links, "204") != 1 || how_many(links, "400") != HURRY - 1 || marrow.credential.identities("clinic", "id-ada")?.len() != 1 { std.test.fail_msg(told) }
+    if how_many(devices, "204") != 1 || how_many(devices, "404") != HURRY - 1 { std.test.fail_msg(told) }
+    if how_many(exits, "204") + how_many(exits, "401") != HURRY || how_many(exits, "204") == 0 { std.test.fail_msg(told) }
+    let heard = marrow.event.search("clinic", marrow.event.Filter { ascending: true }, marrow.Page.all())?
+    for type in ["REMOVE_FEDERATED_IDENTITY", "REMOVE_CREDENTIAL", "LOGOUT"] { std.r#test.assert_eq(type, heard.filter({ own => own.type == .Some(type.clone()) }).len(), 1) }
+    assert marrow.session.of_user("clinic", "id-ada", false, marrow.session.Lifetimes { limits: (marrow.realm.settings("clinic")? ?? plasma.Realm {}).session_limits(), now: stem.key.wall_ms() })?.is_empty()
+}
+
+test "one change of an account counts once through two replicas" {
+    let genotype = aorta.Genotype.resolve(aorta.GeneTherapy {})?
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, aorta.Genome.Of(genotype) } {
+        let path = vial.sqlite(marrow.migrations())?
+        let haste = provide {
+            std.Log.Null, pulse.Chart.Blank, pulse.Vitals.Live([], pulse.EventMeter {}), hilum.Memory.Live, hilum.Trail.Live(hilum.LogStyle {}, pulse.EventMeter {}), vein.Shelf.Live,
+            antigen.Library.Live, antigen.Hemostat.Live(antigen.HemostatOptions.fit(2, 8), places()), sql.sqlite.Open(path, trusted: true), syringe.Syringe.Off, cannula.Cannula.Off,
+        } { get_ready()? }
+        let (links, devices, exits) = (storm_file(path, "self", HURRY, haste.links)?, storm_file(path, "self", HURRY, haste.devices)?, storm_file(path, "self", HURRY, haste.exits)?)
+        provide {
+            std.Log.Null, pulse.Chart.Blank, pulse.Vitals.Live([], pulse.EventMeter {}), hilum.Memory.Live, hilum.Trail.Live(hilum.LogStyle {}, pulse.EventMeter {}), vein.Shelf.Live,
+            antigen.Library.Live, antigen.Hemostat.Live(antigen.HemostatOptions.fit(2, 8), places()), sql.sqlite.Open(path, trusted: true), syringe.Syringe.Off, cannula.Cannula.Off,
+        } { see_haste(links, devices, exits)? }
+    }
+}
+
+test "one change of an account counts once through two replicas on PostgreSQL" {
+    let genotype = aorta.Genotype.resolve(aorta.GeneTherapy {})?
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, aorta.Genome.Of(genotype) } {
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            let haste = provide {
+                std.Log.Null, pulse.Chart.Blank, pulse.Vitals.Live([], pulse.EventMeter {}), hilum.Memory.Live, hilum.Trail.Live(hilum.LogStyle {}, pulse.EventMeter {}), vein.Shelf.Live,
+                antigen.Library.Live, antigen.Hemostat.Live(antigen.HemostatOptions.fit(2, 8), places()), sql.pg.Pooled(pool), syringe.Syringe.Off, cannula.Cannula.Off,
+            } {
+                let _ = marrow.migrate()?
+                get_ready()?
+            }
+            let (links, devices, exits) = (storm_pool(pool, "self", HURRY, haste.links)?, storm_pool(pool, "self", HURRY, haste.devices)?, storm_pool(pool, "self", HURRY, haste.exits)?)
+            provide {
+                std.Log.Null, pulse.Chart.Blank, pulse.Vitals.Live([], pulse.EventMeter {}), hilum.Memory.Live, hilum.Trail.Live(hilum.LogStyle {}, pulse.EventMeter {}), vein.Shelf.Live,
+                antigen.Library.Live, antigen.Hemostat.Live(antigen.HemostatOptions.fit(2, 8), places()), sql.pg.Pooled(pool), syringe.Syringe.Off, cannula.Cannula.Off,
+            } { see_haste(links, devices, exits)? }
+        }
+    }
+}
