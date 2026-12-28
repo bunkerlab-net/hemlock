@@ -101,7 +101,7 @@ An administrator cannot change a client whose service account has admin rights t
 ## What is not there yet
 
 - Users: links to a user store, and impersonation.
-- Clients: Java key stores under `certificates`, example SAML responses, the mod_auth_mellon archive and Docker installation files.
+- Clients: Java key stores under `certificates`, example SAML responses and Docker installation files.
 - `serverinfo` does not describe the settings of component types and mappers.
 - Groups and roles of organizations.
 - keycloak-config-cli and `hemlock apply` also ask for components that store users.
