@@ -12,8 +12,8 @@ Two ways to use users from elsewhere. An identity provider sends the user to ano
 | FED-IDP-03 | `oauth2` | An OAuth 2.0 server with a user info endpoint and configurable claim names | `services/src/main/java/org/keycloak/broker/oauth/OAuth2IdentityProviderFactory.java` | default | graft | done |
 | FED-IDP-04 | `saml` | A SAML 2.0 identity provider | `services/src/main/java/org/keycloak/broker/saml/SAMLIdentityProviderFactory.java` | default | graft | done |
 | FED-IDP-05 | `oid4vp` | A wallet that presents a credential (OpenID for Verifiable Presentations) | `services/src/main/java/org/keycloak/broker/oid4vp/OID4VPIdentityProviderFactory.java` | experimental | graft | missing |
-| FED-IDP-06 | `kubernetes` | Trust for Kubernetes service account tokens as client assertions; not a login | `services/src/main/java/org/keycloak/broker/kubernetes/KubernetesIdentityProviderFactory.java` | default | graft | missing |
-| FED-IDP-07 | `spiffe` | Trust for SPIFFE JWT-SVIDs as client assertions; not a login | `services/src/main/java/org/keycloak/broker/spiffe/SpiffeIdentityProviderFactory.java` | preview | graft | missing |
+| FED-IDP-06 | `kubernetes` | Trust for Kubernetes service account tokens as client assertions; not a login | `services/src/main/java/org/keycloak/broker/kubernetes/KubernetesIdentityProviderFactory.java` | default | graft | done |
+| FED-IDP-07 | `spiffe` | Trust for SPIFFE JWT-SVIDs as client assertions; not a login | `services/src/main/java/org/keycloak/broker/spiffe/SpiffeIdentityProviderFactory.java` | preview | graft | done |
 | FED-IDP-08 | `jwt-authorization-grant` | Trust for assertions in the JWT bearer grant; not a login | `services/src/main/java/org/keycloak/broker/jwtauthorizationgrant/JWTAuthorizationGrantIdentityProviderFactory.java` | default | graft | done |
 | FED-IDP-09 | `default-trust` | Trust material (JWKS URL, key or X.509 certificates) that others refer to | `services/src/main/java/org/keycloak/broker/trust/DefaultTrustIdentityProviderFactory.java` | preview | graft | missing |
 
@@ -62,8 +62,8 @@ Two ways to use users from elsewhere. An identity provider sends the user to ano
 | FED-CFG-20 | SAML: `nameIDPolicyFormat`, `principalType`, `principalAttribute`, `allowCreate`, `forceAuthn`, `authnContextClassRefs`, `authnContextDeclRefs`, `authnContextComparisonType`, `attributeConsumingServiceIndex`, `attributeConsumingServiceName` | Request content and user identity | `services/src/main/java/org/keycloak/broker/saml/SAMLIdentityProviderConfig.java` | default | graft | done |
 | FED-CFG-21 | SAML: `useMetadataDescriptorUrl`, `metadataDescriptorUrl`, `descriptorCacheSeconds`, `proxyRestrictionValidation`, `oneTimeUseMaxAgeSeconds` | Keys from metadata and extra checks | `services/src/main/java/org/keycloak/broker/saml/SAMLIdentityProviderConfig.java` | default | graft | done |
 | FED-CFG-22 | OID4VP: `dcqlQuery`, `responseMode`, `walletScheme`, `principalAttribute`, `trustMaterialIdps`, `trustedIssuerJwks` | Wallet login | `services/src/main/java/org/keycloak/broker/oid4vp/OID4VPIdentityProviderConfig.java` | experimental | graft | missing |
-| FED-CFG-23 | Kubernetes: `issuer`, `issuerDiscoveryUrl` | Cluster issuer | `services/src/main/java/org/keycloak/broker/kubernetes/KubernetesIdentityProviderConfig.java` | default | graft | missing |
-| FED-CFG-24 | SPIFFE: `trustDomain`, `bundleEndpoint` | Trust domain | `services/src/main/java/org/keycloak/broker/spiffe/SpiffeIdentityProviderConfig.java` | preview | graft | missing |
+| FED-CFG-23 | Kubernetes: `issuer`, `issuerDiscoveryUrl` | Cluster issuer | `services/src/main/java/org/keycloak/broker/kubernetes/KubernetesIdentityProviderConfig.java` | default | graft | done |
+| FED-CFG-24 | SPIFFE: `trustDomain`, `bundleEndpoint` | Trust domain | `services/src/main/java/org/keycloak/broker/spiffe/SpiffeIdentityProviderConfig.java` | preview | graft | done |
 | FED-CFG-25 | Trust material: `useX509`, `trustedCertificates`, `requiredExtendedKeyUsages`, JWKS URL or public key | Keys for `default-trust` | `services/src/main/java/org/keycloak/broker/trust/DefaultTrustIdentityProviderConfig.java` | default | graft | missing |
 
 

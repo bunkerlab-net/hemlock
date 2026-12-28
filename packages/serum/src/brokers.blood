@@ -26,7 +26,15 @@ const BROKER_DOORS: [Door; 18] = [
 
 /// The recorded description of a type and the ids of its mappers, or nothing if the server has no such type.
 priv fn broker_kind(id: str) -> Option<(str, str)> needs { aorta.Genome } {
-    if id == "jwt-authorization-grant" && !aorta.Genome.is_on(.JwtAuthorizationGrant) { return .None }
+    let is_on = match id {
+        "jwt-authorization-grant" => aorta.Genome.is_on(.JwtAuthorizationGrant),
+        "kubernetes" => aorta.Genome.is_on(.KubernetesServiceAccounts),
+        "spiffe" => aorta.Genome.is_on(.Spiffe),
+        "twitter" => aorta.Genome.is_on(.TwitterBroker),
+        "instagram" => aorta.Genome.is_on(.InstagramBroker),
+        _ => true,
+    }
+    if !is_on { return .None }
     for own in BROKER_KINDS { if own.0 == id { return .Some((own.1.clone(), own.2.clone())) } }
     .None
 }
@@ -37,10 +45,10 @@ fn describe_broker(t: Turn) -> aorta.Reply needs { Tools } fails { Refusal } {
 }
 
 /// What a provider can do, by its type.
-priv const OFFICES: [(str, str); 6] = [
+priv const OFFICES: [(str, str); 7] = [
     ("oidc", "USER_AUTHENTICATION CLIENT_ASSERTION TRUST_MATERIAL EXCHANGE_EXTERNAL_TOKEN JWT_AUTHORIZATION_GRANT"),
     ("keycloak-oidc", "USER_AUTHENTICATION CLIENT_ASSERTION TRUST_MATERIAL EXCHANGE_EXTERNAL_TOKEN JWT_AUTHORIZATION_GRANT"),
-    ("oauth2", "USER_AUTHENTICATION EXCHANGE_EXTERNAL_TOKEN"), ("saml", "USER_AUTHENTICATION"), ("jwt-authorization-grant", "JWT_AUTHORIZATION_GRANT"), ("kubernetes", "CLIENT_ASSERTION"),
+    ("oauth2", "USER_AUTHENTICATION EXCHANGE_EXTERNAL_TOKEN"), ("saml", "USER_AUTHENTICATION"), ("jwt-authorization-grant", "JWT_AUTHORIZATION_GRANT"), ("kubernetes", "CLIENT_ASSERTION"), ("spiffe", "CLIENT_ASSERTION"),
 ]
 
 /// What an answer says about the type. As in Keycloak, a social provider says nothing there.
@@ -50,8 +58,8 @@ fn offices_of(kind: str) -> Vec<str> { for own in OFFICES { if own.0 == kind { r
 priv fn kinds_with(office: str) -> Option<Vec<str>> {
     let all = [own.0.clone() for own in BROKER_KINDS]
     match office {
-        "USER_AUTHENTICATION" => .Some([own.clone() for own in all if own != "jwt-authorization-grant" && own != "kubernetes"]),
-        "USER_LINKING" => .Some([own.clone() for own in all if own != "kubernetes"]),
+        "USER_AUTHENTICATION" => .Some([own.clone() for own in all if own != "jwt-authorization-grant" && own != "kubernetes" && own != "spiffe"]),
+        "USER_LINKING" => .Some([own.clone() for own in all if own != "kubernetes" && own != "spiffe"]),
         "JWT_AUTHORIZATION_GRANT" => .Some(["oidc", "keycloak-oidc", "jwt-authorization-grant", "gitlab", "google", "linkedin-openid-connect"]),
         "CLIENT_ASSERTION" | "TRUST_MATERIAL" | "EXCHANGE_EXTERNAL_TOKEN" => .Some([own.0.clone() for own in OFFICES if " ${own.1} ".contains(" $office ")]),
         _ => .None,
@@ -171,11 +179,14 @@ priv fn host_of(url: str) -> str {
 /// for names, so it runs before the transaction.
 fn prepare_broker(mut t: Turn) needs { Tools } fails { Refusal } {
     let near: Vec<str> = []
+    let cluster = ask_cluster(sent_broker(t)?)
     let rule = t.realm().ssl_required.clone() ?? "external"
     if std.text.ascii_lower_str(rule) == "external" {
         let sent = sent_broker(t)?
-        for name in ADDRESSES {
-            let url = setting(sent.config, name)
+        let more: (str, str) = if cluster is .Some(.Ok(own)) { (own.issuer.clone(), own.keys.clone()) } else { ("", "") }
+        let all = [setting(sent.config, name) for name in ADDRESSES]
+        for own in [setting(sent.config, "issuerDiscoveryUrl"), setting(sent.config, "bundleEndpoint"), more.0, more.1] { all.push(own.clone()) }
+        for url in all {
             let host = host_of(url)
             if !std.text.ascii_lower_str(url).starts_with("http:") || host.is_empty() || near.contains(host) { continue }
             let found: Vec<str> = [host.clone()]
@@ -183,7 +194,7 @@ fn prepare_broker(mut t: Turn) needs { Tools } fails { Refusal } {
             if !found.is_empty() && hilum.is_local_address(found[0]) { near.push(host) }
         }
     }
-    t.prepared = .Near(near)
+    t.prepared = .Near { hosts: near, cluster }
 }
 
 /// Whether the realm wants `https` for this address.
@@ -191,7 +202,7 @@ priv fn needs_tls(t: Turn, url: str) -> bool {
     let rule = t.realm().ssl_required.clone() ?? "external"
     match std.text.ascii_lower_str(rule) {
         "none" => false,
-        "external" => if t.prepared is .Near(hosts) { !hosts.contains(host_of(url)) } else { true },
+        "external" => if t.prepared is .Near { hosts, .. } { !hosts.contains(host_of(url)) } else { true },
         _ => true,
     }
 }
@@ -228,6 +239,10 @@ priv fn check_broker(t: Turn, provider: plasma.IdentityProvider) needs { Tools }
     let config = provider.config
     if kind == "saml" { return check_saml(t, provider)? }
     if kind == "kubernetes" { return check_issuer(t, provider)? }
+    if kind == "spiffe" {
+        if !is_trust_domain(setting(config, "trustDomain")) { fail wrong("Invalid trust domain name") }
+        return check_address(t, provider, "bundleEndpoint", "bundleEndpoint")?
+    }
     if kind == "google" && setting(provider.config, "issuer") != "https://accounts.google.com" { fail wrong("The issuer url [${setting(provider.config, "issuer")}] is invalid") }
     if kind != "jwt-authorization-grant" {
         for (name, label) in [("authorizationUrl", "authorization_url"), ("tokenUrl", "token_url"), ("userInfoUrl", "userinfo_url"), ("tokenIntrospectionUrl", "tokenIntrospection_url")] { check_address(t, provider, name, label)? }
@@ -290,6 +305,56 @@ priv fn fill_in(mut provider: plasma.IdentityProvider) {
     provider.config = .Some(move config)
 }
 
+/// What a Kubernetes cluster says about itself.
+struct Cluster { issuer: str, keys: str }
+
+/// The address of the cluster for a pod in it.
+priv const CLUSTER: str = "https://kubernetes.default.svc"
+
+/// Asks a cluster who it is, if the settings name an address for that. Runs before the transaction.
+priv fn ask_cluster(sent: plasma.IdentityProvider) -> Option<Result<Cluster, str>> needs { cannula.Cannula, vein.badge.Ward } {
+    let url = setting(sent.config, "issuerDiscoveryUrl")
+    if url.is_empty() || (sent.provider_id ?? "kubernetes") != "kubernetes" { return .None }
+    let to = vein.keyring.described_at(url)
+    let failed = "Failed to resolve Kubernetes issuer from '$url'"
+    let request = cannula.Request.get(to).from_administrator().at_most(262_144).within(5_000)
+    request.headers.set("Accept", "application/json") ?? ()
+    // Only this address is the cluster of the pod for sure, so the pod shows its token to no other.
+    let token = if to == vein.keyring.described_at(CLUSTER) { vein.badge.Ward.pod_token() } else { "" }
+    if !token.is_empty() { request.headers.set("Authorization", "Bearer $token") ?? () }
+    let answer = cannula.Cannula.send(request) catch { _ => return .Some(.Err(failed)) }
+    if answer.status != 200 { return .Some(.Err("$failed: HTTP status ${answer.status}")) }
+    let text = answer.text() catch { _ => return .Some(.Err(failed)) }
+    let .Some(about) = vein.claim.Claim.parse(text) else { return .Some(.Err(failed)) }
+    let own = Cluster { issuer: about.field("issuer").word(), keys: about.field("jwks_uri").word() }
+    .Some(if own.issuer.is_empty() || own.keys.is_empty() { .Err("Could not resolve issuer and JWKS URL from '$url'") } else { .Ok(own) })
+}
+
+/// Puts what the cluster has said into the settings.
+priv fn settle_cluster(t: Turn, mut provider: plasma.IdentityProvider) fails { Refusal } {
+    let url = setting(provider.config, "issuerDiscoveryUrl")
+    if provider.provider_id != .Some("kubernetes") || url.is_empty() { return }
+    check_address(t, provider, "issuerDiscoveryUrl", "issuerDiscoveryUrl")?
+    let found: Option<Result<Cluster, str>> = if t.prepared is .Near { cluster, .. } { cluster.clone() } else { .None }
+    match found {
+        .Some(.Ok(own)) => {
+            let config = provider.config.take() ?? std.BTreeMap.new()
+            config.insert("issuer", .Some(own.issuer.clone()))
+            config.insert("jwksUrl", .Some(own.keys.clone()))
+            provider.config = .Some(move config)
+        }
+        .Some(.Err(why)) => fail wrong(why),
+        .None => fail wrong("Failed to resolve Kubernetes issuer from '$url'"),
+    }
+    check_address(t, provider, "jwksUrl", "jwksUrl")?
+}
+
+/// `spiffe://` and a name of small letters, digits, dots, hyphens and underscores, as in Keycloak.
+priv fn is_trust_domain(text: str) -> bool {
+    if !text.starts_with("spiffe://") { return false }
+    std.bytes.of_str(text[9..]).all({ b => (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '.' || b == '-' || b == '_' })
+}
+
 fn create_broker(mut t: Turn) -> aorta.Reply needs { Tools } fails { Refusal, sql.Error, std.os.Errno } {
     let realm_id = t.realm_id()
     marrow.realm.touch(realm_id)?
@@ -302,6 +367,7 @@ fn create_broker(mut t: Turn) -> aorta.Reply needs { Tools } fails { Refusal, sq
     let id = plasma.new_id()?
     provider.internal_id = .Some(id.clone())
     fill_in(mut provider)
+    settle_cluster(t, mut provider)?
     keep_secret(mut provider, .None)?
     check_reach(t, provider, .None)?
     check_broker(t, provider)?
@@ -324,6 +390,7 @@ fn update_broker(mut t: Turn) -> aorta.Reply needs { Tools } fails { Refusal, sq
     provider.provider_id = old.provider_id.clone()
     provider.internal_id = old.internal_id.clone()
     fill_in(mut provider)
+    settle_cluster(t, mut provider)?
     keep_secret(mut provider, .Some(old.clone()))?
     check_reach(t, provider, .Some(old.clone()))?
     // To turn a provider off is harmless. To turn it on is not.

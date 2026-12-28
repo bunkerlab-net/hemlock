@@ -95,6 +95,6 @@ Add its kind to `graft.broker.Kind`, and say in `graft.broker.voyage` where the 
 
 ## Tests
 
-`packages/heart/src/graft_tests.blood` has a provider that says whatever a test wants. `graft_address_tests.blood` is about addresses, `graft_seal_tests.blood` about `clientAuthMethod` and new keys, `graft_social_tests.blood` about the known providers, and `graft_farewell_tests.blood` about what follows a login. The walks `graft`, `guest`, `kinship`, `heirloom` and `severance` come from a real Keycloak, with one realm as the provider of another: see `scripts/walks-grafts.sh`.
+`packages/heart/src/graft_tests.blood` has a provider that says whatever a test wants. `graft_address_tests.blood` is about addresses, `graft_seal_tests.blood` about `clientAuthMethod` and new keys, `graft_social_tests.blood` about the known providers, `graft_workload_tests.blood` about Kubernetes and SPIFFE, and `graft_farewell_tests.blood` about what follows a login. The walks `graft`, `guest`, `kinship`, `heirloom` and `severance` come from a real Keycloak, with one realm as the provider of another: see `scripts/walks-grafts.sh`.
 
 For SAML, `graft_saml_tests.blood` has two realms that log in and out at each other over every binding, and `graft_saml_refusal_tests.blood` has a provider with answers that must not count. `scripts/test-saml-broker.sh` uses SimpleSAMLphp as the provider.

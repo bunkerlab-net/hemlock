@@ -28,7 +28,7 @@ if [ -z "$url" ]; then
     # The container's own time limit removes it if this script is killed.
     docker run --detach --rm --name "$name" --memory 1g --publish 127.0.0.1::8080 \
         --env KC_BOOTSTRAP_ADMIN_USERNAME="$user" --env KC_BOOTSTRAP_ADMIN_PASSWORD="$password" \
-        --entrypoint timeout "$image" 600 /opt/keycloak/bin/kc.sh start --db=dev-file --http-enabled=true --hostname-strict=false > /dev/null
+        --entrypoint timeout "$image" 600 /opt/keycloak/bin/kc.sh start --db=dev-file --http-enabled=true --hostname-strict=false --features=instagram-broker,spiffe > /dev/null
     url="http://$(docker port "$name" 8080)"
     tries=0
     until curl --fail --silent --max-time 2 --output /dev/null "$url/realms/master"; do
@@ -87,18 +87,23 @@ steps() {
     done
 } | jq --compact-output 'del(..| nulls) | walk(if type == "string" then gsub("\\bKeycloak\\b"; "Hemlock") else . end)' | sort > "$work/rows"
 
-# The types of identity providers, each with the mappers that fit it. An id that Keycloak does not have by default is left out.
+# The types of identity providers, each with the mappers that fit it. `instagram` and `spiffe` need their features.
 : > "$work/kinds"
 : > "$work/mappers"
 brokers=/$realm/identity-provider
-for kind in oidc keycloak-oidc oauth2 saml jwt-authorization-grant kubernetes bitbucket facebook github gitlab google linkedin-openid-connect microsoft openshift-v4 paypal stackoverflow twitter; do
-    admin GET "$brokers/providers/$kind" > "$work/kind.json"
+for kind in oidc keycloak-oidc oauth2 saml jwt-authorization-grant kubernetes bitbucket facebook github gitlab google linkedin-openid-connect microsoft openshift-v4 paypal stackoverflow twitter instagram spiffe; do
+    # Keycloak has no answer about SPIFFE, so this one is like that for Kubernetes.
+    if [ "$kind" = spiffe ]; then
+        jq --null-input '{name: "SPIFFE", id: "spiffe", configProperties: [], helpText: "", configMetadata: []}' > "$work/kind.json"
+    else
+        admin GET "$brokers/providers/$kind" > "$work/kind.json"
+    fi
     server=https://kin.example
     # OpenShift asks its server when it starts, so its mappers come from the source: they are those of OAuth.
     if [ "$kind" = openshift-v4 ]; then
         jq --null-input '{"openshift-v4-user-attribute-mapper": null, "oidc-username-idp-mapper": null}' > "$work/types.json"
     else
-        admin POST "$brokers/instances" "{\"alias\": \"$kind\", \"providerId\": \"$kind\", \"config\": {\"clientId\": \"c\", \"clientSecret\": \"s\", \"authorizationUrl\": \"$server/a\", \"tokenUrl\": \"$server/t\", \"userInfoUrl\": \"$server/u\", \"jwksUrl\": \"$server/j\"$([ "$kind" = google ] || echo ", \"issuer\": \"$server/$kind\"")}}"
+        admin POST "$brokers/instances" "{\"alias\": \"$kind\", \"providerId\": \"$kind\", \"config\": {\"clientId\": \"c\", \"clientSecret\": \"s\", \"authorizationUrl\": \"$server/a\", \"tokenUrl\": \"$server/t\", \"userInfoUrl\": \"$server/u\", \"jwksUrl\": \"$server/j\", \"trustDomain\": \"spiffe://kin.example\", \"bundleEndpoint\": \"$server/b\"$([ "$kind" = google ] || echo ", \"issuer\": \"$server/$kind\"")}}"
         admin GET "$brokers/instances/$kind/mapper-types" > "$work/types.json"
     fi
     jq --raw-output --arg kind "$kind" --slurpfile own "$work/kind.json" '[$kind, ($own[0] | del(..| nulls) | tojson), (keys | join(" "))] | @json' "$work/types.json" >> "$work/kinds"

@@ -91,6 +91,7 @@ A client that is not in the session stays a guest: `Login.is_guest` is on, the i
 An identity provider of the realm can vouch for others with a signed assertion (RFC 7523). `vein.witness` finds the provider by its issuer, and checks the signature, the times, and that nobody has used the assertion before.
 
 - **For a client** (`federated-jwt`, in `vein.badge`): the provider has `supportsClientAssertions`. The client names the provider in `jwt.credential.issuer`, and what it is called there in `jwt.credential.sub`.
+- **For a workload** (also `federated-jwt`): a provider of the type `kubernetes` vouches for service accounts of its cluster. Its keys are where the cluster says, or at `issuerDiscoveryUrl`, which is asked when the provider is saved. A provider of the type `spiffe` vouches for the identities in its `trustDomain`, with the keys at `bundleEndpoint`. It needs the feature `spiffe` and the assertion type `jwt-spiffe`.
 - **For a user** (`vein.trade.vouched`): the provider has `jwtAuthorizationGrantEnabled` or is of the kind `jwt-authorization-grant`, and the client has `oauth2.jwt.authorization.grant.enabled` and names it. The user must be linked to the account at the provider. There is no refresh token, and nothing about the login is stored.
 
 ### Users who agree elsewhere
