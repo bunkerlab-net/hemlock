@@ -142,6 +142,7 @@ The tests take 31 recorded walks through a login of Keycloak 26.8.4, with its re
 | A mapper of an identity provider | Is only found below its own provider, also for reading and deleting. |
 | `identity-provider/import-config` | Answers 400 with a reason if the address does not answer or sends no description. |
 | An identity provider with a flow that does not exist | Status 400 with a reason. |
+| Names and descriptions of flows, clients, client scopes, roles and groups | At most 255 characters each. A longer one gets status 400 with a reason. |
 
 ## Open
 
