@@ -63,7 +63,7 @@ The tests take 31 recorded walks through a login of Keycloak 26.8.4, with its re
 | `authorization_details` | No type is known by default, as in Keycloak, so each use is refused with a reason. |
 | Token exchange | A token gets the scope `openid` only if the client asks for it in this exchange. One of an online session is always an online one, also with `offline_access`. A refusal because of a certificate leaves an event. |
 | Assertions of identity providers | An assertion about a client or a user is used up once per provider, so two providers can choose the same `jti`. If two providers of the realm have the same issuer, neither counts. Its key is the one of the provider, and a shared secret never signs. |
-| Tokens of Kubernetes and SPIFFE | Such a token can come more than once, because a workload shows the one from its file until it runs out. If two clients have the same SPIFFE identity, neither gets in. The pod of Hemlock shows its own token only to the cluster that made it. |
+| Tokens of Kubernetes and SPIFFE | Such a token can come more than once, because a workload shows the one from its file until it runs out. If two clients have the same SPIFFE identity, neither gets in. The pod of Hemlock shows its own token only to the cluster that made it. If `jwksUrl` is set, it has to be at the address of the issuer or at `https://kubernetes.default.svc`; other addresses are asked without the token. |
 | Assertions of SAML identity providers | Each one counts once per provider, with or without `OneTimeUse`. It is remembered until it runs out, and for an hour at least, or for `oneTimeUseMaxAgeSeconds`. |
 | Codes for devices | Eight consonants, as RFC 8628 suggests, shown as `XXXX-XXXX`. Only the letters of what a user types count, so case, spaces and dashes don't matter. A device that sends a request object nobody can read gets JSON. When a user refuses, the login ends, so the browser begins the next one afresh. |
 | Levels and actions for devices | `acr_values`, `claims` and `kc_action` in the request of a device count for the login of its user. A level that nobody knows is refused at once if the client insists on it. |
@@ -94,6 +94,7 @@ The tests take 31 recorded walks through a login of Keycloak 26.8.4, with its re
 | Encryption for a SAML identity provider | The realm opens RSA-OAEP with every key that is not disabled. Its metadata has no keys for RSA 1.5. |
 | Addresses of a known provider | `google`, `github` and the others are asked at their own addresses only, whatever the settings have as `tokenUrl` or `userInfoUrl`. The ID tokens of Google always need a right signature. |
 | An address from GitHub, Bitbucket or GitLab | If the provider says that the user has not confirmed it, it counts like `email_verified: false`. From Bitbucket comes the main address, and not the first one in its list. |
+| An address from Microsoft | It counts as confirmed only when `tenantId` names one tenant, because each tenant chooses the addresses of its users itself. |
 | A login at Twitter | The token that the browser brings back has to be the one that this login got. |
 | `/broker/{alias}/link` | Always answers as in a Keycloak without `allow-client-initiated-account-linking`: status 400 and the error `not_allowed`. |
 | reCAPTCHA | If Google does not answer, nobody can register. |

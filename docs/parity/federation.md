@@ -33,7 +33,7 @@ Two ways to use users from elsewhere. An identity provider sends the user to ano
 | FED-SOC-09 | `openshift-v4` | OpenShift 4 | `baseUrl` | `services/src/main/java/org/keycloak/social/openshift/OpenshiftV4IdentityProviderFactory.java` | default | graft | done |
 | FED-SOC-10 | `gitlab` | GitLab |  | `services/src/main/java/org/keycloak/social/gitlab/GitLabIdentityProviderFactory.java` | default | graft | done |
 | FED-SOC-11 | `bitbucket` | Bitbucket |  | `services/src/main/java/org/keycloak/social/bitbucket/BitbucketIdentityProviderFactory.java` | default | graft | done |
-| FED-SOC-12 | `instagram` | Instagram |  | `services/src/main/java/org/keycloak/social/instagram/InstagramIdentityProviderFactory.java` | deprecated | graft | done |
+| FED-SOC-12 | `instagram` | Instagram |  | `services/src/main/java/org/keycloak/social/instagram/InstagramIdentityProviderFactory.java` | deprecated | graft | partial |
 
 ## Settings and behaviour
 
