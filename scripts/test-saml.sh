@@ -55,7 +55,7 @@ jq -n --arg entity "$entity" --arg acs "$acs" --arg slo "$slo" '{clientId:$entit
     curl -fsS -m 5 -H "Authorization: Bearer $access" -H 'Content-Type: application/json' --data-binary @- "$base/admin/realms/master/clients"
 
 browser() {
-    curl -fsSL --max-redirs 15 --max-time 15 -b "$work/cookies" -c "$work/cookies" "$@" -o "$work/page"
+    curl -fsSL --max-redirs 15 --max-time 15 -b "$work/cookies" -c "$work/cookies" "$@" -o "$work/page" -D "$work/headers"
 }
 login() {
     browser "$1"
@@ -78,6 +78,8 @@ check_logout() {
 }
 login "$app"
 browser "$app&logout=1"
+grep -Fiq "location: $idp?SAMLRequest=" "$work/headers"
+grep -q 'You have been logged out' "$work/page"
 check_logout
 login "$idp/clients/ward"
 browser "$base/realms/master/protocol/openid-connect/logout"
@@ -85,5 +87,7 @@ action=$(sed -n 's/.* action="\([^"]*\/logout-confirm[^"]*\)".*/\1/p' "$work/pag
 code=$(sed -n 's/.*name="session_code" value="\([^"]*\)".*/\1/p' "$work/page")
 [[ $action == "$base/realms/master/protocol/openid-connect/logout/logout-confirm"* ]]
 browser "$action" --data-urlencode "session_code=$code" --data 'confirmLogout=Logout'
+grep -Fiq "location: $slo?SAMLRequest=" "$work/headers"
+grep -q 'You are logged out' "$work/page"
 check_logout
 printf 'SimpleSAMLphp accepted both logins and ended both sessions.\n'

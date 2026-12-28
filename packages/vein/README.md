@@ -60,6 +60,8 @@ An enhanced client can use HTTP Basic with a SOAP request when `saml.allow.ecp.f
 
 Logout ends the shared session. Each SAML front-channel client receives a logout request in turn. Back-channel clients receive a SOAP request if they have a SOAP address, or a POST otherwise.
 
+
+To check both directions of sign-in and logout, run `scripts/test-saml.sh` with Docker available. It starts Hemlock and a temporary SimpleSAMLphp service provider on loopback ports. To compare browser and SOAP messages with Keycloak, run `scripts/conformance.sh --only saml`.
 ### Requests that a client signs or pushes
 
 `vein.petition.read` puts together what a client asks for: the parameters of the address, a request object from `request` or `request_uri`, and a pushed request. The address has the least to say. A request object can be signed, sealed for the realm, or both, and its `exp` and `nbf` count. The realm needs a key for encryption before a client can seal one. An address in `request_uri` has to fit the client's `request.uris`. The call takes up to 5 seconds, so never read a petition in a transaction.
