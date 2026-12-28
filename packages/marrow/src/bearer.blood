@@ -70,69 +70,135 @@ priv struct Walk {
     next_roles: Vec<str> = [],
 }
 
-/// The answers for one level.
-priv struct Level {
-    groups: sql.RowsSlot<GroupRow>,
+/// Both sets of ids are driving tables, so SQLite can use the indexes on the links.
+priv struct Groups {
+    names: sql.RowsSlot<GroupRow>,
     attributes: sql.RowsSlot<AttributeRow>,
     given: sql.RowsSlot<IdRow>,
-    roles: sql.RowsSlot<Held>,
+}
+
+priv struct Roles {
+    names: sql.RowsSlot<Held>,
     inside: sql.RowsSlot<IdRow>,
 }
 
-/// Asks for groups and roles, each given as what goes after `IN`.
-priv fn ask(mut batch: sql.Batch, realm_id: str, groups: sql.Query, roles: sql.Query) -> Level {
-    Level {
-        groups: batch.query_all<GroupRow>(sql"SELECT id, parent_id, name, is_organization FROM user_group WHERE realm_id = $realm_id AND id IN $groups"),
-        attributes: batch.query_all<AttributeRow>(sql"SELECT group_id AS owner, name, value FROM group_attribute WHERE group_id IN $groups ORDER BY group_id, name, position"),
-        given: batch.query_all<IdRow>(sql"SELECT DISTINCT role_id AS id FROM group_role WHERE group_id IN $groups"),
-        roles: batch.query_all<Held>(sql"""
-            SELECT r.id, r.name, c.client_id, c.id AS client_key, COALESCE(c.enabled, TRUE) AS enabled FROM role r LEFT JOIN client c ON c.id = r.client_id
-            WHERE r.realm_id = $realm_id AND r.id IN $roles
-        """),
-        inside: batch.query_all<IdRow>(sql"SELECT DISTINCT child_id AS id FROM role_composite WHERE parent_id IN $roles"),
+priv fn groups(mut batch: sql.Batch, realm_id: str, ids: sql.Query) -> Groups {
+    Groups {
+        names: batch.query_all<GroupRow>(sql"SELECT g.id, g.parent_id, g.name, g.is_organization FROM $ids CROSS JOIN user_group g WHERE g.id = w.value AND g.realm_id = $realm_id"),
+        attributes: batch.query_all<AttributeRow>(sql"SELECT a.group_id AS owner, a.name, a.value FROM $ids CROSS JOIN group_attribute a WHERE a.group_id = w.value ORDER BY a.group_id, a.name, a.position"),
+        given: batch.query_all<IdRow>(sql"SELECT DISTINCT l.role_id AS id FROM $ids CROSS JOIN group_role l WHERE l.group_id = w.value"),
     }
 }
 
-priv fn Walk.take(mut w: Walk, done: sql.BatchResults, level: Level) fails { sql.Error } {
-    let groups = done.rows(level.groups)?
-    // All of them count as asked before their parents do, because a user can be in both.
+priv fn roles(mut batch: sql.Batch, realm_id: str, ids: sql.Query) -> Roles {
+    Roles {
+        names: batch.query_all<Held>(sql"""
+            SELECT r.id, r.name, c.client_id, c.id AS client_key, COALESCE(c.enabled, TRUE) AS enabled
+            FROM $ids CROSS JOIN role r LEFT JOIN client c ON c.id = r.client_id WHERE r.id = w.value AND r.realm_id = $realm_id
+        """),
+        inside: batch.query_all<IdRow>(sql"SELECT DISTINCT l.child_id AS id FROM $ids CROSS JOIN role_composite l WHERE l.parent_id = w.value"),
+    }
+}
+
+priv fn Walk.enqueue(mut w: Walk, move ids: Vec<IdRow>) {
+    for own in move ids { if w.asked_roles.insert(own.id.clone()) { w.next_roles.push(own.id) } }
+}
+
+priv fn Walk.take_roles(mut w: Walk, done: sql.BatchResults, level: Roles) fails { sql.Error } {
+    for role in move done.rows(level.names)? {
+        let _ = w.asked_roles.insert(role.id.clone())
+        w.roles.push(move role)
+    }
+    w.enqueue(done.rows(level.inside)?)
+}
+
+priv fn Walk.take_groups(mut w: Walk, done: sql.BatchResults, level: Groups) fails { sql.Error } {
+    let groups = done.rows(level.names)?
     for group in groups { let _ = w.asked_groups.insert(group.id.clone()) }
     for group in groups { if group.parent_id is .Some(parent) { if w.asked_groups.insert(parent.clone()) { w.next_groups.push(parent.clone()) } } }
     std.Vec.append_move(mut w.groups, groups)
     std.Vec.append_move(mut w.attributes, done.rows(level.attributes)?)
-    for role in move done.rows(level.roles)? {
-        let _ = w.asked_roles.insert(role.id.clone())
-        w.roles.push(move role)
-    }
-    for slot in [level.given, level.inside] {
-        for own in move done.rows(slot)? { if w.asked_roles.insert(own.id.clone()) { w.next_roles.push(own.id) } }
+    w.enqueue(done.rows(level.given)?)
+}
+
+priv fn Walk.finish(mut w: Walk, realm_id: str, projected: bool) needs { sql.Db } fails { sql.Error } {
+    while !w.next_groups.is_empty() || (!projected && !w.next_roles.is_empty()) {
+        let batch = sql.batch()
+        let above: Option<Groups> = if w.next_groups.is_empty() { .None } else { .Some(groups(mut batch, realm_id, marrow.given(w.next_groups))) }
+        let inside: Option<Roles> = if projected || w.next_roles.is_empty() { .None } else { .Some(roles(mut batch, realm_id, marrow.given(w.next_roles))) }
+        w.next_groups = []
+        w.next_roles = []
+        let done = batch.run()?
+        if inside is .Some(level) { w.take_roles(done, level)? }
+        if above is .Some(level) { w.take_groups(done, level)? }
     }
 }
 
-/// Reads the levels that are left, one round trip for each.
-priv fn Walk.finish(mut w: Walk, realm_id: str) needs { sql.Db } fails { sql.Error } {
-    while !w.next_groups.is_empty() || !w.next_roles.is_empty() {
-        let groups = std.mem.take(mut w.next_groups)
-        let roles = std.mem.take(mut w.next_roles)
-        let group_parts = marrow.chunks(groups)
-        let role_parts = marrow.chunks(roles)
-        let batch = sql.batch()
-        let levels: Vec<Level> = []
-        for i in 0..std.num.max(group_parts.len(), role_parts.len()) {
-            // `NULL` matches nothing.
-            let above = if i < group_parts.len() { sql.list(group_parts[i]) } else { sql.frag("(NULL)") }
-            let inside = if i < role_parts.len() { sql.list(role_parts[i]) } else { sql.frag("(NULL)") }
-            levels.push(ask(mut batch, realm_id, above, inside))
-        }
-        let done = batch.run()?
-        for level in move levels { w.take(done, level)? }
+/// A caller that knows which roles it can use can walk from those roles to their parents.
+/// A composite may grant one of them through roles of any other client.
+pub struct Selection {
+    pub clients: Vec<str> = [],
+    pub realm_roles: Vec<str> = [],
+    pub ids: Vec<str> = [],
+}
+
+@derive(sql.Row)
+priv struct Link { parent_id: str, child_id: str }
+
+priv fn selected(realm_id: str, select: Selection, direct: std.BTreeSet<str>) -> Vec<Held> needs { sql.Db } fails { sql.Error } {
+    let requested = std.BTreeSet.new<str>()
+    for id in select.ids { let _ = requested.insert(id.clone()) }
+    if !select.clients.is_empty() {
+        for id in move sql.column<str>(sql"""
+            SELECT r.id FROM ${marrow.given(select.clients)} CROSS JOIN client c CROSS JOIN role r
+            WHERE c.realm_id = $realm_id AND c.client_id = w.value AND r.client_id = c.id AND r.realm_id = $realm_id
+        """)? { let _ = requested.insert(move id) }
     }
+    if !select.realm_roles.is_empty() {
+        for id in move sql.column<str>(sql"""
+            SELECT r.id FROM ${marrow.given(select.realm_roles)} CROSS JOIN role r
+            WHERE r.realm_id = $realm_id AND r.client_id IS NULL AND r.name = w.value
+        """)? { let _ = requested.insert(move id) }
+    }
+    let seen = requested.clone()
+    let held = std.BTreeSet.new<str>()
+    let level: Vec<str> = []
+    let below = std.BTreeMap.new<str, Vec<str>>()
+    let reached: Vec<str> = []
+    for id in requested.to_vec_cloned() {
+        if direct.contains(id) { let _ = held.insert(id.clone()); reached.push(id.clone()) }
+        else { level.push(id.clone()) }
+    }
+    while !level.is_empty() {
+        let parents: Vec<str> = []
+        for link in move sql"""
+            SELECT l.parent_id, l.child_id FROM ${marrow.given(level)} CROSS JOIN role_composite l WHERE l.child_id = w.value
+        """.query_as<Link>()? {
+            marrow.gather(mut below, link.parent_id, link.child_id)
+            if !seen.insert(link.parent_id.clone()) { continue }
+            if direct.contains(link.parent_id) { let _ = held.insert(link.parent_id.clone()); reached.push(move link.parent_id) }
+            else { parents.push(move link.parent_id) }
+        }
+        level = move parents
+    }
+    let matches: Vec<str> = []
+    while !reached.is_empty() {
+        let id = reached.pop() ?? break
+        if requested.contains(id) { matches.push(id.clone()) }
+        let .Some(children) = below.remove(id) else { continue }
+        for child in move children { if held.insert(child.clone()) { reached.push(move child) } }
+    }
+    if matches.is_empty() { return [] }
+    sql"""
+        SELECT r.id, r.name, c.client_id, c.id AS client_key, COALESCE(c.enabled, TRUE) AS enabled
+        FROM ${marrow.given(matches)} CROSS JOIN role r LEFT JOIN client c ON c.id = r.client_id WHERE r.id = w.value AND r.realm_id = $realm_id
+    """.query_as<Held>()?
 }
 
 /// Reads the user in few round trips: one, and one more for each level of groups above the user's
 /// groups or of roles inside the user's roles. The user has what the claims of a token need:
 /// required actions and credentials are left out.
-pub fn find(realm_id: str, user_id: str) -> Option<Bearer> needs { sql.Db } fails { sql.Error } {
+pub fn find(realm_id: str, user_id: str, select: Option<Selection> = .None) -> Option<Bearer> needs { sql.Db } fails { sql.Error } {
     let batch = sql.Batch.with_capacity(8)
     let user_slot = batch.query_opt<UserRow>(sql"""
         SELECT u.username, u.email, u.first_name, u.last_name, ${marrow.user.admitted()} AS enabled, u.email_verified, u.created_at, u.not_before, u.federation_id,
@@ -141,7 +207,11 @@ pub fn find(realm_id: str, user_id: str) -> Option<Bearer> needs { sql.Db } fail
     """)
     let own_slot = batch.query_all<AttributeRow>(sql"SELECT user_id AS owner, name, value FROM user_attribute WHERE user_id = $user_id ORDER BY name, position")
     let member_slot = batch.query_all<IdRow>(sql"SELECT group_id AS id FROM user_group_member WHERE user_id = $user_id")
-    let first = ask(mut batch, realm_id, sql"(SELECT group_id FROM user_group_member WHERE user_id = $user_id)", sql"(SELECT role_id FROM user_role WHERE user_id = $user_id)")
+    let own_groups = groups(mut batch, realm_id, sql"(SELECT group_id AS value FROM user_group_member WHERE user_id = $user_id) w")
+    let direct_roles: Option<sql.RowsSlot<IdRow>> = if select.is_some() {
+        .Some(batch.query_all<IdRow>(sql"SELECT role_id AS id FROM user_role WHERE user_id = $user_id"))
+    } else { .None }
+    let own_roles: Option<Roles> = if select.is_none() { .Some(roles(mut batch, realm_id, sql"(SELECT role_id AS value FROM user_role WHERE user_id = $user_id) w")) } else { .None }
     let done = batch.run()?
     let .Some(row) = done.opt(user_slot)? else { return .None }
     let user = plasma.User {
@@ -159,8 +229,11 @@ pub fn find(realm_id: str, user_id: str) -> Option<Bearer> needs { sql.Db } fail
         attributes: gather(done.rows(own_slot)?).get_cloned(user_id),
     }
     let walk = Walk {}
-    walk.take(done, first)?
-    walk.finish(realm_id)?
+    if own_roles is .Some(level) { walk.take_roles(done, level)? }
+    if direct_roles is .Some(slot) { walk.enqueue(done.rows(slot)?) }
+    walk.take_groups(done, own_groups)?
+    walk.finish(realm_id, select.is_some())?
+    if select is .Some(wanted) { walk.roles = selected(realm_id, wanted, walk.asked_roles)? }
     walk.groups.sort_by { (a: GroupRow, b: GroupRow) -> std.Ordering => if a.name != b.name { a.name.cmp(b.name) } else { a.id.cmp(b.id) } }
     let direct = done.rows(member_slot)?
     let (groups, ancestors) = groups_of(walk.groups, [own.id.clone() for own in direct], gather(walk.attributes))
@@ -194,7 +267,7 @@ priv fn groups_of(rows: Vec<GroupRow>, direct: Vec<str>, attributes: std.BTreeMa
 pub fn hold(realm_id: str, role_ids: [str]) -> Vec<Held> needs { sql.Db } fails { sql.Error } {
     let walk = Walk {}
     for id in role_ids { if walk.asked_roles.insert(id.clone()) { walk.next_roles.push(id.clone()) } }
-    walk.finish(realm_id)?
+    walk.finish(realm_id, false)?
     walk.roles
 }
 
