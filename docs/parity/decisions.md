@@ -83,6 +83,7 @@ The tests take 31 recorded walks through a login of Keycloak 26.8.4, with its re
 | Deleting the own account | Also ends the cookies of the login at once. |
 | Logout with an identity provider | The session here ends before the provider hears of it, so its event comes first too. Where this server tells the provider, it does so in the background, so a provider that is down holds up no logout. Keycloak waits for the browser to come back. Without an ID token the provider hears nothing from this server, because it would not know whose session that was. |
 | A link by `idp_link` | The session stays one of the provider through which the user logged in. A logout does not go to the provider of the link. |
+| An identity provider that changes during a login | An account is only linked if the provider is still as it was when it vouched for the user. A new name, order, icon or visibility does not matter. |
 | `/broker/{alias}/link` | Always answers as in a Keycloak without `allow-client-initiated-account-linking`: status 400 and the error `not_allowed`. |
 | reCAPTCHA | If Google does not answer, nobody can register. |
 
@@ -116,6 +117,7 @@ The tests take 31 recorded walks through a login of Keycloak 26.8.4, with its re
 | A flow or settings that several steps share | They stay until the last of these steps goes. |
 | A client description with a mistake | The converter answers 400 with the reason. |
 | An identity provider with `allowAdminRoleMapping` | Only an administrator with every right in the realm creates, changes or deletes it, and the same goes for its mappers. An import has the same rule. |
+| An identity provider that an administrator logs in with | Only an administrator with every right in the realm changes whom it vouches for: its addresses, issuer, keys, client, checks, flows, and mappers that set the id of the account. `manage-identity-providers` is enough for its name, order, icon and visibility, to turn it off, and to delete it. An import has the same rule. Every admin role counts, also through groups, other roles and default roles. |
 | A masked secret of an identity provider | Stands for the stored one while the settings that say where it goes stay the same: the token and introspection addresses, the base address, the client id, the method, `tenantId` and `sandbox`. An import has the same rule. For a new provider a mask is no secret. |
 | A mapper of an identity provider | Is only found below its own provider, also for reading and deleting. |
 | `identity-provider/import-config` | Answers 400 with a reason if the address does not answer or sends no description. |
