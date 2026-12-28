@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Compares a server with Keycloak 26.8.4, which runs in a container that this script starts and removes.
+# Compares a server with Keycloak 26.8.4, which runs in a container that this script starts and removes. Both
+# take users from the same OpenLDAP in another container.
 #
 # Usage: scripts/conformance.sh [hemlock | keycloak | URL] [options of assay]
 #
@@ -14,6 +15,7 @@
 set -euo pipefail
 
 image=quay.io/keycloak/keycloak:26.8.4@sha256:d6fa62cdbf02f731d58ecc23d26dc90d3696a7bd839d6452189ad19b454bb165
+ldap_image=docker.io/vegardit/openldap:2.6.10@sha256:d078a8fce6a7eb9f5c99a09d0fe03688cee08acd1e9197943dcccc9982028820
 candidate=hemlock
 if [ $# -gt 0 ] && [ "${1#-}" = "$1" ]; then
     candidate=$1
@@ -62,6 +64,23 @@ await_keycloak() {
     return 1
 }
 
+# Both servers need the same address, so this is the one of the container and no published port.
+start_directory() {
+    local ldap
+    ldap=$(docker run -d --rm --memory 512m --entrypoint sleep "$ldap_image" 7200)
+    containers+=("$ldap")
+    docker cp --quiet scripts/openldap-people.sh "$ldap:/people.sh"
+    docker exec -d "$ldap" sh -c "sh /people.sh 30 > /people.log 2>&1"
+    directory=ldap://$(docker inspect --format '{{.NetworkSettings.Networks.bridge.IPAddress}}' "$ldap")
+    for _ in $(seq 120); do
+        if docker exec "$ldap" bash -c ': < /dev/tcp/127.0.0.1/389' 2> /dev/null; then return; fi
+        sleep 0.5
+    done
+    echo "OpenLDAP did not start:" >&2
+    docker exec "$ldap" cat /people.log >&2
+    return 1
+}
+
 start_hemlock() {
     # The port is not known yet, so the server takes its URL from the request, as Keycloak does here.
     # Both servers take the certificate of a client from the header Client-Cert.
@@ -92,6 +111,7 @@ fi
 
 start_keycloak
 if [ "$candidate" = keycloak ]; then start_keycloak; fi
+start_directory
 reference=$(await_keycloak "${containers[0]}")
 case $candidate in
     keycloak) candidate=$(await_keycloak "${containers[1]}") ;;
@@ -99,7 +119,7 @@ case $candidate in
 esac
 
 status=0
-target/assay --reference "$reference" --candidate "$candidate" --json target/assay-report.json "$@" || status=$?
+target/assay --reference "$reference" --candidate "$candidate" --directory "$directory" --json target/assay-report.json "$@" || status=$?
 if [ -n "$server" ] && ! kill -0 "$server" 2>/dev/null; then
     echo "Hemlock stopped during the run:" >&2
     tail -n 30 "$work/hemlock.log" >&2

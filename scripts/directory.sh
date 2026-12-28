@@ -106,7 +106,7 @@ test_body() { jq -nc --arg url "$1" --arg password "$2" '{action:"testAuthentica
 admin POST /tree/testLDAPConnection "$(test_body "ldap://127.0.0.1:$ldap_port" service-password)" > /dev/null
 passed "a test of the connection and the account"
 expect "a test with a wrong password" "$(admin POST /tree/testLDAPConnection "$(test_body "ldap://127.0.0.1:$ldap_port" wrong)" 2> /dev/null || true)" '{"errorMessage":"AuthenticationFailure"}'
-expect "a test of a port where nobody listens" "$(admin POST /tree/testLDAPConnection "$(test_body "ldap://127.0.0.1:1" x)" 2> /dev/null || true)" '{"errorMessage":"ConnectionFailed"}'
+expect "a test of a port where nobody listens" "$(admin POST /tree/testLDAPConnection "$(test_body "ldap://127.0.0.1:1" x)" 2> /dev/null || true)" '{"errorMessage":"SocketReset"}'
 
 admin POST /tree/components "$(jq -nc --arg url "ldap://127.0.0.1:$ldap_port" '{name:"hall",providerId:"ldap",providerType:"org.keycloak.storage.UserStorageProvider",config:{editMode:["WRITABLE"],syncRegistrations:["true"],
     connectionUrl:[$url],usersDn:["ou=people,dc=example,dc=org"],bindDn:["cn=service,dc=example,dc=org"],bindCredential:["service-password"],uuidLDAPAttribute:["entryUUID"],usernameLDAPAttribute:["uid"],

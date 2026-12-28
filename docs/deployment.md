@@ -158,7 +158,7 @@ A realm can ask security keys for an attestation, or list the models that it acc
 
 ### Log in with Kerberos
 
-The step `auth-spnego` asks browsers for a ticket. It needs a user from a Kerberos or LDAP provider, and Hemlock doesn't have those yet.
+The step `auth-spnego` asks browsers for a ticket. Hemlock can't find the user of a ticket yet, so everybody goes on to the next step.
 
 - **The key table.** Export the key of `HTTP/login.example.org@EXAMPLE.ORG` with AES, and mount the file from a Secret at the path that the provider names in `keyTab`. The host is the one in the address of the browser.
 - **`krb5.conf`.** Mount it from a ConfigMap and set `HEMLOCK_KRB5_CONFIG` to its path. Without it, Hemlock reads `/etc/krb5.conf` if that exists.
