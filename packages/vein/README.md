@@ -29,6 +29,9 @@ Start a new endpoint with [`hilum`](../hilum/README.md), and get the `Address` f
 - **A password** goes through the direct grant flow with `antigen.direct`. A refusal there has written its event. The session, the client in it, the tokens and the event are stored together, so a client that may not have offline tokens leaves nothing behind.
 - **Discovery** names an endpoint if the server has a route for it, and with the login page and the logout page everything that needs them. So it needs no change when a package connects its routes.
 
+An invitation for a new account uses `GET /realms/{realm}/protocol/openid-connect/registrations`.
+The `token` parameter binds the address on the form to the invitation.
+
 ### Account API
 
 Open `/realms/{realm}/account/` in a browser to edit your personal information. Select **Save** to keep changes or **Cancel** to restore your saved details. If your realm supports more than one language, select your language at the top of the page. Use HTTPS or a loopback address. The `account-console` client uses the authorization code flow with PKCE. Closing the page discards its tokens.

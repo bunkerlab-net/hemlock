@@ -113,13 +113,17 @@ Use `resource` and `scope` for the objects to protect. For example, add a role p
 The role `view-authorization` lets an administrator read all of this, and `manage-authorization` lets him change it. To evaluate policies for a user, he must also be allowed to view that user.
 
 An administrator cannot change a client whose service account has admin rights that he lacks. He sees the client without its secret.
+## Organizations
+
+The realm switch `organizationsEnabled` opens `/organizations` for administrators with organization permissions.
+Membership lists also require access to users. Linking a provider requires `manage-identity-providers`.
+`GET /organizations/{org-id}/invitations` lists invitations without the links that recipients use to join.
 
 ## What is not there yet
 
 - Users: links to a user store, and impersonation.
 - Clients: Java key stores under `certificates`, example SAML responses and Docker installation files.
 - `serverinfo` does not describe the settings of component types and mappers.
-- Groups and roles of organizations.
 - keycloak-config-cli and `hemlock apply` also ask for components that store users.
 - A sector identifier URI of a pairwise mapper is checked for its form. Nobody reads the document behind it.
 - A new name of a role does not reach the mappers of identity providers.

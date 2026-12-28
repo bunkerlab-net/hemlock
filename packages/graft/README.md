@@ -68,6 +68,9 @@ The mapper `saml-xpath-attribute-idp-mapper` has XPath 1.0 without variables, `i
 | Metadata | `/broker/{alias}/endpoint/descriptor` and the export in the admin API say what a SAML provider has to know about the realm |
 | Links | `kc_action=idp_link:ALIAS` asks the user, goes to the provider, and links the account that comes back, unless somebody else has it. The older address `/broker/{alias}/link` is off, as in a new Keycloak |
 
+When the first login runs `idp-add-organization-member`, the login can add the user to organizations linked to this provider.
+The link sets the type of membership. Only new accounts can become managed during the first login.
+
 ## To add a provider
 
 Add its kind to `graft.broker.Kind`, and say in `graft.broker.voyage` where the browser goes and what comes back: a `Guest`. The flows, the mappers, the links and the session are the same for all of them.

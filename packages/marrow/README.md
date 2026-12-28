@@ -27,6 +27,7 @@ The functions are grouped by entity, for example `marrow.client.find`. They decl
   see. The functions of `lymph.ward` pass it. The admin API calls those and never these.
 - `organization.of_user` lists the organizations of one account, including disabled ones.
   Pass `true` as its third argument to omit their attributes.
+- Call `organization.accept` in the transaction that checks the account or creates it. The invitation is good for one address and one organization.
 
 ## Transactions
 
