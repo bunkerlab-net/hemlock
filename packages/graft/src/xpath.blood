@@ -1,0 +1,549 @@
+/// XPath 1.0 over a small document, for the text that an administrator picks out of an attribute.
+///
+/// It has every operator and function of the core library except `id` and `lang`, and the axes that lead down, up and
+/// to siblings. Variables and foreign functions do not exist, as in Keycloak.
+namespace graft.xpath
+
+/// The expression is wrong, uses something that is not here, or takes too long.
+pub struct Unreadable {}
+
+/// How many nodes one expression may look at.
+priv const MAX_LOOKS: u64 = 200_000
+priv const MAX_DEPTH: u64 = 64
+
+// The document as a list, in document order. The root node is first.
+
+@derive(Copy, Eq)
+priv enum What { Root, Element, Mark, Text }
+
+priv struct Spot { what: What, name: str = "", full: str = "", uri: str = "", value: str = "", parent: u64 = 0, kids: Vec<u64> = [], marks: Vec<u64> = [] }
+
+priv fn plant(mut all: Vec<Spot>, e: artery.Element, parent: u64) {
+    let own = all.len()
+    let full = if e.prefix.is_empty() { e.name.clone() } else { "${e.prefix}:${e.name}" }
+    all.push(Spot { what: .Element, name: e.name.clone(), full, uri: e.uri.clone(), parent })
+    all[parent].kids.push(own)
+    for mark in e.attributes {
+        let at = all.len()
+        all.push(Spot { what: .Mark, name: mark.name.clone(), full: if mark.prefix.is_empty() { mark.name.clone() } else { "${mark.prefix}:${mark.name}" }, uri: mark.uri.clone(), value: mark.value.clone(), parent: own })
+        all[own].marks.push(at)
+    }
+    for node in e.children {
+        match node {
+            .Element(child) => plant(mut all, child, own),
+            .Text(text) => {
+                let at = all.len()
+                all.push(Spot { what: .Text, value: text.clone(), parent: own })
+                all[own].kids.push(at)
+            }
+            _ => {}
+        }
+    }
+}
+
+// The expression.
+
+@derive(Copy, Eq)
+priv enum Sort { Name, Quote, Digits, Sign }
+
+priv struct Token { sort: Sort, text: str }
+
+priv fn is_name_byte(b: u8) -> bool { b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_' || b == '-' || b == '.' || b >= 128 }
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// Whether an operator can stand behind this token, which decides what `*` and `and` mean.
+priv fn ends_operand(before: Vec<Token>) -> bool {
+    if before.is_empty() { return false }
+    let (sort, text) = (before[before.len() - 1].sort, before[before.len() - 1].text.clone())
+    sort != .Sign || text == ")" || text == "]" || text == "." || text == ".."
+}
+
+priv fn tokens_of(text: str) -> Vec<Token> fails { Unreadable } {
+    let bytes: [u8] = text
+    let out: Vec<Token> = []
+    let at: u64 = 0
+    while at < bytes.len {
+        let b = bytes[at]
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' { at += 1; continue }
+        let from = at
+        if b == '"' || b == '\'' {
+            at += 1
+            while at < bytes.len && bytes[at] != b { at += 1 }
+            if at == bytes.len { fail Unreadable {} }
+            out.push(Token { sort: .Quote, text: text[from + 1..at].clone() })
+            at += 1
+            continue
+        }
+        if is_digit(b) || b == '.' && at + 1 < bytes.len && is_digit(bytes[at + 1]) {
+            while at < bytes.len && (is_digit(bytes[at]) || bytes[at] == '.') { at += 1 }
+            out.push(Token { sort: .Digits, text: text[from..at].clone() })
+            continue
+        }
+        if is_name_byte(b) && b != '-' && b != '.' {
+            while at < bytes.len && is_name_byte(bytes[at]) { at += 1 }
+            // `a:b` and `a:*` are one name, and `a::b` is an axis.
+            if at + 1 < bytes.len && bytes[at] == ':' && (is_name_byte(bytes[at + 1]) || bytes[at + 1] == '*') {
+                at += 1
+                if bytes[at] == '*' { at += 1 } else { while at < bytes.len && is_name_byte(bytes[at]) { at += 1 } }
+            }
+            let word = text[from..at].clone()
+            let is_sign = ends_operand(out) && (word == "and" || word == "or" || word == "div" || word == "mod")
+            out.push(Token { sort: if is_sign { .Sign } else { .Name }, text: word })
+            continue
+        }
+        if b == '*' {
+            at += 1
+            out.push(if ends_operand(out) { Token { sort: .Sign, text: "times" } } else { Token { sort: .Name, text: "*" } })
+            continue
+        }
+        let two = if at + 1 < bytes.len { text[at..at + 2].clone() } else { "" }
+        if two == "//" || two == "::" || two == ".." || two == "!=" || two == "<=" || two == ">=" { at += 2; out.push(Token { sort: .Sign, text: two }); continue }
+        let one = text[at..at + 1].clone()
+        if !"/()[]@,|+-=<>.".contains(one) { fail Unreadable {} }
+        at += 1
+        out.push(Token { sort: .Sign, text: one })
+    }
+    out
+}
+
+priv enum Term {
+    Quote(str),
+    Number(f64),
+    Call { name: str, terms: Vec<Term> },
+    Both { sign: str, terms: Vec<Term> },
+    Less(Vec<Term>),
+    /// `start` is empty or has the one term whose nodes the steps begin at.
+    Path { start: Vec<Term>, is_absolute: bool, filters: Vec<Term>, steps: Vec<Step> },
+}
+
+priv struct Step { axis: str, name: str, filters: Vec<Term> }
+
+priv struct Reader { tokens: Vec<Token>, at: u64 = 0, depth: u64 = 0 }
+
+priv fn Reader.sees(r: Reader, sign: str) -> bool { r.at < r.tokens.len() && r.tokens[r.at].sort == .Sign && r.tokens[r.at].text == sign }
+
+priv fn Reader.takes(mut r: Reader, sign: str) -> bool {
+    if !r.sees(sign) { return false }
+    r.at += 1
+    true
+}
+
+priv fn Reader.needs(mut r: Reader, sign: str) fails { Unreadable } { if !r.takes(sign) { fail Unreadable {} } }
+
+/// The operators from the weakest to the strongest.
+priv const LEVELS: [str; 7] = ["or", "and", "= !=", "< <= > >=", "+ -", "times div mod", "|"]
+
+priv fn Reader.term(mut r: Reader, level: u64) -> Term fails { Unreadable } {
+    if level == LEVELS.len { return r.path()? }
+    // A minus binds stronger than a product and weaker than a union.
+    if level == 6 && r.takes("-") { return Term.Less([r.term(6)?]) }
+    if level == 0 {
+        r.depth += 1
+        if r.depth > MAX_DEPTH { fail Unreadable {} }
+    }
+    let left = r.term(level + 1)?
+    loop {
+        let sign = if r.at < r.tokens.len() && r.tokens[r.at].sort == .Sign { r.tokens[r.at].text.clone() } else { "" }
+        if sign.is_empty() || !LEVELS[level].split(" ").contains(sign) { break }
+        r.at += 1
+        let right = r.term(level + 1)?
+        left = Term.Both { sign, terms: [move left, move right] }
+    }
+    if level == 0 { r.depth -= 1 }
+    left
+}
+
+priv fn Reader.filters(mut r: Reader) -> Vec<Term> fails { Unreadable } {
+    let out: Vec<Term> = []
+    while r.takes("[") {
+        out.push(r.term(0)?)
+        r.needs("]")?
+    }
+    out
+}
+
+priv fn anywhere() -> Step { Step { axis: "descendant-or-self", name: "node()", filters: [] } }
+
+priv fn Reader.starts_step(r: Reader) -> bool { r.sees(".") || r.sees("..") || r.sees("@") || r.at < r.tokens.len() && r.tokens[r.at].sort == .Name }
+
+priv fn Reader.step(mut r: Reader) -> Step fails { Unreadable } {
+    if r.takes(".") { return Step { axis: "self", name: "node()", filters: [] } }
+    if r.takes("..") { return Step { axis: "parent", name: "node()", filters: [] } }
+    let axis = if r.takes("@") { "attribute" } else { "child" }
+    if r.at >= r.tokens.len() || r.tokens[r.at].sort != .Name { fail Unreadable {} }
+    let name = r.tokens[r.at].text.clone()
+    r.at += 1
+    if r.takes("::") {
+        axis = name
+        if r.at >= r.tokens.len() || r.tokens[r.at].sort != .Name { fail Unreadable {} }
+        name = r.tokens[r.at].text.clone()
+        r.at += 1
+    }
+    if r.takes("(") {
+        r.needs(")")?
+        if name != "text" && name != "node" && name != "comment" && name != "processing-instruction" { fail Unreadable {} }
+        name = "$name()"
+    }
+    Step { axis, name, filters: r.filters()? }
+}
+
+priv fn Reader.steps(mut r: Reader, mut out: Vec<Step>) fails { Unreadable } {
+    out.push(r.step()?)
+    loop {
+        if r.takes("//") { out.push(anywhere()) } else if !r.takes("/") { return }
+        out.push(r.step()?)
+    }
+}
+
+priv fn Reader.path(mut r: Reader) -> Term fails { Unreadable } {
+    let steps: Vec<Step> = []
+    if r.takes("//") {
+        steps.push(anywhere())
+        r.steps(mut steps)?
+        return Term.Path { start: [], is_absolute: true, filters: [], steps }
+    }
+    if r.takes("/") {
+        if r.starts_step() { r.steps(mut steps)? }
+        return Term.Path { start: [], is_absolute: true, filters: [], steps }
+    }
+    if r.at >= r.tokens.len() { fail Unreadable {} }
+    let (sort, text) = (r.tokens[r.at].sort, r.tokens[r.at].text.clone())
+    let is_call = sort == .Name && r.at + 1 < r.tokens.len() && r.tokens[r.at + 1].text == "(" && r.tokens[r.at + 1].sort == .Sign
+        && text != "text" && text != "node" && text != "comment" && text != "processing-instruction"
+    let first: Option<Term> = .None
+    if sort == .Quote { r.at += 1; first = .Some(Term.Quote(text)) }
+    else if sort == .Digits { r.at += 1; first = .Some(Term.Number((try std.num.parse_f64(text)).ok() ?? fail Unreadable {})) }
+    else if is_call {
+        r.at += 2
+        let terms: Vec<Term> = []
+        if !r.takes(")") {
+            loop {
+                terms.push(r.term(0)?)
+                if r.takes(")") { break }
+                r.needs(",")?
+            }
+        }
+        first = .Some(Term.Call { name: text, terms })
+    } else if r.takes("(") {
+        let inside = r.term(0)?
+        r.needs(")")?
+        first = .Some(move inside)
+    }
+    let .Some(start) = move first else {
+        r.steps(mut steps)?
+        return Term.Path { start: [], is_absolute: false, filters: [], steps }
+    }
+    let filters = r.filters()?
+    if r.takes("//") {
+        steps.push(anywhere())
+        r.steps(mut steps)?
+    } else if r.takes("/") { r.steps(mut steps)? }
+    if filters.is_empty() && steps.is_empty() { return move start }
+    Term.Path { start: [move start], is_absolute: false, filters, steps }
+}
+
+// Values.
+
+priv enum Value { Nodes(Vec<u64>), Text(str), Number(f64), Truth(bool) }
+
+priv struct World { all: Vec<Spot>, spaces: Vec<(str, str)>, looks: u64 = 0 }
+
+/// Where an expression stands: the node, its place among its fellows, and how many they are.
+@derive(Copy)
+priv struct Place { node: u64, position: u64, size: u64 }
+
+priv fn World.look(mut w: World) fails { Unreadable } {
+    w.looks += 1
+    if w.looks > MAX_LOOKS { fail Unreadable {} }
+}
+
+priv fn World.collect(mut w: World, node: u64, mut out: str) fails { Unreadable } {
+    w.look()?
+    if w.all[node].what == .Text || w.all[node].what == .Mark { out.push(w.all[node].value); return }
+    for kid in w.all[node].kids.clone() { w.collect(kid, mut out)? }
+}
+
+priv fn World.text_at(mut w: World, node: u64) -> str fails { Unreadable } {
+    let out = ""
+    w.collect(node, mut out)?
+    out
+}
+
+priv fn number_text(n: f64) -> str {
+    if n != n { return "NaN" }
+    if n == std.f64.floor(n) && n < 1.0e15 && n > -1.0e15 { return "${n.to_i64()}" }
+    "$n"
+}
+
+priv fn number_in(text: str) -> f64 { (try std.num.parse_f64(text.trim())).ok() ?? (0.0 / 0.0) }
+
+priv fn World.text_of(mut w: World, value: Value) -> str fails { Unreadable } {
+    match value {
+        .Nodes(nodes) => if nodes.is_empty() { "" } else { w.text_at(nodes[0])? },
+        .Text(text) => text.clone(),
+        .Number(n) => number_text(n),
+        .Truth(yes) => if yes { "true" } else { "false" },
+    }
+}
+
+priv fn World.number_of(mut w: World, value: Value) -> f64 fails { Unreadable } {
+    match value { .Number(n) => n, .Truth(yes) => if yes { 1.0 } else { 0.0 }, _ => number_in(w.text_of(value)?) }
+}
+
+priv fn is_true(value: Value) -> bool {
+    match value { .Nodes(nodes) => !nodes.is_empty(), .Text(text) => !text.is_empty(), .Number(n) => n == n && n != 0.0, .Truth(yes) => yes }
+}
+
+// Evaluation.
+
+priv fn World.is_meant(w: World, node: u64, axis: str, name: str) -> bool fails { Unreadable } {
+    let own = w.all[node]
+    if name == "node()" { return true }
+    if name == "text()" { return own.what == .Text }
+    // Comments and instructions are gone before anybody reads the document.
+    if name.ends_with("()") { return false }
+    let usual: What = if axis == "attribute" { .Mark } else { .Element }
+    if own.what != usual { return false }
+    if name == "*" { return true }
+    let colon = (try name.find(":")).ok()
+    let .Some(at) = colon else { return own.uri.is_empty() && own.name == name }
+    let (prefix, rest) = (name[..at].clone(), name[at + 1..].clone())
+    let uri = ""
+    for (known, own_uri) in w.spaces { if known == prefix { uri = own_uri.clone() } }
+    own.uri == uri && (rest == "*" || own.name == rest)
+}
+
+priv fn World.below(mut w: World, node: u64, mut out: Vec<u64>) fails { Unreadable } {
+    for kid in w.all[node].kids.clone() {
+        w.look()?
+        out.push(kid)
+        w.below(kid, mut out)?
+    }
+}
+
+/// The nodes on an axis, the nearest first.
+priv fn World.along(mut w: World, node: u64, axis: str) -> Vec<u64> fails { Unreadable } {
+    let out: Vec<u64> = []
+    let own = w.all[node].parent
+    match axis {
+        "child" => { out = w.all[node].kids.clone() }
+        "attribute" => { out = w.all[node].marks.clone() }
+        "self" => out.push(node),
+        "parent" => if node != 0 { out.push(own) },
+        "descendant" => w.below(node, mut out)?,
+        "descendant-or-self" => { out.push(node); w.below(node, mut out)? }
+        "ancestor" | "ancestor-or-self" => {
+            if axis == "ancestor-or-self" { out.push(node) }
+            let here = node
+            while here != 0 { here = w.all[here].parent; out.push(here) }
+        }
+        "following-sibling" => if node != 0 && w.all[node].what != .Mark { for kid in w.all[own].kids.clone() { if kid > node { out.push(kid) } } },
+        "preceding-sibling" => if node != 0 && w.all[node].what != .Mark {
+            for kid in w.all[own].kids.clone() { if kid < node { out.push(kid) } }
+            out.reverse()
+        },
+        _ => fail Unreadable {},
+    }
+    for _ in out { w.look()? }
+    out
+}
+
+priv fn World.sift(mut w: World, move nodes: Vec<u64>, filters: Vec<Term>) -> Vec<u64> fails { Unreadable } {
+    let left = nodes
+    for filter in filters {
+        let kept: Vec<u64> = []
+        for i in 0..left.len() {
+            w.look()?
+            let value = w.value(filter, Place { node: left[i], position: i + 1, size: left.len() })?
+            if if value is .Number(n) { n == (i + 1).to_f64() } else { is_true(value) } { kept.push(left[i]) }
+        }
+        left = kept
+    }
+    left
+}
+
+/// In document order, and each one once.
+priv fn in_order(move nodes: Vec<u64>) -> Vec<u64> {
+    nodes.sort()
+    let out: Vec<u64> = []
+    for own in nodes { if out.is_empty() || out[out.len() - 1] != own { out.push(own) } }
+    out
+}
+
+priv fn World.walk(mut w: World, move nodes: Vec<u64>, steps: Vec<Step>) -> Vec<u64> fails { Unreadable } {
+    let here = nodes
+    for step in steps {
+        let next: Vec<u64> = []
+        for node in here {
+            let found: Vec<u64> = []
+            for own in w.along(node, step.axis)? { if w.is_meant(own, step.axis, step.name)? { found.push(own) } }
+            for own in w.sift(move found, step.filters)? { next.push(own) }
+        }
+        here = in_order(move next)
+    }
+    here
+}
+
+priv fn World.value(mut w: World, term: Term, place: Place) -> Value fails { Unreadable } {
+    w.look()?
+    match term {
+        .Quote(text) => .Text(text.clone()),
+        .Number(n) => .Number(n),
+        .Less(terms) => { let own = w.value(terms[0], place)?; .Number(0.0 - w.number_of(own)?) }
+        .Call { name, terms } => w.call(name, terms, place)?,
+        .Both { sign, terms } => w.both(sign, terms, place)?,
+        .Path { start, is_absolute, filters, steps } => {
+            let nodes: Vec<u64> = [if is_absolute { 0 } else { place.node }]
+            if !start.is_empty() {
+                let .Nodes(own) = w.value(start[0], place)? else { fail Unreadable {} }
+                nodes = w.sift(own.clone(), filters)?
+            }
+            .Nodes(w.walk(move nodes, steps)?)
+        }
+    }
+}
+
+priv fn compare(sign: str, a: f64, b: f64) -> bool { match sign { "=" => a == b, "!=" => a != b, "<" => a < b, "<=" => a <= b, ">" => a > b, _ => a >= b } }
+
+/// Compares two values. With nodes, one of them that fits is enough.
+priv fn World.fits(mut w: World, sign: str, left: Value, right: Value) -> bool fails { Unreadable } {
+    if left is .Nodes(nodes) && !(right is .Truth(_)) {
+        for own in nodes { if w.fits(sign, .Text(w.text_at(own)?), right)? { return true } }
+        return false
+    }
+    if right is .Nodes(nodes) && !(left is .Truth(_)) {
+        for own in nodes { if w.fits(sign, left, .Text(w.text_at(own)?))? { return true } }
+        return false
+    }
+    if sign == "=" || sign == "!=" {
+        if left is .Truth(_) || right is .Truth(_) { return (is_true(left) == is_true(right)) == (sign == "=") }
+        if !(left is .Number(_)) && !(right is .Number(_)) { return (w.text_of(left)? == w.text_of(right)?) == (sign == "=") }
+    }
+    let (a, b) = (w.number_of(left)?, w.number_of(right)?)
+    compare(sign, a, b)
+}
+
+priv fn World.both(mut w: World, sign: str, terms: Vec<Term>, place: Place) -> Value fails { Unreadable } {
+    let left = w.value(terms[0], place)?
+    if sign == "or" && is_true(left) { return .Truth(true) }
+    if sign == "and" && !is_true(left) { return .Truth(false) }
+    let right = w.value(terms[1], place)?
+    match sign {
+        "or" | "and" => return .Truth(is_true(right)),
+        "|" => {
+            let (.Nodes(a), .Nodes(b)) = (left, right) else { fail Unreadable {} }
+            let all = a.clone()
+            for own in b { all.push(own) }
+            return .Nodes(in_order(move all))
+        }
+        "=" | "!=" | "<" | "<=" | ">" | ">=" => return .Truth(w.fits(sign, left, right)?),
+        _ => {}
+    }
+    let (a, b) = (w.number_of(left)?, w.number_of(right)?)
+    .Number(match sign { "+" => a + b, "-" => a - b, "times" => a * b, "div" => a / b, _ => a % b })
+}
+
+priv fn size_of(text: str) -> f64 {
+    let count: f64 = 0.0
+    for _ in text.chars() { count += 1.0 }
+    count
+}
+
+/// The characters of `text` from the one at `from`, which counts from 1 and may be a fraction, as `substring` has it.
+priv fn cut(text: str, from: f64, length: Option<f64>) -> str {
+    let out = ""
+    let at: f64 = 0.0
+    let start = std.f64.floor(from + 0.5)
+    for c in text.chars() {
+        at += 1.0
+        if at >= start && (if length is .Some(own) { at < start + std.f64.floor(own + 0.5) } else { true }) { out.push_char(c) }
+    }
+    out
+}
+
+priv fn World.call(mut w: World, name: str, terms: Vec<Term>, place: Place) -> Value fails { Unreadable } {
+    let given: Vec<Value> = []
+    for own in terms { given.push(w.value(own, place)?) }
+    let count = given.len()
+    let (least, most): (u64, u64) = match name {
+        "last" | "position" | "true" | "false" => (0, 0),
+        "string" | "number" | "name" | "local-name" | "namespace-uri" | "string-length" | "normalize-space" => (0, 1),
+        "count" | "sum" | "boolean" | "not" | "floor" | "ceiling" | "round" => (1, 1),
+        "contains" | "starts-with" | "substring-before" | "substring-after" => (2, 2),
+        "substring" => (2, 3),
+        "translate" => (3, 3),
+        "concat" => (2, 1_000),
+        _ => fail Unreadable {},
+    }
+    if count < least || count > most { fail Unreadable {} }
+    // Without an argument, many functions are about the node here.
+    if count == 0 { given.push(.Nodes([place.node])) }
+    let first = if name == "count" || name == "sum" { "" } else { w.text_of(given[0])? }
+    let second = if count > 1 { w.text_of(given[1])? } else { "" }
+    let named: Option<u64> = if given[0] is .Nodes(nodes) { nodes.get_cloned(0) } else { .None }
+    match name {
+        "last" => .Number(place.size.to_f64()),
+        "position" => .Number(place.position.to_f64()),
+        "true" => .Truth(true),
+        "false" => .Truth(false),
+        "string" => .Text(first),
+        "number" => .Number(w.number_of(given[0])?),
+        "boolean" => .Truth(is_true(given[0])),
+        "not" => .Truth(!is_true(given[0])),
+        "name" => .Text(if named is .Some(at) { w.all[at].full.clone() } else { "" }),
+        "local-name" => .Text(if named is .Some(at) { w.all[at].name.clone() } else { "" }),
+        "namespace-uri" => .Text(if named is .Some(at) { w.all[at].uri.clone() } else { "" }),
+        "string-length" => .Number(size_of(first)),
+        "normalize-space" => .Text(std.text.join(std.text.split_whitespace(first), " ")),
+        "floor" => .Number(std.f64.floor(w.number_of(given[0])?)),
+        "ceiling" => .Number(std.f64.ceil(w.number_of(given[0])?)),
+        "round" => .Number(std.f64.floor(w.number_of(given[0])? + 0.5)),
+        "contains" => .Truth(first.contains(second)),
+        "starts-with" => .Truth(first.starts_with(second)),
+        "substring-before" => .Text(if (try first.find(second)).ok() is .Some(at) { first[..at].clone() } else { "" }),
+        "substring-after" => .Text(if (try first.find(second)).ok() is .Some(at) { first[at + second.len()..].clone() } else { "" }),
+        "substring" => .Text(cut(first, w.number_of(given[1])?, if count == 3 { .Some(w.number_of(given[2])?) } else { .None })),
+        "concat" => {
+            let out = ""
+            for own in given { out.push(w.text_of(own)?) }
+            .Text(out)
+        }
+        "translate" => {
+            let into = [c for c in w.text_of(given[2])?.chars()]
+            let from = [c for c in second.chars()]
+            let out = ""
+            for c in first.chars() {
+                let at: Option<u64> = .None
+                for i in 0..from.len() { if at.is_none() && from[i] == c { at = .Some(i) } }
+                if at is .Some(i) { if i < into.len() { out.push_char(into[i]) } } else { out.push_char(c) }
+            }
+            .Text(out)
+        }
+        _ => {
+            let .Nodes(nodes) = given[0] else { fail Unreadable {} }
+            if name == "count" { return .Number(nodes.len().to_f64()) }
+            let sum = 0.0
+            for own in nodes { sum += number_in(w.text_at(own)?) }
+            .Number(sum)
+        }
+    }
+}
+
+priv fn gather(e: artery.Element, mut spaces: Vec<(str, str)>) {
+    for own in e.declarations { if !own.prefix.is_empty() { spaces.push((own.prefix.clone(), own.uri.clone())) } }
+    for node in e.children { if node is .Element(child) { gather(child, mut spaces) } }
+}
+
+/// The text that `path` finds below `root`. A prefix in it means what it means in the document, the last one if there are
+/// several.
+pub fn text(root: artery.Element, path: str) -> str fails { Unreadable } {
+    let reader = Reader { tokens: tokens_of(path)? }
+    let term = reader.term(0)?
+    if reader.at != reader.tokens.len() { fail Unreadable {} }
+    let world = World { all: [Spot { what: .Root }], spaces: [] }
+    plant(mut world.all, root, 0)
+    gather(root, mut world.spaces)
+    let value = world.value(term, Place { node: 0, position: 1, size: 1 })?
+    world.text_of(value)?
+}

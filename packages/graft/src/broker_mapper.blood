@@ -8,6 +8,8 @@ namespace graft.broker.mapper
 pub enum Kind {
     FixedGroup, FixedRole, FixedAttribute, FixedNote,
     ClaimRole, ClaimsRole, ClaimsGroup, ClaimsNote, ForeignRole, Attribute, Username,
+    /// The ones for SAML 2.0, which read the attributes of an assertion.
+    SaidRole, SaidRoles, SaidGroup, Said, SaidPath,
 }
 
 pub fn Kind.of(id: str) -> Option<Kind> {
@@ -22,7 +24,12 @@ pub fn Kind.of(id: str) -> Option<Kind> {
         "oidc-user-session-note-idp-mapper" => .ClaimsNote,
         "keycloak-oidc-role-to-role-idp-mapper" => .ForeignRole,
         "oidc-user-attribute-idp-mapper" => .Attribute,
-        "oidc-username-idp-mapper" => .Username,
+        "oidc-username-idp-mapper" | "saml-username-idp-mapper" => .Username,
+        "saml-role-idp-mapper" => .SaidRole,
+        "saml-advanced-role-idp-mapper" => .SaidRoles,
+        "saml-advanced-group-idp-mapper" => .SaidGroup,
+        "saml-user-attribute-idp-mapper" => .Said,
+        "saml-xpath-attribute-idp-mapper" => .SaidPath,
         _ => return .None,
     })
 }
@@ -98,6 +105,66 @@ priv fn same_number(a: str, b: str) -> bool {
     one == two
 }
 
+// Attributes of an assertion, as `graft.broker.saml` leaves them with the guest.
+
+priv struct Statement { name: str, friendly: str, values: Vec<str> }
+
+priv fn statements(guest: antigen.guest.Guest) -> Vec<Statement> {
+    let all = vein.claim.Claim.parse(guest.identity) ?? .Null
+    let .List(items) = all.field("attributes") else { return [] }
+    [Statement { name: own.field("name").word(), friendly: own.field("friendly").word(), values: texts_of(.Some(own.field("values"))) } for own in items]
+}
+
+/// All values of the attributes with this name or friendly name.
+priv fn values_called(guest: antigen.guest.Guest, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if name.is_empty() { return out }
+    for own in statements(guest) { if own.name == name || own.friendly == name { for value in own.values { out.push(value.clone()) } } }
+    out
+}
+
+/// Which attribute a mapper reads. The friendly name only counts if the settings have no name.
+priv fn attribute_named(mapper: plasma.IdentityProviderMapper) -> str { setting(mapper, if plasma.entry(mapper.config, "attribute.name").is_some() { "attribute.name" } else { "attribute.friendly.name" }) }
+
+/// Whether an attribute with all the names in the settings has the value.
+priv fn has_said(mapper: plasma.IdentityProviderMapper, guest: antigen.guest.Guest) -> bool {
+    let (name, friendly, wanted) = (setting(mapper, "attribute.name"), setting(mapper, "attribute.friendly.name"), setting(mapper, "attribute.value"))
+    statements(guest).any({ own =>
+        (plasma.java.is_blank(name) || own.name == name) && (plasma.java.is_blank(friendly) || own.friendly == friendly) && own.values.contains(wanted)
+    })
+}
+
+/// Whether the guest has every attribute of the mapper.
+priv fn has_all_said(mapper: plasma.IdentityProviderMapper, guest: antigen.guest.Guest) -> bool {
+    let is_pattern = is_on(mapper, "are.attribute.values.regex")
+    pairs_in(mapper, "attributes").all({ own =>
+        let values = values_called(guest, own.0)
+        if is_pattern { values.any({ value => vein.witness.matches(own.1, .Text(value.clone())) }) } else { values.contains(own.1) }
+    })
+}
+
+/// What the expression of the mapper finds in each value, which is text or XML. A value or an expression that nobody can
+/// read finds nothing. Without a name, the mapper looks at every attribute.
+priv fn picked(mapper: plasma.IdentityProviderMapper, guest: antigen.guest.Guest) -> Vec<str> {
+    let (name, path) = (attribute_named(mapper), setting(mapper, "attribute.xpath"))
+    let out: Vec<str> = []
+    for own in statements(guest) {
+        if !name.is_empty() && own.name != name && own.friendly != name { continue }
+        for value in own.values {
+            let document = artery.parse("<root>$value</root>", artery.Limits {}) catch { _ => continue }
+            let found = graft.xpath.text(document.unverified(), path) catch { _ => continue }
+            if !found.is_empty() { out.push(found) }
+        }
+    }
+    out
+}
+
+/// What a mapper that fills an attribute has for this guest.
+priv fn values_for(kind: Kind, mapper: plasma.IdentityProviderMapper, guest: antigen.guest.Guest) -> Vec<str> {
+    if kind is .SaidPath { return picked(mapper, guest) }
+    if kind is .Said { values_called(guest, attribute_named(mapper)) } else { texts_of(claim_of(guest, setting(mapper, "claim"))) }
+}
+
 /// Whether the guest has every claim of the mapper.
 priv fn has_all(mapper: plasma.IdentityProviderMapper, guest: antigen.guest.Guest) -> bool {
     let is_pattern = is_on(mapper, "are.claim.values.regex")
@@ -113,6 +180,8 @@ priv fn applies(kind: Kind, mapper: plasma.IdentityProviderMapper, guest: antige
         .FixedGroup | .FixedRole => true,
         .ClaimRole => if claim_of(guest, setting(mapper, "claim")) is .Some(value) { is_value(setting(mapper, "claim.value"), value) } else { false },
         .ClaimsRole | .ClaimsGroup => has_all(mapper, guest),
+        .SaidRole => has_said(mapper, guest),
+        .SaidRoles | .SaidGroup => has_all_said(mapper, guest),
         .ForeignRole => {
             let wanted = setting(mapper, "external.role")
             let at = (try wanted.rfind(".")).ok()
@@ -137,10 +206,10 @@ pub fn prepare(mut guest: antigen.guest.Guest, mappers: Vec<plasma.IdentityProvi
                 let name = field_of(setting(own, "attribute"))
                 if name == "email" { take_address(mut guest, setting(own, "attribute.value")) } else if !name.is_empty() { guest.set(name, setting(own, "attribute.value")) }
             }
-            .Attribute => {
+            .Attribute | .Said | .SaidPath => {
                 let name = field_of(setting(own, "user.attribute"))
-                let values = texts_of(claim_of(guest, setting(own, "claim")))
-                if name.is_empty() { continue }
+                let values = values_for(kind, own, guest)
+                if name.is_empty() || (values.is_empty() && !(kind is .Attribute)) { continue }
                 if name == "username" { if !values.is_empty() && !plasma.java.is_blank(values[0]) { guest.set(name, values[0]) } }
                 else if is_field(name) {
                     if values.is_empty() { continue }
@@ -191,6 +260,7 @@ priv fn note(mut guest: antigen.guest.Guest, mappers: Vec<plasma.IdentityProvide
 /// `oidc-username-idp-mapper`: a name from a template such as `${ALIAS}.${CLAIM.sub | lowercase}`. Without all of its claims, it
 /// is empty, so that nobody gets half a name.
 priv fn name_guest(mut guest: antigen.guest.Guest, mapper: plasma.IdentityProviderMapper) needs { std.sys.Random, std.Log } fails { clot.Error } {
+    let is_saml = mapper.identity_provider_mapper == .Some("saml-username-idp-mapper")
     let rest = setting(mapper, "template")
     let out = ""
     let is_whole = true
@@ -208,6 +278,9 @@ priv fn name_guest(mut guest: antigen.guest.Guest, mapper: plasma.IdentityProvid
                 .Some(.List(items)) if items.len() == 1 => items[0].text(),
                 .Some(own) => own.text(),
             }
+        } else if name == "NAMEID" && is_saml { (vein.claim.Claim.parse(guest.identity) ?? .Null).field("nameId").word() } else if name.starts_with("ATTRIBUTE.") && is_saml {
+            let found = values_called(guest, name[10..].clone())
+            if found.is_empty() { is_whole = false; "" } else { found[0].clone() }
         } else { name.clone() }
         out.push(match change { "uppercase" => std.text.upper(value), "lowercase" => plasma.java.lower(value), "localpart" => value[..(try value.rfind("@")).ok() ?? value.len()].clone(), _ => value })
     }
@@ -237,13 +310,19 @@ pub fn give(realm_id: str, user_id: str, provider: plasma.IdentityProvider, mapp
     for own in mappers {
         let .Some(kind) = Kind.of(own.identity_provider_mapper ?? "") else { continue }
         let mode: Sync = if is_new { .Always } else { sync_of(provider, own) }
+        // The mappers for SAML never had an old way.
+        if mode is .Legacy && (kind is .SaidRole | .SaidRoles | .SaidGroup) { mode = .Always }
         if mode is .Never { continue }
         match kind {
-            .FixedRole | .ClaimRole | .ClaimsRole | .ForeignRole => give_role(realm_id, user_id, provider, own, kind, applies(kind, own, guest), is_new, mode, mut given)?,
-            .FixedGroup | .ClaimsGroup => join(realm_id, user_id, provider, own, applies(kind, own, guest), is_new, mut given)?,
+            .FixedRole | .ClaimRole | .ClaimsRole | .ForeignRole | .SaidRole | .SaidRoles => give_role(realm_id, user_id, provider, own, kind, applies(kind, own, guest), is_new, mode, mut given)?,
+            .FixedGroup | .ClaimsGroup | .SaidGroup => join(realm_id, user_id, provider, own, applies(kind, own, guest), is_new, mut given)?,
             // A new user has all of it from [[prepare]].
             .FixedAttribute => { if !is_new { put(realm_id, user_id, field_of(setting(own, "attribute")), [setting(own, "attribute.value")], false, counts)? } }
-            .Attribute => { if !is_new { put(realm_id, user_id, field_of(setting(own, "user.attribute")), texts_of(claim_of(guest, setting(own, "claim"))), is_on(own, "allow.nullable.property"), counts)? } }
+            .SaidPath => {
+                let values = values_for(kind, own, guest)
+                if !is_new && !values.is_empty() { put(realm_id, user_id, field_of(setting(own, "user.attribute")), values, false, counts)? }
+            }
+            .Attribute | .Said => { if !is_new { put(realm_id, user_id, field_of(setting(own, "user.attribute")), values_for(kind, own, guest), is_on(own, "allow.nullable.property"), counts)? } }
             .Username => { if mode is .Always && !is_new { rename(realm_id, user_id, own, guest)? } }
             .FixedNote | .ClaimsNote => {}
         }

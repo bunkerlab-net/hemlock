@@ -8,59 +8,88 @@ priv const KEPT_MS: i64 = 86_400_000
 /// More keys than any client has. Each one can cost a signature check.
 priv const MAX_KEYS: u64 = 16
 
+/// Another SAML server whose word counts: a client of the realm, or an identity provider. Its settings say which keys
+/// it has, or where its metadata is.
+pub struct Partner {
+    /// Names the copy of its metadata in the store.
+    pub key: str,
+    pub entity_id: str,
+    /// Where its metadata is. Empty if the settings have its keys.
+    pub metadata_url: str = "",
+    /// Certificates, each as PEM or as the Base64 in it.
+    pub signing: Vec<str> = [],
+    pub encryption: Vec<str> = [],
+    pub source: cannula.Source = .Administrator,
+    /// Whether it logs users in for this realm.
+    pub is_provider: bool = false,
+}
+
 fn cache_key(client: plasma.Client) -> str {
     "saml-metadata:${client.id ?? ""}:${client.client_id ?? ""}:${vein.attribute(client, "saml.metadataDescriptorUrl")}"
 }
 
-priv fn is_over(end: Option<artery.Beat>, now: i64) -> bool { end is .Some(beat) && beat.milliseconds() <= now }
+fn Partner.of(client: plasma.Client) -> Partner {
+    let url = vein.attribute(client, "saml.metadataDescriptorUrl")
+    Partner {
+        key: cache_key(client), entity_id: client.client_id.clone() ?? "",
+        metadata_url: if vein.has_flag(client, "saml.useMetadataDescriptorUrl") && !url.trim().is_empty() { url } else { "" },
+        signing: [vein.attribute(client, "saml.signing.certificate")], encryption: [vein.attribute(client, "saml.encryption.certificate")],
+        source: vein.source_of(client),
+    }
+}
 
-/// The service provider in this metadata, or `.None` if it has expired or is about somebody else. A document about a
-/// single entity may give it another name than the client has here, because an administrator chose the address. In a
-/// document about several, only the one with the client's name can be meant.
-priv fn provider_in(xml: [u8], client: plasma.Client, now: i64) -> Option<artery.SpDescriptor> {
+fn is_over(end: Option<artery.Beat>, now: i64) -> bool { end is .Some(beat) && beat.milliseconds() <= now }
+
+priv fn is_open(role: artery.Role, now: i64) -> bool { !is_over(role.valid_until, now) && role.protocols.contains(artery.PROTOCOL_NS) }
+
+/// The role of the partner in this metadata, or `.None` if it has expired or is about somebody else. A document about a
+/// single entity may give it another name than the settings, because an administrator chose the address. In a document
+/// about several, only the one with the partner's name can be meant.
+priv fn role_in(xml: [u8], partner: Partner, now: i64) -> Option<artery.Role> {
     let document = artery.parse(xml, artery.Limits {}) catch { _ => return .None }
     let entities = artery.read_metadata(document.unverified()) catch { _ => return .None }
     let is_single = entities.len() == 1
     for entity in move entities {
-        if !is_single && entity.entity_id != (client.client_id ?? "") { continue }
+        if !is_single && entity.entity_id != partner.entity_id { continue }
         if is_over(entity.valid_until, now) { return .None }
-        for sp in move entity.sps {
-            if !is_over(sp.role.valid_until, now) && sp.role.protocols.contains(artery.PROTOCOL_NS) { return .Some(move sp) }
+        if partner.is_provider {
+            for idp in move entity.idps { if is_open(idp.role, now) { return .Some(move idp.role) } }
+        } else {
+            for sp in move entity.sps { if is_open(sp.role, now) { return .Some(move sp.role) } }
         }
     }
     .None
 }
 
-/// What the client's metadata address answers, or `.None` if there is no answer.
-priv fn fetch_metadata(client: plasma.Client) -> Option<Vec<u8>> needs { cannula.Cannula } {
-    let url = vein.attribute(client, "saml.metadataDescriptorUrl")
-    if !safe(url) { return .None }
-    let call = cannula.Request.get(url)
-    call.source = vein.source_of(client)
+/// What the partner's metadata address answers, or `.None` if there is no answer.
+priv fn fetch_metadata(partner: Partner) -> Option<Vec<u8>> needs { cannula.Cannula } {
+    if !safe(partner.metadata_url) { return .None }
+    let call = cannula.Request.get(partner.metadata_url)
+    call.source = partner.source
     let answer = cannula.Cannula.send(call.at_most(1_048_576).within(vein.keyring.FETCH_LIMIT_MS)) catch { _ => return .None }
     if answer.is_ok() { .Some(answer.body.clone()) } else { .None }
 }
 
-/// The client's metadata, if it uses any. All replicas together ask for it at most once in [[vein.keyring.Pace.rest_ms]].
-priv fn metadata(realm: str, client: plasma.Client, now: i64) -> Option<artery.SpDescriptor>
+/// The partner's role by its metadata. All replicas together ask for it at most once in [[vein.keyring.Pace.rest_ms]].
+priv fn described(realm: str, partner: Partner, now: i64, is_forced: bool = false) -> Option<artery.Role>
     needs { sql.Db, cannula.Cannula, vein.badge.Ward } fails { sql.Error }
 {
-    let key = cache_key(client)
+    let key = partner.key.clone()
     let cached = marrow.once.peek(realm, key)?
-    let known: Option<artery.SpDescriptor> = if cached is .Some(hit) { provider_in(vein.note(hit.notes, "xml"), client, now) } else { .None }
+    let known: Option<artery.Role> = if cached is .Some(hit) { role_in(vein.note(hit.notes, "xml"), partner, now) } else { .None }
     if cached is .Some(hit) {
         let read_at = phenotype.number.parse_long(vein.note(hit.notes, "read")) ?? 0
-        if now - read_at < FRESH_MS { return move known }
+        if !is_forced && now - read_at < FRESH_MS { return move known }
     }
     let turn = "saml-fetch:$key"
     if !marrow.once.put(realm, plasma.SingleUseObject { key: turn.clone(), expires_at: now + vein.badge.Ward.desk().pace.rest_ms })? {
         if cached.is_some() { return move known }
         vein.keyring.wait_for_keys(realm, turn)?
         let .Some(hit) = marrow.once.peek(realm, key)? else { return .None }
-        return provider_in(vein.note(hit.notes, "xml"), client, now)
+        return role_in(vein.note(hit.notes, "xml"), partner, now)
     }
     // An error page in place of the document counts as no answer.
-    if move fetch_metadata(client) is .Some(body) && (try std.bytes.to_str(body)) is .Ok(xml) && move provider_in(body, client, now) is .Some(fresh) {
+    if move fetch_metadata(partner) is .Some(body) && (try std.bytes.to_str(body)) is .Ok(xml) && move role_in(body, partner, now) is .Some(fresh) {
         known = .Some(move fresh)
         let item = plasma.SingleUseObject { key: key.clone(), expires_at: now + KEPT_MS }
         item.notes.insert("xml", xml)
@@ -74,25 +103,42 @@ priv fn metadata(realm: str, client: plasma.Client, now: i64) -> Option<artery.S
     move known
 }
 
-/// The keys that the client uses now, for signing or else for encryption.
+/// The keys that the partner uses now, for signing or else for encryption.
+pub fn Partner.keys(p: Partner, realm: str, signing: bool, now: i64) -> Vec<clot.Platelet>
+    needs { sql.Db, cannula.Cannula, vein.badge.Ward } fails { sql.Error }
+{
+    if p.metadata_url.is_empty() { return p.configured(signing, now) }
+    let role = described(realm, p, now)?
+    if role is .Some(own) { described_keys(own, signing, now) } else { [] }
+}
+
+/// Reads the metadata again, whatever is kept of it. Returns whether there is a new copy.
+pub fn Partner.reload(p: Partner, realm: str, now: i64) -> bool needs { sql.Db, cannula.Cannula, vein.badge.Ward } fails { sql.Error } {
+    if p.metadata_url.is_empty() { return false }
+    let _ = described(realm, p, now, true)?
+    if marrow.once.peek(realm, p.key)? is .Some(copy) { vein.note(copy.notes, "read") == "$now" } else { false }
+}
+
+priv fn Partner.configured(p: Partner, signing: bool, now: i64) -> Vec<clot.Platelet> {
+    let all: Vec<clot.Platelet> = []
+    for text in if signing { p.signing } else { p.encryption } {
+        let .Some(cert) = move certificate(text) else { continue }
+        if is_current(cert, now) { all.push(move cert.key) }
+        if all.len() == MAX_KEYS { break }
+    }
+    all
+}
+
 fn keys_of(realm: str, client: plasma.Client, signing: bool, now: i64) -> Vec<clot.Platelet>
     needs { sql.Db, cannula.Cannula, vein.badge.Ward } fails { sql.Error }
 {
-    if vein.has_flag(client, "saml.useMetadataDescriptorUrl") && !vein.attribute(client, "saml.metadataDescriptorUrl").trim().is_empty() {
-        let sp = metadata(realm, client, now)?
-        return if sp is .Some(own) { described_keys(own.role, signing, now) } else { [] }
-    }
-    configured_keys(client, signing, now)
+    Partner.of(client).keys(realm, signing, now)?
 }
 
 /// Keycloak refuses certificates out of their time too, both these and those in metadata.
 priv fn is_current(cert: clot.Certificate, now: i64) -> bool { cert.not_before <= now / 1000 && cert.not_after >= now / 1000 }
 
-fn configured_keys(client: plasma.Client, signing: bool, now: i64) -> Vec<clot.Platelet> {
-    let name = if signing { "saml.signing.certificate" } else { "saml.encryption.certificate" }
-    let .Some(cert) = move certificate(vein.attribute(client, name)) else { return [] }
-    if is_current(cert, now) { [move cert.key] } else { [] }
-}
+fn configured_keys(client: plasma.Client, signing: bool, now: i64) -> Vec<clot.Platelet> { Partner.of(client).configured(signing, now) }
 
 fn described_keys(role: artery.Role, signing: bool, now: i64) -> Vec<clot.Platelet> {
     let all: Vec<clot.Platelet> = []

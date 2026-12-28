@@ -23,6 +23,20 @@ Logins at other servers. A user goes to an identity provider, and comes back wit
 
 A call to a provider has 10 seconds and takes 1 MiB. Its keys come from `vein.keyring`, which asks again when a token names a new key.
 
+An answer of a SAML provider has to pass these:
+
+| Part | Rule |
+|---|---|
+| Signature | With `validateSignature`, the provider signs the whole message or the assertion. Only what it signed says who somebody is. The keys come from `signingCertificate`, or from the metadata with `useMetadataDescriptorUrl`, and never from the message. A certificate that has run out does not count. A message in the address bar is always signed as a whole |
+| `RelayState` | It names the login, like `state` above |
+| `InResponseTo` | It names the request that the login sent |
+| `Destination`, `Recipient` | They are the address of this provider. A signed message must have a `Destination` |
+| `Issuer` | It is `idpEntityId`, in the message and in the assertion |
+| Conditions | The audience is `entityId`, or the issuer of the realm without one. The times hold, with `allowedClockSkew` |
+| Assertion | It counts once in the whole cluster |
+
+An answer that nobody asked for only counts at `/broker/{alias}/endpoint/clients/{name}`, where a SAML client has this name in `saml_idp_initiated_sso_url_name`.
+
 A login that waits for a provider holds a worker, so it takes a place of `trocar.Clamp` first, which password hashes share. One provider gets at most half of the places, and all other servers together three quarters. Whoever finds none sees a page with status 503, and can load it again, because the code of the login is not used up yet.
 
 ## Kinds and mappers
@@ -32,8 +46,11 @@ A login that waits for a provider holds a worker, so it takes a place of `trocar
 | `oidc` | The rules above |
 | `keycloak-oidc` | The access token is a JWT and is checked too, so mappers can read its claims and roles |
 | `oauth2` | There is no ID token. The answer of `userInfoUrl` says who it is, and the settings name its claims |
+| `saml` | SAML 2.0, with redirects, forms and artifacts. `vein.saml` signs, reads metadata and keeps keys for it, as it does for SAML clients. `principalType` says which part of the assertion is the user |
 
 Mappers run twice: before anybody looks for the user, and in the transaction that stores the login. `FORCE` follows the provider at each login, `IMPORT` only fills a new user, and `LEGACY` takes roles away without giving any. A role or group with rights over the realm needs `allowAdminRoleMapping`. A mapper cannot give a user the name or the address of somebody else: the old one stays, and the log says so. If a mapper sets another address, the provider's word that it has checked an address does not count for it.
+
+The mapper `saml-xpath-attribute-idp-mapper` has XPath 1.0 without variables, `id` and `lang`. An expression looks at 200,000 nodes at most.
 
 ## After the login
 
@@ -41,7 +58,9 @@ Mappers run twice: before anybody looks for the user, and in the transaction tha
 |---|---|
 | Logout here | The session ends first. Then the provider hears of it: from this server with `backchannelSupported`, and otherwise from the browser on its way. A provider that does not answer holds nobody up. The way back, `/broker/{alias}/endpoint/logout_response`, carries what the client asked for, sealed in `state` |
 | Logout at the provider | A logout token at `/protocol/openid-connect/logout/backchannel-logout`, or `k_logout` from a Keycloak, ends the sessions that came from there. The signature always counts, also without `validateSignature` |
+| The same with SAML | A `LogoutRequest` goes there from this server or in the browser, and the answer comes back to `/broker/{alias}/endpoint`. One from the provider ends all sessions that it names. If the settings ask for no signature, it only ends the session in the browser that brings it |
 | Kept tokens | `/broker/{alias}/token` gives them to a client whose access token has the role `read-token` of the client `broker`. It renews them `minValidityToken` seconds before they run out. Of two renewals at once, one is kept |
+| Metadata | `/broker/{alias}/endpoint/descriptor` and the export in the admin API say what a SAML provider has to know about the realm |
 | Links | `kc_action=idp_link:ALIAS` asks the user, goes to the provider, and links the account that comes back, unless somebody else has it. The older address `/broker/{alias}/link` is off, as in a new Keycloak |
 
 ## To add a provider
@@ -62,7 +81,13 @@ Add its kind to `graft.broker.Kind`, and say in `graft.broker.voyage` where the 
 | `broker_mapper.blood` | What mappers do with the claims |
 | `broker_farewell.blood` | Logouts that begin at a provider. `vein.farewell` and `vein.parting` have those that begin here |
 | `broker_stash.blood` | Kept tokens |
+| `broker_saml.blood` | What a SAML provider is asked, and which answers count |
+| `broker_saml_counter.blood` | Where SAML messages arrive |
+| `broker_saml_parting.blood` | Logouts with a SAML provider |
+| `xpath.blood` | XPath for a mapper |
 
 ## Tests
 
 `packages/heart/src/graft_tests.blood` has a provider that says whatever a test wants. `graft_address_tests.blood` is about addresses, `graft_seal_tests.blood` about `clientAuthMethod` and new keys, and `graft_farewell_tests.blood` about what follows a login. The walks `graft`, `guest`, `kinship`, `heirloom` and `severance` come from a real Keycloak, with one realm as the provider of another: see `scripts/walks-grafts.sh`.
+
+For SAML, `graft_saml_tests.blood` has two realms that log in and out at each other over every binding, and `graft_saml_refusal_tests.blood` has a provider with answers that must not count. `scripts/test-saml-broker.sh` uses SimpleSAMLphp as the provider.

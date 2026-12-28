@@ -1,0 +1,85 @@
+/// What a SAML 2.0 identity provider has to know about this realm: its metadata as a service provider.
+namespace vein.saml
+
+priv const FORMATS: str = "urn:oasis:names:tc:SAML:2.0:attrname-format:"
+
+/// The certificates of the realm for one use, those of active keys first.
+priv fn published(ring: stem.key.Ring, use: plasma.KeyUse, algorithm: str, takes_passive: bool, now: i64) -> Vec<artery.KeyInfo> {
+    ring.with { keys =>
+        let all: Vec<artery.KeyInfo> = []
+        for wants_active in [true, false] {
+            for key in keys.keys() {
+                let status = key.status(now)
+                if key.use != use || key.algorithm != algorithm || status == .Disabled || (status == .Active) != wants_active || (!wants_active && !takes_passive) { continue }
+                let .Some(cert) = key.certificate else { continue }
+                all.push(artery.KeyInfo { name: .Some(key.kid.clone()), certificates: [cert.to_base64()] })
+            }
+        }
+        all
+    }
+}
+
+priv fn mapper_setting(mapper: plasma.IdentityProviderMapper, name: str) -> str { if plasma.entry(mapper.config, name) is .Some(text) { text.to_owned() } else { "" } }
+
+/// The attributes that the mappers of the provider read.
+priv fn wanted(mappers: Vec<plasma.IdentityProviderMapper>) -> Vec<artery.RequestedAttribute> {
+    let all: Vec<artery.RequestedAttribute> = []
+    for own in mappers {
+        let kind = own.identity_provider_mapper ?? ""
+        let is_path = kind == "saml-xpath-attribute-idp-mapper"
+        if !is_path && kind != "saml-user-attribute-idp-mapper" && kind != "saml-role-idp-mapper" { continue }
+        let (name, friendly) = (mapper_setting(own, "attribute.name"), mapper_setting(own, "attribute.friendly.name"))
+        let is_known = all.any({ other =>
+            (name.is_empty() || name.eq_ignore_ascii_case(other.attribute.name)) && (friendly.is_empty() || friendly.eq_ignore_ascii_case(other.attribute.friendly_name ?? ""))
+        })
+        if !is_path && is_known { continue }
+        let format = if kind == "saml-user-attribute-idp-mapper" { mapper_setting(own, "attribute.name.format") } else { "" }
+        let end = match format { "ATTRIBUTE_FORMAT_URI" => "uri", "ATTRIBUTE_FORMAT_UNSPECIFIED" => "unspecified", _ => "basic" }
+        all.push(artery.RequestedAttribute { attribute: artery.SamlAttribute { name, friendly_name: if friendly.is_empty() { .None } else { .Some(friendly) }, name_format: .Some("$FORMATS$end") } })
+    }
+    all
+}
+
+priv fn place(binding: str, landing: str) -> artery.Endpoint { artery.Endpoint { binding: binding.clone(), location: landing.clone() } }
+
+/// The metadata of this realm for one provider. `landing` is where the provider sends browsers to.
+pub fn membership(stay: hilum.Stay, provider: plasma.IdentityProvider, landing: str, now: i64) -> artery.Document
+    needs { sql.Db, hilum.Memory, std.Log, std.sys.Random } fails { sql.Error, aorta.Fault }
+{
+    let ring = stay.ring()?
+    defer ring.release()
+    let algorithm = vein.witness.setting(provider, "encryptionAlgorithm")
+    let format = vein.witness.setting(provider, "nameIDPolicyFormat")
+    let is_posted = vein.witness.is_on(provider, "postBindingAuthnRequest", "false")
+    let leaves_by_post = Manner.of_logout(provider).by_post
+    let profile = artery.SpProfile {
+        entity_id: name_at(stay, provider),
+        assertion_consumers: [place(own, landing) for own in if is_posted { [artery.BINDING_POST, artery.BINDING_REDIRECT, artery.BINDING_ARTIFACT] } else { [artery.BINDING_REDIRECT, artery.BINDING_POST, artery.BINDING_ARTIFACT] }],
+        single_logout: [place(own, landing) for own in if leaves_by_post { [artery.BINDING_POST, artery.BINDING_REDIRECT] } else { [artery.BINDING_REDIRECT, artery.BINDING_POST] }],
+        name_id_format: if format.is_empty() { artery.NAMEID_PERSISTENT } else { format },
+        requests_signed: vein.witness.is_on(provider, "wantAuthnRequestsSigned", "false"),
+        want_assertions_signed: vein.witness.is_on(provider, "wantAssertionsSigned", "false"),
+        want_assertions_encrypted: vein.witness.is_on(provider, "wantAssertionsEncrypted", "false"),
+        signing_keys: published(ring, .Sig, "RS256", true, now),
+        // Keys for RSA 1.5 are left out, because this server opens nothing that was wrapped that way.
+        encryption_keys: if algorithm.is_empty() || algorithm == "RSA-OAEP" { published(ring, .Enc, "RSA-OAEP", false, now) } else { [] },
+        encryption_methods: ["http://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p", "http://www.w3.org/2009/xmlenc11#rsa-oaep"],
+    }
+    if phenotype.number.parse_int(vein.witness.setting(provider, "descriptorCacheSeconds")) is .Some(age) && age > 0 { profile.cache_seconds = .Some(age.to_u32()) }
+    let entity = profile.to_descriptor() catch { _ => fail aorta.Fault.internal() }
+    let requested = wanted(marrow.broker.mappers(stay.estate.id, provider.alias.clone())?)
+    if !requested.is_empty() {
+        let realm = stay.realm()
+        let title = vein.witness.setting(provider, "attributeConsumingServiceName")
+        if title.is_empty() { title = realm.display_name.clone() ?? stay.estate.name.clone() }
+        let index = phenotype.number.parse_int(vein.witness.setting(provider, "attributeConsumingServiceIndex")) ?? 1
+        entity.sps[0].attribute_services.push(artery.AttributeConsumingService {
+            index: if index < 0 { 1 } else { index.to_u64() }, is_default: .Some(true), requested,
+            names: [artery.Localized { lang: realm.default_locale.clone() ?? "en", text: title }],
+        })
+    }
+    let doc = artery.Document.new(entity.to_element())
+    if !vein.witness.is_on(provider, "signSpMetadata", "false") { return move doc }
+    let manner = Manner.toward(provider, true)
+    signed(move doc, ring, manner.algorithm, "", manner.naming, now, false)?
+}

@@ -1,0 +1,305 @@
+/// Identity providers that speak SAML 2.0: what this realm asks them, and what counts of their answers.
+///
+/// Only what the provider signed counts, with the keys that its settings name. An answer is good for the one login that
+/// asked for it, for this realm at this address, and once.
+namespace graft.broker.saml
+
+/// The id of the request that went to the provider. The answer has to name it.
+priv const REQUEST: str = "SAML_REQUEST_ID_BROKER"
+/// How long an answer without an end of its own is remembered, in seconds, if the settings do not say.
+priv const MAX_AGE: i64 = 3_600
+
+/// Why an answer does not count. `error` and `reason` go into the event, `key` is the message for the user, and `why`
+/// is for the log. None of them holds what the provider sent.
+@derive(Eq, Show)
+pub struct Unfit {
+    pub error: str = "invalid_saml_response",
+    pub key: str = "invalidRequesterMessage",
+    pub reason: str = "",
+    pub why: str,
+}
+
+priv fn unfit(why: str) -> Unfit { Unfit { why: why.clone() } }
+
+priv fn unsigned(why: str) -> Unfit { Unfit { error: "invalid_signature", key: "identityProviderInvalidSignatureMessage", why: why.clone() } }
+
+// To the provider.
+
+/// The names in a setting such as `["a","b"]`.
+priv fn names_in(provider: plasma.IdentityProvider, name: str) -> Vec<str> {
+    if vein.claim.Claim.parse(graft.broker.setting(provider, name)) is .Some(.List(items)) { [own.word() for own in items] } else { [] }
+}
+
+priv fn context_of(provider: plasma.IdentityProvider) -> Option<artery.RequestedAuthnContext> {
+    let (classes, declarations) = (names_in(provider, "authnContextClassRefs"), names_in(provider, "authnContextDeclRefs"))
+    if classes.is_empty() && declarations.is_empty() { return .None }
+    let comparison: artery.Comparison = match graft.broker.setting(provider, "authnContextComparisonType") { "minimum" => .Minimum, "maximum" => .Maximum, "better" => .Better, _ => .Exact }
+    .Some(artery.RequestedAuthnContext { comparison: .Some(comparison), class_refs: classes, decl_refs: declarations })
+}
+
+/// Asks the provider who this is. `relay` finds the login again, and what the answer has to match goes into `tab`, which
+/// the caller stores before the browser leaves.
+pub fn depart(stay: hilum.Stay, provider: plasma.IdentityProvider, mut tab: plasma.AuthenticationSession, relay: str, now: i64) -> aorta.Reply
+    needs { sql.Db, hilum.Memory, std.Log, std.sys.Random } fails { graft.broker.Refusal, aorta.Fault }
+{
+    let to = graft.broker.setting(provider, "singleSignOnServiceUrl")
+    if !vein.saml.safe(to) { fail graft.broker.refuse("the address for logins is not one of the web") }
+    let manner = vein.saml.Manner.toward(provider, graft.broker.is_on(provider, "postBindingAuthnRequest"))
+    let head = artery.Head.fresh(artery.Beat.at(now), vein.saml.name_at(stay, provider), .Some(to.clone())) catch { _ => fail aorta.Fault.internal() }
+    head.extensions = vein.saml.named_key(stay, provider, manner, now)?
+    let format = graft.broker.setting(provider, "nameIDPolicyFormat")
+    let notes = tab.state.client_notes
+    let hint: Option<str> = if graft.broker.is_on(provider, "loginHint") { notes.get_cloned("login_hint") } else { .None }
+    let request = artery.AuthnRequest {
+        head, assertion_consumer_url: .Some(graft.broker.landing(stay, provider)),
+        force_authn: .Some(graft.broker.is_on(provider, "forceAuthn") || (notes.get_cloned("prompt") ?? "").contains("login") || notes.contains("SAML_LOGIN_REQUEST_FORCEAUTHN")),
+        protocol_binding: .Some(if graft.broker.is_on(provider, "artifactBindingResponse") { artery.BINDING_ARTIFACT } else if graft.broker.is_on(provider, "postBindingResponse") { artery.BINDING_POST } else { artery.BINDING_REDIRECT }),
+        attribute_consuming_index: (try std.num.parse_u64(graft.broker.setting(provider, "attributeConsumingServiceIndex"))).ok(),
+        subject: if hint is .Some(name) { .Some(artery.Subject { principal: .Named(artery.NameId { value: name.clone(), format: .Some(if format.is_empty() { artery.NAMEID_PERSISTENT } else { format.clone() }) }) }) } else { .None },
+        name_id_policy: .Some(artery.NameIdPolicy {
+            format: .Some(if format.is_empty() { artery.NAMEID_PERSISTENT } else { format.clone() }),
+            allow_create: if graft.broker.is_not_off(provider, "allowCreate") { .Some(true) } else { .None },
+        }),
+        requested_context: context_of(provider),
+    }
+    tab.state.auth_notes.insert(REQUEST.clone(), request.head.id.clone())
+    tab.state.auth_notes.insert(graft.broker.voyage.PROVIDER.clone(), provider.internal_id.clone() ?? "")
+    vein.saml.send(stay, to, artery.Document.new(request.to_element()), .Request, .Some(relay.clone()), manner, now)?
+}
+
+/// Takes the id of the request out of the login. `.None` if the login did not send the browser to this provider.
+pub fn take_request(mut tab: plasma.AuthenticationSession, provider: plasma.IdentityProvider) -> Option<str> {
+    let went_to = tab.state.auth_notes.remove(graft.broker.voyage.PROVIDER)
+    let id = tab.state.auth_notes.remove(REQUEST)
+    if went_to.is_none() || went_to != provider.internal_id { .None } else { id }
+}
+
+// Back from the provider.
+
+/// A message as it came.
+pub enum Packed { Query(artery.Redirected), Body(artery.Document) }
+
+/// A message in which only that is left which counts. For a provider that signs its assertions alone, `root` is not signed:
+/// it can make an answer worse, and never better.
+pub struct Opened {
+    root: artery.Element,
+    assertion: Option<artery.Element> = .None,
+    was_sealed: bool = false,
+    /// The message as it came, for a realm that keeps it.
+    raw: str = "",
+}
+
+priv fn first_assertion(root: artery.Element) -> Option<artery.Element> { if root.child(artery.ASSERTION_NS, "Assertion") is .Some(own) { .Some(own.to_owned()) } else { .None } }
+
+priv fn is_sealed(root: artery.Element) -> bool { root.child(artery.ASSERTION_NS, "EncryptedAssertion").is_some() }
+
+/// Checks who a message is from, and opens what is encrypted in it. Every failure sounds alike to the sender.
+pub fn open(stay: hilum.Stay, provider: plasma.IdentityProvider, move packed: Packed, now: i64) -> Opened
+    needs { graft.broker.token.Tools, hilum.Memory } fails { Unfit, sql.Error, aorta.Fault }
+{
+    let must_sign = graft.broker.is_on(provider, "validateSignature")
+    let keys = if must_sign { vein.saml.Partner.behind(provider).keys(stay.estate.id, true, now)? } else { [] }
+    if must_sign && keys.is_empty() { fail unsigned("the provider has no key that counts now") }
+    let ring = stay.ring()?
+    defer ring.release()
+    let limits = artery.Limits {}
+    let rules = artery.Rules {}
+    provide { vein.saml.Verifier(keys), vein.saml.Opener(ring, now), vein.saml.Content } {
+        let document: artery.Document = match move packed {
+            .Query(own) => {
+                if must_sign { return whole(own.crossmatch(rules) catch { _ => fail unsigned("the signature in the address is missing or bad") })? }
+                own.into_document()
+            }
+            .Body(own) => move own,
+        }
+        if must_sign && document.unverified().child(artery.DSIG_NS, "Signature").is_some() {
+            return whole(artery.crossmatch(move document, rules) catch { _ => fail unsigned("the signature of the message is bad") })?
+        }
+        let was_sealed = is_sealed(document.unverified())
+        let plain = artery.decrypt(move document, .Assertions, limits) catch { _ => fail unsigned("an assertion does not open") }
+        let root = plain.unverified().to_owned()
+        if !must_sign {
+            let named = artery.decrypt(move plain, .NameIds, limits) catch { _ => fail unsigned("a name does not open") }
+            return Opened { assertion: first_assertion(named.unverified()), root, was_sealed }
+        }
+        let signed = artery.crossmatch_children(move plain, artery.ASSERTION_NS, "Assertion", rules) catch { _ => fail unsigned("neither the message nor its assertion has a good signature") }
+        let own = signed.try_remove(0)
+        let .Some(first) = move own else { fail unsigned("the message has no signed assertion") }
+        let named = first.decrypt(.NameIds, limits, rules) catch { _ => fail unsigned("a name does not open") }
+        Opened { root, assertion: .Some(named.element().to_owned()), was_sealed }
+    }
+}
+
+/// The metadata of this realm for the provider, with the address where it sends browsers to.
+pub fn describe(stay: hilum.Stay, provider: plasma.IdentityProvider, now: i64) -> artery.Document needs { sql.Db, hilum.Memory, std.Log, std.sys.Random } fails { sql.Error, aorta.Fault } {
+    vein.saml.membership(stay, provider, graft.broker.landing(stay, provider), now)?
+}
+
+/// Fetches the message behind an artifact. What the provider signed around it covers the message too. Without such a
+/// signature, the message needs one of its own.
+pub fn exchange(stay: hilum.Stay, provider: plasma.IdentityProvider, artifact: str, now: i64) -> Opened
+    needs { graft.broker.token.Tools, hilum.Memory } fails { Unfit, sql.Error, aorta.Fault }
+{
+    let to = graft.broker.setting(provider, "artifactResolutionServiceUrl")
+    let head = artery.Head.fresh(artery.Beat.at(now), vein.saml.name_at(stay, provider), .Some(to.clone())) catch { _ => fail aorta.Fault.internal() }
+    let id = head.id.clone()
+    let ask = vein.saml.prepared(stay, artery.Document.new(artery.ArtifactResolve { head: move head, artifact: artifact.clone() }.to_element()), vein.saml.Manner.toward(provider, true), now)?
+    let .Some(answer) = move vein.saml.Partner.behind(provider).call(to, move ask) else { fail unresolved("the provider does not answer about an artifact") }
+    let message = artery.Message.from_element(answer.unverified()) catch { _ => fail unresolved("the answer about an artifact has a part that nobody knows") }
+    let .ArtifactResponse(about) = message else { fail unresolved("the answer about an artifact is another message") }
+    if !about.status.is_success() || about.head.in_response_to != .Some(id) { fail unresolved("the answer about an artifact is no success, or not for us") }
+    if about.head.issuer.is_some() && !is_from(provider, about.head.issuer) { fail unresolved("the answer about an artifact names another issuer") }
+    let .Some(payload) = about.payload else { fail unresolved("there is no message behind the artifact") }
+    if graft.broker.is_on(provider, "validateSignature") && answer.unverified().child(artery.DSIG_NS, "Signature").is_some() {
+        let outer = open(stay, provider, .Body(move answer), now)?
+        let .Some(inner) = outer.root.child(artery.PROTOCOL_NS, "Response") else { fail unresolved("the message behind the artifact is no answer to a login") }
+        let root = inner.to_owned()
+        return Opened { assertion: first_assertion(root), root, was_sealed: is_sealed(payload) }
+    }
+    let .Some(inner) = move answer.into_child(artery.PROTOCOL_NS, "Response") else { fail unresolved("the message behind the artifact is no answer to a login") }
+    open(stay, provider, .Body(move inner), now)?
+}
+
+priv fn unresolved(why: str) -> Unfit { Unfit { error: "invalid_request", key: "invalidRequestMessage", reason: "invalid_saml_artifact_response", why: why.clone() } }
+
+/// Opens a message whose signature covers all of it.
+priv fn whole(move matched: artery.Matched) -> Opened needs { artery.Crossmatcher, artery.Transferrin, artery.Membrane, std.sys.Random } fails { Unfit } {
+    let was_sealed = is_sealed(matched.element())
+    let plain = matched.decrypt(.Assertions, artery.Limits {}, artery.Rules {}) catch { _ => fail unsigned("an assertion does not open") }
+    let named = plain.decrypt(.NameIds, artery.Limits {}, artery.Rules {}) catch { _ => fail unsigned("a name does not open") }
+    let root = named.element().to_owned()
+    Opened { assertion: first_assertion(root), root, was_sealed }
+}
+
+priv fn is_from(provider: plasma.IdentityProvider, issuer: Option<artery.NameId>) -> bool {
+    let expected = graft.broker.setting(provider, "idpEntityId")
+    expected.is_empty() || issuer is .Some(own) && own.value == expected
+}
+
+/// Seconds in a setting, or `usual` for one that is unset, negative or no number.
+priv fn seconds_in(provider: plasma.IdentityProvider, name: str, usual: i64) -> i64 {
+    let own = phenotype.number.parse_int(graft.broker.setting(provider, name)) ?? 0
+    if own > 0 { own.to_i64() } else { usual }
+}
+
+/// Who the provider says this is, if the answer is for this login. `request_id` is empty for an answer that nobody asked
+/// for, and `address` is where it arrived.
+pub fn read(stay: hilum.Stay, provider: plasma.IdentityProvider, response: artery.Response, opened: Opened, request_id: str, address: str, now: i64) -> antigen.guest.Guest
+    needs { sql.Db, std.sys.Random, std.Log } fails { Unfit, sql.Error, clot.Error }
+{
+    if graft.broker.is_on(provider, "wantAssertionsEncrypted") && !opened.was_sealed { fail unfit("the assertion is not encrypted") }
+    if !is_from(provider, response.head.issuer) { fail unfit("the answer names another issuer") }
+    if !request_id.is_empty() && response.head.in_response_to != .Some(request_id.clone()) { fail unfit("the answer is about another request") }
+    let .Some(element) = opened.assertion else { fail unfit("the answer has no assertion") }
+    if graft.broker.is_on(provider, "wantAssertionsSigned") && element.child(artery.DSIG_NS, "Signature").is_none() && !is_signed_alone(opened) { fail unsigned("the assertion has no signature of its own") }
+    let assertion = artery.Assertion.from_element(element) catch { _ => fail unfit("the assertion has a part that nobody knows") }
+    let skew = seconds_in(provider, "allowedClockSkew", 0)
+    let expected = artery.Expected {
+        audiences: [vein.saml.name_at(stay, provider), address.clone()], recipients: [address.clone()], request_id: if request_id.is_empty() { .None } else { .Some(request_id.clone()) },
+        skew_ms: std.num.min(skew * 1_000, 86_400_000).to_u32(), reject_proxy_restriction: std.text.ascii_lower_str(graft.broker.setting(provider, "proxyRestrictionValidation").trim()) != "false",
+    }
+    let beat = artery.Beat.at(now)
+    // Who may bring the assertion here comes first, and then whether it still holds, because the user hears another word.
+    let bearer = assertion.clone()
+    bearer.conditions = .None
+    bearer.check(expected, beat) catch { _ => fail unfit("no confirmation of the assertion is for this login") }
+    if !is_from(provider, assertion.issuer) { fail unfit("the assertion names another issuer") }
+    let guest = guest_of(provider, assertion)?
+    if assertion.conditions is .Some(conditions) {
+        conditions.check(expected, beat) catch { _ => fail stale("Assertion conditions are not valid (expired, not yet valid, or audience mismatch)", "the conditions of the assertion do not hold") }
+    }
+    use_up(stay, provider, assertion, skew, now)?
+    if provider.store_token ?? false { guest.token = .Some(opened.raw.clone()) }
+    let mappers = marrow.broker.mappers(stay.estate.id, provider.alias.clone())?
+    graft.broker.mapper.prepare(mut guest, mappers)?
+    if guest.id.is_empty() { fail unfit("a mapper leaves nobody") }
+    guest
+}
+
+/// Whether the assertion was checked by its own signature, which is gone from it then.
+priv fn is_signed_alone(opened: Opened) -> bool {
+    let inside = first_assertion(opened.root)
+    if inside is .Some(own) { own.child(artery.DSIG_NS, "Signature").is_some() } else { false }
+}
+
+priv fn stale(reason: str, why: str) -> Unfit { Unfit { key: "expiredCodeMessage", reason: reason.clone(), why: why.clone() } }
+
+/// Remembers the assertion for all replicas until it runs out, with or without `OneTimeUse`. So an answer that nobody asked
+/// for logs its user in once.
+priv fn use_up(stay: hilum.Stay, provider: plasma.IdentityProvider, assertion: artery.Assertion, skew: i64, now: i64) needs { sql.Db } fails { Unfit, sql.Error } {
+    let conditions = assertion.conditions.clone() ?? artery.Conditions {}
+    let made = assertion.issue_instant.milliseconds()
+    let until = made.saturating_add(seconds_in(provider, "oneTimeUseMaxAgeSeconds", MAX_AGE) * 1_000)
+    if conditions.one_time_use {
+        if made > now + skew * 1_000 { fail stale("OneTimeUse assertion has an IssueInstant in the future", "a one-time assertion is from the future") }
+        if conditions.not_on_or_after is .Some(end) { until = std.num.min(until, end.milliseconds()) }
+        if until + skew * 1_000 <= now { fail stale("OneTimeUse assertion exceeds the maximum age", "a one-time assertion is too old") }
+    } else if conditions.not_on_or_after is .Some(end) { until = std.num.max(until, end.milliseconds()) }
+    let issuer = if assertion.issuer is .Some(own) { own.value.clone() } else { "" }
+    let name = std.enc.base64_str(std.crypto.sha256("${issuer.len()}:$issuer${assertion.id}"), .UrlNoPad)
+    let mark = plasma.SingleUseObject { key: "saml-assertion:${provider.internal_id ?? ""}:$name", expires_at: std.num.max(until, now) + skew * 1_000 + 11_000 }
+    if !marrow.once.put(stay.estate.id, mark)? { fail stale("OneTimeUse assertion has already been used", "somebody has used the assertion before") }
+}
+
+// The person.
+
+priv fn text_of(value: artery.AttributeValue) -> Option<str> { match value { .Nil => .None, .Text(text) => .Some(text.clone()), .Name(name) => .Some(name.value.clone()) } }
+
+/// The first value of the first attribute that `is_meant` picks.
+priv fn attribute_of(assertion: artery.Assertion, is_meant: |artery.SamlAttribute| -> bool) -> Option<str> {
+    for list in assertion.attributes {
+        for own in list { if is_meant(own) { for value in own.values { return text_of(value) } } }
+    }
+    .None
+}
+
+priv const EMAIL_OID: str = "urn:oid:1.2.840.113549.1.9.1"
+
+priv fn guest_of(provider: plasma.IdentityProvider, assertion: artery.Assertion) -> antigen.guest.Guest fails { Unfit } {
+    let subject: Option<artery.NameId> = if assertion.subject is .Some(own) { if own.principal is .Named(name) { .Some(name.clone()) } else { .None } } else { .None }
+    let wanted = graft.broker.setting(provider, "principalAttribute")
+    let principal: Option<str> = match graft.broker.setting(provider, "principalType") {
+        "ATTRIBUTE" => attribute_of(assertion, { own => own.name == wanted }),
+        "FRIENDLY_ATTRIBUTE" => attribute_of(assertion, { own => own.friendly_name == .Some(wanted.clone()) }),
+        _ => if subject is .Some(name) { .Some(name.value.clone()) } else { .None },
+    }
+    let .Some(id) = principal else { fail unfit("the assertion says nothing about who it is") }
+    if id.is_empty() { fail unfit("the assertion says nothing about who it is") }
+    let guest = graft.broker.voyage.blank(provider, id)
+    guest.name = if graft.broker.is_on(provider, "caseSensitiveOriginalUsername") { id } else { plasma.java.lower(id) }
+    if subject is .Some(name) {
+        if name.format == .Some(artery.NAMEID_EMAIL.clone()) { guest.set("email", name.value) }
+        guest.notes.insert(vein.saml.NAME_NOTE.clone(), vein.saml.encode_name(name))
+    }
+    if attribute_of(assertion, { own => own.name == EMAIL_OID || own.friendly_name == .Some("email") }) is .Some(email) { guest.set("email", email) }
+    if !assertion.authn_statements.is_empty() {
+        if assertion.authn_statements[0].session_index is .Some(index) {
+            guest.session = "${guest.alias}.$index"
+            guest.notes.insert(vein.saml.INDEX_NOTE.clone(), index.clone())
+        }
+    }
+    guest.identity = encode_claims(assertion, subject)
+    guest
+}
+
+priv fn put(mut all: std.BTreeMap<str, vein.claim.Claim>, name: str, value: Option<str>) { if value is .Some(text) { all.insert(name.clone(), .Text(text.clone())) } }
+
+/// What the mappers read of an assertion: `{"nameId": "", "attributes": [{"name": "", "friendly": "", "values": []}]}`.
+priv fn encode_claims(assertion: artery.Assertion, subject: Option<artery.NameId>) -> str {
+    let found: Vec<vein.claim.Claim> = []
+    for list in assertion.attributes {
+        for own in list {
+            let all = std.BTreeMap.new<str, vein.claim.Claim>()
+            put(mut all, "name", .Some(own.name.clone()))
+            put(mut all, "friendly", own.friendly_name)
+            let values: Vec<vein.claim.Claim> = []
+            for value in own.values { if text_of(value) is .Some(text) { values.push(.Text(text.clone())) } }
+            all.insert("values", .List(values))
+            found.push(.Map(all))
+        }
+    }
+    let out = std.BTreeMap.new<str, vein.claim.Claim>()
+    if subject is .Some(name) { put(mut out, "nameId", .Some(name.value.clone())) }
+    out.insert("attributes", .List(found))
+    vein.claim.encode(out)
+}

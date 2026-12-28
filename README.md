@@ -14,12 +14,12 @@ Hemlock is at an early stage and is not ready for production. There is no releas
 
 | Area | Works today | Missing today |
 |---|---|---|
-| Login | Passwords, one-time codes, recovery codes, security keys, passkeys, OpenID Connect and OAuth 2.0 identity providers | SAML and social identity providers |
+| Login | Passwords, one-time codes, recovery codes, security keys, passkeys, OpenID Connect, OAuth 2.0 and SAML identity providers | Social identity providers |
 | Self-service | Registration, password reset, required actions, [account REST API and console](packages/vein/README.md#account-api) for personal info, credentials, devices, linked accounts, applications and groups | Organizations, shared resources and verifiable credentials |
 | OpenID Connect | Code flow, refresh tokens, client credentials, password grant, logout, DPoP, PAR, device flow, CIBA, token exchange, assertions of identity providers, client registration, client profiles and policies | Client ID metadata documents, token exchange with delegation |
 | SAML | Browser and ECP login, artifact resolution, shared logout, metadata, signed and encrypted assertions, installation files for clients | SAML 1.1, which is off by default |
 | Administration | Admin REST API for realms, users, groups, clients, client scopes, roles, authentication flows and required actions. [Realm search and profile settings](packages/serum/README.md#realm-search-and-profile-settings) | Admin console |
-| Realm files | `hemlock import`, `hemlock export` and `start --import-realm` for whole realms, also from older Keycloak versions. `hemlock apply` with files for keycloak-config-cli, for the objects that the admin API covers | Logins with imported SAML and social identity providers |
+| Realm files | `hemlock import`, `hemlock export` and `start --import-realm` for whole realms, also from older Keycloak versions. `hemlock apply` with files for keycloak-config-cli, for the objects that the admin API covers | Logins with imported social identity providers |
 | User directories | Users, groups and roles from LDAP directories, changes that go back to them, and syncs on request and on schedule. Kerberos tickets and passwords | LDAP referrals, SSSD |
 | Organizations | Nothing | All of it |
 | Authorization services | Resources, scopes, policies, permissions, evaluation and settings through the [admin API](packages/serum/README.md#authorization-services) and realm files. [UMA 2.0](packages/vein/README.md#uma-20) tickets, grants and protection API. [AuthZEN](packages/vein/README.md#authzen) evaluation with `HEMLOCK_FEATURES=authzen` | |

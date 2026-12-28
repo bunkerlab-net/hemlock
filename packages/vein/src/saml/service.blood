@@ -178,10 +178,7 @@ priv fn initiate(d: antigen.desk.Desk, mut t: antigen.desk.Tray) -> aorta.Reply
         vein.badge.Ward, cannula.Cannula, phenotype.kin.Kin, std.Log, std.sys.Clock, std.sys.Random,
     } fails { sql.Error, clot.Error, aorta.Fault }
 {
-    let by = [("saml_idp_initiated_sso_url_name", d.stay.visit.param(1) ?? "")]
-    let found = marrow.client.search_by_attributes(d.stay.estate.id, by, marrow.Page.all())?
-    if found.is_empty() { return refused(d, mut t, "client_not_found") }
-    let client = found[0]
+    let .Some(client) = named(d.stay.estate.id, d.stay.visit.param(1) ?? "")? else { return refused(d, mut t, "client_not_found") }
     if !speaks(client) { return refused(d, mut t, "invalid_client") }
     let .Some(way) = way_out(d.stay, client) else { return refused(d, mut t, "invalid_redirect_uri") }
     let state = begun(way)
@@ -189,6 +186,41 @@ priv fn initiate(d: antigen.desk.Desk, mut t: antigen.desk.Tray) -> aorta.Reply
     let relay = vein.petition.values_of(d.request.query, RELAY).get_cloned(0) ?? vein.attribute(client, "saml_idp_initiated_sso_relay_state")
     if !relay.trim().is_empty() { state.client_notes.insert(RELAY.clone(), relay) }
     login(d, mut t, client, move state, .None, .None, false)?
+}
+
+/// The client with this name for logins that nobody asked for.
+priv fn named(realm: str, name: str) -> Option<plasma.Client> needs { sql.Db } fails { sql.Error } {
+    if name.is_empty() { return .None }
+    let found = marrow.client.search_by_attributes(realm, [("saml_idp_initiated_sso_url_name", name.clone())], marrow.Page.all())?
+    if found.is_empty() { .None } else { .Some(found[0].clone()) }
+}
+
+pub enum Invited { Ready { client: plasma.Client, tab: plasma.AuthenticationSession }, Answered { reply: aorta.Reply } }
+
+/// Begins a login that an identity provider starts, for the client with this name. Without such a client there is none.
+pub fn invite(d: antigen.desk.Desk, mut t: antigen.desk.Tray, name: str) -> Invited
+    needs {
+        sql.Db, aorta.Genome, hilum.Memory, vein.Shelf, antigen.Protocol, vein.badge.Ward, cannula.Cannula, phenotype.kin.Kin, std.Log, std.sys.Clock, std.sys.Random,
+    } fails { sql.Error, clot.Error, aorta.Fault }
+{
+    let found = named(d.stay.estate.id, name)?
+    let own: Option<plasma.Client> = if found is .Some(client) && speaks(client) { found } else { .None }
+    let .Some(client) = own else {
+        t.report("client_not_found")
+        return .Answered { reply: d.failure(400, "clientNotFoundMessage") }
+    }
+    let .Some(way) = way_out(d.stay, client) else {
+        t.report("invalid_redirect_uri")
+        return .Answered { reply: d.failure(400, "invalidRedirectUriMessage") }
+    }
+    let state = begun(way)
+    state.client_notes.insert(INITIATED.clone(), "true")
+    let relay = vein.attribute(client, "saml_idp_initiated_sso_relay_state")
+    if !relay.trim().is_empty() { state.client_notes.insert(RELAY.clone(), relay) }
+    if move ready(d, mut t, client, mut state, .None, .None)? is .Some(reply) { return .Answered { reply: move reply } }
+    let tab = d.new_tab(mut t, client)?
+    tab.state = move state
+    .Ready { client, tab }
 }
 
 /// A login that the client asks for.
@@ -219,6 +251,35 @@ priv fn begun(way: Way) -> plasma.AuthenticationState {
     state
 }
 
+/// Notes what the answer to the client will need. Returns a refusal if the client cannot get one.
+priv fn ready(
+    d: antigen.desk.Desk, mut t: antigen.desk.Tray, client: plasma.Client, mut state: plasma.AuthenticationState,
+    format: Option<str>, context: Option<artery.RequestedAuthnContext>,
+) -> Option<aorta.Reply>
+    needs { sql.Db, aorta.Genome, hilum.Memory, vein.Shelf, vein.badge.Ward, cannula.Cannula, std.Log, std.sys.Clock, std.sys.Random } fails { sql.Error, clot.Error, aorta.Fault }
+{
+    let to = state.redirect_uri.clone() ?? ""
+    t.event.client_id = client.client_id.clone() ?? ""
+    t.event.detail("auth_method", PROTOCOL)
+    t.event.detail("redirect_uri", to)
+    if !can_answer(client) { return .Some(refused(d, mut t, "invalid_client")) }
+    if vein.has_flag(client, "saml.encrypt") {
+        let .Some(key) = recipient_of(d.stay.estate.id, client, d.now)? else { return .Some(refused(d, mut t, "invalid_client")) }
+        state.client_notes.insert("saml.encryption.key", key)
+    }
+    let .Some(name_format) = format_of(client, format) else { return .Some(refused(d, mut t, "invalid_saml_authn_request")) }
+    state.client_notes.insert(FORMAT.clone(), name_format)
+    if aorta.Genome.is_on(.StepUpAuthenticationSaml) {
+        let .Some(plan) = move vein.borrow_plan(d.stay, t.event.client_id)? else { return .Some(refused(d, mut t, "client_not_found")) }
+        defer std.sync.Shared.release(move plan)
+        if !std.sync.Shared.with(plan, { own => choose_context(own, context, mut state) }) {
+            t.report("invalid_request")
+            return .Some(denial(d.stay, client, to, state.client_notes, artery.STATUS_NO_AUTHN_CONTEXT, d.now)?)
+        }
+    }
+    .None
+}
+
 priv fn login(
     d: antigen.desk.Desk, mut t: antigen.desk.Tray, client: plasma.Client, move state: plasma.AuthenticationState,
     format: Option<str>, context: Option<artery.RequestedAuthnContext>, passive: bool,
@@ -228,25 +289,7 @@ priv fn login(
         vein.badge.Ward, cannula.Cannula, phenotype.kin.Kin, std.Log, std.sys.Clock, std.sys.Random,
     } fails { sql.Error, clot.Error, aorta.Fault }
 {
-    let to = state.redirect_uri.clone() ?? ""
-    t.event.client_id = client.client_id.clone() ?? ""
-    t.event.detail("auth_method", PROTOCOL)
-    t.event.detail("redirect_uri", to)
-    if !can_answer(client) { return refused(d, mut t, "invalid_client") }
-    if vein.has_flag(client, "saml.encrypt") {
-        let .Some(key) = recipient_of(d.stay.estate.id, client, d.now)? else { return refused(d, mut t, "invalid_client") }
-        state.client_notes.insert("saml.encryption.key", key)
-    }
-    let .Some(name_format) = format_of(client, format) else { return refused(d, mut t, "invalid_saml_authn_request") }
-    state.client_notes.insert(FORMAT.clone(), name_format)
-    if aorta.Genome.is_on(.StepUpAuthenticationSaml) {
-        let .Some(plan) = move vein.borrow_plan(d.stay, t.event.client_id)? else { return refused(d, mut t, "client_not_found") }
-        defer std.sync.Shared.release(move plan)
-        if !std.sync.Shared.with(plan, { own => choose_context(own, context, mut state) }) {
-            t.report("invalid_request")
-            return denial(d.stay, client, to, state.client_notes, artery.STATUS_NO_AUTHN_CONTEXT, d.now)?
-        }
-    }
+    if move ready(d, mut t, client, mut state, format, context)? is .Some(reply) { return move reply }
     if vein.note(state.client_notes, BINDING) == "soap" { return ecp(d, mut t, client, move state)? }
     let tab = d.new_tab(mut t, client)?
     tab.state = move state

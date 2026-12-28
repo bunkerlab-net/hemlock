@@ -1,0 +1,179 @@
+/// `/broker/{alias}/endpoint` for a provider that speaks SAML 2.0: answers to logins, and logouts in both directions.
+namespace graft.broker.saml.counter
+
+/// A message on its way in.
+priv struct Arrival { packed: graft.broker.saml.Packed, relay: Option<str>, was_signed: bool, destination: Option<str> }
+
+priv fn malformed(reason: str, why: str) -> graft.broker.saml.Unfit { graft.broker.saml.Unfit { error: "invalid_request", key: "invalidRequestMessage", reason: reason.clone(), why: why.clone() } }
+
+priv fn astray(reason: str, why: str) -> graft.broker.saml.Unfit { graft.broker.saml.Unfit { key: "invalidRequestMessage", reason: reason.clone(), why: why.clone() } }
+
+/// The values of a field, from the form or the address.
+priv fn values(d: antigen.desk.Desk, name: str) -> Vec<str> {
+    let pairs = if d.request.is_post { d.request.form.clone() } else { d.request.query.clone() }
+    [own.1.clone() for own in pairs if own.0 == name]
+}
+
+/// Where a message to this address says that it goes.
+priv fn address_of(d: antigen.desk.Desk, provider: plasma.IdentityProvider, name: str) -> str {
+    let own = graft.broker.landing(d.stay, provider)
+    if name.is_empty() { own } else { "$own/clients/${graft.broker.escaped(name)}" }
+}
+
+priv fn unpack(d: antigen.desk.Desk) -> Arrival fails { graft.broker.saml.Unfit } {
+    let reason = "invalid_saml_document"
+    if !d.request.is_post {
+        let query = std.bytes.to_str(d.stay.visit.request.query()) ?? ""
+        let own = artery.read_redirect(query, artery.Limits {}) catch { _ => fail malformed(reason, "the address holds no message") }
+        let destination: Option<str> = if own.unverified().attribute("Destination") is .Some(to) { .Some(to.to_owned()) } else { .None }
+        return Arrival { relay: own.relay_state.clone(), was_signed: own.has_signature(), destination, packed: .Query(move own) }
+    }
+    let (requests, responses, relays) = (values(d, "SAMLRequest"), values(d, "SAMLResponse"), values(d, "RelayState"))
+    if requests.len() + responses.len() != 1 || relays.len() > 1 { fail malformed("", "the form holds no message, or more than one") }
+    let parcel: artery.Parcel = if requests.is_empty() { .Response } else { .Request }
+    let own = artery.read_post(if requests.is_empty() { responses[0] } else { requests[0] }, parcel, artery.Limits {}) catch { _ => fail malformed(reason, "the form holds no message") }
+    let destination: Option<str> = if own.unverified().attribute("Destination") is .Some(to) { .Some(to.to_owned()) } else { .None }
+    let root = own.unverified()
+    let was_signed = root.child(artery.DSIG_NS, "Signature").is_some() || (if root.child(artery.ASSERTION_NS, "Assertion") is .Some(inside) { inside.child(artery.DSIG_NS, "Signature").is_some() } else { false })
+    Arrival { relay: relays.get_cloned(0), was_signed, destination, packed: .Body(move own) }
+}
+
+/// A signed message has to say where it goes, or whoever sees it could bring it here.
+priv fn check_destination(destination: Option<str>, was_signed: bool, address: str) fails { graft.broker.saml.Unfit } {
+    let .Some(to) = destination else {
+        if was_signed { fail astray("missing_required_destination", "a signed message does not say where it goes") }
+        return
+    }
+    if !artery.same_address(to, address) { fail astray("invalid_destination", "the message is for another address") }
+}
+
+/// Everything that arrives here. `name` is what a client calls logins that nobody asked for, or empty.
+pub fn arrive(d: antigen.desk.Desk, mut t: antigen.desk.Tray, provider: plasma.IdentityProvider, name: str) -> aorta.Reply
+    needs { graft.broker.counter.Tools } fails { sql.Error, clot.Error, aorta.Fault }
+{
+    let alias = provider.alias.clone() ?? ""
+    t.event.type = "IDENTITY_PROVIDER_RESPONSE"
+    t.event.detail("identity_provider", alias)
+    // The provider may have to be asked for its keys or for the message, and it can take its time.
+    let server = "provider ${provider.internal_id ?? ""}"
+    trocar.Clamp.enter(server) catch { trocar.Busy {} => {
+        graft.broker.counter.lament(d, alias, "too many logins wait for other servers")
+        return d.failure(503, "identityProviderUnexpectedErrorMessage")
+    } }
+    defer trocar.Clamp.leave(server)
+    take(d, mut t, provider, name) catch {
+        graft.broker.saml.Unfit { error, key, reason, why } => {
+            graft.broker.counter.lament(d, alias, why)
+            if !reason.is_empty() { t.event.detail("reason", reason) }
+            t.report(error)
+            d.failure(400, key)
+        }
+        problem => fail problem,
+    }
+}
+
+priv fn take(d: antigen.desk.Desk, mut t: antigen.desk.Tray, provider: plasma.IdentityProvider, name: str) -> aorta.Reply
+    needs { graft.broker.counter.Tools } fails { graft.broker.saml.Unfit, sql.Error, clot.Error, aorta.Fault }
+{
+    let address = address_of(d, provider, name)
+    if values(d, "SAMLart").get_cloned(0) is .Some(artifact) {
+        let opened = graft.broker.saml.exchange(d.stay, provider, artifact, d.now)?
+        opened.raw = std.enc.base64_str(std.bytes.of_str(artery.Document.new(opened.root.clone()).to_str()), .Standard)
+        let inside: Option<str> = if opened.root.attribute("Destination") is .Some(to) { .Some(to.to_owned()) } else { .None }
+        check_destination(inside, false, address)?
+        return answered(d, mut t, provider, opened, values(d, "RelayState").get_cloned(0), name, address)?
+    }
+    let arrival = unpack(d)?
+    let Arrival { packed, relay, was_signed, destination } = move arrival
+    check_destination(destination, was_signed, address)?
+    let opened = graft.broker.saml.open(d.stay, provider, move packed, d.now)?
+    opened.raw = values(d, "SAMLResponse").get_cloned(0) ?? ""
+    answered(d, mut t, provider, opened, relay, name, address)?
+}
+
+priv fn answered(d: antigen.desk.Desk, mut t: antigen.desk.Tray, provider: plasma.IdentityProvider, opened: graft.broker.saml.Opened, relay: Option<str>, name: str, address: str) -> aorta.Reply
+    needs { graft.broker.counter.Tools } fails { graft.broker.saml.Unfit, sql.Error, clot.Error, aorta.Fault }
+{
+    let message = artery.Message.from_element(opened.root) catch { _ => fail malformed("invalid_saml_document", "the message has a part that nobody knows") }
+    match message {
+        .Response(response) => if name.is_empty() { expected(d, mut t, provider, response, opened, relay ?? "", address)? } else { uninvited(d, mut t, provider, response, opened, name, address)? },
+        .LogoutRequest(request) => graft.broker.saml.parting.take_request(d, mut t, provider, request, relay)?,
+        .LogoutResponse(_) => graft.broker.saml.parting.come_back(d, mut t, relay ?? "")?,
+        _ => {
+            t.event.type = "LOGIN"
+            fail graft.broker.saml.Unfit { error: "invalid_token", key: "invalidRequestMessage", why: "nobody expects such a message here" }
+        }
+    }
+}
+
+/// The answer to a login that this browser began here.
+priv fn expected(d: antigen.desk.Desk, mut t: antigen.desk.Tray, provider: plasma.IdentityProvider, response: artery.Response, opened: graft.broker.saml.Opened, relay: str, address: str) -> aorta.Reply
+    needs { graft.broker.counter.Tools } fails { graft.broker.saml.Unfit, sql.Error, clot.Error, aorta.Fault }
+{
+    let alias = provider.alias.clone() ?? ""
+    if relay.is_empty() {
+        t.event.type = "LOGIN"
+        fail graft.broker.saml.Unfit { key: "identityProviderUnexpectedErrorMessage", why: "the answer does not say which login it is for" }
+    }
+    let .Some(ask) = graft.broker.state.read(d.stay.estate.id, relay)? else {
+        t.event.type = "IDENTITY_PROVIDER_LOGIN"
+        fail graft.broker.saml.Unfit { error: "identity_provider_login_failure", key: "identityProviderUnexpectedErrorMessage", why: "the relay state of the answer is none of ours" }
+    }
+    let own = d.about(ask)
+    t.event.type = "IDENTITY_PROVIDER_LOGIN"
+    let case = match move graft.broker.counter.claim(own, mut t)? {
+        .Ready { case } => move case,
+        .Answered { reply } => return move reply,
+    }
+    let .Some(request_id) = graft.broker.saml.take_request(mut case.tab, provider) else {
+        graft.broker.counter.lament(d, alias, "the login did not send the browser to this provider")
+        return graft.broker.counter.failed(d, mut t, .Some(case.client.clone()), 400, "identityProviderUnexpectedErrorMessage")
+    }
+    let is_link = graft.broker.counter.goes_for_link(case.tab, alias)
+    let _ = case.tab.state.auth_notes.remove(antigen.duty.link.GOES_TO)
+    if !response.status.is_success() { return unsuccessful(own, mut t, case, provider, response.status, is_link)? }
+    t.event.type = "IDENTITY_PROVIDER_RESPONSE"
+    t.event.client_id = case.client.client_id.clone() ?? ""
+    let guest = graft.broker.saml.read(d.stay, provider, response, opened, request_id, address, d.now)?
+    t.event.type = "IDENTITY_PROVIDER_LOGIN"
+    if is_link { return graft.broker.reception.tie(own, mut t, case.client, case.tab, provider, guest)? }
+    graft.broker.reception.receive(own, mut t, case.client, case.tab, provider, guest)?
+}
+
+/// The provider sends nobody.
+priv fn unsuccessful(d: antigen.desk.Desk, mut t: antigen.desk.Tray, case: antigen.counter.Case, provider: plasma.IdentityProvider, status: artery.Status, is_link: bool) -> aorta.Reply
+    needs { graft.broker.counter.Tools } fails { sql.Error, clot.Error, aorta.Fault }
+{
+    let alias = provider.alias.clone() ?? ""
+    t.event.detail("identity_provider", alias)
+    graft.broker.counter.lament(d, alias, "the provider answered without a login")
+    if is_link { return graft.broker.reception.untied(d, mut t, case.client, 400, "identity_provider_login_failure", "identityProviderUnexpectedErrorMessage", "") }
+    // The login there took too long, and this one is still good.
+    if status.message == .Some("authentication_expired") {
+        let reply = graft.broker.counter.send(d, mut t, case.client, case.tab, provider)?
+        if reply.status < 400 {
+            t.event.detail("login_retry", "true")
+            t.events.push(t.event.clone())
+        }
+        return move reply
+    }
+    d.return_from(mut t, case.client, case.tab, "identityProviderUnexpectedErrorMessage", [])?
+}
+
+/// A login that begins at the provider, for a client with a name for that. No request of ours stands behind it.
+priv fn uninvited(d: antigen.desk.Desk, mut t: antigen.desk.Tray, provider: plasma.IdentityProvider, response: artery.Response, opened: graft.broker.saml.Opened, name: str, address: str) -> aorta.Reply
+    needs { graft.broker.counter.Tools } fails { graft.broker.saml.Unfit, sql.Error, clot.Error, aorta.Fault }
+{
+    t.event.type = "LOGIN"
+    let (client, tab) = match move vein.saml.invite(d, mut t, name)? {
+        .Ready { client, tab } => (move client, move tab),
+        .Answered { reply } => return move reply,
+    }
+    t.event.type = "IDENTITY_PROVIDER_RESPONSE"
+    if !response.status.is_success() { fail graft.broker.saml.Unfit { error: "identity_provider_login_failure", key: "identityProviderUnexpectedErrorMessage", why: "the provider answered without a login" } }
+    let guest = graft.broker.saml.read(d.stay, provider, response, opened, "", address, d.now)?
+    if !d.keep(mut tab)? { return d.lost(mut t, client)? }
+    d.set_restart(mut t, client, tab)?
+    t.event.type = "IDENTITY_PROVIDER_LOGIN"
+    graft.broker.reception.receive(d, mut t, client, tab, provider, guest)?
+}
