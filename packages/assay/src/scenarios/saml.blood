@@ -1,0 +1,254 @@
+/// Browser and SOAP traffic as seen by a SAML service provider.
+namespace assay
+
+priv const SAML: str = "/realms/assay/protocol/saml"
+priv const SP: str = "https://sp.assay.test"
+priv const ACS: str = "https://sp.assay.test/consume"
+priv const STATE: str = "https://sp.assay.test/after?where=ward&when=now"
+
+priv fn Sample.saml_send(mut s: Sample, step: str, move request: Ask) -> Reply needs { http.Client, std.sys.Clock } {
+    let result = s.exchange(move request)
+    for _ in 0..8 {
+        let .Ok(page) = result else { break }
+        let url = page.header("location")
+        if page.status < 300 || page.status >= 400 || !url.starts_with(s.absolute("/")) { break }
+        result = s.exchange(get(url))
+    }
+    match move result {
+        .Ok(reply) => {
+            s.note("$step status", "${reply.status}")
+            move reply
+        }
+        .Err(why) => {
+            s.note("$step transport", why)
+            Reply { status: 0, url: "", body: [], json: .Null, headers: [] }
+        }
+    }
+}
+
+priv fn mapped_attributes() -> str {
+    let list: Vec<str> = []
+    for (kind, config) in [
+        ("user-property", r#"{"user.attribute":"firstName","attribute.name":"first","attribute.nameformat":"Basic"}"#),
+        ("user-attribute", r#"{"user.attribute":"email","attribute.name":"mail","friendly.name":"email","attribute.nameformat":"URI Reference"}"#),
+        ("user-session-note", r#"{"note":"AUTH_TIME","attribute.name":"signed-in"}"#),
+        ("hardcode-attribute", r#"{"attribute.name":"clinic","attribute.value":"ward 1"}"#),
+        ("group-membership", r#"{"attribute.name":"groups","full.path":"true","single":"true"}"#),
+        ("role-list", r#"{"attribute.name":"Role","single":"true"}"#),
+        ("role-name", r#"{"role":"assay-web.editor","new.role.name":"proofreader"}"#),
+        ("hardcode-role", r#"{"role":"guest"}"#),
+        ("audience", r#"{"included.custom.audience":"https://reader.assay.test"}"#),
+        ("audience-resolve", "{}"),
+        ("user-attribute-nameid", r#"{"user.attribute":"email","mapper.nameid.format":"urn:oasis:names:tc:SAML:1.1:nameid-format:unspecified"}"#),
+        ("authn-context-class-ref", "{}"), ("organization-membership", "{}"), ("organization-group-membership", "{}"),
+    ] {
+        list.push("{\"name\":\"$kind\",\"protocol\":\"saml\",\"protocolMapper\":\"saml-$kind-mapper\",\"config\":$config}")
+    }
+    std.text.join(list, ",")
+}
+
+priv fn register_sp(mut s: Sample, mapped: bool) -> str needs { http.Client, std.sys.Clock } {
+    let client = r#"{
+        "clientId":"https://sp.assay.test", "protocol":"saml", "enabled":true, "frontchannelLogout":true,
+        "redirectUris":["https://sp.assay.test/consume"], "baseUrl":"https://sp.assay.test", "fullScopeAllowed":true,
+        "attributes":{
+            "saml.client.signature":"false", "saml.server.signature":"true", "saml.authnstatement":"true",
+            "saml.force.post.binding":"false", "saml.allow.ecp.flow":"true", "saml.onetimeuse.condition":"true",
+            "saml_assertion_consumer_url_post":"https://sp.assay.test/consume", "saml_assertion_consumer_url_redirect":"https://sp.assay.test/consume",
+            "saml_artifact_binding_url":"https://sp.assay.test/consume", "saml_single_logout_service_url_post":"https://sp.assay.test/end",
+            "saml_single_logout_service_url_redirect":"https://sp.assay.test/end", "saml_idp_initiated_sso_url_name":"ward",
+            "saml_idp_initiated_sso_relay_state":"from config"
+        }, "defaultClientScopes":[], "protocolMappers":[MAPPERS]
+    }"#.replace("MAPPERS", if mapped { mapped_attributes() } else { "" })
+    s.saml_send("register", post("$ADMIN/clients").as_admin().with_json(client)).new_id()
+}
+
+priv fn saml_head(s: Sample, id: str) -> artery.Head needs { std.sys.Clock } {
+    artery.Head {
+        id: id.clone(), issuer: .Some(artery.NameId { value: SP }), destination: .Some(s.absolute(SAML)),
+        issue_instant: artery.Beat.at(std.sys.Clock.wall().ns / 1_000_000),
+    }
+}
+
+priv fn authn(s: Sample, id: str, format: str = artery.NAMEID_UNSPECIFIED) -> artery.AuthnRequest needs { std.sys.Clock } {
+    artery.AuthnRequest {
+        head: saml_head(s, id), assertion_consumer_url: .Some(ACS), protocol_binding: .Some(artery.BINDING_POST),
+        name_id_policy: .Some(artery.NameIdPolicy { format: .Some(format.clone()), allow_create: .Some(true) }),
+    }
+}
+
+priv fn posted(move xml: artery.Element, parcel: artery.Parcel = .Request) -> Ask {
+    post(SAML).with_form(parcel.parameter(), artery.post_value(artery.Document.new(move xml))).with_form("RelayState", STATE)
+}
+
+priv fn envelope(path: str, move xml: artery.Element) -> Ask {
+    post(path).with_body("text/xml", artery.to_soap(artery.Document.new(move xml)).to_str())
+}
+
+priv fn normalized(e: artery.Element, own: str, parent: str = "") -> artery.Element {
+    let prefix = if e.uri.is_empty() { "" } else if e.uri == artery.ASSERTION_NS { "saml" } else if e.uri == artery.PROTOCOL_NS { "samlp" }
+        else if e.uri == artery.DSIG_NS { "ds" } else if e.uri == artery.METADATA_NS { "md" } else { "ext" }
+    let copy = artery.Element.new(prefix, e.name, e.uri)
+    if !prefix.is_empty() { copy = copy.with_declaration(prefix, e.uri) }
+    for a in e.attributes {
+        let value = a.value.replace(own, "https://server.assay.test")
+        if a.name is "ID" | "IssueInstant" | "AuthnInstant" | "NotBefore" | "NotOnOrAfter" | "SessionNotOnOrAfter" | "SessionIndex" | "Address" { value = "generated" }
+        if a.name == "URI" && value.starts_with("#") { value = "#generated" }
+        if !a.uri.is_empty() {
+            copy = copy.with_declaration(a.prefix, a.uri).with_qualified(a.prefix, a.name, a.uri, value)
+        } else { copy = copy.with_attribute(a.name, value) }
+    }
+    let sorted: Vec<str> = []
+    for child in e.children {
+        if child is .Element(element) {
+            let node = normalized(element, own, e.attribute("Name") ?? "")
+            if e.name is "AttributeStatement" | "Attribute" | "AudienceRestriction" {
+                sorted.push(canonical(move node))
+            } else { copy = copy.with_child(move node) }
+        } else if child is .Text(text) && !text.trim().is_empty() {
+            let value = text.trim().replace(own, "https://server.assay.test")
+            if e.name is "X509Certificate" | "KeyName" | "DigestValue" | "SignatureValue" | "Modulus" | "SessionIndex" || parent == "signed-in" { value = "generated" }
+            if e.name == "NameID" && value.starts_with("G-") { value = "G-generated" }
+            copy = copy.with_text(value)
+        }
+    }
+    sorted.sort()
+    for value in sorted { copy = copy.with_text(value) }
+    copy
+}
+
+priv fn canonical(move e: artery.Element) -> str {
+    std.text.from_utf8_lossy(artery.canonicalize(artery.Document.new(move e), .Exclusive, []))
+}
+
+priv fn Sample.xml_note(mut s: Sample, step: str, e: artery.Element) {
+    let text = canonical(normalized(e, s.absolute("")))
+    s.note("$step XML", text)
+}
+
+priv fn Sample.read_message(mut s: Sample, step: str, reply: Reply) -> Option<artery.Message> {
+    let location = reply.header("location")
+    let value = reply.param("SAMLResponse")
+    let asking = !reply.param("SAMLRequest").is_empty()
+    if !asking && value.is_empty() {
+        s.note("$step login page", if forms(reply.body).any({ f => f.id == "kc-form-login" }) { "login" } else { "no form" })
+        return .None
+    }
+    s.note("$step relay", reply.param("RelayState"))
+    let doc = if !location.is_empty() {
+        let mark = location.find("?") ?? return .None
+        s.note("$step redirect", location[..mark].clone())
+        let decoded = artery.read_redirect(location[mark + 1..], artery.Limits {}) catch { _ => return .None }
+        decoded.into_document()
+    } else {
+        for f in forms(reply.body) { s.note("$step target", f.action) }
+        let parcel: artery.Parcel = if asking { .Request } else { .Response }
+        artery.read_post(reply.param(parcel.parameter()), parcel, artery.Limits {}) catch { _ => return .None }
+    }
+    s.xml_note(step, doc.unverified())
+    (try artery.Message.from_element(doc.unverified())).ok()
+}
+
+priv fn visit_saml(mut s: Sample, step: str, move ask: Ask, login: bool) -> Option<artery.Message> needs { http.Client, std.sys.Clock } {
+    let page = s.saml_send(step, move ask)
+    for f in forms(page.body) {
+        if f.id != "kc-form-login" || !login || !f.action.starts_with(s.absolute("/")) { continue }
+        let reply = s.saml_send("$step sign in", post(f.action).with_form("username", "ada").with_form("password", ADA_PASSWORD))
+        return s.read_message(step, reply)
+    }
+    s.read_message(step, page)
+}
+
+priv fn soap_reply(mut s: Sample, step: str, move ask: Ask) needs { http.Client, std.sys.Clock } {
+    let reply = s.saml_send(step, move ask)
+    let doc = artery.parse(reply.body, artery.Limits {}) catch { _ => return }
+    s.xml_note(step, doc.unverified())
+}
+
+pub fn saml_metadata(mut s: Sample) needs { http.Client, std.sys.Clock } {
+    let id = register_sp(mut s, true)
+    let metadata = s.saml_send("realm", get("$SAML/descriptor"))
+    if move (try artery.parse(metadata.body, artery.Limits {})) is .Ok(doc) { s.xml_note("realm", doc.unverified()) }
+    for name in ["keycloak-saml", "keycloak-saml-subsystem", "keycloak-saml-subsystem-cli", "saml-sp-descriptor"] {
+        let reply = s.saml_send(name, get("$ADMIN/clients/$id/installation/providers/$name").as_admin())
+        if name.ends_with("cli") { s.note(name, std.text.from_utf8_lossy(reply.body).replace(s.absolute(""), "https://server.assay.test")) }
+        else if move (try artery.parse(reply.body, artery.Limits {})) is .Ok(doc) { s.xml_note(name, doc.unverified()) }
+    }
+    let _ = visit_saml(mut s, "client mappers", get("$SAML/clients/ward"), true)
+    let _ = visit_saml(mut s, "initiated with relay", get("$SAML/clients/ward").with_query("RelayState", STATE), false)
+}
+
+pub fn saml_login(mut s: Sample) needs { http.Client, std.sys.Clock } {
+    let _ = register_sp(mut s, false)
+    let ecp = authn(s, "ecp")
+    soap_reply(mut s, "ecp", envelope(SAML, ecp.to_element()).with_basic("ada", ADA_PASSWORD))
+    let request = authn(s, "passive")
+    request.is_passive = true
+    let _ = visit_saml(mut s, "passive", posted(request.to_element()), false)
+    let first = authn(s, "first")
+    first.head.issue_instant = artery.Beat.at(std.sys.Clock.wall().ns / 1_000_000 - 3_600_000)
+    first.head.destination = .None
+    first.conditions = .Some(artery.Conditions { not_on_or_after: .Some(first.head.issue_instant) })
+    let _ = visit_saml(mut s, "old request without destination", posted(first.to_element()), true)
+    let _ = visit_saml(mut s, "reload", posted(first.to_element()), false)
+    let future = authn(s, "future")
+    future.head.issue_instant = artery.Beat.at(std.sys.Clock.wall().ns / 1_000_000 + 3_600_000)
+    future.conditions = .Some(artery.Conditions { not_before: .Some(future.head.issue_instant) })
+    let _ = visit_saml(mut s, "future request", posted(future.to_element()), false)
+    for format in [artery.NAMEID_EMAIL, artery.NAMEID_PERSISTENT, artery.NAMEID_TRANSIENT, artery.NAMEID_UNSPECIFIED, "urn:assay:unsupported"] {
+        let login = authn(s, "name", format)
+        let _ = visit_saml(mut s, format, posted(login.to_element()), false)
+    }
+    let redirect = authn(s, "redirect")
+    redirect.protocol_binding = .Some(artery.BINDING_REDIRECT)
+    let url = artery.redirect_url(SAML, artery.Document.new(redirect.to_element()), .Request, .Some(STATE))
+    let _ = visit_saml(mut s, "redirect", get(url), false)
+    let _ = visit_saml(mut s, "unrequested signature", get(url).with_query("SigAlg", "bad").with_query("Signature", "AA=="), false)
+    let without = authn(s, "misdirected")
+    without.head.destination = .None
+    let missing = artery.redirect_url(SAML, artery.Document.new(without.to_element()), .Request, .None)
+    let _ = visit_saml(mut s, "signature without destination", get(missing).with_query("SigAlg", "bad").with_query("Signature", "AA=="), false)
+    let forced = authn(s, "forced")
+    forced.force_authn = .Some(true)
+    let _ = visit_saml(mut s, "force", posted(forced.to_element()), false)
+    let bad = authn(s, "bad")
+    bad.head.destination = .Some("https://other.assay.test/")
+    let _ = visit_saml(mut s, "wrong destination", posted(bad.to_element()), false)
+    let by_handle = authn(s, "artifact")
+    by_handle.protocol_binding = .Some(artery.BINDING_ARTIFACT)
+    let reply = s.saml_send("artifact", posted(by_handle.to_element()))
+    let artifact = reply.param("SAMLart")
+
+    s.note("artifact decoded", if artery.Artifact.from_str(artifact).is_some() { "yes" } else { "no" })
+    let head = saml_head(s, "resolve")
+    head.destination = .Some(s.absolute("$SAML/resolve"))
+    let resolve = artery.ArtifactResolve { head, artifact }
+    soap_reply(mut s, "resolve", envelope("$SAML/resolve", resolve.to_element()))
+    soap_reply(mut s, "used", envelope("$SAML/resolve", resolve.to_element()))
+    let session = s.saml_send("oidc", authorize("assay-web", [("prompt", "none")]))
+    s.note("known to oidc", if session.param("code").is_empty() { session.param("error") } else { "yes" })
+    let leave = artery.LogoutRequest { head: saml_head(s, "leave"), principal: .Named(artery.NameId { value: "ada", format: .Some(artery.NAMEID_UNSPECIFIED) }) }
+    let _ = visit_saml(mut s, "client logout", posted(leave.to_element()), false)
+    let lost = s.saml_send("oidc after logout", authorize("assay-web", [("prompt", "none")]))
+    s.note("forgotten", lost.param("error"))
+    let prompt = s.saml_send("oidc login", authorize("assay-web", []))
+    let action = ""
+    for form in forms(prompt.body) { if form.id == "kc-form-login" && form.action.starts_with(s.absolute("/")) { action = form.action.clone() } }
+    if action.is_empty() { return }
+    let login = s.saml_send("oidc password", post(action).with_form("username", "ada").with_form("password", ADA_PASSWORD))
+    let tokens = s.saml_send("redeem", redeem(login.param("code")))
+    let fresh = authn(s, "known")
+    let _ = visit_saml(mut s, "from oidc", posted(fresh.to_element()), false)
+    let end = get("$OIDC/logout").with_query("post_logout_redirect_uri", "http://app.assay.test/bye").with_query("id_token_hint", tokens.member("id_token"))
+    if move visit_saml(mut s, "oidc logout", end, false) is .Some(.LogoutRequest(request)) {
+        let head = saml_head(s, "back")
+        head.in_response_to = .Some(request.head.id.clone())
+        let answer = artery.LogoutResponse { head, status: artery.Status.success() }
+        let reply = s.saml_send("return", posted(answer.to_element(), .Response))
+        s.note("after oidc logout", reply.header("location"))
+    }
+    let _ = visit_saml(mut s, "login for server logout", get("$SAML/clients/ward"), true)
+    let _ = s.saml_send("server logout", post("$ADMIN/logout-all").as_admin())
+    let ended = s.saml_send("after server logout", authorize("assay-web", [("prompt", "none")]))
+    s.note("server ended the login", ended.param("error"))
+}
