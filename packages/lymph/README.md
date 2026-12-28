@@ -14,7 +14,7 @@ The [admin API](../serum/README.md#authorization-services) uses this package for
 | Describe a request to the policies | `Request.attributes` |
 | Read `permission` parameters | `wishes`, or `wishes_by_uri` for `permission_resource_format=uri` |
 | Decide some requests, or everything that somebody gets | `decide`, `decide_all`, then `Grant.json` |
-| Answer the evaluation page | `report.examine`, then `Report.json` |
+| Answer the evaluation page | `report.examine` for applications or `ward.evaluate` for admin permissions, then `Report.json` |
 | Read and change a resource server, its resources, scopes and policies | `server` |
 | Take `authorizationSettings` from an export, or write them | `server.restore`, `server.export` |
 | Turn on the admin permissions of a realm | `schema.enable` |
@@ -65,8 +65,8 @@ For administrators:
 - **Use the functions that begin with `may`** for a change of role mappings, composite roles, scope mappings and
   memberships, for a new user, and before a group, a role or a client is moved or deleted. They look at both sides, and at
   what a group or a role brings along. `Ward.may_give` only says which roles the pages offer.
-- **`Ward.authorization`** guards the settings of a client. For the client with the admin permissions it needs
-  `manage-realm`.
+- **`Ward.authorization`** guards the settings of a client. For the client that grants admin permissions,
+  `view-realm` lets an administrator read settings. Only a realm administrator can change them.
 
 For an organization, check `Ward.organization`. For access to its members, also check `Ward.users`.
 Use `members_of_organization` with the group id to list only the members of a subgroup that the administrator can see.
@@ -146,9 +146,8 @@ That is quick enough without a cache. Give permissions for groups where there ar
 - **Rights that come from permissions are not enough to get more rights.** Such an administrator cannot manage a
   user, set his password or act for him, if an admin role or a permission gives that user a right that he does not have.
   The same holds for a client with such a service account, and for roles and groups that he gives away. He cannot delete a
-  group, a role or a client that a policy of the admin permissions names. What an admin role such as `manage-users` allows
-  is as in Keycloak.
-- **Times** in policies are in UTC.
+  group, a role or a client that an admin policy names. The checks apply even when the right to change
+  an account comes from a realm role. A negative policy can give rights to people it doesn't name.
 
 `scripts/bench-lymph.sh --decisions` reports the time and SQL statement count for 1,000 resources and 100 policies on each database.
 
