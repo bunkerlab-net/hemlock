@@ -65,32 +65,41 @@ pub fn origins(all: Vec<plasma.Component>, move known: Vec<str>) -> Vec<str> {
     known
 }
 
-priv fn trusted(host: str, hosts: Vec<str>) -> bool {
-    let lower = std.text.ascii_lower_str(host)
-    !lower.is_empty() && hosts.any({ own => own.eq_ignore_ascii_case(host) || (own.starts_with("*.") && lower.ends_with(std.text.ascii_lower_str(own[1..].clone()))) })
-}
+priv fn is_on(policy: plasma.Component, name: str) -> bool { (values(policy, name).get_cloned(0) ?? "true").eq_ignore_ascii_case("true") }
 
-pub fn urls(client: plasma.Client) -> Vec<str> {
-    let out = client.redirect_uris.clone() ?? []
-    for value in client.web_origins ?? [] { if value != "+" && value != "*" && value != "null" { out.push(value.clone()) } }
-    for own in [client.base_url.clone(), client.root_url.clone(), client.admin_url.clone()] { if own is .Some(text) && !text.is_empty() { out.push(text.clone()) } }
-    for name in ["jwks.url", "request.uris", "post.logout.redirect.uris", "frontchannel.logout.url", "backchannel.logout.url", "sectorIdentifierUri", "logoUri", "policyUri", "tosUri", "ciba.backchannel.client.notification.endpoint"] {
-        for text in vein.attribute(client, name).split("##") {
-            if text.is_empty() || (name == "post.logout.redirect.uris" && (text == "+" || text == "-")) || (name == "logoUri" && text.starts_with("data:")) { continue }
-            out.push(text.clone())
-        }
-    }
+priv const SENDER: str = "host-sending-registration-request-must-match"
+
+/// The hosts whose address counts for who may register. Look them up with `vein.sender.hosts_at` before the transaction.
+pub fn senders(all: Vec<plasma.Component>) -> Vec<str> {
+    let out: Vec<str> = []
+    for policy in all { if policy.provider_id == .Some("trusted-hosts") && is_on(policy, SENDER) { std.Vec.append_move(mut out, values(policy, "trusted-hosts")) } }
     out
 }
 
-priv fn check_hosts(policy: plasma.Component, address: str, client: plasma.Client, writes: bool) fails { aorta.Fault } {
+/// The address behind a setting, as somebody uses it. `.None` for a path that nobody can use without a root.
+priv fn whole(stay: hilum.Stay, client: plasma.Client, field: str, value: str) -> Option<str> {
+    if field == "rootUrl" { return .Some(value.clone()) }
+    let joins = field is "adminUrl" | "redirectUris" | "postLogoutRedirectUris" | "requestUris" | "backchannelLogoutUrl" | "jwksUri"
+    if value.starts_with("//") && !joins { return .Some("https:$value") }
+    if field == "webOrigins" && !value.contains("://") { return .Some("https://$value") }
+    if !value.starts_with("/") { return .Some(value.clone()) }
+    // A page shows the logo, so its path is one of this server.
+    if field == "logoUri" { return .Some("${stay.frontend().join("")}$value") }
+    let root = client.root_url.clone() ?? ""
+    if root.is_empty() { .None } else { .Some("$root$value") }
+}
+
+priv fn check_hosts(policy: plasma.Component, stay: hilum.Stay, sent_from: Vec<str>, client: plasma.Client, writes: bool) fails { aorta.Fault } {
     let hosts = values(policy, "trusted-hosts")
-    if !values(policy, "host-sending-registration-request-must-match").contains("false") && !trusted(address, hosts) && !(hosts.contains("localhost") && (address == "127.0.0.1" || address == "::1")) { fail rejected(policy, "Host not trusted.") }
-    if !writes || values(policy, "client-uris-must-match").contains("false") { return }
-    for url in urls(client) {
-        if url.starts_with("/") && !url.starts_with("//") && client.root_url.is_some() { continue }
+    if is_on(policy, SENDER) && !hosts.any({ own => sent_from.contains(own) }) { fail rejected(policy, "Host not trusted.") }
+    if !writes || !is_on(policy, "client-uris-must-match") { return }
+    for (field, value) in vein.policy.addresses(client) {
+        if vein.policy.is_mark(field, value) || (field == "webOrigins" && (value == "*" || value == "null")) { continue }
+        if field == "logoUri" && std.text.ascii_lower_str(value).starts_with("data:") { continue }
+        let url = whole(stay, client, field, value) ?? continue
         let uri = phenotype.uri.parse(url) catch { _ => fail rejected(policy, "URI is malformed") }
-        if !trusted(uri.host ?? "", hosts) { fail rejected(policy, "URI doesn't match any trusted host or trusted domain") }
+        let host = uri.host ?? ""
+        if !hosts.any({ own => vein.sender.is_within(host, own) }) { fail rejected(policy, "URI doesn't match any trusted host or trusted domain") }
     }
 }
 
@@ -102,7 +111,7 @@ priv fn rejected(policy: plasma.Component, reason: str) -> aorta.Fault {
 
 priv fn check_scopes(policy: plasma.Component, realm_id: str, client: plasma.Client, old: plasma.Client) needs { sql.Db } fails { sql.Error, aorta.Fault } {
     let allowed = values(policy, "allowed-client-scopes")
-    if values(policy, "allow-default-scopes").contains("true") {
+    if is_on(policy, "allow-default-scopes") {
         for kind in [true, false] { for scope in marrow.realm.default_scopes(realm_id, kind)? { allowed.push(scope.name.clone() ?? "") } }
     }
     for (new_names, before) in [(client.default_client_scopes.clone(), old.default_client_scopes.clone()), (client.optional_client_scopes.clone(), old.optional_client_scopes.clone())] {
@@ -111,12 +120,13 @@ priv fn check_scopes(policy: plasma.Component, realm_id: str, client: plasma.Cli
 }
 
 /// Checked with the realm locked so a concurrent registration counts towards the same limit.
-pub fn apply(all: Vec<plasma.Component>, stay: hilum.Stay, method: http.Method, old: plasma.Client, mapper_types: Vec<str>, mut client: plasma.Client) needs { sql.Db } fails { aorta.Fault, sql.Error } {
+/// `sent_from` has those of [[senders]] that the request came from.
+pub fn apply(all: Vec<plasma.Component>, stay: hilum.Stay, sent_from: Vec<str>, method: http.Method, old: plasma.Client, mapper_types: Vec<str>, mut client: plasma.Client) needs { sql.Db } fails { aorta.Fault, sql.Error } {
     let create = method == .Post
 
     for policy in all {
         let name = policy.provider_id ?? ""
-        if name == "trusted-hosts" { check_hosts(policy, stay.visit.caller.address, client, method is .Post | .Put)? }
+        if name == "trusted-hosts" { check_hosts(policy, stay, sent_from, client, method is .Post | .Put)? }
         if !(method is .Post | .Put) { continue }
         match name {
             "max-clients" if create => {

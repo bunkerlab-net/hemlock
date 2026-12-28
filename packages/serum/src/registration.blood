@@ -16,6 +16,9 @@ priv struct Applicant {
     user: str = "",
 }
 
+/// A profile refused the request. The answer says less than the event.
+priv struct Barred { why: vein.Refusal, fault: aorta.Fault }
+
 priv fn invalid_token(reason: str) -> aorta.Fault { aorta.Fault { status: 401, error: "invalid_token", description: .Some(reason.clone()) } }
 priv fn invalid_client(reason: str) -> aorta.Fault { aorta.Fault { status: 400, error: "invalid_client_metadata", description: .Some(reason.clone()) } }
 
@@ -67,8 +70,12 @@ priv fn registration_in(stay: hilum.Stay) -> aorta.Reply needs { Tools } fails {
     let report = stay.event(match stay.visit.request.method() { .Post => .ClientRegister, .Put => .ClientUpdate, .Delete => .ClientDelete, _ => .ClientInfo })
     let result = try {
         let who = applicant(stay, mut report)?
+        let all = vein.registration.policies(stay.estate.id, who.auth)?
+        let hosts = vein.registration.senders(all)
+        if stay.visit.request.method() != .Get { std.Vec.append_move(mut hosts, vein.policy.hosts_of(stay.realm())) }
+        let sent_from = vein.sender.hosts_at(stay.visit.caller.address, hosts)
         stay.transact({ mut diary =>
-            let reply = provide { sql.InTx(diary.tx()) } { register(stay, who, mut report, mut cors)? }
+            let reply = provide { sql.InTx(diary.tx()) } { register(stay, who, all, sent_from, mut report, mut cors)? }
             diary.record(stay, report)
             move reply
         })?
@@ -76,6 +83,11 @@ priv fn registration_in(stay: hilum.Stay) -> aorta.Reply needs { Tools } fails {
         aorta.Fault { status, error, description } => {
             stay.record_error(report, if status == 401 { "invalid_token" } else if status == 403 { "not_allowed" } else { "invalid_request" })?
             return stay.refusal(aorta.Fault { status, error, description }, cors)
+        }
+        Barred { why, fault } => {
+            let event = vein.policy.explain(mut report, why)
+            stay.record_error(report, event)?
+            return stay.refusal(fault, cors)
         }
         Refusal.Thrown(fault) => return stay.refusal(fault, cors),
         Refusal.Told { status, body } => return stay.guarded(json_of(status, body)),
@@ -94,30 +106,63 @@ priv fn requested(stay: hilum.Stay, oidc: bool, old: plasma.Client) -> plasma.Cl
     if !oidc { return unmasked(read_json<plasma.Client>(text, "ClientRepresentation")?) }
     let client = client_of_metadata(text) catch { _ => fail invalid_client("Client metadata invalid") }
     if stay.visit.request.method() == .Post && client.client_id.is_some() { fail invalid_client("Client Identifier included") }
-    if is_pairwise(text) {
-        let config = std.BTreeMap.new<str, Option<str>>()
-        let salt = ""
-        for mapper in old.protocol_mappers ?? [] { if mapper.protocol_mapper == .Some("oidc-sha256-pairwise-sub-mapper") { salt = setting(mapper.config, "pairwiseSubAlgorithmSalt") } }
-        config.insert("pairwiseSubAlgorithmSalt", .Some(if salt.is_empty() { clot.random_token(32)? } else { salt }))
-        config.insert("sectorIdentifierUri", .Some(setting(client.attributes, "sectorIdentifierUri")))
-        client.protocol_mappers = .Some([plasma.ProtocolMapper { name: .Some("pairwise subject identifier"), protocol: .Some("openid-connect"), protocol_mapper: .Some("oidc-sha256-pairwise-sub-mapper"), config: .Some(config) }])
-    }
+    if scoped_by_words(client, old) { client.default_client_scopes = old.default_client_scopes.clone() }
+    client.protocol_mappers = subject_mappers(old.protocol_mappers ?? [], is_pairwise(text), setting(client.attributes, "sectorIdentifierUri"))?
     client
 }
 
+/// Metadata only names scopes that a client may ask for, so an update leaves those that it always has.
+priv fn scoped_by_words(client: plasma.Client, old: plasma.Client) -> bool { old.id.is_some() && client.optional_client_scopes.is_some() && client.default_client_scopes.is_none() }
+
+/// The mappers of a client whose users have a subject of their own there, or no longer have one. `.None` if they stay.
+priv fn subject_mappers(stored: Vec<plasma.ProtocolMapper>, is_pairwise: bool, sector: str) -> Option<Vec<plasma.ProtocolMapper>> needs { std.sys.Random } fails { clot.Error } {
+    let found = stored.any({ own => (own.protocol_mapper ?? "").ends_with(PAIRWISE_END) })
+    if !is_pairwise { return if found { .Some([own.clone() for own in stored if !(own.protocol_mapper ?? "").ends_with(PAIRWISE_END)]) } else { .None } }
+    let out = stored.clone()
+    if !found { out.push(plasma.ProtocolMapper { name: .Some("pairwise subject identifier"), protocol: .Some("openid-connect"), protocol_mapper: .Some(PAIRWISE.clone()) }) }
+    for i in 0..out.len() {
+        if !(out[i].protocol_mapper ?? "").ends_with(PAIRWISE_END) { continue }
+        let config = out[i].config.clone() ?? std.BTreeMap.new<str, Option<str>>()
+        if setting(.Some(config.clone()), "pairwiseSubAlgorithmSalt").is_empty() { config.insert("pairwiseSubAlgorithmSalt", .Some(clot.random_token(32)?)) }
+        config.insert("sectorIdentifierUri", .Some(sector.clone()))
+        out[i].config = .Some(move config)
+    }
+    .Some(out)
+}
+
+priv const PAIRWISE_END: str = "-pairwise-sub-mapper"
+
 priv fn is_pairwise(text: str) -> bool { if vein.claim.Claim.parse(text) is .Some(body) { body.field("subject_type").word() == "pairwise" } else { false } }
 
+priv const NO_VAULT: str = "Vault expressions cannot be set via client registration"
+
+/// Whether a text names a secret of the vault. Whoever registers may only send back one that is there already.
+priv fn is_new_vault(sent: str, stored: str) -> bool { sent.contains("$${vault.") && sent != stored }
+
+priv fn flows_of(client: plasma.Client) -> std.BTreeMap<str, Option<str>> {
+    let out = std.BTreeMap.new<str, Option<str>>()
+    if client.authentication_flow_binding_overrides is .Some(own) { own.for_each { name, id => if !(id ?? "").trim().is_empty() { out.insert(name.clone(), id.clone()) } } }
+    out
+}
+
+/// Takes away what no client says of itself, and refuses what only an administrator decides.
 priv fn sanitize(mut client: plasma.Client, old: plasma.Client, who: Applicant) fails { aorta.Fault } {
+    let is_stranger = who.kind != "bearer"
     client.id = .None
     client.access = .None
     client.registration_access_token = .None
     let attributes = client.attributes.take() ?? std.BTreeMap.new()
     for key in attributes.keys_cloned() {
         if key.starts_with("ssf.") || key.starts_with("client.secret.") && key != "client.secret.authentication.allowed.method" || key == "realm_client" { let _ = attributes.remove(key); continue }
-        if ((attributes.get_cloned(key) ?? Option<str>.None) ?? "").contains("$${vault.") { fail invalid_client("Vault expressions cannot be set via client registration") }
+        if is_stranger && is_new_vault(setting(.Some(attributes.clone()), key), setting(old.attributes, key)) { fail invalid_client(NO_VAULT) }
     }
     client.attributes = .Some(move attributes)
-    if (client.secret ?? "").contains("$${vault.") { fail invalid_client("Vault expressions cannot be set via client registration") }
+    if is_stranger && is_new_vault(client.secret ?? "", old.secret ?? "") { fail invalid_client(NO_VAULT) }
+    if is_stranger && client.authentication_flow_binding_overrides.is_some() {
+        // A flow of its own could ask users for less than the realm does.
+        if flows_of(client) != flows_of(old) { fail invalid_client("Authentication flows cannot be set via client registration") }
+        client.authentication_flow_binding_overrides = .None
+    }
     if who.kind == "registration" {
         if client.protocol.is_some() && client.protocol != old.protocol { fail invalid_client("Protocol cannot be changed via registration access token") }
         if client.service_accounts_enabled.is_some() && client.service_accounts_enabled != old.service_accounts_enabled { fail invalid_client("Service accounts cannot be enabled or disabled via registration access token") }
@@ -148,23 +193,26 @@ priv fn set_registration_roles(stay: hilum.Stay, id: str, old: Vec<str>, names: 
     }
 }
 
+/// Gives a client the scopes of a request. One list also says that the other one is empty, and a scope in both is a default one.
 priv fn replace_scopes(realm_id: str, old: plasma.Client, client: plasma.Client) needs { sql.Db } fails { sql.Error } {
-    let id = old.id ?? ""
-    for (kind, before, after) in [(true, old.default_client_scopes.clone(), client.default_client_scopes.clone()), (false, old.optional_client_scopes.clone(), client.optional_client_scopes.clone())] {
-        let .Some(names) = after else { continue }
+    if client.default_client_scopes.is_none() && client.optional_client_scopes.is_none() { return }
+    let (id, wanted) = (old.id.clone() ?? "", std.BTreeMap.new<str, bool>())
+    for name in client.optional_client_scopes ?? [] { wanted.insert(name.clone(), false) }
+    for name in client.default_client_scopes ?? [] { wanted.insert(name.clone(), true) }
+    for (is_default, before) in [(false, old.optional_client_scopes.clone()), (true, old.default_client_scopes.clone())] {
         for name in before ?? [] {
-            if !names.contains(name) && marrow.scope.find_by_name(realm_id, name)? is .Some(scope) { marrow.client.remove_scope(realm_id, id, scope.id ?? "")? }
+            if wanted.get_cloned(name) == .Some(is_default) { let _ = wanted.remove(name); continue }
+            if marrow.scope.find_by_name(realm_id, name)? is .Some(scope) { marrow.client.remove_scope(realm_id, id, scope.id ?? "")? }
         }
     }
-    for (kind, after) in [(true, client.default_client_scopes.clone()), (false, client.optional_client_scopes.clone())] {
-        for name in after ?? [] {
-            if marrow.scope.find_by_name(realm_id, name)? is .Some(scope) && scope.protocol == old.protocol { marrow.client.add_scope(realm_id, id, scope.id ?? "", kind)? }
-        }
+    for name in wanted.keys_cloned() {
+        if marrow.scope.find_by_name(realm_id, name)? is .Some(scope) && scope.protocol == old.protocol { marrow.client.add_scope(realm_id, id, scope.id ?? "", wanted.get_cloned(name) ?? false)? }
     }
 }
 
-priv fn register(stay: hilum.Stay, who: Applicant, mut report: hilum.Report, mut cors: aorta.Cors) -> aorta.Reply
-    needs { Tools } fails { sql.Error, Refusal, aorta.Fault, clot.Error, std.os.Errno, stem.Refused }
+/// `all` has the policies for the applicant, and `sent_from` the hosts in them, and in client policies, that sent the request.
+priv fn register(stay: hilum.Stay, who: Applicant, all: Vec<plasma.Component>, sent_from: Vec<str>, mut report: hilum.Report, mut cors: aorta.Cors) -> aorta.Reply
+    needs { Tools } fails { sql.Error, Refusal, aorta.Fault, Barred, clot.Error, std.os.Errno, stem.Refused }
 {
     let realm_id = stay.estate.id.clone()
     let (method, route) = (stay.visit.request.method(), stay.visit.route)
@@ -180,7 +228,6 @@ priv fn register(stay: hilum.Stay, who: Applicant, mut report: hilum.Report, mut
         if who.kind == "bearer" && (is_one_of(OWN_CLIENTS, name) || (stay.estate.name == stem.MASTER && name.ends_with("-realm"))) { fail vein.registration.forbidden("Forbidden") }
         report.client(name)
     }
-    let all = vein.registration.policies(realm_id, who.auth)?
     if oidc {
         cors.origins = vein.registration.origins(all, who.origins.clone())
         stay.visit.check_origin(cors)?
@@ -191,8 +238,25 @@ priv fn register(stay: hilum.Stay, who: Applicant, mut report: hilum.Report, mut
         client.default_client_scopes = .Some([scope.name.clone() ?? "" for scope in marrow.realm.default_scopes(realm_id, true)? if scope.protocol == .Some(client.protocol.clone() ?? "openid-connect")])
     }
     if !create { old.default_roles = .Some(registration_roles(stay, old.id ?? "")?) }
+    if create && client.optional_client_scopes is .Some(names) { client.optional_client_scopes = .Some([name.clone() for name in names if !(client.default_client_scopes ?? []).contains(name)]) }
     let types = if !oidc && client.protocol_mappers is .Some(mappers) { changed_types(old.protocol_mappers ?? [], mappers) } else { Vec.new<str>() }
-    vein.registration.apply(all, stay, method, old, types, mut client)?
+    let context = vein.policy.Context {
+        event: match method { .Post => .Create, .Put => .Update, .Delete => .Delete, _ => .View }, user: who.user.clone(), source: who.kind.clone(), hosts: sent_from.clone(),
+    }
+    let outcome = vein.policy.Outcome {}
+    if route != vein.registration.INSTALL {
+        try {
+            if create || method == .Put { outcome = propose(stay, context.clone(), old, mut client, if client.protocol_mappers is .Some(sent) { proposed_types(old.protocol_mappers ?? [], sent) } else { [] })? }
+                else { vein.policy.check(stay.realm(), old, context)? }
+        } catch {
+            vein.Refusal { error, description, event, .. } => {
+                let fault = vein.registration.forbidden(error)
+                fail Barred { why: vein.Refusal { status: 403, error, description, event }, fault }
+            }
+            _ => ?
+        }
+    }
+    vein.registration.apply(all, stay, sent_from, method, old, types, mut client)?
     let id = if create { plasma.new_id()? } else { old.id.clone() ?? "" }
     if method == .Delete { let _ = marrow.client.delete(realm_id, id)?; return done() }
     if route == vein.registration.INSTALL {
@@ -204,11 +268,17 @@ priv fn register(stay: hilum.Stay, who: Applicant, mut report: hilum.Report, mut
     if create || method == .Put {
         if !create && client.client_id != old.client_id { fail invalid_client("Client Identifier modified") }
         sanitize(mut client, old, who)?
-        let context = vein.policy.Context {
-            event: if create { .Create } else { .Update }, user: who.user.clone(), source: who.kind.clone(), address: stay.visit.caller.address.clone(),
+        if client.authentication_flow_binding_overrides is .Some(own) { client.authentication_flow_binding_overrides = .Some(bindings(realm_id, old.authentication_flow_binding_overrides, own)?) }
+        check_nodes(stay.realm(), old, client.registered_nodes)?
+        context.event = if create { .Created } else { .Updated }
+        let last = confirm(stay, context, old, mut client, []) catch {
+            vein.Refusal { error, description, event, .. } => {
+                let fault = aorta.Fault { status: 400, error: error.clone(), description: .Some(description.clone()) }
+                fail Barred { why: vein.Refusal { status: 400, error, description, event }, fault }
+            }
+            _ => ?
         }
-        let renew = apply_profiles(stay, context, old, mut client, types)?
-        if !create && !renew { rotate = false }
+        if !create && !(outcome.renews_token && last.renews_token) { rotate = false }
         check_authorization(client, old.authorization_services_enabled ?? false)?
         if rotate { client.registration_access_token = .Some(clot.random_uuid()?) }
         if create {

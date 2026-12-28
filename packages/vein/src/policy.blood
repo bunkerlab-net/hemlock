@@ -5,20 +5,25 @@ namespace vein.policy
 @derive(Copy, Eq, Show)
 pub enum Event {
     Create, Update, Created, Updated, View, Delete, Mapper, Node, Rotate,
+    /// A browser comes with a request that nobody has read yet.
+    Arrival,
     Authorization, Pushed, Device, Backchannel,
     Code, Refresh, Password, Service, Exchange, Assertion, DeviceToken, PhoneToken,
-    UserInfo, Logout, Introspect, Revoke, Implicit,
+    UserInfo, Logout, Introspect, Revoke,
 }
 
 pub struct Context {
     pub event: Event,
+    /// Who changes a client, by id, and how: `admin`, `bearer`, `initial`, `registration` or `anonymous`.
     pub user: str = "",
     pub source: str = "",
-    pub address: str = "",
+    /// Of the hosts in [[hosts_of]], those that the request came from.
+    pub hosts: Vec<str> = [],
     pub scope: str = "",
     pub acr: str = "",
     pub response: str = "",
     pub provider: str = "",
+    /// What a change makes of a client that exists: its protocol and its [[access]]. Such a change is about both.
     pub protocol: str = "",
     pub access: str = "",
 }
@@ -27,6 +32,7 @@ pub struct Step { pub id: str, pub config: std.json.Value }
 
 fn text(config: std.json.Value, name: str) -> str {
     let .Some(value) = config.get_view(name) else { return "" }
+    if value.is_null() { return "" }
     value.as_str() ?? value.encode()
 }
 
@@ -49,20 +55,19 @@ pub fn access(client: plasma.Client) -> str {
     if client.public_client ?? false { "public" } else if client.bearer_only ?? false { "bearer-only" } else { "confidential" }
 }
 
-fn grants(event: Event, response: str) -> Vec<str> {
-    match event {
-        .Authorization | .Implicit => {
-            let answer = vein.answer.Kind.parse(response) ?? return []
-            let out: Vec<str> = []
-            if answer.code { out.push("authorization_code") }
-            if answer.is_direct() { out.push("implicit") }
-            out
+/// The grant types that an event is about. `.None` for an event that is about none.
+priv fn grants(event: Event, response: str) -> Option<Vec<str>> {
+    let own = match event {
+        .Authorization => {
+            let answer = vein.answer.Kind.parse(response) ?? return .Some([])
+            if answer.code { "authorization_code" } else if answer.is_direct() { "implicit" } else { return .Some([]) }
         }
-        .Code => ["authorization_code"], .Refresh => ["refresh_token"], .Service => ["client_credentials"], .Password => ["password"],
-        .DeviceToken => ["urn:ietf:params:oauth:grant-type:device_code"], .Backchannel | .PhoneToken => ["urn:openid:params:grant-type:ciba"],
-        .Exchange => ["urn:ietf:params:oauth:grant-type:token-exchange"], .Assertion => ["urn:ietf:params:oauth:grant-type:jwt-bearer"],
-        _ => [],
+        .Code => "authorization_code", .Refresh => "refresh_token", .Service => "client_credentials", .Password => "password",
+        .DeviceToken => "urn:ietf:params:oauth:grant-type:device_code", .Backchannel | .PhoneToken => "urn:openid:params:grant-type:ciba",
+        .Exchange => "urn:ietf:params:oauth:grant-type:token-exchange", .Assertion => "urn:ietf:params:oauth:grant-type:jwt-bearer",
+        _ => return .None,
     }
+    .Some([own])
 }
 
 priv fn updater(ctx: Context) -> str {
@@ -71,60 +76,64 @@ priv fn updater(ctx: Context) -> str {
     }
 }
 
-fn domain(host: str, names: Vec<str>) -> bool {
-    !host.is_empty() && names.any({ name => name.eq_ignore_ascii_case(host) || (name.starts_with("*.") && host.ends_with(name[1..])) })
+/// Whether the user is in one of the groups. A name with a `/` in front is a path, and any other one a group at the top.
+priv fn is_in(realm_id: str, bearer: marrow.bearer.Bearer, names: Vec<str>) -> bool needs { sql.Db } fails { sql.Error } {
+    let own = [group.id.clone() ?? "" for group in bearer.groups]
+    if own.is_empty() { return false }
+    let tops = marrow.group.tops(realm_id, [name.clone() for name in names if !name.starts_with("/")])?
+    for name in names {
+        let id = if name.starts_with("/") { if marrow.group.find_by_path(realm_id, name)? is .Some(group) { group.id.clone() ?? "" } else { "" } } else { tops.get_cloned(name) ?? "" }
+        if !id.is_empty() && own.contains(id) { return true }
+    }
+    false
 }
+
+priv fn has(list: Option<Vec<str>>, name: str) -> bool { if list is .Some(own) { own.contains(name) } else { false } }
 
 priv fn voter(realm: plasma.Realm, client: plasma.Client, ctx: Context, id: str, config: std.json.Value) -> Option<bool> needs { sql.Db } fails { sql.Error } {
     let e = ctx.event
-    let update = e is .Create | .Update | .Created | .Updated | .Rotate
+    let changes = e is .Create | .Update | .Created | .Updated | .Rotate | .Mapper
     let realm_id = realm.id ?? ""
     match id {
         "any-client" => .Some(true),
-        "client-type" => {
+        "client-type" if e != .Arrival => {
             let wanted = text(config, "protocol")
             .Some((client.protocol ?? "openid-connect") == wanted || (!ctx.protocol.is_empty() && ctx.protocol == wanted))
         }
-        "client-access-type" => {
+        "client-access-type" if e != .Arrival => {
             let wanted = strings(config, "type")
             .Some(wanted.contains(access(client)) || (!ctx.access.is_empty() && wanted.contains(ctx.access)))
         }
-        "client-id-uri" if e == .Authorization => {
+        "client-id-uri" if e is .Arrival | .Authorization => {
             let uri = phenotype.uri.parse(client.client_id ?? "") catch { _ => return .Some(false) }
-            let trusted = strings(config, "client-id-uri-allow-permitted-domains")
-            .Some(strings(config, "client-id-uri-scheme").contains(uri.scheme ?? "") && (trusted.is_empty() || domain(uri.host ?? "", trusted)))
+            let domains = strings(config, "client-id-uri-allow-permitted-domains")
+            .Some(strings(config, "client-id-uri-scheme").contains(uri.scheme ?? "") && domains.any({ own => vein.sender.is_within(uri.host ?? "", own) }))
         }
         "client-roles" if e != .Create => {
             let names = strings(config, "roles")
-            let roles = marrow.role.list(realm_id, client.id, "", marrow.Page {})?
-            .Some(roles.any({ role => names.contains(role.name ?? "") }))
+            if client.id.is_none() { return .Some(false) }
+            .Some(marrow.role.list(realm_id, client.id, "", marrow.Page.all())?.any({ role => names.contains(role.name ?? "") }))
         }
         "client-attributes" if e != .Create => .Some(attributes(client, config)),
-        "client-scopes" if e is .Authorization | .Pushed | .Password | .Service | .Device | .Backchannel | .Exchange | .Assertion | .Code | .Refresh => {
-            let names = strings(config, "scopes")
-            let kind = text(config, "type")
-            let asked = vein.words(ctx.scope)
-            let defaults = client.default_client_scopes ?? []
-            let optional = client.optional_client_scopes ?? []
-            .Some(names.any({ name => (kind != "Optional" && defaults.contains(name)) || (kind != "Default" && optional.contains(name) && asked.contains(name)) }))
+        "client-scopes" if e is .Authorization | .Pushed | .Password | .Service | .Device | .DeviceToken | .Backchannel | .PhoneToken | .Exchange | .Assertion | .Code | .Refresh | .UserInfo => {
+            let (names, kind, asked) = (strings(config, "scopes"), text(config, "type"), vein.words(ctx.scope))
+            .Some(names.any({ name =>
+                (kind != "Optional" && has(client.default_client_scopes, name)) || (kind != "Default" && asked.contains(name) && has(client.optional_client_scopes, name))
+            }))
         }
-        "client-updater-context" if update || e == .Mapper => .Some(strings(config, "update-client-source").contains(updater(ctx))),
-        "client-updater-source-host" if update => .Some(domain(ctx.address, strings(config, "trusted-hosts"))),
-        "client-updater-source-roles" | "client-updater-source-groups" if update || e == .Mapper => {
+        "client-updater-context" if changes => .Some(strings(config, "update-client-source").contains(updater(ctx))),
+        "client-updater-source-host" if changes => .Some(strings(config, "trusted-hosts").any({ own => ctx.hosts.contains(own) })),
+        "client-updater-source-roles" | "client-updater-source-groups" if changes => {
             if ctx.user.is_empty() { return .Some(false) }
             let .Some(bearer) = marrow.bearer.find(realm_id, ctx.user)? else { return .Some(false) }
-            if id == "client-updater-source-groups" {
-                let names = strings(config, "groups")
-                return .Some(bearer.groups.any({ group => names.contains(group.name ?? "") }))
-            }
+            if id == "client-updater-source-groups" { return .Some(is_in(realm_id, bearer, strings(config, "groups"))?) }
             let names = strings(config, "roles")
             .Some(bearer.roles.any({ role => names.contains(if role.client_id is .Some(owner) { "$owner.${role.name}" } else { role.name.clone() }) }))
         }
         "acr-condition" if e == .Authorization => .Some(vein.words(ctx.acr).contains(text(config, "acr-property"))),
         "identity-provider-alias" if !ctx.provider.is_empty() => .Some(strings(config, "identity_provider_aliases").contains(ctx.provider)),
         "grant-type" => {
-            let types = grants(e, ctx.response)
-            if types.is_empty() { return .None }
+            let types = grants(e, ctx.response) ?? return .None
             let wanted = strings(config, "grant_types")
             .Some(types.any({ name => wanted.contains(name) }))
         }
@@ -132,25 +141,43 @@ priv fn voter(realm: plasma.Realm, client: plasma.Client, ctx: Context, id: str,
     }
 }
 
+/// The names of Keycloak's conditions. Another one in a realm makes every request fail that its policy may be about.
+pub const CONDITIONS: [str; 14] = [
+    "any-client", "client-access-type", "client-attributes", "client-id-uri", "client-roles", "client-scopes", "client-type", "client-updater-context",
+    "client-updater-source-groups", "client-updater-source-host", "client-updater-source-roles", "grant-type", "identity-provider-alias", "acr-condition",
+]
+
+/// The executors that the server can run. A policy with another one refuses the requests that it is about.
+priv const EXECUTORS: [str; 35] = [
+    "reject-request", "allowed-protocol-mappers", "confidential-client", "consent-required", "dpop-bind-enforcer", "full-scope-disabled", "holder-of-key-enforcer",
+    "pkce-enforcer", "reject-implicit-grant", "reject-ropc-grant", "secret-rotation", "secure-client-authenticator", "secure-client-authentication-assertion",
+    "secure-client-uris", "secure-client-uris-pattern", "secure-logout", "secure-par-content", "secure-redirect-uris-enforcer", "secure-request-object",
+    "secure-response-type", "secure-session", "secure-signature-algorithm", "secure-signature-algorithm-signed-jwt", "suppress-refresh-token-rotation",
+    "secure-ciba-req-sig-algorithm", "secure-ciba-session", "secure-ciba-signed-authn-req", "jwt-claim-enforcer", "downscope-assertion-grant-enforcer",
+    "secure-client-node-hostname", "registration-access-token-rotation-disabled", "auth-flow-enforcer", "tls-client-auth-ca-subject-dn", "intent-client-bind-checker",
+    "use-lightweight-access-token",
+]
+
+priv fn can_run(id: str) -> bool { id == "may-act" || EXECUTORS.any({ own => own == id }) }
+
 priv fn matches(realm: plasma.Realm, client: plasma.Client, ctx: Context, policy: std.json.Value) -> bool needs { sql.Db } fails { sql.Error, vein.Refusal } {
     let .Some(conditions) = policy.get_view("conditions") else { return false }
     let voted = false
+    let empty = std.json.Value.Null
     for i in 0..conditions.len() {
-        let .Some(own) = conditions.at_view(i) else { return false }
+        let .Some(own) = conditions.at_view(i) else { fail unreadable() }
         let id = text(own, "condition")
-        if !(id is "any-client" | "client-access-type" | "client-attributes" | "client-id-uri" | "client-roles" | "client-scopes" | "client-type"
-            | "client-updater-context" | "client-updater-source-groups" | "client-updater-source-host" | "client-updater-source-roles" | "grant-type"
-            | "identity-provider-alias" | "acr-condition") { fail refuse("Unsupported client condition: $id") }
-        let config = own.get_view("configuration")
-        let vote = if config is .Some(c) { voter(realm, client, ctx, id, c)? } else { voter(realm, client, ctx, id, .Null)? }
-        if vote is .Some(yes) {
-            let negative = if config is .Some(c) { on(c, "is-negative-logic") } else { false }
-            if yes == negative { return false }
+        if !CONDITIONS.any({ known => known == id }) { fail refuse("Unsupported client condition: $id") }
+        let config = own.get_view("configuration") ?? empty
+        if voter(realm, client, ctx, id, config)? is .Some(yes) {
+            if yes == on(config, "is-negative-logic") { return false }
             voted = true
         } else if text(policy, "mode") == "STRICT" { return false }
     }
     voted
 }
+
+priv fn unreadable() -> vein.Refusal { vein.refuse("server_error", "The client policies of the realm cannot be read", MISTAKE) }
 
 priv fn append(realm: plasma.Realm, name: str, mut out: Vec<Step>) fails { vein.Refusal } {
     if is_global_profile(name) {
@@ -163,40 +190,66 @@ priv fn append(realm: plasma.Realm, name: str, mut out: Vec<Step>) fails { vein.
             if text(profile, "name") != name { continue }
             let .Some(steps) = profile.get_view("executors") else { return }
             for j in 0..steps.len() {
-                if steps.at_view(j) is .Some(step) {
-                    out.push(Step { id: text(step, "executor"), config: if step.get_view("configuration") is .Some(c) { c.to_owned() } else { .Null } })
-                }
+                let .Some(step) = steps.at_view(j) else { fail unreadable() }
+                out.push(Step { id: text(step, "executor"), config: if step.get_view("configuration") is .Some(c) { c.to_owned() } else { .Null } })
             }
             return
         }
     }
-    fail vein.refuse("server_error", "Unknown client profile", "client_policy_error")
+    fail vein.refuse("server_error", "Unknown client profile", MISTAKE)
 }
 
-pub fn select(realm: plasma.Realm, client: plasma.Client, ctx: Context) -> Vec<Step> needs { sql.Db, aorta.Genome } fails { sql.Error, vein.Refusal } {
+/// The policies of a realm that are on. A realm that was not made here can have anything in their place.
+priv fn enabled(realm: plasma.Realm) -> Vec<std.json.Value> fails { vein.Refusal } {
     let .Some(own) = realm.client_policies else { return [] }
-    if !aorta.Genome.is_on(.ClientPolicies) { return [] }
+    if own.is_null() { return [] }
+    if !own.is_object() { fail unreadable() }
     let .Some(policies) = own.get_view("policies") else { return [] }
-    let out: Vec<Step> = []
+    if policies.is_null() { return [] }
+    if !policies.is_array() { fail unreadable() }
+    let out: Vec<std.json.Value> = []
     for i in 0..policies.len() {
         let .Some(policy) = policies.at_view(i) else { continue }
-        if on(policy, "enabled") && matches(realm, client, ctx, policy)? {
-            for name in strings(policy, "profiles") { append(realm, name, mut out)? }
-        }
-    }
-    for step in out {
-        if !(step.id is "reject-request" | "allowed-protocol-mappers" | "confidential-client" | "consent-required" | "dpop-bind-enforcer" | "full-scope-disabled"
-            | "holder-of-key-enforcer" | "pkce-enforcer" | "reject-implicit-grant" | "reject-ropc-grant" | "secret-rotation" | "secure-client-authenticator"
-            | "secure-client-authentication-assertion" | "secure-client-uris" | "secure-client-uris-pattern" | "secure-logout" | "secure-par-content"
-            | "secure-redirect-uris-enforcer" | "secure-request-object" | "secure-response-type" | "secure-session" | "secure-signature-algorithm"
-            | "secure-signature-algorithm-signed-jwt" | "suppress-refresh-token-rotation" | "secure-ciba-req-sig-algorithm" | "secure-ciba-session"
-            | "secure-ciba-signed-authn-req" | "jwt-claim-enforcer" | "downscope-assertion-grant-enforcer" | "secure-client-node-hostname"
-            | "registration-access-token-rotation-disabled" | "auth-flow-enforcer" | "tls-client-auth-ca-subject-dn"
-            | "intent-client-bind-checker" | "use-lightweight-access-token") { fail refuse("Unsupported client executor: ${step.id}") }
+        if !policy.is_object() { fail unreadable() }
+        if on(policy, "enabled") { out.push(policy.to_owned()) }
     }
     out
 }
 
+/// The executors for an event, in their order. `client` is as the database has it, except when somebody makes it.
+pub fn select(realm: plasma.Realm, client: plasma.Client, ctx: Context) -> Vec<Step> needs { sql.Db, aorta.Genome } fails { sql.Error, vein.Refusal } {
+    if realm.client_policies.is_none() || !aorta.Genome.is_on(.ClientPolicies) { return [] }
+    let out: Vec<Step> = []
+    for policy in enabled(realm)? {
+        if matches(realm, client, ctx, policy)? { for name in strings(policy, "profiles") { append(realm, name, mut out)? } }
+    }
+    for step in out { if !can_run(step.id) { fail refuse("Unsupported client executor: ${step.id}") } }
+    out
+}
+
+/// Refuses an event that a policy closes, where no other executor has anything to do.
+pub fn check(realm: plasma.Realm, client: plasma.Client, ctx: Context) needs { sql.Db, aorta.Genome } fails { sql.Error, vein.Refusal } {
+    if !has_any(realm) { return }
+    for step in select(realm, client, ctx)? { if step.id == "reject-request" { fail closed() } }
+}
+
+/// The hosts that conditions ask for. Whoever changes a client looks them up with `vein.sender.hosts_at` before the
+/// transaction.
+pub fn hosts_of(realm: plasma.Realm) -> Vec<str> {
+    let out: Vec<str> = []
+    let policies = enabled(realm) catch { _ => return out }
+    for policy in policies {
+        let .Some(conditions) = policy.get_view("conditions") else { continue }
+        for i in 0..conditions.len() {
+            if conditions.at_view(i) is .Some(own) && text(own, "condition") == "client-updater-source-host" && own.get_view("configuration") is .Some(config) {
+                std.Vec.append_move(mut out, strings(config, "trusted-hosts"))
+            }
+        }
+    }
+    out
+}
+
+/// Whether the client has every attribute of the condition, which are a JSON text of their own.
 priv fn attributes(client: plasma.Client, config: std.json.Value) -> bool {
     let values = std.json.Value.parse(text(config, "attributes")) catch { _ => return false }
     let names: Vec<str> = []

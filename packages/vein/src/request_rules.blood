@@ -1,6 +1,7 @@
-/// Events during authorization, client authentication and use of a token.
+/// Client profile executors while a client asks for a login or for tokens, or uses a token.
 namespace vein.policy
 
+/// What the profiles want of the tokens that a request gets.
 pub struct Requirements {
     pub suppress_refresh: bool = false,
     pub bind_refresh: bool = false,
@@ -8,6 +9,8 @@ pub struct Requirements {
     pub loa: i64 = 0,
     pub lightweight: bool = false,
     pub require_certificate: bool = false,
+    /// Why a token that names a delegate (`may_act`) is refused, or "".
+    pub refuses_delegate: str = "",
 }
 
 fn apply(requirements: Requirements, proof: vein.proof.Proof) -> vein.proof.Proof {
@@ -15,11 +18,14 @@ fn apply(requirements: Requirements, proof: vein.proof.Proof) -> vein.proof.Proo
     out.lightweight = requirements.lightweight
     out.refresh_only = requirements.bind_refresh
     out.require_certificate = requirements.require_certificate
+    out.refuses_delegate = requirements.refuses_delegate.clone()
     out
 }
 
-/// A public client can bind only the refresh token. Its companion access token stays a bearer token.
-fn limit_binding(proof: vein.proof.Proof, mut access: vein.claim.Claims) {
+/// The last look at an access token before it is signed. A public client can bind only the refresh token. The access
+/// token beside it stays a bearer token.
+fn settle(proof: vein.proof.Proof, mut access: vein.claim.Claims) fails { vein.Refusal } {
+    if !proof.refuses_delegate.is_empty() && access.other.contains("may_act") { fail refuse(proof.refuses_delegate) }
     if !proof.refresh_only { return }
     access.type = .Some("Bearer")
     let certificate = vein.proof.bound_to(access, vein.proof.CERTIFICATE)
@@ -27,59 +33,107 @@ fn limit_binding(proof: vein.proof.Proof, mut access: vein.claim.Claims) {
     if vein.proof.claim_for("", certificate) is .Some(claim) { access.other.insert("cnf", claim) }
 }
 
-fn check_assertion(config: std.json.Value, name: str, issuer: str, assertion: str, client: plasma.Client) fails { vein.Refusal } {
-    let signs = (client.client_authenticator_type ?? "") is "client-jwt" | "client-secret-jwt" | "federated-jwt"
-    if assertion.is_empty() {
-        if name == "secure-signature-algorithm-signed-jwt" && (signs || on(config, "require-client-assertion")) { fail refuse("client assertion is required.") }
-        return
+fn require_secret(client: plasma.Client) fails { vein.Refusal } {
+    match access(client) {
+        "public" => fail vein.refuse("invalid_client", "invalid client access type: public", MISTAKE),
+        "bearer-only" => fail vein.refuse("invalid_client", "invalid client access type: bearer only", MISTAKE),
+        _ => {}
     }
-    let .Some(jwt) = vein.badge.read(assertion) else { fail refuse("invalid client assertion format") }
-    if name == "secure-signature-algorithm-signed-jwt" { require_signature(jwt.algorithm)? }
-    else if jwt.claims.audience != [issuer.clone()] { fail refuse("invalid audience in client assertion") }
 }
 
-fn request(steps: Vec<Step>, client: plasma.Client, event: Event, issuer: str, form: Vec<(str, str)>, proof: vein.proof.Proof, front: bool = false) -> Requirements fails { vein.Refusal } {
+fn check_assertion(config: std.json.Value, name: str, issuer: str, assertion: str, client: plasma.Client) fails { vein.Refusal } {
+    let signs = !(client.public_client ?? false) && ((client.client_authenticator_type ?? "") is "client-jwt" | "client-secret-jwt" | "federated-jwt")
+    if name == "secure-signature-algorithm-signed-jwt" {
+        if !signs { if on(config, "require-client-assertion") { fail refuse("client assertion is required.") }; return }
+        let jwt = vein.badge.read(assertion) ?? fail refuse("not allowed input format.")
+        return require_signature(jwt.algorithm)?
+    }
+    if (client.public_client ?? false) || assertion.is_empty() { return }
+    let jwt = vein.badge.read(assertion) ?? fail refuse("invalid client assertion format")
+    if jwt.claims.audience != [issuer.clone()] { fail refuse("invalid audience in client assertion") }
+}
+
+/// Whether the token of a request came with the certificate that it belongs to. A token of nobody counts as wrong, since
+/// the profile wants every token to belong to one. Nobody can say anything about a token that nobody can read.
+priv fn check_holder(event: Event, token: Option<vein.claim.Claims>, proof: vein.proof.Proof) fails { vein.Refusal } {
+    let .Some(claims) = token else { return }
+    let own = vein.proof.bound_to(claims, vein.proof.CERTIFICATE)
+    if !own.is_empty() && own == proof.certificate { return }
+    if event == .Refresh { fail vein.refuse("invalid_grant", vein.proof.NO_CERTIFICATE, MISTAKE) }
+    fail vein.Refusal { status: 401, error: "not_allowed", description: vein.proof.NO_CERTIFICATE, event: MISTAKE }
+}
+
+/// `token` is the one that the client brings, once somebody has read it.
+fn request(steps: Vec<Step>, client: plasma.Client, event: Event, issuer: str, form: Vec<(str, str)>, proof: vein.proof.Proof, front: bool = false, token: Option<vein.claim.Claims> = .None) -> Requirements
+    fails { vein.Refusal }
+{
     let result = Requirements {}
     for step in steps {
         let config = step.config
         match step.id {
-            "reject-request" => fail reject(config),
-            "use-lightweight-access-token" => result.lightweight = true,
-            "reject-ropc-grant" if event == .Password => fail vein.refuse("invalid_grant", "resource owner password credentials grant is prohibited.", "client_policy_error"),
-            "reject-implicit-grant" if event == .Pushed && vein.badge.first(form, "request").is_none() && vein.badge.first(form, "response_type") != .Some("code") => fail refuse("Implicit/Hybrid flow is prohibited."),
+            "reject-request" => fail closed(),
+            "use-lightweight-access-token" => { result.lightweight = true }
+            "may-act" => { result.refuses_delegate = if on(config, "reject-any") { "The may_act claim is rejected for this client" } else { "Invalid may_act sub in the token" } }
+            "reject-ropc-grant" if event == .Password => fail vein.refuse("invalid_grant", "resource owner password credentials grant is prohibited.", MISTAKE),
+            "reject-implicit-grant" if event == .Pushed => {
+                let type = vein.badge.first(form, "response_type") ?? ""
+                if type.is_empty() { fail refuse("No response type.") }
+                if type != "code" { fail refuse("Implicit/Hybrid flow is prohibited.") }
+            }
             "confidential-client" if event is .Code | .Service | .Backchannel | .PhoneToken => require_secret(client)?,
-            "secure-client-authenticator" if event is .Code | .Service | .Refresh | .Revoke | .Introspect | .Logout => accepts(config, client)?,
-            "secure-signature-algorithm-signed-jwt" if event is .Code | .Service | .Refresh | .Revoke | .Introspect | .Logout => check_assertion(config, step.id, issuer, vein.badge.first(form, "client_assertion") ?? "", client)?,
-            "secure-client-authentication-assertion" if event is .Code | .Refresh | .Revoke | .Introspect | .Pushed => check_assertion(config, step.id, issuer, vein.badge.first(form, "client_assertion") ?? "", client)?,
-            "secure-par-content" if event == .Pushed => {
-                if vein.badge.first(form, "redirect_uri").is_none() && vein.badge.first(form, "request").is_none() { fail refuse("PAR is required to have a 'redirect_uri' parameter") }
+            "secure-client-authenticator" if event is .Code | .Service | .Refresh | .Revoke | .Introspect | .Logout => {
+                if !may_prove(config, client) { fail refuse("Configured client authentication method not allowed for client") }
             }
-            "secure-logout" if event == .Logout && front && !on(config, "allow-front-channel-logout") => fail vein.refuse("invalid_registration", "Front-channel logout is not allowed for this client", "client_policy_error"),
-            "holder-of-key-enforcer" if event is .Code | .Service | .Refresh | .Revoke | .PhoneToken | .UserInfo => {
-                if proof.certificate.is_empty() { fail refuse("Client Certification missing for MTLS HoK Token Binding") }
-                result.require_certificate = true
+            "secure-signature-algorithm-signed-jwt" if event is .Code | .Service | .Refresh | .Revoke | .Introspect | .Logout => {
+                check_assertion(config, step.id, issuer, vein.badge.first(form, "client_assertion") ?? "", client)?
             }
-            "dpop-bind-enforcer" if event is .Code | .Service | .Password | .Refresh | .Revoke | .PhoneToken | .UserInfo | .DeviceToken | .Exchange | .Assertion => {
-                result.bind_refresh = on(config, "allow-only-refresh-token-binding") && (client.public_client ?? false) && vein.attribute(client, "dpop.bound.access.tokens") != "true"
-                if proof.key.is_empty() && !(result.bind_refresh && event == .UserInfo) { fail vein.refuse("invalid_dpop_proof", "DPoP proof is missing", "client_policy_error") }
+            "secure-client-authentication-assertion" if event is .Code | .Refresh | .Revoke | .Introspect | .Pushed =>
+                check_assertion(config, step.id, issuer, vein.badge.first(form, "client_assertion") ?? "", client)?,
+            "secure-par-content" if event == .Pushed => { if vein.badge.first(form, "redirect_uri").is_none() { fail refuse("PAR is required to have a 'redirect_uri' parameter") } }
+            "secure-logout" if event == .Logout && front && !on(config, "allow-front-channel-logout") => fail no_front_channel(),
+            "pkce-enforcer" if event == .Code => { if vein.badge.first(form, "code_verifier").is_none() { fail vein.refuse("code_verifier_missing", "PKCE code verifier not specified", MISTAKE) } }
+            "holder-of-key-enforcer" => {
+                if event is .Code | .Service | .PhoneToken && proof.certificate.is_empty() { fail refuse("Client Certification missing for MTLS HoK Token Binding") }
+                if event is .Refresh | .Revoke | .UserInfo | .Logout { check_holder(event, token, proof)? }
+                result.require_certificate = event is .Code | .Service | .PhoneToken | .Refresh
             }
-            "suppress-refresh-token-rotation" if event == .Refresh => result.suppress_refresh = true,
+            "dpop-bind-enforcer" if !proof.is_unread && (event is .Code | .Service | .Password | .Refresh | .Revoke | .PhoneToken | .UserInfo | .DeviceToken | .Exchange | .Assertion) => {
+                result.bind_refresh = on(config, "allow-only-refresh-token-binding") && (client.public_client ?? false) && !vein.has_flag(client, vein.proof.WANTS_KEY)
+                if proof.key.is_empty() && !(result.bind_refresh && event == .UserInfo) { fail vein.refuse("invalid_dpop_proof", "DPoP proof is missing", MISTAKE) }
+                if event == .Revoke && token is .Some(claims) {
+                    let own = vein.proof.bound_to(claims, vein.proof.KEY)
+                    if !own.is_empty() && own != proof.key { fail vein.refuse("invalid_token", "DPoP proof and token binding verification failed", MISTAKE) }
+                }
+            }
+            "suppress-refresh-token-rotation" if event == .Refresh => { result.suppress_refresh = true }
             _ => {}
         }
     }
     result
 }
 
-fn enforce(stay: hilum.Stay, plan: vein.plan.Plan, event: Event, form: Vec<(str, str)>, proof: vein.proof.Proof, front: bool = false) -> Requirements
-    needs { sql.Db, aorta.Genome } fails { sql.Error, vein.Refusal }
-{
-    let ctx = Context { event, scope: vein.badge.first(form, "scope") ?? "" }
-    let steps = select(plan.realm, plan.client, ctx)?
-    request(steps, plan.client, event, stay.issuer(), form, proof, front)?
+/// Whether a realm has policies, also ones that nobody can read. Without any, nothing here costs a query.
+pub fn has_any(realm: plasma.Realm) -> bool {
+    let .Some(own) = realm.client_policies else { return false }
+    if own.is_null() { return false }
+    if !own.is_object() { return true }
+    own.get_view("policies") is .Some(all) && !all.is_null() && (!all.is_array() || all.len() > 0)
 }
 
+/// `scope` is what the login or the token is about, where the request itself does not say it.
+fn enforce(stay: hilum.Stay, plan: vein.plan.Plan, event: Event, form: Vec<(str, str)>, proof: vein.proof.Proof, front: bool = false, scope: Option<str> = .None, token: Option<vein.claim.Claims> = .None) -> Requirements
+    needs { sql.Db, aorta.Genome } fails { sql.Error, vein.Refusal }
+{
+    if !has_any(plan.realm) { return Requirements {} }
+    let ctx = Context { event, scope: scope.clone() ?? (vein.badge.first(form, "scope") ?? "") }
+    let steps = select(plan.realm, plan.client, ctx)?
+    request(steps, plan.client, event, stay.issuer(), form, proof, front, token)?
+}
+
+// ---------------------------------------------------------------- requests for a login
+
 priv fn object_fault(p: vein.petition.Petition, description: str) -> vein.Refusal {
-    vein.refuse(if p.pushed.is_some() { "invalid_request_uri" } else { "invalid_request_object" }, description, "client_policy_error")
+    vein.refuse(if p.pushed.is_some() { "invalid_request_uri" } else { "invalid_request_object" }, description, MISTAKE)
 }
 
 fn require_object(config: std.json.Value, issuer: str, p: vein.petition.Petition, pairs: Vec<(str, str)>, now: i64) fails { vein.Refusal } {
@@ -87,7 +141,7 @@ fn require_object(config: std.json.Value, issuer: str, p: vein.petition.Petition
     let skew = number(config, "allowed-clock-skew", 15)
     if !p.known.contains("scope") { fail refuse("Parameter 'scope' missing in the request parameters or in 'request' object") }
     let exp = vein.petition.time_in(claims, "exp") ?? fail object_fault(p, "Missing parameter in the 'request' object: exp")
-    if exp < now { fail object_fault(p, "Request Expired") }
+    if exp < now { fail vein.refuse("invalid_request_object", "Request Expired", MISTAKE) }
     if on(config, "verify-nbf", true) {
         let nbf = vein.petition.time_in(claims, "nbf") ?? fail object_fault(p, "Missing parameter in the 'request' object: nbf")
         if nbf > now.saturating_add(skew) { fail object_fault(p, "Request not yet being processed") }
@@ -95,38 +149,55 @@ fn require_object(config: std.json.Value, issuer: str, p: vein.petition.Petition
     }
     if (vein.petition.time_in(claims, "iat") ?? 0) > now.saturating_add(skew) { fail object_fault(p, "Request issued in the future") }
     let audience = claims.get_cloned("aud") ?? fail object_fault(p, "Missing parameter in the 'request' object: aud")
-    let right = match audience { .Text(value) => value == issuer, .List(values) => values.any({ own => own.word() == issuer }), _ => false }
-    if !right { fail object_fault(p, "Invalid parameter in the 'request' object: aud") }
+    if !is_for(audience, issuer) { fail object_fault(p, "Invalid parameter in the 'request' object: aud") }
     for (name, value) in pairs {
-        if name != "request_uri" && name != "request" && vein.claim.text_of(claims.get_cloned(name)) != value { fail refuse("Invalid parameter. Parameters in 'request' object not matching with request parameters") }
+        if name == "request_uri" || name == "request" || !vein.petition.is_known(name) { continue }
+        if vein.claim.text_of(claims.get_cloned(name)) != value { fail refuse("Invalid parameter. Parameters in 'request' object not matching with request parameters") }
     }
-    if on(config, "encryption-required") && !p.encrypted { fail object_fault(p, "Request object not encrypted") }
+    if on(config, "encryption-required") && !p.encrypted { fail vein.refuse("invalid_request_object", "Request object not encrypted", MISTAKE) }
+}
+
+priv fn is_for(audience: vein.claim.Claim, issuer: str) -> bool {
+    match audience { .Text(value) => value == issuer, .List(values) => values.any({ own => own.word() == issuer }), _ => false }
+}
+
+/// What the user sees on a page, because the client cannot be told: where the answer would go is not sure, or the request
+/// is none that the profile takes at all.
+fn arrival(steps: Vec<Step>, p: vein.petition.Petition, pairs: Vec<(str, str)>, is_first: bool) fails { vein.Refusal } {
+    for step in steps {
+        if step.id == "reject-request" && is_first { fail closed() }
+        if step.id == "secure-redirect-uris-enforcer" && !is_first {
+            let why = why_not_redirect(step.config, vein.note(p.known, "redirect_uri"), true)
+            if !why.is_empty() { fail refuse(why) }
+        }
+        if step.id != "secure-par-content" { continue }
+        if p.pushed.is_none() { fail refuse("PAR request_uri not included.") }
+        for (name, _) in pairs {
+            if name != "request_uri" && !p.pushed_names.contains(name) { fail vein.refuse("invalid_request_object", "PAR request did not include query parameter", MISTAKE) }
+        }
+    }
 }
 
 fn authorization(steps: Vec<Step>, client: plasma.Client, p: vein.petition.Petition, issuer: str, pairs: Vec<(str, str)>, now: i64) -> Requirements fails { vein.Refusal } {
     let result = Requirements {}
     let asked = p.known
-    let redirect = vein.note(asked, "redirect_uri")
     for step in steps {
         let c = step.config
         match step.id {
-            "reject-request" => fail reject(c),
+            "reject-request" => fail closed(),
             "confidential-client" => require_secret(client)?,
-            "reject-implicit-grant" if (vein.note(asked, "response_type") != "code" && vein.note(asked, "response_type") != "none") => fail refuse("Implicit/Hybrid flow is prohibited."),
+            "reject-implicit-grant" => { if !(vein.note(asked, "response_type") is "code" | "none") { fail refuse("Implicit/Hybrid flow is prohibited.") } }
             "secure-client-uris" => {
+                let redirect = vein.note(asked, "redirect_uri")
                 if redirect.is_empty() { fail refuse("no redirect_uri specified.") }
-                if !secure_uri(redirect, on(c, "allow-http-on-localhost")) { fail refuse("Invalid redirect_uri") }
-            }
-            "secure-redirect-uris-enforcer" => {
-                if !valid_redirect(c, redirect, false) { fail refuse("Invalid Redirect Uri: invalid uri") }
-                if !on(c, "allow-open-redirect") && (client.redirect_uris ?? []).contains("*") { fail refuse("Invalid Redirect Uri: invalid uri") }
+                if !is_secure(redirect, on(c, "allow-http-on-localhost")) { fail refuse("Invalid redirect_uri") }
             }
             "pkce-enforcer" => {
                 if !asked.contains("code_challenge_method") { fail refuse("Missing parameter: code_challenge_method") }
-                if vein.note(asked, "code_challenge_method") != "S256" { fail refuse("Invalid parameter: code_challenge_method") }
+                if vein.note(asked, "code_challenge_method") != "S256" { fail refuse("Invalid parameter: invalid code_challenge_method") }
                 if !asked.contains("code_challenge") { fail refuse("Missing parameter: code_challenge") }
             }
-            "dpop-bind-enforcer" if on(c, "enforce-authorization-code-binding-to-dpop") && !asked.contains("dpop_jkt") => fail refuse("Missing parameter: dpop_jkt"),
+            "dpop-bind-enforcer" => { if on(c, "enforce-authorization-code-binding-to-dpop") && !asked.contains("dpop_jkt") { fail refuse("Missing parameter: dpop_jkt") } }
             "secure-session" => {
                 let key = if vein.is_oidc(vein.note(asked, "scope")) { "nonce" } else { "state" }
                 if !asked.contains(key) { fail refuse("Missing parameter: $key") }
@@ -138,12 +209,6 @@ fn authorization(steps: Vec<Step>, client: plasma.Client, p: vein.petition.Petit
                 if !hybrid && !jarm { fail refuse("invalid response_type") }
             }
             "secure-request-object" => require_object(c, issuer, p, pairs, now / 1000)?,
-            "secure-par-content" => {
-                if p.pushed.is_none() { fail refuse("PAR request_uri not included.") }
-                for (key, value) in pairs {
-                    if key != "request_uri" && key != "request" && vein.note(asked, key) != value { fail object_fault(p, "PAR request did not include query parameter") }
-                }
-            }
             "auth-flow-enforcer" => {
                 result.flow = text(c, "auth-flow-alias")
                 if result.flow.trim().is_empty() { fail refuse("Missing authentication flow alias") }
@@ -169,8 +234,16 @@ fn ciba(steps: Vec<Step>, object: Option<vein.claim.Claim>, binding: bool, id: s
         if start > now { fail refuse("Request not yet being processed") }
         if exp.saturating_sub(start) > number(step.config, "available-period", 3600) { fail refuse("signed authentication request's available period is long") }
         let audience = claims.get_cloned("aud") ?? fail refuse("Missing parameter in the 'request' object: aud")
-        let right = match audience { .Text(value) => value == issuer, .List(values) => values.any({ own => own.word() == issuer }), _ => false }
-        if !right { fail refuse("Invalid parameter in the 'request' object: aud") }
+        if !is_for(audience, issuer) { fail refuse("Invalid parameter in the 'request' object: aud") }
         if vein.claim.text_of(claims.get_cloned("iss")) != id { fail refuse("Invalid parameter in the 'request' object: iss") }
     }
+}
+
+/// Writes down why a profile refused a request, as in Keycloak. Returns the error of the event.
+pub fn explain(mut report: hilum.Report, why: vein.Refusal) -> str {
+    if why.event != MISTAKE { return why.event.clone() }
+    report.detail("reason", MISTAKE)
+    report.detail(MISTAKE, why.error)
+    report.detail("client_policy_error_detail", why.description)
+    why.error.clone()
 }

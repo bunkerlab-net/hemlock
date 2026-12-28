@@ -12,8 +12,9 @@ test "client profiles reject unsafe settings and allow a corresponding client" {
         let public = plasma.Client { public_client: .Some(true) }
         let private = plasma.Client { client_authenticator_type: .Some("client-jwt") }
         let jwt = r#"{"allowed-client-authenticators":["client-jwt"]}"#
-        assert !proposes("confidential-client", public.clone()) && proposes("confidential-client", private.clone())
-        assert !proposes("secure-client-authenticator", public.clone(), jwt) && proposes("secure-client-authenticator", private.clone(), jwt)
+        // A public client proves nothing, so no way of proving is wrong.
+        assert proposes("secure-client-authenticator", public.clone(), jwt) && proposes("secure-client-authenticator", private.clone(), jwt)
+        assert !proposes("secure-client-authenticator", plasma.Client { client_authenticator_type: .Some("client-secret") }, jwt)
         assert !proposes("full-scope-disabled", plasma.Client { full_scope_allowed: .Some(true) }) && proposes("full-scope-disabled", plasma.Client { full_scope_allowed: .Some(false) })
         assert !proposes("consent-required", private.clone()) && proposes("consent-required", plasma.Client { consent_required: .Some(true) })
         let allowed = r#"{"allowed-protocol-mapper-types":["oidc-sub-mapper"]}"#
@@ -41,19 +42,18 @@ test "client profiles reject unsafe settings and allow a corresponding client" {
     }
 }
 
-test "authorization profiles require the session parameter, a signed request, the response mode and a pushed request" {
+test "authorization profiles require the session parameter, a signed request and the response mode" {
     let client = plasma.Client {}
     let p = vein.petition.Petition {}
     p.known.insert("scope", "openid")
     p.known.insert("response_type", "code")
-    for id in ["secure-session", "secure-response-type", "secure-par-content", "secure-request-object"] {
+    for id in ["secure-session", "secure-response-type", "secure-request-object"] {
         assert (try authorization(guard(id), client, p, "realm", [], 10_000)).is_err()
     }
     p.known.insert("nonce", "once")
     p.known.insert("response_mode", "jwt")
-    p.pushed = .Some("urn:ietf:params:oauth:request_uri:once")
     p.object = vein.claim.Claim.parse(r#"{"exp":30,"nbf":5,"aud":"realm"}"#)
-    for id in ["secure-session", "secure-response-type", "secure-par-content", "secure-request-object"] {
+    for id in ["secure-session", "secure-response-type", "secure-request-object"] {
         assert (try authorization(guard(id), client, p, "realm", [], 10_000)).is_ok()
     }
 }
@@ -156,7 +156,7 @@ test "a public client that binds only refresh tokens gets a bearer access token"
     let claims = vein.claim.Claims {}
     vein.proof.bind(client, proof, mut claims)?
     let refresh = vein.proof.claim_for_refresh(client, claims) ?? fail sql.Error.NotFound
-    limit_binding(apply(rules, proof), mut claims)
+    settle(apply(rules, proof), mut claims)?
     assert refresh.field("jkt").word() == "abc" && !claims.other.contains("cnf") && claims.type == .Some("Bearer")
 }
 
@@ -174,4 +174,52 @@ test "secret rotation keeps the current secret until the renewal window and the 
         assert vein.attribute(client, "client.secret.rotated.expiration.time") == "91"
         assert vein.attribute(client, "client.secret.expiration.time") == "181"
     }
+}
+
+test "a token that belongs to nobody, or to another certificate, is no use under a profile that binds" {
+    let steps = guard("holder-of-key-enforcer")
+    let proof = vein.proof.Proof { certificate: "mine" }
+    let token = vein.claim.Claims {}
+    for event in [Event.Refresh, .Revoke, .UserInfo, .Logout] {
+        assert (try request(steps, plasma.Client {}, event, "realm", [], proof, false, .Some(token.clone()))).is_err()
+    }
+    if vein.proof.claim_for("", "other") is .Some(claim) { token.other.insert("cnf", claim) }
+    assert (try request(steps, plasma.Client {}, .UserInfo, "realm", [], proof, false, .Some(token.clone()))).is_err()
+    if vein.proof.claim_for("", "mine") is .Some(claim) { token.other.insert("cnf", claim) }
+    for event in [Event.Refresh, .Revoke, .UserInfo, .Logout] {
+        assert (try request(steps, plasma.Client {}, event, "realm", [], proof, false, .Some(token.clone()))).is_ok()
+    }
+}
+
+test "a profile can refuse tokens that name a delegate" {
+    let proof = apply(request(guard("may-act", r#"{"reject-any":"true"}"#), plasma.Client {}, .Code, "realm", [], vein.proof.Proof {})?, vein.proof.Proof {})
+    let claims = vein.claim.Claims {}
+    assert (try settle(proof, mut claims)).is_ok()
+    claims.other.insert("may_act", vein.claim.Claim.parse(r#"{"sub":"ada"}"#) ?? .Null)
+    assert (try settle(proof, mut claims)).is_err() && (try settle(vein.proof.Proof {}, mut claims)).is_ok()
+}
+
+test "a login under a pushed profile names nothing that was not pushed" {
+    let steps = guard("secure-par-content")
+    let p = vein.petition.Petition { pushed_names: ["client_id", "scope"] }
+    assert (try arrival(steps, p, [("client_id", "shop")], true)).is_err()
+    p.pushed = .Some("urn:ietf:params:oauth:request_uri:one")
+    assert (try arrival(steps, p, [("client_id", "shop"), ("request_uri", "urn:ietf:params:oauth:request_uri:one"), ("scope", "openid")], true)).is_ok()
+    assert (try arrival(steps, p, [("client_id", "shop"), ("prompt", "none")], true)).is_err()
+}
+
+test "names of hosts stand for their addresses, and only localhost has names below it" {
+    provide { std.sys.Host, cannula.Cannula.Off } {
+        assert vein.sender.hosts_at("127.0.0.1", ["localhost", "*.localhost", "*.example"]) == ["localhost", "*.localhost"]
+        assert vein.sender.hosts_at("::1", ["localhost"]) == ["localhost"] && vein.sender.hosts_at("10.0.0.7", ["localhost", "*.0.0.7"]).is_empty()
+        assert vein.sender.is_within("WWW.Shop.example", "*.shop.example") && vein.sender.is_within("shop.example", "*.shop.example")
+        assert !vein.sender.is_within("evilshop.example", "*.shop.example") && !vein.sender.is_within("www.shop.example", "shop.example") && !vein.sender.is_within("", "")
+    }
+}
+
+test "policies cost nothing only where there are none" {
+    for (text, has) in [("null", false), ("{}", false), (r#"{"policies":[]}"#, false), (r#"{"policies":"all"}"#, true), ("[]", true), (r#"{"policies":[{}]}"#, true)] {
+        assert has_any(plasma.Realm { client_policies: .Some(std.json.Value.parse(text) ?? .Null) }) == has
+    }
+    assert !has_any(plasma.Realm {})
 }

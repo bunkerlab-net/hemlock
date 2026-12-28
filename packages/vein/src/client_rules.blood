@@ -1,8 +1,13 @@
 /// Client profile executors for the admin API and dynamic registration.
 namespace vein.policy
 
-fn refuse(message: str) -> vein.Refusal { vein.refuse("invalid_request", message, "client_policy_error") }
-fn invalid(message: str) -> vein.Refusal { vein.refuse("invalid_client_metadata", message, "client_policy_error") }
+const MISTAKE: str = "client_policy_error"
+
+fn refuse(message: str) -> vein.Refusal { vein.refuse("invalid_request", message, MISTAKE) }
+fn invalid(message: str) -> vein.Refusal { vein.refuse("invalid_client_metadata", message, MISTAKE) }
+
+/// The executor `reject-request`.
+fn closed() -> vein.Refusal { refuse("Request not allowed") }
 
 fn allowed(algorithm: str) -> bool { algorithm is "PS256" | "PS384" | "PS512" | "ES256" | "ES384" | "ES512" }
 
@@ -10,17 +15,9 @@ fn require_signature(algorithm: str) fails { vein.Refusal } {
     if !allowed(algorithm) { fail refuse("not allowed signature algorithm.") }
 }
 
-fn accepts(config: std.json.Value, client: plasma.Client) fails { vein.Refusal } {
-    if !strings(config, "allowed-client-authenticators").contains(client.client_authenticator_type ?? "") { fail refuse("Configured client authentication method not allowed for client") }
-}
-
-fn require_secret(client: plasma.Client) fails { vein.Refusal } {
-    if (client.public_client ?? false) || (client.bearer_only ?? false) { fail vein.refuse("invalid_client", "disallowed public client", "client_policy_error") }
-}
-
-fn reject(config: std.json.Value) -> vein.Refusal {
-    let (error, description) = (text(config, "error-message"), text(config, "error-detail"))
-    vein.refuse(if error.is_empty() { "invalid_request" } else { error }, if description.is_empty() { "Request not allowed" } else { description }, "client_policy_error")
+/// Whether the client may prove who it is in the way that it does. A public client proves nothing.
+fn may_prove(config: std.json.Value, client: plasma.Client) -> bool {
+    (client.public_client ?? false) || strings(config, "allowed-client-authenticators").contains(client.client_authenticator_type ?? "")
 }
 
 fn configure(mut client: plasma.Client, key: str, value: str) {
@@ -29,156 +26,156 @@ fn configure(mut client: plasma.Client, key: str, value: str) {
     client.attributes = .Some(move attributes)
 }
 
-priv fn signatures(config: std.json.Value, mut client: plasma.Client, admin: bool) fails { vein.Refusal } {
+/// Sets an algorithm that is missing, and refuses one that is too weak.
+priv fn secure(config: std.json.Value, mut client: plasma.Client, keys: [str]) fails { vein.Refusal } {
     let default = text(config, "default-algorithm")
-    for key in ["userinfo.signed.response.alg", "request.object.signature.alg", "id.token.signed.response.alg", "token.endpoint.auth.signing.alg", "access.token.signed.response.alg"] {
-        if !admin && key == "access.token.signed.response.alg" { continue }
-        let alg = vein.attribute(client, key)
-        if alg.is_empty() { configure(mut client, key, if default.is_empty() { "PS256" } else { default }) } else { require_signature(alg)? }
+    for key in keys {
+        if plasma.entry(client.attributes, key) is .Some(own) { require_signature(own.to_owned())? }
+            else { configure(mut client, key, if allowed(default) { default } else { "PS256" }) }
     }
 }
 
-fn secure_uri(url: str, permit_loopback: bool) -> bool {
-    let uri = phenotype.uri.parse(url) catch { _ => return false }
-    if url.contains("*") || uri.host.is_none() || url.contains("#") { return false }
-    if uri.scheme == .Some("https") { return true }
-    permit_loopback && uri.scheme == .Some("http") && (uri.host ?? "") is "localhost" | "127.0.0.1" | "[::1]"
+priv const SIGNATURES: [str; 5] = [
+    "user.info.response.signature.alg", "request.object.signature.alg", "id.token.signed.response.alg", "token.endpoint.auth.signing.alg", "access.token.signed.response.alg",
+]
+
+/// The client as it is after a request that names only some settings.
+pub fn merged(old: plasma.Client, sent: plasma.Client) -> plasma.Client {
+    let out = sent.clone()
+    if out.id.is_none() { out.id = old.id.clone() }
+    if out.client_id.is_none() { out.client_id = old.client_id.clone() }
+    if out.protocol.is_none() { out.protocol = old.protocol.clone() }
+    if out.public_client.is_none() { out.public_client = old.public_client }
+    if out.bearer_only.is_none() { out.bearer_only = old.bearer_only }
+    if out.client_authenticator_type.is_none() { out.client_authenticator_type = old.client_authenticator_type.clone() }
+    if out.root_url.is_none() { out.root_url = old.root_url.clone() }
+    if out.default_client_scopes.is_none() { out.default_client_scopes = old.default_client_scopes.clone() }
+    if out.optional_client_scopes.is_none() { out.optional_client_scopes = old.optional_client_scopes.clone() }
+    let attributes = old.attributes.clone() ?? std.BTreeMap.new()
+    if sent.attributes is .Some(own) { own.for_each { name, value => attributes.insert(name.clone(), value.clone()) } }
+    out.attributes = .Some(move attributes)
+    out
 }
 
-fn valid_redirect(config: std.json.Value, url: str, registering: bool) -> bool {
-    if registering && url == "*" { return on(config, "allow-open-redirect") }
-    let uri = phenotype.uri.parse(url) catch { _ => return false }
-    let (scheme, host) = (uri.scheme ?? "", uri.host ?? "")
-    if url.contains("#") || scheme.is_empty() { return false }
-    let relaxed = on(config, "oauth-2-0-compliant")
-    let native = on(config, "oauth-2-1-compliant")
-    if url.contains("*") && !(registering && on(config, "allow-wildcard-context-path") && url.ends_with("/*") && !url[..url.len() - 1].contains("*")) { return false }
-    if scheme != "http" && scheme != "https" { return (native || relaxed || on(config, "allow-private-use-uri-scheme")) && scheme.contains(".") && host.is_empty() }
-    if host.is_empty() { return false }
-    if scheme == "http" && !relaxed && !on(config, "allow-http-scheme") && !(native && (host == "127.0.0.1" || host == "[::1]")) { return false }
-    if host == "127.0.0.1" { return native || relaxed || on(config, "allow-ipv4-loopback-address") }
-    if host == "[::1]" { return native || relaxed || on(config, "allow-ipv6-loopback-address") }
-    let domains = strings(config, "allow-permitted-domains")
-    (domains.is_empty() || domain(host, domains)) && (!native || host != "localhost")
-}
-
-priv fn uris(config: std.json.Value, client: plasma.Client, patterns: bool) fails { vein.Refusal } {
-    let fields = strings(config, "client-uri-fields")
-    let allowed = strings(config, "allowed-patterns")
-    let permit_loopback = on(config, "allow-http-on-localhost")
-    for name in ["rootUrl", "baseUrl", "adminUrl", "redirectUris", "webOrigins", "jwks.url", "request.uris", "post.logout.redirect.uris", "sectorIdentifierUri", "backchannel.logout.url", "frontchannel.logout.url", "logoUri", "policyUri", "tosUri"] {
-        if patterns && !fields.is_empty() && !fields.contains(name) { continue }
-        let values: Vec<str> = match name {
-            "rootUrl" => [client.root_url.clone() ?? ""], "baseUrl" => [client.base_url.clone() ?? ""], "adminUrl" => [client.admin_url.clone() ?? ""],
-            "redirectUris" => client.redirect_uris.clone() ?? [], "webOrigins" => client.web_origins.clone() ?? [],
-            _ => [own.clone() for own in vein.attribute(client, name).split("##")],
-        }
-        for url in values {
-            if url.is_empty() || name == "webOrigins" && url == "+" || name == "post.logout.redirect.uris" && (url == "-" || url == "+") { continue }
-            if patterns {
-                if allowed.is_empty() { fail invalid("Invalid $name: No valid allowed patterns configured") }
-                if !allowed.any({ pattern => (try phenotype.pattern.compile(pattern)).ok() is .Some(p) && p.matches(url) is .Yes }) { fail invalid("Invalid $name") }
-            } else if !secure_uri(url, permit_loopback) { fail invalid("Invalid $name") }
-        }
+/// Gives a client with a secret the end of that secret, or a new secret when the old one ends. Times are in seconds.
+priv fn rotate(config: std.json.Value, ctx: Context, old: plasma.Client, whole: plasma.Client, mut client: plasma.Client, now: i64) needs { std.sys.Random } fails { clot.Error } {
+    if access(whole) != "confidential" { return }
+    let (forced, expires) = (ctx.event == .Rotate, vein.seconds(old, "client.secret.expiration.time"))
+    // Who registers changes a client seldom, so its new secret comes some time before the end.
+    let early = if ctx.source == "admin" { 0i64 } else { number(config, "remaining-rotation-period", 864_000) }
+    if !forced && expires > now.saturating_add(early) { return }
+    let known = old.secret.clone() ?? ""
+    if (forced || expires != 0) && !known.is_empty() {
+        let grace = number(config, "rotated-expiration-period", 172_800)
+        let times = if grace > 0 { (known, "$now", "${now.saturating_add(grace)}") } else { ("", "", "") }
+        configure(mut client, "client.secret.rotated", times.0)
+        configure(mut client, "client.secret.rotated.creation.time", times.1)
+        configure(mut client, "client.secret.rotated.expiration.time", times.2)
+        if !forced { client.secret = .Some(clot.random_token(24)?) }
     }
+    if forced || expires != 0 { configure(mut client, "client.secret.creation.time", "$now") }
+    configure(mut client, "client.secret.expiration.time", "${now.saturating_add(number(config, "expiration-period", 2_505_600))}")
 }
 
-priv fn rotate(config: std.json.Value, old: plasma.Client, mut client: plasma.Client, now: i64, force: bool) needs { std.sys.Random } fails { clot.Error } {
-    if client.public_client ?? false { return }
-    let period = number(config, "expiration-period", 2_505_600)
-    let remaining = number(config, "remaining-rotation-period", 864_000)
-    let grace = number(config, "rotated-expiration-period", 172_800)
-    let expires = vein.seconds(old, "client.secret.expiration.time")
-    if !force && expires > now.saturating_add(remaining) { return }
-    if old.secret is .Some(known) && !known.is_empty() && (force || expires != 0) {
-        if grace > 0 {
-            configure(mut client, "client.secret.rotated", known)
-            configure(mut client, "client.secret.rotated.creation.time", "$now")
-            configure(mut client, "client.secret.rotated.expiration.time", "${now.saturating_add(grace)}")
-        }
-        if !force { client.secret = .Some(clot.random_token(24)?) }
-    }
-    configure(mut client, "client.secret.creation.time", "$now")
-    configure(mut client, "client.secret.expiration.time", "${now.saturating_add(period)}")
+/// What a change of a client has to do besides.
+pub struct Outcome {
+    /// Whether a registration access token gives way to a new one.
+    pub renews_token: bool = true,
+    /// Whether a profile looks after the secrets, so that the old one may still count.
+    pub rotates_secret: bool = false,
 }
 
+pub fn outcome(steps: Vec<Step>) -> Outcome {
+    Outcome { renews_token: !steps.any({ step => step.id == "registration-access-token-rotation-disabled" }), rotates_secret: steps.any({ step => step.id == "secret-rotation" }) }
+}
+
+/// Runs the executors over the proposed settings `client`. `old` is the client as it is stored.
 pub fn configure_client(steps: Vec<Step>, ctx: Context, old: plasma.Client, mut client: plasma.Client, mapper_types: Vec<str>, now: i64)
     needs { std.sys.Random } fails { vein.Refusal, clot.Error }
 {
     for step in steps {
-        let c = step.config
-        let auto = on(c, "auto-configure")
-        if step.id == "reject-request" { fail reject(c) }
+        let config = step.config
+        if step.id == "reject-request" { fail closed() }
         if step.id == "allowed-protocol-mappers" {
-            let allowed = strings(c, "allowed-protocol-mapper-types")
-            if mapper_types.any({ name => !allowed.contains(name) }) { fail invalid("ProtocolMapper type not allowed") }
+            let allowed = strings(config, "allowed-protocol-mapper-types")
+            for kind in mapper_types { if !allowed.contains(kind) { fail refuse("Protocol mapper type '$kind' is not allowed by client policy") } }
         }
-        if step.id == "secret-rotation" && ctx.event is .Created | .Updated | .Rotate { rotate(c, old, mut client, now / 1000, ctx.event == .Rotate)? }
-        if step.id == "tls-client-auth-ca-subject-dn" && ctx.event is .Created | .Updated && (client.client_authenticator_type ?? (old.client_authenticator_type ?? "")) == "client-x509" {
-            let key = "x509.casubjectdn"
-            let required = text(c, "ca-subject-dn")
-            let current = vein.attribute(client, key)
-            if required.trim().is_empty() { fail refuse("Missing Certificate Authority subject DN") }
-            if current.is_empty() { configure(mut client, key, required) }
-            else if on(c, "enforced") && !current.eq_ignore_ascii_case(required) { fail refuse("Certificate Authority subject DN must be $required") }
-        }
-        if !(ctx.event is .Create | .Update) { continue }
-        match step.id {
-            "confidential-client" => require_secret(client)?,
-            "consent-required" => {
-                if auto { client.consent_required = .Some(true) }
-                if !(client.consent_required ?? false) { fail invalid("Invalid client metadata: consent_required") }
-            }
-            "secure-ciba-req-sig-algorithm" => {
-                let key = "ciba.backchannel.auth.request.signing.alg"
-                let alg = vein.attribute(client, key)
-                if alg.is_empty() {
-                    let default = text(c, "default-algorithm")
-                    configure(mut client, key, if allowed(default) { default } else { "PS256" })
-                } else { require_signature(alg)? }
-            }
-            "reject-implicit-grant" => {
-                if auto { client.implicit_flow_enabled = .Some(false) }
-                if client.implicit_flow_enabled ?? (old.implicit_flow_enabled ?? false) { fail invalid("Invalid client metadata: implicit flow enabled") }
-            }
-            "reject-ropc-grant" => {
-                if auto { client.direct_access_grants_enabled = .Some(false) }
-                if client.direct_access_grants_enabled ?? (old.direct_access_grants_enabled ?? false) { fail invalid("Invalid client metadata: resource owner password credentials grant enabled") }
-            }
-            "full-scope-disabled" => {
-                if auto { client.full_scope_allowed = .Some(false) }
-                if client.full_scope_allowed ?? (old.full_scope_allowed ?? true) { fail vein.refuse("invalid_registration", "Not permitted to enable fullScopeAllowed", "client_policy_error") }
-            }
-            "secure-client-authenticator" => {
-                if client.client_authenticator_type.is_none() { client.client_authenticator_type = .Some(text(c, "default-client-authenticator")) }
-                accepts(c, client) catch { _ => fail invalid("Invalid client metadata: token_endpoint_auth_method") }
-            }
-            "secure-response-type" => {
-                if auto { configure(mut client, "id.token.as.detached.signature", "true") }
-                if !vein.has_flag(client, "id.token.as.detached.signature") { fail invalid("Invalid client metadata: ID Token as detached signature in disabled") }
-            }
-            "secure-signature-algorithm" => signatures(c, mut client, ctx.source == "admin")?,
-            "pkce-enforcer" => {
-                if auto { configure(mut client, "pkce.code.challenge.method", "S256") }
-                if vein.attribute(client, "pkce.code.challenge.method") != "S256" { fail invalid("Invalid client metadata: code_challenge_method") }
-            }
-            "holder-of-key-enforcer" | "dpop-bind-enforcer" => {
-                let dpop = step.id == "dpop-bind-enforcer"
-                let key = if dpop { "dpop.bound.access.tokens" } else { "tls.client.certificate.bound.access.tokens" }
-                if auto { configure(mut client, key, "true") }
-                if vein.attribute(client, key) != "true" && !(dpop && on(c, "allow-only-refresh-token-binding") && (client.public_client ?? false)) {
-                    fail invalid(if dpop { "Invalid client metadata: dpop.bound.access.tokens" } else { "Invalid client metadata: tls_client_certificate_bound_access_tokens" })
-                }
-            }
-            "secure-client-uris" | "secure-client-uris-pattern" => {
-                if step.id == "secure-client-uris" && client.root_url.is_some() && (client.redirect_uris ?? []).is_empty() { client.redirect_uris = .Some([client.root_url.clone() ?? ""]) }
-                uris(c, client, step.id == "secure-client-uris-pattern")?
-            }
-            "secure-redirect-uris-enforcer" => {
-                for url in client.redirect_uris ?? [] { if !valid_redirect(c, url, true) { fail refuse("Invalid Redirect Uri: invalid uri") } }
-                for url in vein.attribute(client, "post.logout.redirect.uris").split("##") { if !url.is_empty() && url != "+" && url != "-" && !valid_redirect(c, url, true) { fail refuse("Invalid Redirect Uri: invalid uri") } }
+        match ctx.event {
+            .Create | .Update => propose(step.id, config, ctx, old, mut client)?,
+            .Created | .Updated | .Rotate => {
+                let whole = merged(old, client)
+                if step.id == "secret-rotation" { rotate(config, ctx, old, whole, mut client, now / 1_000)? }
+                if step.id == "tls-client-auth-ca-subject-dn" && whole.client_authenticator_type == .Some("client-x509") { name_authority(config, whole, mut client)? }
             }
             _ => {}
         }
     }
 }
+
+priv fn name_authority(config: std.json.Value, whole: plasma.Client, mut client: plasma.Client) fails { vein.Refusal } {
+    let (key, wanted) = ("x509.casubjectdn", text(config, "ca-subject-dn"))
+    if wanted.trim().is_empty() { fail refuse("Missing Certificate Authority subject DN") }
+    let own = vein.attribute(whole, key)
+    if own.is_empty() { configure(mut client, key, wanted) }
+        else if on(config, "enforced") && !own.eq_ignore_ascii_case(wanted) { fail refuse("Certificate Authority subject DN must be $wanted") }
+}
+
+/// One executor over the settings that somebody wants. A setting that the request leaves out counts as Keycloak counts it.
+priv fn propose(id: str, config: std.json.Value, ctx: Context, old: plasma.Client, mut client: plasma.Client) fails { vein.Refusal } {
+    let auto = on(config, "auto-configure")
+    match id {
+        "consent-required" => {
+            if auto { client.consent_required = .Some(true) }
+            if !(client.consent_required ?? (old.consent_required ?? false)) { fail vein.refuse("invalid_registration", "Client is required to enable consentRequired", MISTAKE) }
+        }
+        "full-scope-disabled" => {
+            if auto { client.full_scope_allowed = .Some(false) }
+            if client.full_scope_allowed ?? (old.full_scope_allowed ?? true) { fail vein.refuse("invalid_registration", "Not permitted to enable fullScopeAllowed", MISTAKE) }
+        }
+        "reject-implicit-grant" => {
+            if auto { client.implicit_flow_enabled = .Some(false) }
+            if client.implicit_flow_enabled ?? (old.implicit_flow_enabled ?? false) { fail invalid("Invalid client metadata: implicit flow enabled") }
+        }
+        "reject-ropc-grant" => {
+            if auto { client.direct_access_grants_enabled = .Some(false) }
+            if client.direct_access_grants_enabled ?? (old.direct_access_grants_enabled ?? false) { fail invalid("Invalid client metadata: resource owner password credentials grant enabled") }
+        }
+        "secure-client-authenticator" => {
+            let default = text(config, "default-client-authenticator")
+            if client.client_authenticator_type.is_none() && !default.is_empty() { client.client_authenticator_type = .Some(default) }
+            if !may_prove(config, client) { fail invalid("Invalid client metadata: token_endpoint_auth_method") }
+        }
+        "secure-response-type" => {
+            if auto { configure(mut client, "id.token.as.detached.signature", "true") }
+            if !vein.has_flag(client, "id.token.as.detached.signature") { fail invalid("Invalid client metadata: ID Token as detached signature in disabled") }
+        }
+        // Metadata of OpenID Connect has no word for the algorithm of access tokens.
+        "secure-signature-algorithm" => secure(config, mut client, if ctx.source == "admin" { SIGNATURES[..] } else { SIGNATURES[..4] })?,
+        "secure-ciba-req-sig-algorithm" => secure(config, mut client, ["ciba.backchannel.auth.request.signing.alg"])?,
+        "pkce-enforcer" => {
+            if auto { configure(mut client, "pkce.code.challenge.method", "S256") }
+            if vein.attribute(client, "pkce.code.challenge.method") != "S256" { fail invalid("Invalid client metadata: code_challenge_method") }
+        }
+        "holder-of-key-enforcer" => {
+            if auto { configure(mut client, vein.proof.WANTS_CERTIFICATE, "true") }
+            if !vein.has_flag(client, vein.proof.WANTS_CERTIFICATE) { fail invalid("Invalid client metadata: MTLS token in disabled") }
+        }
+        "dpop-bind-enforcer" => {
+            if auto { configure(mut client, vein.proof.WANTS_KEY, "true") }
+            let is_lenient = on(config, "allow-only-refresh-token-binding") && (client.public_client ?? (old.public_client ?? false))
+            if !is_lenient && !vein.has_flag(client, vein.proof.WANTS_KEY) { fail invalid("Invalid client metadata: DPoP token is disabled") }
+        }
+        "secure-logout" => {
+            if !on(config, "allow-front-channel-logout") && ((client.frontchannel_logout ?? false) || !vein.attribute(client, "frontchannel.logout.url").trim().is_empty()) { fail no_front_channel() }
+        }
+        "secure-client-uris" => {
+            check_https(client)?
+            if ctx.event == .Create && (client.redirect_uris ?? []).is_empty() && client.root_url is .Some(root) { client.redirect_uris = .Some([root.clone()]) }
+        }
+        "secure-client-uris-pattern" => check_patterns(config, client)?,
+        "secure-redirect-uris-enforcer" => check_redirects(config, client, merged(old, client))?,
+        _ => {}
+    }
+}
+
+fn no_front_channel() -> vein.Refusal { vein.refuse("invalid_registration", "Front-channel logout is not allowed for this client", MISTAKE) }
