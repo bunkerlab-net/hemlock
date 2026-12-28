@@ -55,11 +55,11 @@ async function request({ method, path, body, action }) {
     const roles = Object.fromEntries(Object.entries(access).map(([key, value]) => [key, value.roles]))
     return Response.json({ name: document.body.dataset.name, messages: JSON.parse(messages), locale: html.lang, rtl: html.dir === 'rtl',
       locales: JSON.parse(locales), actions: JSON.parse(actions), roles, route: pagePath(), loginRealm: decodeURIComponent(issuer.pathname.split('/').at(-1)),
-
       palette: JSON.parse(matchMedia('(prefers-color-scheme: dark)').matches ? dark : light) })
   }
   if (method === 'language') {
-    location.replace(`${location.pathname}?kc_locale=${encodeURIComponent(path)}`)
+    warning = ''
+    location.replace(`${location.pathname}?kc_locale=${encodeURIComponent(path)}${location.hash}`)
     return
   }
   if (method === 'navigate') {
@@ -233,7 +233,7 @@ async function dispatch(e, handle, data) {
 }
 
 async function start() {
-  if (issuer.origin !== location.origin || base.origin !== location.origin) throw Error('Invalid host')
+  if ((!areas && issuer.origin !== location.origin) || base.origin !== location.origin) throw Error('Invalid host')
   const query = new URLSearchParams(location.search)
   if (!query.has('code') && !query.has('error')) return login()
   history.replaceState(null, '', redirect)

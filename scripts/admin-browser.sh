@@ -48,11 +48,14 @@ await_text "^heading.*Welcome to $last"
 call Page.getNavigationHistory
 address=$(jq -er '.result | .entries[.currentIndex].url' <<<"$reply")
 [[ $address == "$page#/$last" ]]
-call Page.navigate '{"url":"about:blank"}'
+printf 'Opening the shared address: %s\n' "$address"
+attach
+desktop
 call Page.navigate "{\"url\":\"$address\"}"
 await_text "^heading.*Welcome to $last"
 shot admin-switched
 call Network.clearBrowserCookies
+printf 'Signing in as a user viewer\n'
 sign_in "${url%/realms}/admin/ward0001/console/" ada
 await_text '^heading.*Welcome to ward0001'
 if grep -Eq '^button.*(Clients|Manage realms|Realm roles|Select realm)' "$run/tree"; then exit 1; fi
@@ -61,6 +64,7 @@ tab_to '^button.*Users'
 key Enter 13
 await_text '^button.*ada'
 shot admin-users
+attach
 call Emulation.setEmulatedMedia '{"features":[{"name":"prefers-color-scheme","value":"dark"}]}'
 call Emulation.setDeviceMetricsOverride '{"width":390,"height":844,"deviceScaleFactor":2,"mobile":true}'
 call Page.navigate "{\"url\":\"${url%/realms}/admin/ward0001/console/?kc_locale=ar#/ward0001/users\"}"

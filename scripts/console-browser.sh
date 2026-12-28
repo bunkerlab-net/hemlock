@@ -3,6 +3,7 @@
 export LC_ALL=C
 chrome=${CHROME:-chromium}
 server=${HEMLOCK_BINARY:-target/hemlock}
+unset HEMLOCK_BINARY
 port=${PORT:-18937}
 url=http://127.0.0.1:$port/realms
 mkdir -p .tmp/shots
@@ -144,6 +145,7 @@ screen_pair() {
 }
 
 attach() {
+    session=
     call Target.createTarget '{"url":"about:blank"}'
     call Target.attachToTarget "{\"targetId\":\"$(field targetId)\",\"flatten\":true}"
     session=",\"sessionId\":\"$(field sessionId)\""
