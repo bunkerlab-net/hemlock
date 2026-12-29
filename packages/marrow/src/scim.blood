@@ -2,16 +2,33 @@
 namespace marrow.scim
 
 pub enum Field { Username, Email, First, Last, Active, Display, Created, Modified, Membership, Attribute(str) }
-pub struct Predicate { clause: sql.Query }
 
-pub fn none() -> Predicate { Predicate { clause: sql"FALSE" } }
-pub fn all() -> Predicate { Predicate { clause: sql"TRUE" } }
-pub fn negate(p: Predicate) -> Predicate { Predicate { clause: sql"NOT (${p.clause})" } }
+/// A condition, or several with `AND` between them, or with `OR` if not `both`.
+pub struct Predicate { parts: Vec<sql.Query>, both: bool = true }
+
+pub fn none() -> Predicate { Predicate { parts: [sql"FALSE"] } }
+pub fn all() -> Predicate { Predicate { parts: [sql"TRUE"] } }
+pub fn negate(p: Predicate) -> Predicate { Predicate { parts: [sql"NOT ${p.clause()}"] } }
 pub fn combine(left: Predicate, right: Predicate, both: bool) -> Predicate {
-    Predicate { clause: if both { sql"(${left.clause} AND ${right.clause})" } else { sql"(${left.clause} OR ${right.clause})" } }
+    let parts = left.beside(both)
+    for part in move right.beside(both) { parts.push(part) }
+    Predicate { parts: move parts, both }
 }
 
-priv fn compare(column: sql.Query, op: str, value: sql.Val, text: str) -> sql.Query {
+/// What the condition adds to a chain with this operator.
+priv fn Predicate.beside(p: Predicate, both: bool) -> Vec<sql.Query> { if p.both == both || p.parts.len() == 1 { p.parts.clone() } else { [p.clause()] } }
+
+priv fn Predicate.clause(p: Predicate) -> sql.Query { p.half(0, p.parts.len()) }
+
+/// Some of the parts, halved again and again. SQLite takes a chain of a hundred for an expression that is nested too deep,
+/// and a filter can be longer.
+priv fn Predicate.half(p: Predicate, from: u64, to: u64) -> sql.Query {
+    if to - from == 1 { return sql"(${p.parts[from]})" }
+    let middle = (from + to) / 2
+    if p.both { sql"(${p.half(from, middle)} AND ${p.half(middle, to)})" } else { sql"(${p.half(from, middle)} OR ${p.half(middle, to)})" }
+}
+
+priv fn compare(column: sql.Query, op: str, value: sql.Val, text: str, exact: bool) -> sql.Query needs { sql.Db } {
     match op {
         "pr" => sql"$column IS NOT NULL",
         "eq" => sql"$column = $value",
@@ -21,9 +38,12 @@ priv fn compare(column: sql.Query, op: str, value: sql.Val, text: str) -> sql.Qu
         "lt" => sql"$column < $value",
         "le" => sql"$column <= $value",
         "sw" | "ew" | "co" => {
-            let escaped = text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-            let pattern = match op { "sw" => "$escaped%", "ew" => "%$escaped", _ => "%$escaped%" }
-            sql"$column LIKE $pattern ESCAPE '\\'"
+            // On SQLite, `LIKE` ignores the case of ASCII letters and `GLOB` does not.
+            let is_glob = exact && sql.Db.dialect() is .Sqlite
+            let any = if is_glob { "*" } else { "%" }
+            let escaped = if is_glob { text.replace("[", "[[]").replace("*", "[*]").replace("?", "[?]") } else { text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") }
+            let pattern = match op { "sw" => "$escaped$any", "ew" => "$any$escaped", _ => "$any$escaped$any" }
+            if is_glob { sql"$column GLOB $pattern" } else { sql"$column LIKE $pattern ESCAPE '\\'" }
         }
         _ => sql"FALSE",
     }
@@ -31,11 +51,14 @@ priv fn compare(column: sql.Query, op: str, value: sql.Val, text: str) -> sql.Qu
 
 /// All paths have already been resolved against the realm's profile. Only a closed set of
 /// columns can be referenced. Custom attribute names are parameters, just like values.
-pub fn matches(users: bool, field: Field, op: str, text: str, exact: bool, instant: i64) -> Predicate {
-    let normalized = if exact { text.clone() } else { plasma.java.lower(text) }
+pub fn matches(users: bool, field: Field, op: str, text: str, exact: bool, instant: i64) -> Predicate needs { sql.Db } {
+    // The caller has checked the right to see the group or user with exactly this id.
+    let is_id = field is .Membership && op == "eq"
+    let normalized = if exact || is_id { text.clone() } else { plasma.java.lower(text) }
     let value = match field {
         .Active => sql.bool(normalized == "true"),
         .Created | .Modified => sql.int(instant),
+        .Attribute(_) if !exact => sql.text(marrow.user.value_key(text)),
         _ => sql.text(normalized),
     }
     let column = match field {
@@ -43,10 +66,13 @@ pub fn matches(users: bool, field: Field, op: str, text: str, exact: bool, insta
         .Active => sql.frag("u.enabled"), .Display => sql.frag("g.name_lower"),
         .Created => if users { sql.frag("u.created_at") } else { sql.frag("g.created_at") },
         .Modified => if users { sql.frag("u.modified_at") } else { sql.frag("g.modified_at") },
-        .Membership => if users { sql.frag("m.group_id") } else { sql.frag("m.user_id") },
-        .Attribute(_) => if exact { sql.frag("a.value") } else { sql.frag("lower(a.value)") },
+        .Membership => {
+            let id = sql.frag(if users { "m.group_id" } else { "m.user_id" })
+            if is_id { id } else { sql"lower($id)" }
+        },
+        .Attribute(_) => if exact { sql.frag("a.value") } else { sql.frag("a.value_key") },
     }
-    let check = compare(column, op, value, normalized)
+    let check = compare(column, op, value, normalized, exact)
     let clause = match field {
         .Membership => if users {
             sql"u.id IN (SELECT m.user_id FROM user_group_member m CROSS JOIN user_group h WHERE h.id = m.group_id AND h.is_organization = FALSE AND $check)"
@@ -54,13 +80,15 @@ pub fn matches(users: bool, field: Field, op: str, text: str, exact: bool, insta
             sql"g.id IN (SELECT m.group_id FROM user_group_member m CROSS JOIN user_account v WHERE v.id = m.user_id AND v.service_client_id IS NULL AND $check)"
         },
         .Attribute(name) => if users {
-            sql"EXISTS (SELECT 1 FROM user_attribute a WHERE a.user_id = u.id AND a.name = $name AND $check)"
+            // The index has the key only, also for an exact value.
+            let indexed = if exact && op == "eq" { sql"a.value_key = ${marrow.user.value_key(text)} AND $check" } else { move check }
+            sql"u.id IN (SELECT a.user_id FROM user_attribute a WHERE a.name = $name AND $indexed)"
         } else {
-            sql"EXISTS (SELECT 1 FROM group_attribute a WHERE a.group_id = g.id AND a.name = $name AND $check)"
+            sql"g.id IN (SELECT a.group_id FROM group_attribute a WHERE a.name = $name AND $check)"
         },
         _ => move check,
     }
-    Predicate { clause: move clause }
+    Predicate { parts: [move clause] }
 }
 
 priv fn total(source: sql.Query, page: marrow.Page, size: u64) -> i64 needs { sql.Db } fails { sql.Error } {
@@ -71,7 +99,7 @@ priv fn total(source: sql.Query, page: marrow.Page, size: u64) -> i64 needs { sq
 
 pub fn users(realm: str, filter: Predicate, sight: marrow.Sight, page: marrow.Page, id: Option<str>) -> (Vec<plasma.User>, i64) needs { sql.Db } fails { sql.Error } {
     let conditions = sql.where_all([sql"u.realm_id = $realm AND u.service_client_id IS NULL AND NOT u.is_copy AND NOT u.is_absent",
-        sql.opt(id) { key => sql"u.id = $key" }, sight.clause("u.id"), filter.clause.clone()])
+        sql.opt(id) { key => sql"u.id = $key" }, sight.clause("u.id"), filter.clause()])
     let rows = marrow.user.query(sql"$conditions ORDER BY u.username ${page.clause()}", false)?
     let count = if id.is_some() { rows.len().to_i64() } else { total(sql"user_account u $conditions", page, rows.len())? }
     (move rows, count)
@@ -79,7 +107,7 @@ pub fn users(realm: str, filter: Predicate, sight: marrow.Sight, page: marrow.Pa
 
 pub fn groups(realm: str, filter: Predicate, sight: marrow.Sight, page: marrow.Page, id: Option<str>) -> (Vec<plasma.Group>, i64) needs { sql.Db } fails { sql.Error } {
     let place = if id is .Some(key) { sql"g.id = $key" } else { sql"g.parent_id IS NULL" }
-    let conditions = sql.where_all([sql"g.realm_id = $realm AND NOT g.is_organization", place, sight.clause("g.id"), filter.clause.clone()])
+    let conditions = sql.where_all([sql"g.realm_id = $realm AND NOT g.is_organization", place, sight.clause("g.id"), filter.clause()])
     let rows = marrow.group.query(sql"$conditions ORDER BY g.name, g.id ${page.clause()}")?
     let count = if id.is_some() { rows.len().to_i64() } else { total(sql"user_group g $conditions", page, rows.len())? }
     (move rows, count)
@@ -117,7 +145,8 @@ pub fn links(realm: str, ids: [str], users: bool) -> Vec<Link> needs { sql.Db } 
     }
 }
 
-/// Serialize changes with the admin API without invalidating cached settings.
-pub fn hold(realm: str) needs { sql.Db } fails { sql.Error } {
-    let _ = sql"SELECT id FROM realm WHERE id = $realm ${marrow.locking("FOR UPDATE")}".scalar<str>()?
+/// Notes that a provisioning client changed the user or group. As in Keycloak, no other change counts.
+pub fn stamp(realm: str, id: str, users: bool) needs { sql.Db } fails { sql.Error } {
+    let table = if users { sql.frag("user_account") } else { sql.frag("user_group") }
+    marrow.must_change(sql"UPDATE $table SET modified_at = ${marrow.clock()} WHERE id = $id AND realm_id = $realm".exec()?)?
 }

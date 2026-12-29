@@ -9,6 +9,12 @@ fn scim_access() -> str needs { Server, std.test.Asserts }
         "enabled":true,"sslRequired":"none","scimApiEnabled":true,"adminEventsEnabled":true,"adminEventsDetailsEnabled":true,
         "clients":[{"clientId":"provisioner","secret":"abcdef","directAccessGrantsEnabled":true,"protocolMappers":[
             {"name":"scim","protocol":"openid-connect","protocolMapper":"oidc-audience-mapper","config":{"included.custom.audience":"http://localhost:8080/realms/provision/scim/v2","access.token.claim":"true"}}]}],
+        "profile":{"attributes":[{"name":"username"},{"name":"email"},{"name":"firstName"},{"name":"lastName"},
+            {"name":"job","permissions":{"view":["admin"],"edit":["admin"]},"annotations":{"kc.scim.schema.attribute":"title"}},
+            {"name":"badge","permissions":{"view":["admin"],"edit":["admin"]},"annotations":{"kc.scim.schema.attribute":"externalId"}},
+            {"name":"bands","multivalued":true,"permissions":{"view":["admin"],"edit":["admin"]},"annotations":{"kc.scim.schema.attribute":"urn:example:User:bands"}}]},
+        "groups":[{"id":"Night-Shift","name":"night"},{"id":"wardens","name":"wardens","clientRoles":{"realm-management":["manage-realm"]}},
+            {"id":"house","name":"house","subGroups":[{"id":"keepers","name":"keepers","clientRoles":{"realm-management":["query-users"]}}]}],
         "users":[{"username":"operator","enabled":true,"email":"ops@example.org","credentials":[{"type":"password","value":"secret"}],"clientRoles":{"realm-management":["manage-users"]}}]
     }"#) ?? fail sql.Error.NotFound
     let _ = plant_realm("provision", settings)?
@@ -43,6 +49,70 @@ priv fn verify_scim(token: str) needs { Server, std.test.Asserts } fails { sql.E
     assert dispatch_as(token, "GET", "$path/$id")?.status == 404
 }
 
+priv fn finds(token: str, filter: str, id: str) -> bool needs { Server, std.test.Asserts } fails { sql.Error, http.Rejected, aorta.Fault } {
+    let found = dispatch_as(token, "POST", "$SCIM_API/Users/.search", "{\"filter\":${plasma.encode(filter)},\"attributes\":null,\"count\":null}")?
+    assert found.status == 200
+    found.body.contains(id)
+}
+
+priv fn changed_at(id: str) -> Option<i64> needs { sql.Db } fails { sql.Error } { if marrow.scim.times("provision", [id.clone()], true)?.get_cloned(id) is .Some(own) { own.modified_at } else { .None } }
+
+priv fn verify_filters(token: str) needs { Server, std.test.Asserts } fails { sql.Error, http.Rejected, aorta.Fault } {
+    let id = got(dispatch_as(token, "POST", "$SCIM_API/Users", r#"{"userName":"Edith","title":"ÉCLAIR","externalId":"Ab[1]","emails":[{"value":"edith@ward.example"}],"active":true}"#)?, "id")
+    for (filter, is_found) in [
+        (r#"title eq "éclair""#, true), (r#"title co "CLA""#, true), (r#"externalId eq "Ab[1]""#, true), (r#"externalId eq "ab[1]""#, false),
+        (r#"externalId sw "Ab[""#, true), (r#"externalId sw "ab""#, false), (r#"externalId co "[1""#, true), (r#"externalId ew "1]""#, true), (r#"externalId ew "*""#, false),
+        (r#"meta.created lt "9999-12-31T23:59:59Z""#, true), (r#"meta.created gt "9999-12-31T23:59:59Z""#, false), (r#"meta.created gt "0001-01-01T00:00:00Z""#, true),
+        (r#"groups eq "Night-Shift""#, false),
+    ] { assert finds(token, filter, id)? == is_found }
+    for (operator, is_found) in [("or", true), ("and", false)] { assert finds(token, std.text.join([if i == 90 { "title pr" } else { "active eq false" } for i in 0..100], " $operator "), id)? == is_found }
+    assert finds(token, "active eq false and title pr or title pr and (active eq false or externalId pr)", id)? && !finds(token, "(active eq false or title pr) and not (title pr or active eq false)", id)?
+    assert dispatch_as(token, "PATCH", "$SCIM_API/Users/$id", r#"{"Operations":[{"op":"add","path":"groups","value":[{"value":"Night-Shift"}]}]}"#)?.status == 200
+    assert finds(token, r#"groups eq "Night-Shift""#, id)? && !finds(token, r#"groups eq "night-shift""#, id)?
+    assert dispatch_as(token, "DELETE", "$SCIM_API/Users/$id")?.status == 204
+}
+
+priv fn verify_changes(token: str) needs { Server, std.test.Asserts } fails { sql.Error, http.Rejected, aorta.Fault } {
+    let (users, groups) = ("$SCIM_API/Users", "$SCIM_API/Groups")
+    let id = got(dispatch_as(token, "POST", users, r#"{"userName":"Mary","emails":[{"value":"mary@ward.example"}]}"#)?, "id")
+    let other = got(dispatch_as(token, "POST", users, r#"{"userName":"Cicely"}"#)?, "id")
+    // Nobody gets into the group of an administrator, renames it, or deletes one with such a group below it.
+    let rename = r#"{"Operations":[{"op":"replace","path":"displayName","value":"mine"}]}"#
+    assert dispatch_as(token, "PATCH", "$groups/wardens", rename)?.status == 403 && dispatch_as(token, "DELETE", "$groups/house")?.status == 403
+    let join = r#"{"Operations":[{"op":"add","path":"groups","value":[{"value":"Night-Shift"},{"value":"ID"}]}]}"#
+    assert dispatch_as(token, "PATCH", "$users/$id", join.replace("ID", "wardens"))?.status == 403 && dispatch_as(token, "PATCH", "$users/$id", join.replace("ID", "keepers"))?.status == 403
+    // One member who cannot join keeps out all.
+    let add = "{\"Operations\":[{\"op\":\"add\",\"path\":\"members\",\"value\":[{\"value\":\"$id\"},{\"value\":\"$other\"},{\"value\":\"$id\"}LAST]}]}"
+    assert dispatch_as(token, "PATCH", "$groups/Night-Shift", add.replace("LAST", ",{\"value\":\"nobody\"}"))?.status == 400
+    assert marrow.group.of_user("provision", id, marrow.Page.all())?.is_empty()
+    assert dispatch_as(token, "PATCH", "$groups/Night-Shift", add.replace("LAST", ""))?.status == 200
+    assert marrow.group.of_user("provision", id, marrow.Page.all())?.len() == 1 && marrow.group.of_user("provision", other, marrow.Page.all())?.len() == 1
+    let same = marrow.event.search_admin("provision", marrow.event.AdminFilter { resource_types: ["GROUP_MEMBERSHIP"], operations: ["CREATE"], resource_path: .Some("scim/v2/Groups/Night-Shift/*") }, marrow.Page.all())?
+    assert same.len() == 2 && same.all({ event => (event.representation ?? "").contains("\"realmRoles\"") })
+    let made = marrow.event.search_admin("provision", marrow.event.AdminFilter { resource_path: .Some("scim/v2/Users/$id") }, marrow.Page.all())?
+    assert made.len() == 1 && (made[0].representation ?? "").contains("\"userName\":\"mary\"") && !(made[0].representation ?? "").contains("\"meta\"")
+    // Only a request of a provisioning client counts as a change, and a new address is not verified.
+    let before = changed_at(id)?
+    marrow.user.update("provision", id, plasma.User { email_verified: .Some(true) })?
+    assert before.is_some() && changed_at(id)? == before
+    let edit = r#"{"Operations":[{"op":"replace","path":"emails","value":[{"value":"m@ward.example"}]},{"op":"add","path":"urn:example:User:bands","value":["red","blue","red"]},{"op":"add","path":"urn:example:User:bands","value":["blue"]}]}"#
+    assert dispatch_as(token, "PATCH", "$users/$id", edit)?.status == 200
+    let mary = marrow.user.find("provision", id)? ?? fail sql.Error.NotFound
+    assert mary.email == .Some("m@ward.example") && mary.email_verified == .Some(false) && (changed_at(id)? ?? 0) > (before ?? 0)
+    assert (mary.attributes ?? std.BTreeMap.new()).get_cloned("bands") == .Some(["red", "blue"])
+}
+
+/// Every new session holds the row of its realm like this, so nobody could log in while a change waits.
+priv fn verify_locks(token: str) needs { Server, std.test.Asserts } fails { sql.Error, http.Rejected, aorta.Fault } {
+    let id = got(dispatch_as(token, "POST", "$SCIM_API/Users", r#"{"userName":"Agnes"}"#)?, "id")
+    let login = sql.Db.begin(.Immediate)?
+    defer { let _ = try sql.Db.rollback(login) }
+    let _ = provide { sql.InTx(login) } { sql"SELECT id FROM realm WHERE id = 'provision' FOR KEY SHARE".scalar<str>()? }
+    assert dispatch_as(token, "PATCH", "$SCIM_API/Users/$id", r#"{"Operations":[{"op":"replace","path":"active","value":true}]}"#)?.status == 200
+    assert dispatch_as(token, "PATCH", "$SCIM_API/Groups/Night-Shift", r#"{"Operations":[{"op":"replace","path":"displayName","value":"late"}]}"#)?.status == 200
+    assert dispatch_as(token, "DELETE", "$SCIM_API/Users/$id")?.status == 204
+}
+
 test "SCIM filters before paging and protects administrators through memberships" {
     provide { std.sys.Host, std.os.Libc } {
         let path = vial.sqlite(marrow.migrations())?
@@ -50,10 +120,43 @@ test "SCIM filters before paging and protects administrators through memberships
         provide {
             std.Log.Null, pulse.Chart.Blank, pulse.Vitals.Live([], pulse.EventMeter {}), aorta.Genome.Of(genotype), hilum.Memory.Live, hilum.Trail.Live(hilum.LogStyle {}, pulse.EventMeter {}),
             vein.Shelf.Live, antigen.Library.Live, antigen.Hemostat.Live(antigen.HemostatOptions.fit(2, 8), places()), sql.sqlite.Open(path, trusted: true),
-        } { verify_scim(scim_access()?)? }
+        } {
+            let token = scim_access()?
+            verify_scim(token)?
+            verify_filters(token)?
+        }
     }
 }
 
+test "SCIM changes are decided and recorded as a whole" {
+    provide { std.sys.Host, std.os.Libc } {
+        let path = vial.sqlite(marrow.migrations())?
+        let genotype = aorta.Genotype.resolve(aorta.GeneTherapy {})?
+        provide {
+            std.Log.Null, pulse.Chart.Blank, pulse.Vitals.Live([], pulse.EventMeter {}), aorta.Genome.Of(genotype), hilum.Memory.Live, hilum.Trail.Live(hilum.LogStyle {}, pulse.EventMeter {}),
+            vein.Shelf.Live, antigen.Library.Live, antigen.Hemostat.Live(antigen.HemostatOptions.fit(2, 8), places()), sql.sqlite.Open(path, trusted: true),
+        } { verify_changes(scim_access()?)? }
+    }
+}
+
+test "SCIM changes are decided and recorded as a whole on PostgreSQL, where logins do not wait for them" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            let genotype = aorta.Genotype.resolve(aorta.GeneTherapy {})?
+            provide {
+                std.Log.Null, pulse.Chart.Blank, pulse.Vitals.Live([], pulse.EventMeter {}), aorta.Genome.Of(genotype), hilum.Memory.Live, hilum.Trail.Live(hilum.LogStyle {}, pulse.EventMeter {}),
+                vein.Shelf.Live, antigen.Library.Live, antigen.Hemostat.Live(antigen.HemostatOptions.fit(2, 8), places()), sql.pg.Pooled(pool),
+            } {
+                let _ = marrow.migrate()?
+                let token = scim_access()?
+                verify_changes(token)?
+                verify_locks(token)?
+            }
+        }
+    }
+}
 
 test "SCIM filters before paging and protects administrators through memberships on PostgreSQL" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
@@ -64,7 +167,12 @@ test "SCIM filters before paging and protects administrators through memberships
             provide {
                 std.Log.Null, pulse.Chart.Blank, pulse.Vitals.Live([], pulse.EventMeter {}), aorta.Genome.Of(genotype), hilum.Memory.Live, hilum.Trail.Live(hilum.LogStyle {}, pulse.EventMeter {}),
                 vein.Shelf.Live, antigen.Library.Live, antigen.Hemostat.Live(antigen.HemostatOptions.fit(2, 8), places()), sql.pg.Pooled(pool),
-            } { let _ = marrow.migrate()?; verify_scim(scim_access()?)? }
+            } {
+                let _ = marrow.migrate()?
+                let token = scim_access()?
+                verify_scim(token)?
+                verify_filters(token)?
+            }
         }
     }
 }
