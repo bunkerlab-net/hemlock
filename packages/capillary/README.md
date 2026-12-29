@@ -28,7 +28,7 @@ curl -X PATCH "$base/Groups/$group_id" \
        "Operations":[{"op":"add","path":"members","value":[{"value":"'"$user_id"'"}]}]}'
 ```
 
-A change through SCIM moves `meta.lastModified`. A change in the admin API, in the account console or at login does not. Resources from before an upgrade have no `lastModified` until SCIM changes them. When a client changes an email address, the user has to verify it again.
+A change through SCIM moves `meta.lastModified`. A change in the admin API, in the account console or at login does not. Resources from before an upgrade have no `lastModified` until SCIM changes them. When a client changes an email address, a verified one stays verified.
 
 Changes to people from a directory go to that directory first. This includes their memberships in groups that the directory keeps.
 
