@@ -3,7 +3,7 @@
 # required actions, for the answers of `serum`. Run it again when the reference version changes, and read
 # the difference. Needs Docker, curl and jq.
 #
-# It writes packages/serum/src/providers.blood. KEYCLOAK_URL names a running Keycloak to ask, whose
+# It writes providers.blood, broker_rows.blood, kinds.blood and inventory.blood in packages/serum/src. KEYCLOAK_URL names a running Keycloak to ask, whose
 # administrator is ASSAY_ADMIN_USER with ASSAY_ADMIN_PASSWORD. Without it, the script starts one.
 set -euo pipefail
 
@@ -99,9 +99,10 @@ for kind in oidc keycloak-oidc oauth2 saml jwt-authorization-grant kubernetes bi
         admin GET "$brokers/providers/$kind" > "$work/kind.json"
     fi
     server=https://kin.example
-    # OpenShift asks its server when it starts, so its mappers come from the source: they are those of OAuth.
+    # OpenShift asks its server when it starts, so its mappers come from the source: they are those of the other social providers.
     if [ "$kind" = openshift-v4 ]; then
-        jq --null-input '{"openshift-v4-user-attribute-mapper": null, "oidc-username-idp-mapper": null}' > "$work/types.json"
+        admin GET "$brokers/instances/github/mapper-types" |
+            jq '{"openshift-v4-user-attribute-mapper": (.["github-user-attribute-mapper"] | .id = "openshift-v4-user-attribute-mapper"), "oidc-username-idp-mapper": null}' > "$work/types.json"
     else
         admin POST "$brokers/instances" "{\"alias\": \"$kind\", \"providerId\": \"$kind\", \"config\": {\"clientId\": \"c\", \"clientSecret\": \"s\", \"authorizationUrl\": \"$server/a\", \"tokenUrl\": \"$server/t\", \"userInfoUrl\": \"$server/u\", \"jwksUrl\": \"$server/j\", \"trustDomain\": \"spiffe://kin.example\", \"bundleEndpoint\": \"$server/b\"$([ "$kind" = google ] || echo ", \"issuer\": \"$server/$kind\"")}}"
         admin GET "$brokers/instances/$kind/mapper-types" > "$work/types.json"
@@ -125,6 +126,41 @@ sort --unique "$work/mappers" > "$work/genes"
     rows BROKER_MAPPERS 'str, str' "$work/genes"
 } > packages/serum/src/broker_rows.blood
 echo "wrote packages/serum/src/broker_rows.blood"
+
+# The rest of what `/admin/serverinfo` says. The tables above have the kinds of components that are left out here.
+curl --fail --silent --show-error "$url/admin/serverinfo" --header "Authorization: Bearer $token" > "$work/info.json"
+jq --raw-output '.componentTypes | keys_unsorted[] as $type | select($type | test("^org.keycloak.(authentication|broker)[.]|[.]ProtocolMapper$") | not) | .[$type][] |
+    select(.id != "java-keystore") | {type: $type, id, helpText, properties, metadata, clientProperties} | del(..| nulls) | [tojson] | @json' "$work/info.json" > "$work/sheets"
+# The protocol of Docker comes with its feature.
+for part in protocolMapperTypes builtinProtocolMappers clientInstallations; do
+    jq --raw-output --arg part "$part" '.[$part] | keys_unsorted[] as $protocol | select($protocol != "docker-v2") | .[$protocol][] | del(..| nulls) | [$protocol, tojson] | @json' "$work/info.json" > "$work/$part"
+done
+# The parts that a setting can name. What stores, caches and starts Keycloak itself has no counterpart here.
+jq --raw-output '.providers | keys[] as $spi | select($spi | test("^(social|identity_provider)$") | not) | .[$spi] as $own |
+    [$own.providers | keys[] | select(test("^(infinispan|quarkus|java-keystore|RSA1_5|noop|docker-.*|oid4.*|jwt-pre-auth-code-handler)$") | not)] as $all |
+    select($spi == "eventsStore" or ($all | any(test("^(jpa|default|basic|legacy|disabled|freemarker|gzip|file|folder|jar|authorization|client-scope|deviceRepresentation|flat-classpath)$") | not))) |
+    [$spi, ($own.internal | tostring), ($all | map(. + ($own.providers[.].order | if . == 0 then "" else "=\(.)" end)) | join(" "))] | @json' "$work/info.json" > "$work/parts"
+{
+    echo '/// The kinds of components, as the admin API describes them.'
+    echo '/// Written by scripts/record-providers.sh.'
+    echo 'namespace serum'
+    echo
+    echo '/// One JSON document for each kind, which begins with its type.'
+    echo "const KIND_ROWS: [str; $(wc -l < "$work/sheets")] = ["
+    jq --raw-output '"    r#\"" + (.[0] | gsub("\\bKeycloak\\b"; "Hemlock")) + "\"#,"' "$work/sheets"
+    echo ']'
+} > packages/serum/src/kinds.blood
+echo "wrote packages/serum/src/kinds.blood"
+{
+    echo '/// What the server offers for clients, and the parts it is made of, for the answer about the server.'
+    echo '/// Written by scripts/record-providers.sh.'
+    echo 'namespace serum'
+    rows MAPPER_KINDS 'str, str' "$work/protocolMapperTypes"
+    rows BUILTIN_MAPPERS 'str, str' "$work/builtinProtocolMappers"
+    rows INSTALLATIONS 'str, str' "$work/clientInstallations"
+    rows PARTS 'str, str, str' "$work/parts"
+} > packages/serum/src/inventory.blood
+echo "wrote packages/serum/src/inventory.blood"
 admin DELETE "/$realm"
 
 {

@@ -115,7 +115,7 @@ The tests take 31 recorded walks through a login of Keycloak 26.8.4, with its re
 | `logout-all` | The sessions end together with their admin event, and then the clients hear of it. So the answer names the clients that took the order, and the event does not. |
 | Deleting a flow that a login uses, and an unknown requirement of a step | Answer 400 with the reason. |
 | Flows that run each other | The list of their steps and a copy answer 400, and no login runs them. |
-| Key stores of Java for the key of a client | Answer 501. A certificate, a public key or a JSON Web Key Set does the same. |
+| Key stores of a client | JKS and PKCS12, for upload and download. BCFKS isn't there yet. A download without a `format` answers 400. |
 | Authorization services of a client | Leaving `authorizationServicesEnabled` out of an update keeps the resource server. `false` deletes it. |
 | A client whose service account has more admin rights than the administrator | He sees it without its secret and cannot change it, as with users who have more rights. |
 | Evaluating policies for a user | Takes the right to view this user, because the answer has his token. |
