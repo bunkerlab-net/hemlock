@@ -194,7 +194,7 @@ The customer wants Ed448, which Keycloak has, and post-quantum algorithms, which
 | Signed tokens | Add ML-DSA-44, ML-DSA-65 and ML-DSA-87 as [RFC 9964](https://www.rfc-editor.org/rfc/rfc9964.html) defines them, with their own realm key provider. New realms still sign with RS256, because most clients can't check ML-DSA yet. |
 | Security keys and passkeys | Accept ML-DSA-44, ML-DSA-65 and ML-DSA-87. A realm offers them once its policy names them. |
 | Encrypted tokens | Wait. ML-KEM has only an [unfinished draft](https://datatracker.ietf.org/doc/draft-ietf-jose-hpke-pq-pqt/). |
-| TLS | Wait for Blood, which doesn't offer X25519MLKEM768 yet. A gateway in front of Hemlock can offer it to browsers. |
+| TLS | Wait for Blood, which doesn't offer X25519MLKEM768 yet. The [gateway in front of Hemlock](../deployment.md#prepare-for-quantum-computers) offers it to browsers. |
 
 This is more than Keycloak 26.8.4 offers:
 

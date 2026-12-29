@@ -221,6 +221,19 @@ done
 [[ $(https metrics) == 404 ]]
 echo 'HTTP 301 to HTTPS; verified TLS 1.2: /robots.txt 200, /metrics 404'
 
+# The client offers one key exchange only, so a handshake that succeeds has used it.
+agree() { openssl s_client -connect "$secure" -servername "$host" -tls1_3 -groups "$1" </dev/null >/dev/null 2>&1; }
+agree X25519MLKEM768
+agree X25519
+upgrade --set 'gateway.tls.ecdhCurves={X25519MLKEM768,P-384}'
+deadline=$((SECONDS + 30))
+while agree X25519; do
+  if (( SECONDS >= deadline )); then echo 'The gateway still accepts X25519' >&2; exit 1; fi
+  sleep 1
+done
+agree X25519MLKEM768
+echo 'Gateway agreed on X25519MLKEM768, and refused X25519 once the chart said so'
+
 # Only Hemlock may reach the database. PostgreSQL would answer HTTP by closing the connection, not with a timeout.
 if k exec outsider -- curl -s --connect-timeout 2 --max-time 4 http://hemlock-postgresql.hemlock.svc.cluster.local:5432; then
   echo 'Outsider reached the database' >&2

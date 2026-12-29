@@ -152,6 +152,7 @@ Kubernetes allows the shutdown delay, the drain limit, 15 seconds for server cle
 | `gateway.serviceAccount` | Ingress gateway service account. | `istio-ingressgateway-service-account` |
 | `gateway.tls.enabled` | Terminate TLS at the gateway and redirect HTTP to HTTPS. | `false` |
 | `gateway.tls.credentialName` | TLS Secret in the ingress gateway namespace. | `""` |
+| `gateway.tls.ecdhCurves` | The only key exchanges that the gateway accepts, such as `X25519MLKEM768` and `P-384`. If empty, use the defaults of Istio. | `[]` |
 | `networkPolicy.enabled` | Enforce network ingress restrictions in addition to Istio policies. | `true` |
 | `networkPolicy.gatewayPodSelector` | Pod labels for the gateway and ingress policy. | `{istio: ingressgateway}` |
 | `networkPolicy.prometheusPodSelector` | Prometheus pod labels. | `{app.kubernetes.io/name: prometheus}` |

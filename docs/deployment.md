@@ -143,6 +143,16 @@ Set `HEMLOCK_HTTPS_CERTIFICATE_FILE` and `HEMLOCK_HTTPS_CERTIFICATE_KEY_FILE` to
 
 This port refuses requests with more than 8 KiB or 32 lines of headers ([CONF-28](parity/conflicts.md#conf-28-large-request-heads-on-the-https-port)). Browsers with Kerberos tickets of Active Directory and clients with ML-DSA tokens can send more. Port 8080 has the limits of Keycloak, so put a gateway in front of it for them.
 
+### Prepare for quantum computers
+
+Whoever records encrypted traffic today can decrypt it once a large quantum computer exists. A hybrid key exchange such as `X25519MLKEM768` prevents that. Signatures are less urgent, because nobody can forge them later for a login of today.
+
+- **Gateway.** [Istio offers `X25519MLKEM768` by default](https://istio.io/latest/blog/2026/pqc-update/) from version 1.32, and still accepts older key exchanges. To refuse those, set `gateway.tls.ecdhCurves={X25519MLKEM768,P-384}` in the chart. That locks out clients that know neither, among them `hemlock apply`. The setting is [`ecdhCurves`](https://istio.io/latest/docs/reference/config/networking/gateway/#ServerTLSSettings) of the Istio `Gateway`. For all gateways at once, use [`meshConfig.tlsDefaults.ecdhCurves`](https://istio.io/latest/docs/reference/config/istio.mesh.v1alpha1/#MeshConfig-TLSConfig-ecdh_curves).
+- **Traffic between pods.** Istio has no list of key exchanges for mutual TLS in the mesh. Only the policy [`COMPLIANCE_POLICY=pqc`](https://istio.io/latest/docs/reference/commands/pilot-discovery/#compliance-policy) refuses the older ones. It also limits the gateways to `X25519MLKEM768`, whatever their own setting says.
+- **Certificates of the mesh.** Give Istio [your own certificate authority](https://istio.io/latest/docs/tasks/security/cert-management/plugin-ca-cert/) with a P-384 key.
+- **Hemlock's own connections.** Port 8443 and calls to databases, directories, mail servers and other servers use only X25519 or P-256 until Blood offers more. Every server that Hemlock calls must accept one of the two, so keep one in `ssl_groups` of PostgreSQL.
+- **Tokens.** New realms sign with a 2,048-bit RSA key. For more, add a larger RSA key or an [ML-DSA key](parity/decisions.md#post-quantum-cryptography) to the realm. Check first that every client can verify it.
+
 ### Reach other servers
 
 Hemlock calls other servers for identity providers, logout, keys of clients and traces. It trusts the certificate authorities of its image and those of the cluster. The settings start with `HEMLOCK_SPI_CONNECTIONS_HTTP_CLIENT__DEFAULT__`, like the options of Keycloak:
