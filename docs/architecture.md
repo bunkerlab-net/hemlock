@@ -226,9 +226,13 @@ There is one binary and one image, `hemlock`. It is the server and the admin too
 | `apply` | Configuration as code: brings a server to the state of the given files, with the options of keycloak-config-cli | Admin API |
 | `bootstrap-admin` | Creates a temporary administrator | Database |
 | `admin` | The commands of `kcadm.sh` | Admin API |
+| `registration` | The commands of `kcreg.sh` | Client registration |
+| `show-config` | Prints the settings that count, without secrets | Nothing |
+| `update-compatibility` | Tells whether replicas can be replaced one after the other | Nothing |
+| `completion` | Prints a script for bash, zsh or fish | Nothing |
 | `openapi` | Prints the API description | Nothing |
 
-`start`, `apply` and `openapi` work today. The others arrive with the packages that do the work. The server reads its settings from the environment only, and `hemlock start --help` lists them. `hemlock apply` takes its options from the places that keycloak-config-cli reads, which [its page](../packages/suture/README.md) lists.
+[The page of `scalpel`](../packages/scalpel/README.md) tells about most of them. The server reads its settings from the environment only, and `hemlock start --help` lists them. `hemlock apply` takes its options from the places that keycloak-config-cli reads, which [its page](../packages/suture/README.md) lists.
 
 ## API description
 

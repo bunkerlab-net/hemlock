@@ -85,7 +85,15 @@ The first replica that starts on an empty database creates the realm `master`. S
 | `HEMLOCK_BOOTSTRAP_ADMIN_USERNAME` and `HEMLOCK_BOOTSTRAP_ADMIN_PASSWORD` | `temp-admin`, and no password | A user with all rights |
 | `HEMLOCK_BOOTSTRAP_ADMIN_CLIENT_ID` and `HEMLOCK_BOOTSTRAP_ADMIN_CLIENT_SECRET` | `temp-admin`, and no secret | A client with all rights, for scripts |
 
-In the cluster, put them in a Secret and set `extraEnvVarsSecret` to its name. Hemlock ignores them on every later start, so remove the Secret after the first one. Both accounts are temporary: replace them with accounts of your own.
+If nobody can log in any more, add an administrator at any time. The command needs only the database, so it also works beside a running server:
+
+```sh
+kubectl exec -it deploy/hemlock -- hemlock bootstrap-admin user --username rescue
+```
+
+It asks for the password. In a script, name variables instead: `--password:env PASSWORD --no-prompt`. `hemlock bootstrap-admin service` adds a client with a secret in place of a user.
+
+For the first start in the cluster, put the variables in a Secret and set `extraEnvVarsSecret` to its name. Hemlock ignores them on every later start, so remove the Secret after the first one. Both accounts are temporary: replace them with accounts of your own.
 
 ## Bring your realms from Keycloak
 
@@ -106,17 +114,40 @@ hemlock export --dir backup --realm shop --users different_files --users-per-fil
 
 `hemlock start --import-realm`, or `HEMLOCK_IMPORT_REALM=true`, imports the files in `HEMLOCK_IMPORT_DIR` (`data/import`) at the start and skips realms that exist. In these files `${NAME:default}` takes the value of the environment variable `NAME`.
 
+## Work with the admin API from a shell
+
+`hemlock admin` has the commands of `kcadm.sh`, and `hemlock registration` those of `kcreg.sh`. Scripts work when you change the name of the program:
+
+```sh
+hemlock admin config credentials --server https://id.example.org --realm master --user admin
+hemlock admin update realms/shop -s registrationAllowed=true
+```
+
+Trust stores and keys have to be PEM files, and `--insecure` is refused. [The page of `scalpel`](../packages/scalpel/README.md) lists all differences. For completion in bash, run `source <(hemlock completion)`; `hemlock completion zsh` and `fish` work too.
+
 ## Change the settings
 
-Hemlock reads its settings from environment variables. `hemlock start --help` lists them all with their defaults. Most have the name of the Keycloak option: `--http-port` becomes `HEMLOCK_HTTP_PORT`. The [parity list](parity/configuration.md) shows every Keycloak option and its replacement.
+Hemlock reads its settings from environment variables. `hemlock start --help` lists them all with their defaults, `hemlock show-config` prints those that count now, and `hemlock start --dry-run` checks them and starts nothing. Most have the name of the Keycloak option: `--http-port` becomes `HEMLOCK_HTTP_PORT`. The [parity list](parity/configuration.md) shows every Keycloak option and its replacement.
 
 - Hemlock doesn't start if a `HEMLOCK_*` name is unknown, or if a setting has no effect without another one. This way a spelling mistake can't switch off a protection.
 - `HEMLOCK_HOSTNAME` is required, because links and the `iss` claim of tokens contain it. For tests, set `HEMLOCK_HOSTNAME_STRICT=false` instead, and Hemlock uses the host name of the request.
+- `HEMLOCK_PROFILE=dev` is for trying things: unless you set them, the database is `sqlite:hemlock.sqlite` and `HEMLOCK_HOSTNAME_STRICT` is false.
 - `HEMLOCK_FEATURES` and `HEMLOCK_FEATURES_DISABLED` take the feature names of Keycloak. `HEMLOCK_FEATURE_<NAME>` takes `enabled`, `disabled` or a version. The [feature list](parity/features.md) shows what works. Hemlock doesn't start if you turn on a feature that it doesn't have yet.
 - With `HEMLOCK_HTTP_ACCESS_LOG_ENABLED=true`, Hemlock logs each public request. The log never contains query strings, cookies, credentials or bodies.
 - `HEMLOCK_HOSTNAME_DEBUG=true` adds the page `/realms/<realm>/hostname-debug`, which shows how Hemlock sees its URLs. It shows request headers and settings to everyone, so turn it off again.
 
 In the cluster, put such variables in a ConfigMap and set `extraEnvVarsCM` to its name.
+
+### Find out if an update can roll
+
+Before you update, describe the replicas that run now. Then compare the new version, with the new settings, with that description:
+
+```sh
+hemlock update-compatibility metadata --file old.json
+hemlock update-compatibility check --file old.json
+```
+
+The second command ends with 0 if replicas can be replaced one after the other, and with 3 if all have to stop first. That is so for another major or minor version, another schema of the database, and features that no two replicas may disagree about.
 
 ### Trust a reverse proxy
 
