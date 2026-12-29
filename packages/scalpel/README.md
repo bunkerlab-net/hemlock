@@ -21,7 +21,7 @@ hemlock registration create -s clientId=shop -t "$TOKEN"
 - Requests go through `cannula`. The proxy variables, `HEMLOCK_TRUSTSTORE_PATHS` and the `HEMLOCK_SPI_CONNECTIONS_HTTP_CLIENT__DEFAULT__*` settings count here too. Without them a command waits up to 10 minutes for the next part of an answer, and an answer can have 1 GB.
 - `hemlock admin` also takes a full URL in place of a path. It has to be on the server of the session or on the one of `--admin-root`, unless you send your own `Authorization` header.
 
-`scripts/compare-scalpel.sh` runs the same commands with both programs, each against its own server, and compares everything.
+`scripts/compare-scalpel.sh` runs the same commands with both programs, each against its own server, and compares everything. `scripts/compare-exports.sh` does the same for `hemlock export` and `hemlock import`, with the same files for both.
 
 ## Differences
 
