@@ -1,0 +1,105 @@
+/// Definitions and their effects through the admin API, including the workflows listener.
+namespace assay
+
+priv const WORKFLOWS: str = "/workflows"
+
+priv fn step_id(r: Reply, index: u64) -> str {
+    let .Some(steps) = r.json.get_view("steps") else { return "" }
+    let .Some(step) = steps.at_view(index) else { return "" }
+    member(step, "id")
+}
+
+/// Both servers start a workflow asynchronously. Compare the observable state, not the poll count.
+priv fn wait_for_workflow(mut s: Sample, path: str, text: str) needs { http.Client, std.sys.Clock } {
+    for i in 0..80u64 {
+        if i != 0 { std.sys.Clock.sleep(std.time.Duration { ns: 50_000_000 }) }
+        if s.exchange(read(path)) is .Ok(reply) && reply.json.encode().contains(text) { return }
+    }
+    s.stain.put("waiting for $text at $path", .Fault("workflow did not reach the expected state"))
+}
+
+pub fn workflows(mut s: Sample) needs { http.Client, std.sys.Clock } {
+    s.see("empty", read(WORKFLOWS))
+    for body in [r#"{}"#, r#"{"name":"empty"}"#, r#"{"name":"unknown","steps":[{"uses":"absent"}]}"#,
+        r#"{"name":"mixed","steps":[{"uses":"disable-client"},{"uses":"delete-user"}]}"#,
+        r#"{"name":"cycle","steps":[{"uses":"disable-user"},{"uses":"restart"}]}"#,
+        r#"{"name":"unknown","on":"missing","steps":[{"uses":"delete-user"}]}"#] {
+        s.see("invalid $body", create(WORKFLOWS, body))
+    }
+    let ada = s.send("find ada", read("/users").with_query("username", "ada")).item("username", "ada", "id")
+    let body = r#"{"name":"Trial", "on":"user-authenticated(assay-web)","concurrency":{"cancel-in-progress":"user-role-granted","restart-in-progress":"true"},
+        "steps":[{"uses":"notify-user","after":"2d","with":{"subject":"Expiry","message":"Hello"}},{"uses":"disable-user","after":"1d"},{"uses":"restart","with":{"position":0}}]}"#
+    let id = s.send("new", create(WORKFLOWS, body)).new_id()
+    let path = "$WORKFLOWS/$id"
+    s.see("duplicate name", create(WORKFLOWS, body))
+    let got = s.send("read", read(path))
+    s.see("without ids", read("$path?includeId=false"))
+    s.see("by substring", read("$WORKFLOWS?search=RIA&first=0&max=1"))
+    s.see("exact", read("$WORKFLOWS?exact=true&search=trial"))
+    s.see("unknown workflow", read("$WORKFLOWS/missing"))
+    s.see("missing resource", create("$path/activate/USERS/absent", ""))
+    s.see("start", create("$path/activate/USERS/$ada?notBefore=100000ms", ""))
+    let pending = "$WORKFLOWS/scheduled/$ada"
+    wait_for_workflow(mut s, pending, "PENDING")
+    s.see("pending", read(pending).generates("scheduled-at"))
+    s.see("change trigger", update(path, body.replace("assay-web", "new")))
+    s.see("change while scheduled", update(path, body.replace("Trial", "Second")))
+    s.see("incomplete migration", create("$WORKFLOWS/migrate", ""))
+    s.see("move", create("$WORKFLOWS/migrate", "").with_query("from", step_id(got, 0)).with_query("to", step_id(got, 1)))
+    wait_for_workflow(mut s, pending, "COMPLETED")
+    s.see("after move", read(pending).generates("scheduled-at"))
+    s.see("stop", create("$path/deactivate/USERS/$ada", "{}"))
+    s.see("no pending steps", read(pending))
+    s.see("remove", remove(path))
+    let yaml = "name: Sweep\nenabled: false\nschedule:\n  after: 1d\n  batch-size: 10\nsteps:\n  - uses: disable-user\n"
+    let sweep = s.send("YAML", post("$ADMIN/workflows").as_admin().with_body("application/yaml", yaml)).new_id()
+    s.see("schedule", read("$WORKFLOWS/$sweep"))
+    s.see("remove schedule", remove("$WORKFLOWS/$sweep"))
+    workflow_users(mut s)
+    workflow_clients(mut s)
+}
+
+priv fn workflow_users(mut s: Sample) needs { http.Client, std.sys.Clock } {
+    s.see("prepare role", create("/roles", r#"{"name":"workflow-role"}"#))
+    let group = s.send("prepare group", create("/groups", r#"{"name":"workflow-group"}"#)).new_id()
+    s.see("prepare provider", create("/identity-provider/instances", broker("workflow-idp", "oidc", ",\"issuer\": \"https://a.assay.test\"")))
+    let id = s.send("on registration", create(WORKFLOWS, r#"{"name":"Welcome","on":"user-created","steps":[
+        {"uses":"set-user-attribute","with":{"colour":["red","blue"]}}, {"uses":"add-required-action","with":{"action":"UPDATE_PASSWORD"}},
+        {"uses":"grant-role","with":{"role":"workflow-role"}}, {"uses":"join-group","with":{"group":"/workflow-group"}}]}"#)).new_id()
+    let user = s.send("create member", create("/users", r#"{"username":"trial-member","enabled":true}"#)).new_id()
+    let path = "/users/$user"
+    wait_for_workflow(mut s, "$path/groups", "workflow-group")
+    s.see("after registration", read(path))
+    s.see("granted", read("$path/role-mappings/realm"))
+    s.see("joined", read("$path/groups"))
+    s.see("remove registration", remove("$WORKFLOWS/$id"))
+    s.see("link", create("$path/federated-identity/workflow-idp", r#"{"identityProvider":"workflow-idp","userId":"a","userName":"a"}"#))
+    s.see("configure mail base", update("", r#"{"attributes":{"frontendUrl":"https://example.test"}}"#))
+    let revoke = s.send("all conditions", create(WORKFLOWS, r#"{"name":"Depart","if":"has-role(workflow-role) and is-member-of(/workflow-group) and has-user-attribute(colour:red,blue) and has-identity-provider-link(workflow-idp)","steps":[
+        {"uses":"notify-user"},{"uses":"invite-user","with":{"actions":["UPDATE_PASSWORD","VERIFY_EMAIL"]}},
+        {"uses":"remove-required-action","with":{"action":"UPDATE_PASSWORD"}}, {"uses":"remove-user-attribute","with":{"attribute":"colour"}},
+        {"uses":"revoke-role","with":{"role":"workflow-role"}}, {"uses":"leave-group","with":{"group":"/workflow-group"}},
+        {"uses":"unlink-user","with":{"idp":"*"}}, {"uses":"disable-user"}]}"#)).new_id()
+    s.see("activate departure", create("$WORKFLOWS/$revoke/activate/USERS/$user", ""))
+    wait_for_workflow(mut s, path, "\"enabled\":false")
+    s.see("after departure", read(path))
+    for tail in ["groups", "role-mappings/realm", "federated-identity"] { s.see("after departure $tail", read("$path/$tail")) }
+    s.see("change to deletion", update("$WORKFLOWS/$revoke", r#"{"name":"Remove","steps":[{"uses":"delete-user"}]}"#))
+    s.see("delete account", create("$WORKFLOWS/$revoke/activate/USERS/$user", ""))
+    wait_for_workflow(mut s, path, "User not found")
+    s.see("gone", read(path))
+    s.see("remove deletion", remove("$WORKFLOWS/$revoke"))
+    s.see("remove group", remove("/groups/$group"))
+}
+
+priv fn workflow_clients(mut s: Sample) needs { http.Client, std.sys.Clock } {
+    let id = s.send("on client creation", create(WORKFLOWS, r#"{"name":"Pause","on":"client-created","steps":[{"uses":"disable-client"}]}"#)).new_id()
+    let client = s.send("create client", create("/clients", r#"{"clientId":"workflow-client","enabled":true}"#)).new_id()
+    wait_for_workflow(mut s, "/clients/$client", "\"enabled\":false")
+    s.see("paused", read("/clients/$client"))
+    s.see("change to client deletion", update("$WORKFLOWS/$id", r#"{"name":"Retire","steps":[{"uses":"delete-client"}]}"#))
+    s.see("retire", create("$WORKFLOWS/$id/activate/CLIENTS/$client", ""))
+    wait_for_workflow(mut s, "/clients?clientId=workflow-client", "[]")
+    s.see("retired", read("/clients?clientId=workflow-client"))
+    s.see("remove retirement", remove("$WORKFLOWS/$id"))
+}

@@ -119,6 +119,7 @@ are those of Keycloak's action tokens.
 | For an address (`duty_email.blood`) | In the request, outside of a transaction. If that fails, the page says so |
 | For a forgotten password | Later. The request stores what somebody typed, and does the same for every name |
 | Of the event listener `email` | Later. The mail is stored in the transaction of the event |
+| For a workflow | Later. The step queues a notice or invitation. The courier signs the invitation link when it sends the mail. |
 | For an administrator (`order.blood`) | In the request, with Keycloak's status and text if it fails |
 
 `courier.deliver` sends one mail that waits, and `heart` calls it in the background. A row in the database never holds a

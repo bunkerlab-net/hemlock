@@ -130,6 +130,18 @@ Role mappings on an organization group list only the roles that the administrato
 To change the mappings, the administrator must be able to manage the organization and assign the roles.
 `GET /organizations/{org-id}/invitations` lists invitations without the links that recipients use to join.
 
+## Workflow administration
+
+Only a realm administrator can manage workflows. A workflow can assign roles and delete users or clients. Check its conditions before you enable it.
+
+Use `/workflows` below the realm URL. List definitions with `GET`, create one with `POST`, and read, change or delete a definition at `/workflows/{id}`. Use `application/json` or `application/yaml`. To copy a definition without IDs, use `?includeId=false`.
+
+- Set `on` to an event such as `user-authenticated(portal)`. Under `concurrency`, set `cancel-in-progress` or `restart-in-progress` to the event that cancels or restarts a pending workflow.
+- Use `if` to restrict a workflow to users. Combine `has-role(editor)`, `is-member-of(/staff)`, `has-user-attribute(region:west)` and `has-identity-provider-link(provider)` with `and`, `or`, `not` and parentheses.
+- For a periodic scan, set `schedule.after` and `schedule.batch-size`. To delay an individual step, set its `after`, for example to `7d`. A final `restart` step can repeat a sequence that contains a delay.
+- To start one execution, post to `/workflows/{id}/activate/{type}/{resourceId}`. The type is `USERS` or `CLIENTS`. Use `deactivate` instead of `activate` to cancel it.
+- When a step has pending executions, move them with `POST /workflows/migrate?from={stepId}&to={stepId}` before you change the sequence.
+
 ## What is not there yet
 
 - Users: links to a user store.

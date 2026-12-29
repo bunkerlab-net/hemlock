@@ -142,6 +142,8 @@ Locations can be paths, Ant patterns such as `realms/**/*.yaml`, `http:` and `ht
 
 With `import.var-substitution.enabled=true`, `$(NAME)` is replaced by an option or an environment variable. These lookups work: `env`, `file`, `base64Encoder`, `base64Decoder`, `urlEncoder`, `urlDecoder`, `xmlEncoder`, `xmlDecoder`, `date`, `properties`, `sys`, `localhost`, `loopbackAddress` and `xml`. `dns` and `url` are off, as in the original.
 
+List workflow definitions under `workflows`. Use the same names for events, conditions and steps as in the [admin API](../serum/README.md#workflow-administration). In YAML, `on` is a field name and doesn't need quotes.
+
 ## Differences from the original
 
 Refused, because ignoring them would do something other than what was asked:

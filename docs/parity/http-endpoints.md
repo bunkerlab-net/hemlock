@@ -686,15 +686,15 @@ The API accepts the current version without a prefix or with `/v1alpha1`. Organi
 
 | ID | Method | Path | Does | Parameters | Permission | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|---|
-| HTTP-WF-01 | POST | `/admin/realms/{realm}/workflows` | Create workflow |  | realm-admin | `services/src/main/java/org/keycloak/workflow/admin/resource/WorkflowsResource.java` `create` | default | serum | missing |
+| HTTP-WF-01 | POST | `/admin/realms/{realm}/workflows` | Create workflow |  | realm-admin | `services/src/main/java/org/keycloak/workflow/admin/resource/WorkflowsResource.java` `create` | default | serum | done |
 | HTTP-WF-02 | GET | `/admin/realms/{realm}/workflows` | List workflows | `search`, `exact`, `first`, `max` | realm-admin | `services/src/main/java/org/keycloak/workflow/admin/resource/WorkflowsResource.java` `list` | default | serum | missing |
-| HTTP-WF-03 | GET | `/admin/realms/{realm}/workflows/scheduled/{resource-id}` | List scheduled workflows for resource |  | realm-admin | `services/src/main/java/org/keycloak/workflow/admin/resource/WorkflowsResource.java` `getScheduledWorkflows` | default | serum | missing |
+| HTTP-WF-03 | GET | `/admin/realms/{realm}/workflows/scheduled/{resource-id}` | List scheduled workflows for resource |  | realm-admin | `services/src/main/java/org/keycloak/workflow/admin/resource/WorkflowsResource.java` `getScheduledWorkflows` | default | serum | done |
 | HTTP-WF-04 | POST | `/admin/realms/{realm}/workflows/migrate` | Migrate scheduled resources from one step to another | `from`, `to` | realm:manage | `services/src/main/java/org/keycloak/workflow/admin/resource/WorkflowsResource.java` `migrate` | default | serum | missing |
-| HTTP-WF-05 | DELETE | `/admin/realms/{realm}/workflows/{id}` | Delete workflow |  | realm-admin | `services/src/main/java/org/keycloak/workflow/admin/resource/WorkflowResource.java` `delete` | default | serum | missing |
-| HTTP-WF-06 | PUT | `/admin/realms/{realm}/workflows/{id}` | Update workflow |  | realm-admin | `services/src/main/java/org/keycloak/workflow/admin/resource/WorkflowResource.java` `update` | default | serum | missing |
-| HTTP-WF-07 | GET | `/admin/realms/{realm}/workflows/{id}` | Get workflow | `includeId` | realm-admin | `services/src/main/java/org/keycloak/workflow/admin/resource/WorkflowResource.java` `toRepresentation` | default | serum | missing |
-| HTTP-WF-08 | POST | `/admin/realms/{realm}/workflows/{id}/activate/{type}/{resourceId}` | Activate workflow for resource | `notBefore` | realm-admin | `services/src/main/java/org/keycloak/workflow/admin/resource/WorkflowResource.java` `activate` | default | serum | missing |
-| HTTP-WF-09 | POST | `/admin/realms/{realm}/workflows/{id}/deactivate/{type}/{resourceId}` | Deactivate workflow for resource |  | realm-admin | `services/src/main/java/org/keycloak/workflow/admin/resource/WorkflowResource.java` `deactivate` | default | serum | missing |
+| HTTP-WF-05 | DELETE | `/admin/realms/{realm}/workflows/{id}` | Delete workflow |  | realm-admin | `services/src/main/java/org/keycloak/workflow/admin/resource/WorkflowResource.java` `delete` | default | serum | done |
+| HTTP-WF-06 | PUT | `/admin/realms/{realm}/workflows/{id}` | Update workflow |  | realm-admin | `services/src/main/java/org/keycloak/workflow/admin/resource/WorkflowResource.java` `update` | default | serum | done |
+| HTTP-WF-07 | GET | `/admin/realms/{realm}/workflows/{id}` | Get workflow | `includeId` | realm-admin | `services/src/main/java/org/keycloak/workflow/admin/resource/WorkflowResource.java` `toRepresentation` | default | serum | done |
+| HTTP-WF-08 | POST | `/admin/realms/{realm}/workflows/{id}/activate/{type}/{resourceId}` | Activate workflow for resource | `notBefore` | realm-admin | `services/src/main/java/org/keycloak/workflow/admin/resource/WorkflowResource.java` `activate` | default | serum | done |
+| HTTP-WF-09 | POST | `/admin/realms/{realm}/workflows/{id}/deactivate/{type}/{resourceId}` | Deactivate workflow for resource |  | realm-admin | `services/src/main/java/org/keycloak/workflow/admin/resource/WorkflowResource.java` `deactivate` | default | serum | done |
 
 ## Admin API: console extension
 

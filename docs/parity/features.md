@@ -78,7 +78,7 @@ How Keycloak decides what is on:
 | FEAT-62 | `logout-all-sessions:v1` | `LOGOUT_ALL_SESSIONS_V1` | Logout all sessions logs out only regular sessions. | DEPRECATED | 1 | off |  | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | deprecated | serum | missing |
 | FEAT-63 | `rolling-updates:v1` | `ROLLING_UPDATES_V1` | Rolling Updates. | DEPRECATED | 1 | off |  | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | deprecated | scalpel | missing |
 | FEAT-64 | `rolling-updates:v2` | `ROLLING_UPDATES_V2` | Rolling Updates for patch releases. | DEFAULT | 2 | on |  | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | default | scalpel | missing |
-| FEAT-65 | `workflows:v1` | `WORKFLOWS` | Workflows. | DEFAULT | 1 | on |  | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | default | plasma | missing |
+| FEAT-65 | `workflows:v1` | `WORKFLOWS` | Workflows. | DEFAULT | 1 | on |  | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | default | plasma | done |
 | FEAT-66 | `log-mdc:v1` | `LOG_MDC` | Mapped Diagnostic Context (MDC) information in logs. | DEFAULT | 1 | on |  | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | default | pulse | done |
 | FEAT-67 | `db-tidb:v1` | `DB_TIDB` | TiDB database type. | EXPERIMENTAL | 1 | off |  | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | experimental | marrow | missing |
 | FEAT-68 | `ssf:v1` | `SSF` | Shared Signals Framework. | EXPERIMENTAL | 1 | off |  | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | experimental | capillary | missing |

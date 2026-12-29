@@ -22,6 +22,7 @@ Hemlock is at an early stage and is not ready for production. There is no releas
 | Realm files | `hemlock import`, `hemlock export` and `start --import-realm` for whole realms, also from older Keycloak versions. `hemlock apply` with files for keycloak-config-cli, for the objects that the admin API covers | Logins with imported social identity providers |
 | User directories | Users, groups and roles from LDAP directories, changes that go back to them, and syncs on request and on schedule. Kerberos tickets and passwords | LDAP referrals, SSSD |
 | Organizations | Realm files, members, groups, roles, providers, invitations, identity-first login, account API and token scopes | Account console |
+| [Workflows](#workflows) | Admin API, realm files, events and scheduled steps for users and clients | Admin console pages |
 | Authorization services | Resources, scopes, policies, permissions, evaluation and settings through the [admin API](packages/serum/README.md#authorization-services) and realm files. [UMA 2.0](packages/vein/README.md#uma-20) tickets, grants and protection API. [AuthZEN](packages/vein/README.md#authzen) evaluation with `HEMLOCK_FEATURES=authzen` | |
 
 At each start, Hemlock logs the features that Keycloak has on by default and Hemlock doesn't have yet. The [parity list](docs/parity/README.md) has the status of every endpoint, option and feature.
@@ -93,6 +94,21 @@ Registration leaves the address unverified. Enable `verifyEmail` in the realm to
 Clients can request `organization` for one membership, `organization:alias` for a named one or `organization:*` for all enabled memberships.
 A refresh keeps the selected membership. After the user leaves that organization, the client must ask the user to sign in again.
 Use `GET /realms/{realm}/account/organizations` with the user's access token to list memberships.
+
+## Workflows
+
+As a realm administrator, send a workflow as JSON or YAML to `POST /admin/realms/{realm}/workflows`. For example, to ask new users to set up a one-time password at their next login, send this body with `Content-Type: application/yaml`:
+
+~~~yaml
+name: Set up a second factor
+on: user-created
+steps:
+  - uses: add-required-action
+    with:
+      action: CONFIGURE_TOTP
+~~~
+
+Workflows run in the background. To see which steps are pending for a user, call `GET /admin/realms/{realm}/workflows/scheduled/{user-id}` with the user's internal ID. See [Workflow administration](packages/serum/README.md#workflow-administration) for conditions, delays and cancellation.
 
 ## Settings
 

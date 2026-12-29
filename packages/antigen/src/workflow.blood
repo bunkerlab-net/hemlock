@@ -1,0 +1,60 @@
+/// Delivery of workflow notices and invitations from the transactional mailbox.
+namespace antigen.courier
+
+priv fn notice(realm: plasma.Realm, user: plasma.User, step: plasma.WorkflowStep, job: marrow.workflow.Letter) -> skin.Mail {
+    let key = match job.next { "disable-user" => "accountDisableNotification", "delete-user" => "accountDeleteNotification", _ => "accountNotification" }
+    let subject = step.first("subject") ?? ""
+    let message = step.first("message") ?? ""
+    let body: skin.WorkflowText = if message.trim().is_empty() { .Key { key: "${key}Body" } } else {
+        let facts: Vec<(str, str)> = [("realm.name", job.realm.clone()), ("workflow.daysUntilNextStep", "${job.days}")]
+        if realm.display_name is .Some(name) { facts.push(("realm.displayName", name.clone())) }
+        if user.first_name is .Some(name) { facts.push(("user.firstName", name.clone())) }
+        if user.last_name is .Some(name) { facts.push(("user.lastName", name.clone())) }
+        if user.username is .Some(name) { facts.push(("user.username", name.clone())) }
+        if user.email is .Some(email) { facts.push(("user.email", email.clone())) }
+        if user.attributes is .Some(attributes) {
+            attributes.for_each { name, values => if !values.is_empty() { facts.push(("user.$name", values[0].clone())) } }
+        }
+        .Own { text: message.clone(), facts }
+    }
+    .Workflow { subject: if subject.trim().is_empty() { "${key}Subject" } else { subject }, text: body, days: job.days, reason: step.first("reason") ?? "inactivity", addressee: user.first_name.clone() ?? user.username.clone() ?? "" }
+}
+
+priv fn invitation(estate: hilum.Estate, user: plasma.User, step: plasma.WorkflowStep, job: marrow.workflow.Letter) -> Option<skin.Mail> needs { Tools } fails { sql.Error } {
+    if !(user.enabled ?? false) || user.email.is_none() { return .None }
+    let client_id = step.first("client-id") ?? "account"
+    let .Some(client) = marrow.client.find_by_client_id(estate.id, client_id)? else { return .None }
+    if !(client.enabled ?? false) { return .None }
+    let attributes = estate.realm.attributes ?? std.BTreeMap.new()
+    let base = aorta.BaseUrl.parse((attributes.get_cloned("frontendUrl") ?? .None) ?? job.hostname.clone()) catch { _ => return .None }
+    let segment = ""
+    std.url.encode_component(mut segment, estate.name)
+    let issuer = base.join("realms/$segment")
+    let actions = step.values("actions")
+    if actions.is_empty() { actions = ["UPDATE_PASSWORD", "VERIFY_EMAIL"] }
+    if actions.any({ action => antigen.duty.Kind.of(action).is_none() }) { return .None }
+    let seconds = (estate.realm.action_token_generated_by_admin_lifespan ?? 43_200).to_i64()
+    let now = stem.key.wall_ms()
+    let link = antigen.link.Link {
+        kind: antigen.link.EXECUTE.clone(), user_id: job.user_id.clone(), expires_at: now / 1000 + seconds, client_id: .Some(client_id),
+        email: user.email.clone(), actions: actions.clone(), redirect_uri: step.first("redirect-uri"),
+    }
+    let .Some(sealed) = seal(estate, link, issuer, now)? else { return .None }
+    let .Some(address) = antigen.link.mail_link(antigen.link.address(issuer, sealed, []), seconds) else { return .None }
+    .Some(.ExecuteActions { link: address, actions })
+}
+
+fn send_workflow(estate: hilum.Estate, job: marrow.workflow.Letter) -> Outcome needs { Tools } fails { sql.Error } {
+    let step = plasma.decode_stored<plasma.WorkflowStep>(job.step) catch { _ => return .Over }
+    let .Some(user) = marrow.user.find(estate.id, job.user_id)? else { return .Over }
+    let mail = if step.uses == .Some("invite-user") { invitation(estate, user, step, job)? ?? return .Over } else {
+        let mail = notice(estate.realm, user, step, job)
+        if step.first("to") is .Some(address) && !address.trim().is_empty() { user.email = .Some(address) }
+        mail
+    }
+    if plasma.java.is_blank(user.email ?? "") { return .Over }
+    match try syringe.send(estate.realm, user, mail, syringe.Occasion {}) {
+        .Err(fault) if fault.may_work_later() && !fault.is_unsure() => .Later,
+        _ => .Over,
+    }
+}

@@ -1,0 +1,170 @@
+/// Only a realm administrator can choose the resources and actions of a workflow.
+namespace serum
+
+const WORKFLOW_DOORS: [Door; 9] = [
+    Door { act: .ListWorkflows, method: .Get, path: "/realms/{realm}/workflows", need: .RealmAdmin, gene: .Some(.Workflows), deed: .Look, summary: "Lists workflows by name", query: "search exact first max", gives: .Many("Workflow") },
+    Door { act: .CreateWorkflow, method: .Post, path: "/realms/{realm}/workflows", need: .RealmAdmin, gene: .Some(.Workflows), deed: .Change, summary: "Creates a workflow", takes: .One("Workflow"), gives: .Place },
+    Door { act: .ScheduledWorkflows, method: .Get, path: "/realms/{realm}/workflows/scheduled/{resource-id}", need: .RealmAdmin, gene: .Some(.Workflows), deed: .Look, summary: "Lists the scheduled steps for one user or client", gives: .Many("Workflow") },
+    Door { act: .MigrateWorkflows, method: .Post, path: "/realms/{realm}/workflows/migrate", need: .RealmAdmin, gene: .Some(.Workflows), deed: .Change, summary: "Moves pending executions between two steps", query: "from to" },
+    Door { act: .GetWorkflow, method: .Get, path: "/realms/{realm}/workflows/{id}", need: .RealmAdmin, gene: .Some(.Workflows), deed: .Look, summary: "Reads a workflow", query: "includeId", gives: .One("Workflow") },
+    Door { act: .UpdateWorkflow, method: .Put, path: "/realms/{realm}/workflows/{id}", need: .RealmAdmin, gene: .Some(.Workflows), deed: .Change, summary: "Changes a workflow", takes: .One("Workflow") },
+    Door { act: .DeleteWorkflow, method: .Delete, path: "/realms/{realm}/workflows/{id}", need: .RealmAdmin, gene: .Some(.Workflows), deed: .Change, summary: "Removes a workflow and its pending steps" },
+    Door { act: .ActivateWorkflow, method: .Post, path: "/realms/{realm}/workflows/{id}/activate/{type}/{resourceId}", need: .RealmAdmin, gene: .Some(.Workflows), deed: .Change, summary: "Activates a workflow for a user or client", query: "notBefore" },
+    Door { act: .DeactivateWorkflow, method: .Post, path: "/realms/{realm}/workflows/{id}/deactivate/{type}/{resourceId}", need: .RealmAdmin, gene: .Some(.Workflows), deed: .Change, summary: "Cancels a pending workflow for a user or client" },
+]
+
+priv fn workflow_reply(t: Turn, move body: str) -> aorta.Reply fails { Refusal } {
+    let accept = t.stay.visit.header("Accept") ?? ""
+    if !accept.contains("application/yaml") && !accept.contains("application/x-yaml") { return show_json(move body) }
+    let tree = suture.Tissue.parse(body) catch { _ => fail broken() }
+    let reply = aorta.Reply.text(200, suture.show_yaml(tree))
+    reply.media = "application/yaml"
+    reply
+}
+
+priv fn workflow_at(all: Vec<plasma.Workflow>, id: str) -> plasma.Workflow fails { Refusal } {
+    for w in all { if (w.id ?? "") == id { return w.clone() } }
+    fail not_found("Workflow with id $id not found")
+}
+
+fn show_workflows(t: Turn) -> aorta.Reply needs { Tools } fails { Refusal, sql.Error } {
+    if t.door.act == .ScheduledWorkflows { return show(marrow.workflow.scheduled(t.realm_id(), t.slot("resource-id"))?) }
+    let all = marrow.workflow.list(t.realm_id())?
+    if t.door.act == .GetWorkflow {
+        let w = workflow_at(all, t.slot("id"))?
+        if t.maybe("includeId") == .Some(false) {
+            w.id = .None
+            let steps = w.steps.take() ?? []
+            for step in mut steps { step.id = .None }
+            w.steps = .Some(move steps)
+        }
+        return workflow_reply(t, plasma.encode(w))?
+    }
+    let page = t.page(.Some(10))?
+    let skip = page.first ?? 0
+    let left = page.max ?? 10
+    let search = t.text("search") ?? ""
+    let exact = t.flag("exact")
+    let needle = plasma.java.lower(search)
+    let result: Vec<plasma.Workflow> = []
+    for w in move all {
+        if left == 0 { break }
+        let name = w.name ?? ""
+        if !search.trim().is_empty() && !(if exact { name == search } else { plasma.java.lower(name).contains(needle) }) { continue }
+        if skip > 0 { skip -= 1; continue }
+        if left > 0 { left -= 1 }
+        result.push(move w)
+    }
+    workflow_reply(t, plasma.encode(result))?
+}
+
+priv fn read_workflow(t: Turn) -> plasma.Workflow fails { Refusal } {
+    let media = t.stay.visit.media()
+    if is_media(media, "application/yaml") || is_media(media, "application/x-yaml") {
+        let document = suture.read_workflow(t.raw()?) catch { _ => fail thrown(400, "invalid_request") }
+        let text = document.encode()
+        if has_nul(text) { fail wrong("The character U+0000 is not allowed.") }
+        return read_json<plasma.Workflow>(text, "WorkflowRepresentation")?
+    }
+    t.body<plasma.Workflow>("WorkflowRepresentation")?
+}
+
+priv fn check_invitation(t: Turn, step: plasma.WorkflowStep) needs { Tools } fails { Refusal, sql.Error } {
+    let redirect = step.first("redirect-uri")
+    let client_id = step.first("client-id")
+    if redirect.is_some() && client_id.is_none() { fail wrong("'redirect-uri' requires 'client-id' to be set") }
+    if client_id is .Some(name) {
+        let client = marrow.client.find_by_client_id(t.realm_id(), name)? ?? fail wrong("Client '$name' does not exist")
+        if redirect.is_some() && vein.redirect.resolve(vein.realm.address_of(t.stay), client, redirect, true).is_none() {
+            fail wrong("'redirect-uri' is not a valid redirect URI for client '$name'")
+        }
+    }
+    for action in step.values("actions") { if antigen.duty.Kind.of(action).is_none() { fail wrong("Invalid required action configured for 'actions'") } }
+    if t.stay.attribute("frontendUrl").is_none() && !t.stay.visit.has_frontend_url() {
+        fail wrong("invite-user requires a configured Hemlock hostname: set the realm 'frontendUrl' attribute or HEMLOCK_HOSTNAME to a full URL")
+    }
+}
+
+priv fn save_workflow(mut t: Turn, all: Vec<plasma.Workflow>, update: bool) -> aorta.Reply needs { Tools } fails { Refusal, sql.Error, std.os.Errno } {
+    let realm = t.realm_id()
+    let current = if update { workflow_at(all, t.slot("id"))? } else { plasma.Workflow {} }
+    let w = read_workflow(t)?
+    let id = if update { t.slot("id") } else { w.id.clone() ?? plasma.new_id()? }
+    w.id = .Some(id.clone())
+    if !update && marrow.component.find(realm, id)?.is_some() { fail duplicate() }
+    if all.any({ other => other.id != w.id && other.name == w.name }) { fail wrong("Workflow name must be unique. A workflow with name '${w.name ?? ""}' already exists.") }
+    plasma.workflow.validate(w) catch { plasma.workflow.Invalid { message } => fail wrong(message) }
+    let keep = update && marrow.workflow.pending(realm, id)?
+    let old = current.steps ?? []
+    let steps = w.steps.take() ?? []
+    if keep && w.on != current.on { fail wrong("Cannot update 'on' configuration when there are scheduled resources for the workflow.") }
+    let changed = "Cannot change the number or order of steps when there are scheduled resources for the workflow."
+    if keep && steps.len() != old.len() { fail wrong(changed) }
+    for i in 0..steps.len() {
+        if keep && steps[i].uses != old[i].uses { fail wrong(changed) }
+        if steps[i].uses == .Some("invite-user") { check_invitation(t, steps[i])? }
+        steps[i].id = if keep { old[i].id.clone() } else { .Some(plasma.new_id()?) }
+    }
+    w.steps = .Some(move steps)
+    marrow.workflow.save(realm, w, update, keep, wall_ms())?
+    let report = if update { t.report(.Update, .Workflow) } else { t.report_new(.Workflow, id) }
+    report.representation(move w)
+    t.record(move report)
+    if update { done() } else { t.made(id) }
+}
+
+priv fn step_owner(all: Vec<plasma.Workflow>, id: str) -> (plasma.Workflow, plasma.WorkflowStep) fails { Refusal } {
+    for w in all {
+        for step in w.steps ?? [] { if (step.id ?? "") == id { return (w.clone(), step.clone()) } }
+    }
+    fail wrong("Not a valid workflow resource: $id.")
+}
+
+priv fn migrate_workflows(mut t: Turn, all: Vec<plasma.Workflow>) -> aorta.Reply needs { Tools } fails { Refusal, sql.Error } {
+    if !t.ward.has_role(["manage-realm"]) { fail forbidden() }
+    let message = "Both 'from' and 'to' step ids must be provided for migration."
+    let source = t.text("from") ?? fail wrong(message)
+    let target = t.text("to") ?? fail wrong(message)
+    if source != target {
+        let (before, _) = step_owner(all, source)?
+        let (after, step) = step_owner(all, target)?
+        marrow.workflow.migrate(t.realm_id(), before, source, after, step, wall_ms()) catch {
+            plasma.workflow.Invalid { message } => fail wrong(message), problem => fail problem,
+        }
+    }
+    t.record(t.report(.Action, .Workflow))
+    done()
+}
+
+fn change_workflows(mut t: Turn) -> aorta.Reply needs { Tools } fails { Refusal, sql.Error, std.os.Errno } {
+    let realm = t.realm_id()
+    marrow.workflow.lock(realm)?
+    let all = marrow.workflow.list(realm)?
+    if t.door.act == .CreateWorkflow || t.door.act == .UpdateWorkflow {
+        let update = t.door.act == .UpdateWorkflow
+        return save_workflow(mut t, all, update)?
+    }
+    if t.door.act == .MigrateWorkflows { return migrate_workflows(mut t, all)? }
+    let id = t.slot("id")
+    let w = workflow_at(all, id)?
+    if t.door.act == .DeleteWorkflow {
+        let _ = marrow.component.delete(realm, id)?
+        t.record(t.report(.Delete, .Workflow))
+        return done()
+    }
+    let type = t.slot("type")
+    let resource = t.slot("resourceId")
+    let exists = match type {
+        "USERS" => marrow.user.find(realm, resource)?.is_some(),
+        "CLIENTS" => marrow.client.find(realm, resource)?.is_some(),
+        _ => fail .Thrown(aorta.Fault.not_found()),
+    }
+    if !exists { fail wrong("Resource with id $resource not found.") }
+    if t.door.act == .ActivateWorkflow {
+        if w.supports() != type { fail wrong("Resource type '$type' is not supported for this workflow (supports ${w.supports()}).") }
+        let wait = plasma.workflow.duration(t.text("notBefore") ?? "") ?? fail wrong("Invalid notBefore")
+        marrow.workflow.activate(realm, w, marrow.workflow.Event { name: "adhoc", resource }, wall_ms(), wait)?
+    } else { marrow.workflow.deactivate(realm, id, resource)? }
+    t.record(t.report(.Action, .Workflow))
+    done()
+}
