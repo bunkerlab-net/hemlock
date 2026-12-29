@@ -8,6 +8,8 @@ pub struct Postgres {
     pub most: u64 = 10,
     /// How many stay open while nobody needs them.
     pub least: u64 = 0,
+    /// How many open as soon as the tables are there.
+    pub first: u64 = 0,
     /// When an old connection makes room for a new one. 0 means never.
     pub lifetime_ms: u64 = 0,
     /// The longest wait for a connection while all are in use.
@@ -35,10 +37,12 @@ fn database_settings() -> Vec<Setting> {
         Setting { name: "HEMLOCK_DB_CONNECT_TIMEOUT", help: "Longest wait for a new connection to PostgreSQL, such as 10s", fallback: .Some("10s") },
         Setting { name: "HEMLOCK_DB_POOL_MAX_SIZE", help: "Connections to PostgreSQL that one replica opens at most", fallback: .Some("10") },
         Setting { name: "HEMLOCK_DB_POOL_MIN_SIZE", help: "Connections that stay open while nobody needs them", fallback: .Some("0") },
+        Setting { name: "HEMLOCK_DB_POOL_INITIAL_SIZE", help: "Connections that a replica opens when it starts", fallback: .Some("0") },
         Setting { name: "HEMLOCK_DB_POOL_MAX_LIFETIME", help: "Age at which a connection makes room for a new one, such as 30m. 0 means never", fallback: .Some("0") },
         Setting { name: "HEMLOCK_DB_POOL_ACQUISITION_TIMEOUT", help: "Longest wait for a connection while all are in use, such as 5s", fallback: .Some("5s") },
         Setting { name: "HEMLOCK_DB_TLS_MODE", help: "disabled, or verify-server to refuse a PostgreSQL server without a certificate for its name. By default, TLS is used if the server offers it" },
         Setting { name: "HEMLOCK_DB_TLS_TRUST_STORE_FILE", help: "PEM file with the authorities of that certificate, in place of those of the system" },
+        Setting { name: "HEMLOCK_DB_LOG_SLOW_QUERIES_THRESHOLD", help: "Milliseconds after which a database statement gets a line in the log, without its values. 0 means never", fallback: .Some("10000") },
     ]
 }
 
@@ -75,11 +79,19 @@ priv fn assembled() -> Option<str> needs { std.sys.Env } fails { Arrest } {
     .Some("postgres://${credentials()}$host:${number("HEMLOCK_DB_URL_PORT", 5432, 65_535)?}/${for_url(text("HEMLOCK_DB_URL_DATABASE") ?? "hemlock")}${if extra.is_empty() { "" } else { "?$extra" }}")
 }
 
-/// `url` with the settings that it doesn't have itself.
-priv fn completed(url: str) -> str needs { std.sys.Env } fails { Arrest } {
+/// `url` with the user and the password of the settings, as far as it has none.
+priv fn with_credentials(url: str) -> str needs { std.sys.Env } {
     let start = (url.find("://") ?? 0) + 3
     let end = start + (url[start..].find("/") ?? url.len() - start)
-    let out = if url[start..end].contains("@") { url.clone() } else { "${url[..start]}${credentials()}${url[start..]}" }
+    let at = url[start..end].rfind("@") ?? return "${url[..start]}${credentials()}${url[start..]}"
+    let password = std.sys.Env.var("HEMLOCK_DB_PASSWORD") ?? ""
+    if at == 0 || password.is_empty() || url[start..start + at].contains(":") { return url.clone() }
+    "${url[..start + at]}:${for_url(password)}${url[start + at..]}"
+}
+
+/// `url` with the settings that it doesn't have itself.
+priv fn completed(url: str) -> str needs { std.sys.Env } fails { Arrest } {
+    let out = with_credentials(url)
     let more: Vec<str> = []
     match text("HEMLOCK_DB_TLS_MODE") ?? "" {
         "" => {}
@@ -109,9 +121,11 @@ priv fn read_database() -> Database needs { std.sys.Env } fails { Arrest } {
     if !url.starts_with("postgres://") && !url.starts_with("postgresql://") { fail Arrest { message: "HEMLOCK_DB_URL must start with postgres:// or be sqlite:<path>" } }
     let most = number("HEMLOCK_DB_POOL_MAX_SIZE", 10, 10_000)?
     let least = number("HEMLOCK_DB_POOL_MIN_SIZE", 0, 10_000)?
+    let first = number("HEMLOCK_DB_POOL_INITIAL_SIZE", 0, 10_000)?
     if most == 0 || least > most { fail Arrest { message: "HEMLOCK_DB_POOL_MAX_SIZE must be at least 1 and HEMLOCK_DB_POOL_MIN_SIZE" } }
+    if first > most { fail Arrest { message: "HEMLOCK_DB_POOL_INITIAL_SIZE must be at most HEMLOCK_DB_POOL_MAX_SIZE" } }
     .Postgres(Postgres {
-        url: completed(url)?, most, least, lifetime_ms: period("HEMLOCK_DB_POOL_MAX_LIFETIME", 0)?, wait_ms: period("HEMLOCK_DB_POOL_ACQUISITION_TIMEOUT", 5000)?,
+        url: completed(url)?, most, least, first, lifetime_ms: period("HEMLOCK_DB_POOL_MAX_LIFETIME", 0)?, wait_ms: period("HEMLOCK_DB_POOL_ACQUISITION_TIMEOUT", 5000)?,
         authorities: text("HEMLOCK_DB_TLS_TRUST_STORE_FILE") ?? "",
     })
 }
@@ -131,4 +145,16 @@ fn Postgres.open(p: Postgres) -> sql.pg.Pool needs { std.sys.Net, std.sys.Dns, s
     let config = pg.Config.from_url(p.url) catch { _ => fail Arrest { message: "The HEMLOCK_DB_* settings do not make a valid PostgreSQL URL" } }
     let limits = sql.pg.PoolConfig { pg: config, max_size: p.most, min_idle: p.least, max_lifetime_ns: p.lifetime_ms * 1_000_000, acquire_timeout_ms: p.wait_ms }
     sql.pg.Pool.open(limits) catch { _ => fail Arrest { message: "The HEMLOCK_DB_* settings do not make a valid pool" } }
+}
+
+/// Opens connections before anybody needs them. If the database gives fewer, the rest open on demand.
+fn fill(pool: sql.pg.Pool, count: u64) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let held: Vec<sql.pg.Lease> = []
+    while held.len() < count {
+        match move (try pool.acquire()) {
+            .Ok(lease) => held.push(move lease),
+            .Err(_) => break,
+        }
+    }
+    for lease in move held { pool.release(move lease) }
 }
