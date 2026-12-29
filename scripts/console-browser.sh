@@ -30,7 +30,7 @@ launch() {
     # Chrome reads fd 3 and writes fd 4. Each message ends with a zero byte.
     mkfifo "$run/in" "$run/out"
     exec 5<>"$run/in" 6<>"$run/out"
-    timeout 90 "$chrome" --headless --disable-background-networking --no-first-run --no-default-browser-check --disable-renderer-backgrounding \
+    timeout "${BROWSER_TIMEOUT:-90}" "$chrome" --headless --disable-background-networking --no-first-run --no-default-browser-check --disable-renderer-backgrounding \
         --user-data-dir="$run/chrome" --remote-debugging-pipe 3<"$run/in" 4>"$run/out" 5>&- 6>&- >"$run/chrome.log" 2>&1 &
     browser_pid=$!
 }
