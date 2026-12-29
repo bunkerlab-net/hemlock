@@ -354,39 +354,39 @@ The mapper ids that start with `script-` come from JAR files and need the `scrip
 
 | ID | JWS algorithm | Key | Used for | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|
-| OIDC-SIG-01 | `RS256` | RSA | Realm and client signatures; realm default | `services/src/main/java/org/keycloak/crypto/RS256SignatureProviderFactory.java`, `services/src/main/java/org/keycloak/crypto/RS256ClientSignatureVerifierProviderFactory.java` | default | clot | missing |
-| OIDC-SIG-02 | `RS384` | RSA | Realm and client signatures | `services/src/main/java/org/keycloak/crypto/RS384SignatureProviderFactory.java`, `services/src/main/java/org/keycloak/crypto/RS384ClientSignatureVerifierProviderFactory.java` | default | clot | missing |
-| OIDC-SIG-03 | `RS512` | RSA | Realm and client signatures | `services/src/main/java/org/keycloak/crypto/RS512SignatureProviderFactory.java`, `services/src/main/java/org/keycloak/crypto/RS512ClientSignatureVerifierProviderFactory.java` | default | clot | missing |
-| OIDC-SIG-04 | `PS256` | RSA | Realm and client signatures | `services/src/main/java/org/keycloak/crypto/PS256SignatureProviderFactory.java`, `services/src/main/java/org/keycloak/crypto/PS256ClientSignatureVerifierProviderFactory.java` | default | clot | missing |
-| OIDC-SIG-05 | `PS384` | RSA | Realm and client signatures | `services/src/main/java/org/keycloak/crypto/PS384SignatureProviderFactory.java`, `services/src/main/java/org/keycloak/crypto/PS384ClientSignatureVerifierProviderFactory.java` | default | clot | missing |
-| OIDC-SIG-06 | `PS512` | RSA | Realm and client signatures | `services/src/main/java/org/keycloak/crypto/PS512SignatureProviderFactory.java`, `services/src/main/java/org/keycloak/crypto/PS512ClientSignatureVerifierProviderFactory.java` | default | clot | missing |
-| OIDC-SIG-07 | `ES256` | P-256 | Realm and client signatures | `services/src/main/java/org/keycloak/crypto/ES256SignatureProviderFactory.java`, `services/src/main/java/org/keycloak/crypto/ES256ClientSignatureVerifierProviderFactory.java` | default | clot | missing |
-| OIDC-SIG-08 | `ES384` | P-384 | Realm and client signatures | `services/src/main/java/org/keycloak/crypto/ES384SignatureProviderFactory.java`, `services/src/main/java/org/keycloak/crypto/ES384ClientSignatureVerifierProviderFactory.java` | default | clot | missing |
-| OIDC-SIG-09 | `ES512` | P-521 | Realm and client signatures | `services/src/main/java/org/keycloak/crypto/ES512SignatureProviderFactory.java`, `services/src/main/java/org/keycloak/crypto/ES512ClientSignatureVerifierProviderFactory.java` | default | clot | missing |
-| OIDC-SIG-10 | `EdDSA` | Ed25519, Ed448 | Realm and client signatures | `services/src/main/java/org/keycloak/crypto/EdDSASignatureProviderFactory.java`, `services/src/main/java/org/keycloak/crypto/EdDSAClientSignatureVerifierProviderFactory.java` | default | clot | missing |
-| OIDC-SIG-11 | `HS256` | HMAC | Client secret JWT | `services/src/main/java/org/keycloak/crypto/HS256SignatureProviderFactory.java`, `services/src/main/java/org/keycloak/crypto/HS256ClientSignatureVerifierProviderFactory.java` | default | clot | missing |
-| OIDC-SIG-12 | `HS384` | HMAC | Client secret JWT | `services/src/main/java/org/keycloak/crypto/HS384SignatureProviderFactory.java`, `services/src/main/java/org/keycloak/crypto/HS384ClientSignatureVerifierProviderFactory.java` | default | clot | missing |
-| OIDC-SIG-13 | `HS512` | HMAC | Refresh tokens and action tokens; client secret JWT | `services/src/main/java/org/keycloak/crypto/HS512SignatureProviderFactory.java`, `services/src/main/java/org/keycloak/crypto/HS512ClientSignatureVerifierProviderFactory.java` | default | clot | missing |
+| OIDC-SIG-01 | `RS256` | RSA | Realm and client signatures; realm default | `services/src/main/java/org/keycloak/crypto/RS256SignatureProviderFactory.java`, `services/src/main/java/org/keycloak/crypto/RS256ClientSignatureVerifierProviderFactory.java` | default | clot | done |
+| OIDC-SIG-02 | `RS384` | RSA | Realm and client signatures | `services/src/main/java/org/keycloak/crypto/RS384SignatureProviderFactory.java`, `services/src/main/java/org/keycloak/crypto/RS384ClientSignatureVerifierProviderFactory.java` | default | clot | done |
+| OIDC-SIG-03 | `RS512` | RSA | Realm and client signatures | `services/src/main/java/org/keycloak/crypto/RS512SignatureProviderFactory.java`, `services/src/main/java/org/keycloak/crypto/RS512ClientSignatureVerifierProviderFactory.java` | default | clot | done |
+| OIDC-SIG-04 | `PS256` | RSA | Realm and client signatures | `services/src/main/java/org/keycloak/crypto/PS256SignatureProviderFactory.java`, `services/src/main/java/org/keycloak/crypto/PS256ClientSignatureVerifierProviderFactory.java` | default | clot | done |
+| OIDC-SIG-05 | `PS384` | RSA | Realm and client signatures | `services/src/main/java/org/keycloak/crypto/PS384SignatureProviderFactory.java`, `services/src/main/java/org/keycloak/crypto/PS384ClientSignatureVerifierProviderFactory.java` | default | clot | done |
+| OIDC-SIG-06 | `PS512` | RSA | Realm and client signatures | `services/src/main/java/org/keycloak/crypto/PS512SignatureProviderFactory.java`, `services/src/main/java/org/keycloak/crypto/PS512ClientSignatureVerifierProviderFactory.java` | default | clot | done |
+| OIDC-SIG-07 | `ES256` | P-256 | Realm and client signatures | `services/src/main/java/org/keycloak/crypto/ES256SignatureProviderFactory.java`, `services/src/main/java/org/keycloak/crypto/ES256ClientSignatureVerifierProviderFactory.java` | default | clot | done |
+| OIDC-SIG-08 | `ES384` | P-384 | Realm and client signatures | `services/src/main/java/org/keycloak/crypto/ES384SignatureProviderFactory.java`, `services/src/main/java/org/keycloak/crypto/ES384ClientSignatureVerifierProviderFactory.java` | default | clot | done |
+| OIDC-SIG-09 | `ES512` | P-521 | Realm and client signatures | `services/src/main/java/org/keycloak/crypto/ES512SignatureProviderFactory.java`, `services/src/main/java/org/keycloak/crypto/ES512ClientSignatureVerifierProviderFactory.java` | default | clot | done |
+| OIDC-SIG-10 | `EdDSA` | Ed25519, Ed448 | Realm and client signatures | `services/src/main/java/org/keycloak/crypto/EdDSASignatureProviderFactory.java`, `services/src/main/java/org/keycloak/crypto/EdDSAClientSignatureVerifierProviderFactory.java` | default | clot | done |
+| OIDC-SIG-11 | `HS256` | HMAC | Client secret JWT | `services/src/main/java/org/keycloak/crypto/HS256SignatureProviderFactory.java`, `services/src/main/java/org/keycloak/crypto/HS256ClientSignatureVerifierProviderFactory.java` | default | clot | done |
+| OIDC-SIG-12 | `HS384` | HMAC | Client secret JWT | `services/src/main/java/org/keycloak/crypto/HS384SignatureProviderFactory.java`, `services/src/main/java/org/keycloak/crypto/HS384ClientSignatureVerifierProviderFactory.java` | default | clot | done |
+| OIDC-SIG-13 | `HS512` | HMAC | Refresh tokens and action tokens; client secret JWT | `services/src/main/java/org/keycloak/crypto/HS512SignatureProviderFactory.java`, `services/src/main/java/org/keycloak/crypto/HS512ClientSignatureVerifierProviderFactory.java` | default | clot | done |
 
 
 | ID | JWE algorithm | Kind | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
-| OIDC-JWE-01 | `RSA1_5` | Key management | `services/src/main/java/org/keycloak/crypto/RsaesPkcs1CekManagementProviderFactory.java` | default | clot | missing |
-| OIDC-JWE-02 | `RSA-OAEP` | Key management | `services/src/main/java/org/keycloak/crypto/RsaesOaepCekManagementProviderFactory.java` | default | clot | missing |
-| OIDC-JWE-03 | `RSA-OAEP-256` | Key management | `services/src/main/java/org/keycloak/crypto/RsaesOaep256CekManagementProviderFactory.java` | default | clot | missing |
-| OIDC-JWE-04 | `ECDH-ES` | Key management | `services/src/main/java/org/keycloak/crypto/EcdhEsCekManagementProviderFactory.java` | default | clot | missing |
-| OIDC-JWE-05 | `ECDH-ES+A128KW` | Key management | `services/src/main/java/org/keycloak/crypto/EcdhEsA128KwCekManagementProviderFactory.java` | default | clot | missing |
-| OIDC-JWE-06 | `ECDH-ES+A192KW` | Key management | `services/src/main/java/org/keycloak/crypto/EcdhEsA192KwCekManagementProviderFactory.java` | default | clot | missing |
-| OIDC-JWE-07 | `ECDH-ES+A256KW` | Key management | `services/src/main/java/org/keycloak/crypto/EcdhEsA256KwCekManagementProviderFactory.java` | default | clot | missing |
-| OIDC-JWE-08 | `A128CBC-HS256` | Content encryption | `services/src/main/java/org/keycloak/crypto/Aes128CbcHmacSha256ContentEncryptionProviderFactory.java` | default | clot | missing |
-| OIDC-JWE-09 | `A192CBC-HS384` | Content encryption | `services/src/main/java/org/keycloak/crypto/Aes192CbcHmacSha384ContentEncryptionProviderFactory.java` | default | clot | missing |
-| OIDC-JWE-10 | `A256CBC-HS512` | Content encryption | `services/src/main/java/org/keycloak/crypto/Aes256CbcHmacSha512ContentEncryptionProviderFactory.java` | default | clot | missing |
-| OIDC-JWE-11 | `A128GCM` | Content encryption | `services/src/main/java/org/keycloak/crypto/Aes128GcmContentEncryptionProviderFactory.java` | default | clot | missing |
-| OIDC-JWE-12 | `A192GCM` | Content encryption | `services/src/main/java/org/keycloak/crypto/Aes192GcmContentEncryptionProviderFactory.java` | default | clot | missing |
-| OIDC-JWE-13 | `A256GCM` | Content encryption | `services/src/main/java/org/keycloak/crypto/Aes256GcmContentEncryptionProviderFactory.java` | default | clot | missing |
-| OIDC-JWE-14 | `SHA-256` | Hash for `at_hash` and others | `services/src/main/java/org/keycloak/crypto/SHA256HashProviderFactory.java` | default | clot | missing |
+| OIDC-JWE-01 | `RSA1_5` | Key management; n/a: see CONF-17 in [decisions.md](decisions.md) | `services/src/main/java/org/keycloak/crypto/RsaesPkcs1CekManagementProviderFactory.java` | default | clot | n/a |
+| OIDC-JWE-02 | `RSA-OAEP` | Key management | `services/src/main/java/org/keycloak/crypto/RsaesOaepCekManagementProviderFactory.java` | default | clot | done |
+| OIDC-JWE-03 | `RSA-OAEP-256` | Key management | `services/src/main/java/org/keycloak/crypto/RsaesOaep256CekManagementProviderFactory.java` | default | clot | done |
+| OIDC-JWE-04 | `ECDH-ES` | Key management | `services/src/main/java/org/keycloak/crypto/EcdhEsCekManagementProviderFactory.java` | default | clot | done |
+| OIDC-JWE-05 | `ECDH-ES+A128KW` | Key management | `services/src/main/java/org/keycloak/crypto/EcdhEsA128KwCekManagementProviderFactory.java` | default | clot | done |
+| OIDC-JWE-06 | `ECDH-ES+A192KW` | Key management | `services/src/main/java/org/keycloak/crypto/EcdhEsA192KwCekManagementProviderFactory.java` | default | clot | done |
+| OIDC-JWE-07 | `ECDH-ES+A256KW` | Key management | `services/src/main/java/org/keycloak/crypto/EcdhEsA256KwCekManagementProviderFactory.java` | default | clot | done |
+| OIDC-JWE-08 | `A128CBC-HS256` | Content encryption | `services/src/main/java/org/keycloak/crypto/Aes128CbcHmacSha256ContentEncryptionProviderFactory.java` | default | clot | done |
+| OIDC-JWE-09 | `A192CBC-HS384` | Content encryption | `services/src/main/java/org/keycloak/crypto/Aes192CbcHmacSha384ContentEncryptionProviderFactory.java` | default | clot | done |
+| OIDC-JWE-10 | `A256CBC-HS512` | Content encryption | `services/src/main/java/org/keycloak/crypto/Aes256CbcHmacSha512ContentEncryptionProviderFactory.java` | default | clot | done |
+| OIDC-JWE-11 | `A128GCM` | Content encryption | `services/src/main/java/org/keycloak/crypto/Aes128GcmContentEncryptionProviderFactory.java` | default | clot | done |
+| OIDC-JWE-12 | `A192GCM` | Content encryption | `services/src/main/java/org/keycloak/crypto/Aes192GcmContentEncryptionProviderFactory.java` | default | clot | done |
+| OIDC-JWE-13 | `A256GCM` | Content encryption | `services/src/main/java/org/keycloak/crypto/Aes256GcmContentEncryptionProviderFactory.java` | default | clot | done |
+| OIDC-JWE-14 | `SHA-256` | Hash for `at_hash` and others | `services/src/main/java/org/keycloak/crypto/SHA256HashProviderFactory.java` | default | clot | done |
 | OIDC-JWE-15 | `SHA-384` | Hash | `services/src/main/java/org/keycloak/crypto/SHA384HashProviderFactory.java` | default | clot | missing |
-| OIDC-JWE-16 | `SHA-512` | Hash | `services/src/main/java/org/keycloak/crypto/SHA512HashProviderFactory.java` | default | clot | missing |
+| OIDC-JWE-16 | `SHA-512` | Hash | `services/src/main/java/org/keycloak/crypto/SHA512HashProviderFactory.java` | default | clot | done |
 | OIDC-JWE-17 | `SHAKE256` | Hash for Ed448 | `services/src/main/java/org/keycloak/crypto/SHAKE256HashProviderFactory.java` | default | clot | done |
 
 ## Client attributes

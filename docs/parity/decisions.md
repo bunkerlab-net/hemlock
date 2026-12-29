@@ -34,6 +34,7 @@ The customer's answers to [conflicts.md](conflicts.md), given on 2026-12-24.
 
 | Conflict | Decision |
 |---|---|
+| CONF-17 | `clot` has the algorithms itself, also P-521 and Ed448. It leaves out `RSA1_5`, `DSA_SHA1` and 3DES in SAML, and refuses them. |
 | CONF-22, password lists | The lists are in the database as Bloom filters in parts of 4 KB, and all realms and replicas share them. A check reads only the parts that it needs. `antigen.denylist` reads Keycloak's text files and `.bloom` files. The way for administrators to load a file comes with `CFG-SPI-34`. |
 | CONF-22, other files | Secrets of the vault, certificates and similar files come from read-only mounts of Kubernetes Secrets and ConfigMaps. Every replica has the same mount, so no file belongs to one replica. Logs go to stderr only. The realm import folder and the override of the OpenID configuration are still open, for the units that need them. |
 | CONF-23 | Traces go out over gRPC by default, as in Keycloak, and over HTTP with `http/protobuf`. Blood's official package `pkg/grpc` has the gRPC client. |
@@ -151,7 +152,7 @@ The tests take 31 recorded walks through a login of Keycloak 26.8.4, with its re
 
 ## Open
 
-CONF-06, CONF-07, CONF-13, CONF-14, CONF-17 and CONF-24 are not decided. Decide each one in the unit that needs it, and record it here.
+CONF-06, CONF-07, CONF-13, CONF-14 and CONF-24 are not decided. Decide each one in the unit that needs it, and record it here.
 
 A realm refuses these keys with a clear message (`packages/stem`), and the customer accepts that:
 

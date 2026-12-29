@@ -59,25 +59,25 @@ This file covers Keycloak as a SAML identity provider. Keycloak as a service pro
 
 | ID | Signature algorithm | URI | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
-| SAML-SIG-01 | `RSA_SHA256` | `http://www.w3.org/2001/04/xmldsig-more#rsa-sha256`; the default | `saml-core/src/main/java/org/keycloak/saml/SignatureAlgorithm.java` | default | artery | missing |
-| SAML-SIG-02 | `RSA_SHA256_MGF1` | `http://www.w3.org/2007/05/xmldsig-more#sha256-rsa-MGF1` | `saml-core/src/main/java/org/keycloak/saml/SignatureAlgorithm.java` | default | artery | missing |
-| SAML-SIG-03 | `RSA_SHA512` | `http://www.w3.org/2001/04/xmldsig-more#rsa-sha512` | `saml-core/src/main/java/org/keycloak/saml/SignatureAlgorithm.java` | default | artery | missing |
-| SAML-SIG-04 | `RSA_SHA512_MGF1` | `http://www.w3.org/2007/05/xmldsig-more#sha512-rsa-MGF1` | `saml-core/src/main/java/org/keycloak/saml/SignatureAlgorithm.java` | default | artery | missing |
+| SAML-SIG-01 | `RSA_SHA256` | `http://www.w3.org/2001/04/xmldsig-more#rsa-sha256`; the default | `saml-core/src/main/java/org/keycloak/saml/SignatureAlgorithm.java` | default | artery | done |
+| SAML-SIG-02 | `RSA_SHA256_MGF1` | `http://www.w3.org/2007/05/xmldsig-more#sha256-rsa-MGF1` | `saml-core/src/main/java/org/keycloak/saml/SignatureAlgorithm.java` | default | artery | done |
+| SAML-SIG-03 | `RSA_SHA512` | `http://www.w3.org/2001/04/xmldsig-more#rsa-sha512` | `saml-core/src/main/java/org/keycloak/saml/SignatureAlgorithm.java` | default | artery | done |
+| SAML-SIG-04 | `RSA_SHA512_MGF1` | `http://www.w3.org/2007/05/xmldsig-more#sha512-rsa-MGF1` | `saml-core/src/main/java/org/keycloak/saml/SignatureAlgorithm.java` | default | artery | done |
 | SAML-SIG-05 | `RSA_SHA1` | `http://www.w3.org/2000/09/xmldsig#rsa-sha1`; for old clients | `saml-core/src/main/java/org/keycloak/saml/SignatureAlgorithm.java` | default | artery | missing |
-| SAML-SIG-06 | `DSA_SHA1` | `http://www.w3.org/2000/09/xmldsig#dsa-sha1`; for old clients | `saml-core/src/main/java/org/keycloak/saml/SignatureAlgorithm.java` | default | artery | missing |
+| SAML-SIG-06 | `DSA_SHA1` | `http://www.w3.org/2000/09/xmldsig#dsa-sha1`; for old clients; n/a: see CONF-17 in [decisions.md](decisions.md) | `saml-core/src/main/java/org/keycloak/saml/SignatureAlgorithm.java` | default | artery | n/a |
 
 
 | ID | Option | Values | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
-| SAML-CRYPT-01 | Canonicalization | Exclusive and inclusive C14N 1.0, each with or without comments; exclusive is the default | `services/src/main/java/org/keycloak/protocol/saml/SamlClient.java` | default | artery | missing |
+| SAML-CRYPT-01 | Canonicalization | Exclusive and inclusive C14N 1.0, each with or without comments; exclusive is the default | `services/src/main/java/org/keycloak/protocol/saml/SamlClient.java` | default | artery | done |
 | SAML-CRYPT-02 | Key name in `KeyInfo` | `KEY_ID`, `CERT_SUBJECT` or `NONE` | `saml-core/src/main/java/org/keycloak/saml/common/util/XmlKeyInfoKeyNameTransformer.java` | default | artery | missing |
 | SAML-CRYPT-03 | Key info extension | Key id in an `Extensions` element for redirect-binding signatures | `services/src/main/java/org/keycloak/protocol/saml/SamlProtocol.java` | default | artery | missing |
-| SAML-CRYPT-04 | Content encryption | AES-128, 192 and 256 in GCM or CBC; AES-256-GCM is the default | `saml-core/src/main/java/org/keycloak/saml/BaseSAML2BindingBuilder.java` | default | artery | missing |
+| SAML-CRYPT-04 | Content encryption | AES-128, 192 and 256 in GCM or CBC; AES-256-GCM is the default | `saml-core/src/main/java/org/keycloak/saml/BaseSAML2BindingBuilder.java` | default | artery | done |
 | SAML-CRYPT-05 | Key transport | `RSA-OAEP-11`, `RSA-OAEP-MGF1P`, `RSA1_5` | `services/src/main/java/org/keycloak/protocol/saml/SAMLEncryptionAlgorithms.java` | default | artery | missing |
 | SAML-CRYPT-06 | OAEP digest | SHA-1, SHA-256, SHA-512 | `services/src/main/java/org/keycloak/protocol/saml/SamlConfigAttributes.java` | default | artery | missing |
 | SAML-CRYPT-07 | OAEP mask generation | MGF1 with SHA-1, 224, 256, 384 or 512 | `services/src/main/java/org/keycloak/protocol/saml/SamlConfigAttributes.java` | default | artery | missing |
 | SAML-CRYPT-08 | Decryption | Encrypted assertions, name ids and requests from clients and providers | `services/src/main/java/org/keycloak/protocol/saml/SAMLDecryptionKeysLocator.java`, `saml-core/src/main/java/org/keycloak/saml/processing/core/util/XMLEncryptionUtil.java` | default | artery | missing |
-| SAML-CRYPT-09 | XML safety | No DTDs or external entities; signature reference checks against wrapping attacks | `saml-core/src/main/java/org/keycloak/saml/common/util/DocumentUtil.java`, `saml-core/src/main/java/org/keycloak/saml/processing/core/util/XMLSignatureUtil.java` | default | artery | missing |
+| SAML-CRYPT-09 | XML safety | No DTDs or external entities; signature reference checks against wrapping attacks | `saml-core/src/main/java/org/keycloak/saml/common/util/DocumentUtil.java`, `saml-core/src/main/java/org/keycloak/saml/processing/core/util/XMLSignatureUtil.java` | default | artery | done |
 
 ## Protocol mappers
 
