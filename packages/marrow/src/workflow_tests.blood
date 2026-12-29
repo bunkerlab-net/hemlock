@@ -127,3 +127,72 @@ test "workflow subscriptions follow model events, not resources that reuse their
         }
     }
 }
+
+/// Half of the replicas run what is due, and the others give a role that starts the same workflow for the same user.
+priv fn run_or_grant(pool: sql.pg.Pool, worker: u64) -> bool
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    provide { sql.pg.Pooled(pool) } {
+        let done: Result<bool, sql.Error> = try {
+            for _ in 0..40 {
+                if worker % 2 == 0 { let _ = marrow.workflow.run("replica-$worker", 4_000_000_000_000, "")?; continue }
+                sql.tx_write(|mut tx: sql.Tx| -> () {
+                    provide { sql.InTx(tx.id()) } {
+                        marrow.user.remove_role("r1", "ann", "role-$worker")?
+                        marrow.user.add_role("r1", "ann", "role-$worker")?
+                    }
+                })?
+            }
+            true
+        }
+        done is .Ok(_)
+    }
+}
+
+test "a workflow can run for a user whose roles change at that moment" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } {
+                let _ = migrate()?
+                seed_realm("r1")?
+                seed_user("r1", "ann")?
+                for i in 0..6 { seed_role("r1", .None, "role-$i")? }
+                let w = from_json<plasma.Workflow>(r#"{"id":"greet","name":"Greet","on":"user-role-granted","concurrency":{"restart-in-progress":"true"},
+                    "steps":[{"id":"s1","uses":"set-user-attribute","after":"1ms","with":{"greeted":"yes"}}]}"#)?
+                marrow.workflow.save("r1", w, false, false, 0)?
+            }
+            for done in std.tasks.run_workers(6, |w: u64| -> bool { run_or_grant(pool, w) }) { assert done }
+        }
+    }
+}
+
+priv fn workflows_in_trouble() needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let _ = migrate()?
+    for (realm, user) in [("r1", "ann"), ("r2", "bob")] {
+        seed_realm(realm)?
+        seed_user(realm, user)?
+        let step = plasma.WorkflowStep { id: .Some("step-$realm"), uses: .Some("disable-user"), after: .Some("1s") }
+        marrow.workflow.save(realm, plasma.Workflow { id: .Some("plan-$realm"), name: .Some("Plan"), on: .Some("user-authenticated"), steps: .Some([step]) }, false, false, 0)?
+        marrow.workflow.submit(realm, marrow.workflow.Event { name: "user-authenticated", resource: user.clone() }, .Some(0))?
+    }
+    // Nothing is due, so nobody writes a lease.
+    assert marrow.workflow.run("a", 999, "")? == 0
+    assert sql"SELECT count(*) FROM job_lease".scalar<i64>()? == 0
+    let _ = sql"UPDATE component SET settings = 'broken' WHERE id = 'plan-r1'".exec()?
+    assert (try marrow.workflow.run("a", 1000, "")) is .Err(_)
+    assert !sql"SELECT enabled FROM user_account WHERE id = 'bob'".scalar<bool>()?
+    assert marrow.lease.acquire("workflows:r1", "b", 1000)?.is_some()
+}
+
+test "a realm with a broken workflow does not hold up the others" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(migrations())?, trusted: true) } { workflows_in_trouble()? }
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { workflows_in_trouble()? }
+        }
+    }
+}

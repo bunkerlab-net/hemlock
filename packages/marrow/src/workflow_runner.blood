@@ -5,23 +5,55 @@ namespace marrow.workflow
 priv const LEASE_MS: i64 = 60_000
 priv const BATCH: i64 = 10_000
 
-/// All replicas look. Only a realm with an enabled definition needs a lease.
+/// All replicas look. Only a realm with something to do needs a lease, so an idle server writes nothing. A realm
+/// that fails does not hold up the others.
 pub fn run(holder: str, now: i64, hostname: str) -> i64 needs { sql.Db, std.sys.Random } fails { sql.Error } {
     let realms = sql.column<str>(sql"SELECT DISTINCT realm_id FROM component WHERE provider_type = ${plasma.WORKFLOW} AND is_open = TRUE ORDER BY realm_id")?
     let count: i64 = 0
+    let trouble: Option<sql.Error> = .None
     for realm in realms {
-        let .Some(lease) = marrow.lease.acquire("workflows:$realm", holder, LEASE_MS)? else { continue }
-        count += try { tick(realm, lease, now, hostname)? } catch { marrow.lease.Lost {} => continue, error => fail error }
-        marrow.lease.release(lease)?
+        count += take_turn(realm, holder, now, hostname) catch { problem => { if trouble.is_none() { trouble = .Some(problem) }; continue } }
     }
+    if trouble is .Some(problem) { fail problem }
     count
 }
+
+priv fn take_turn(realm: str, holder: str, now: i64, hostname: str) -> i64 needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    if !has_work(realm, now)? { return 0 }
+    let .Some(lease) = marrow.lease.acquire("workflows:$realm", holder, LEASE_MS)? else { return 0 }
+    let count = tick(realm, lease, now, hostname) catch {
+        marrow.lease.Lost {} => return 0,
+        problem => { let _ = try marrow.lease.release(lease); fail problem },
+    }
+    marrow.lease.release(lease)?
+    count
+}
+
+/// Whether a step is due, or a schedule is due or has not begun to count.
+priv fn has_work(realm: str, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let waiting = sql"""
+        SELECT s.resource_id FROM workflow_state s JOIN component c ON c.id = s.workflow_id
+        WHERE c.realm_id = $realm AND c.is_open = TRUE AND s.due <= $now LIMIT 1
+    """.scalar_opt<str>()?
+    if waiting.is_some() { return true }
+    for w in list(realm)? {
+        if !(w.enabled ?? true) { continue }
+        if w.schedule is .Some(schedule) && schedule.after is .Some(after) && plasma.workflow.duration(after) is .Some(interval) {
+            let last = last_run(marrow.required(w.id)?)? ?? return true
+            if (last.checked_add(interval) ?? std.i64.MAX) <= now { return true }
+        }
+    }
+    false
+}
+
+priv fn last_run(id: str) -> Option<i64> needs { sql.Db } fails { sql.Error } { sql"SELECT last_run FROM workflow_clock WHERE workflow_id = $id".scalar_opt<i64>()? }
 
 fn tick(realm: str, lease: marrow.lease.Lease, now: i64, hostname: str) -> i64 needs { sql.Db, std.sys.Random } fails { sql.Error, marrow.lease.Lost } {
     sql.tx_write(|mut tx: sql.Tx| -> i64 {
         marrow.lease.guard(tx, lease)?
         provide { sql.InTx(tx.id()) } {
-            lock(realm)?
+            // Keeps the workflows as they are, and still lets others store sessions in the realm.
+            let _ = sql"SELECT id FROM realm WHERE id = $realm ${marrow.locking("FOR NO KEY UPDATE")}".scalar<str>()?
             let count: i64 = 0
             for w in list(realm)? {
                 if !(w.enabled ?? true) || (try plasma.workflow.validate(w)) is .Err { .. } { continue }
@@ -30,7 +62,7 @@ fn tick(realm: str, lease: marrow.lease.Lease, now: i64, hostname: str) -> i64 n
                 let id = marrow.required(w.id)?
                 if w.schedule is .Some(schedule) && schedule.after is .Some(after) {
                     let interval = plasma.workflow.duration(after) ?? continue
-                    let last = sql"SELECT last_run FROM workflow_clock WHERE workflow_id = $id".scalar_opt<i64>()?
+                    let last = last_run(id)?
                     if last.is_none() {
                         let _ = sql"INSERT INTO workflow_clock (workflow_id, last_run) VALUES ($id, $now)".exec()?
                     } else if ((last ?? now).checked_add(interval) ?? std.i64.MAX) <= now {
@@ -44,15 +76,22 @@ fn tick(realm: str, lease: marrow.lease.Lease, now: i64, hostname: str) -> i64 n
                     let step = marrow.required(steps[i].id)?
                     let ids = sql.column<str>(sql"""
                         SELECT resource_id FROM workflow_state WHERE workflow_id = $id AND step_id = $step AND due <= $now
-                        ORDER BY due, resource_id LIMIT $BATCH ${marrow.locking("FOR UPDATE")}
+                        ORDER BY due, resource_id LIMIT $BATCH
                     """)?
                     if ids.is_empty() { continue }
+                    // Users come before their places in a workflow, as for everybody who changes a user and then tells
+                    // the workflows. Otherwise the two can wait for each other.
                     let eligible = sql.column<str>(sql"""
                         SELECT u.id FROM ${marrow.given(ids)} CROSS JOIN ${resources(w)} WHERE u.id = w.value AND u.realm_id = $realm AND ($predicate)
                         ORDER BY u.id ${marrow.locking("FOR UPDATE OF u")}
                     """)?
-                    let _ = sql"DELETE FROM workflow_state WHERE workflow_id = $id AND step_id = $step AND ${marrow.among(sql"resource_id", ids)}".exec()?
-                    if !eligible.is_empty() { count += advance(realm, w, steps, i, eligible, now, hostname)? }
+                    let taken = std.BTreeSet.new<str>()
+                    for own in move sql.column<str>(sql"""
+                        DELETE FROM workflow_state WHERE workflow_id = $id AND step_id = $step AND due <= $now AND ${marrow.among(sql"resource_id", ids)}
+                        RETURNING resource_id
+                    """)? { let _ = taken.insert(move own) }
+                    let ready = [own.clone() for own in eligible if taken.contains(own)]
+                    if !ready.is_empty() { count += advance(realm, w, steps, i, ready, now, hostname)? }
                 }
             }
             count
