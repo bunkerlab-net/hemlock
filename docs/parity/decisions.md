@@ -50,7 +50,7 @@ The operator accepts these fields and reports their lack of effect in `HasErrors
 - `OPER-SPEC-12`: no Infinispan (CONF-21). Keep the discovery service for callers that use its DNS name.
 - `OPER-SPEC-16`: no admin API client certificate. The default controllers don't call the admin API.
 
-The management listener uses HTTP. The default network policy admits the same gateway and metrics sources as the chart. An explicit policy uses the supplied Kubernetes peers. The compatibility Job and realm import Job expose exit status only. Conditions and events don't contain API error bodies, pod logs, Secret data or realm contents.
+The management listener uses HTTP. On each application and management port the operator admits all sources unless the resource names one or more peers for that port. The compatibility Job and realm import Job expose exit status only. Conditions and events don't contain API error bodies, pod logs, Secret data or realm contents.
 
 ## Logging in
 

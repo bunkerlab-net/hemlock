@@ -88,9 +88,27 @@ helm install hemlock-operator deploy/operator --namespace "$NAMESPACE" --set-str
 
 The chart installs both CRDs. On upgrade, update the CRDs in `deploy/operator/crds` first. Don't run another operator for the same resources. If you use Operator Lifecycle Manager, run `scripts/operator-bundle.sh "$IMAGE"` instead to generate an own-namespace bundle in `.tmp/operator-bundle`.
 
-1. Adapt [the server example](../deploy/operator/examples/server.yaml). Set the public hostname and reference the database username and password by Secret and key. Don't put passwords in the URL. Set `http.tlsSecret` for TLS or use a gateway. By default, the network policy admits the chart's Istio gateway and Prometheus pods. For another ingress controller, specify `networkPolicy.http` or `networkPolicy.https` and `networkPolicy.management` explicitly.
+1. Adapt [the server example](../deploy/operator/examples/server.yaml). Set the public hostname and reference the database username and password by Secret and key. Don't put passwords in the URL. Set `http.tlsSecret` for TLS or use a gateway.
 2. Create the resource and wait for `Ready`. Read `HasErrors.message` for warnings even when `HasErrors` is false. The Secret `NAME-initial-admin` holds the generated username and password unless `bootstrapAdmin.user.secret` names your own.
 3. Create a [realm import](../deploy/operator/examples/realm.yaml). Give each placeholder a Secret key. Wait for `Done`. An existing realm isn't replaced, and deleting the import doesn't delete the realm.
+
+By default, all sources can reach the application and management ports. Restrict each port with a list of Kubernetes network policy peers. A missing or empty list allows all sources on that port. Even when the server uses HTTPS, probes and metrics use HTTP on the management port. For example, to admit the chart's Istio gateway and Prometheus pods only, use:
+
+```yaml
+spec:
+  networkPolicy:
+    http: &gateway
+      - namespaceSelector:
+          matchLabels: {kubernetes.io/metadata.name: istio-system}
+        podSelector:
+          matchLabels: {istio: ingressgateway}
+    https: *gateway
+    management:
+      - namespaceSelector:
+          matchLabels: {kubernetes.io/metadata.name: monitoring}
+        podSelector:
+          matchLabels: {app.kubernetes.io/name: prometheus}
+```
 
 Scale through `spec.instances` or the scale subresource. Changed Secrets and ConfigMaps restart replicas. `RecreateOnImageChange` stops all replicas on an image change. `Explicit` does the same for a changed revision. `Auto` runs the two [compatibility commands](#find-out-if-an-update-can-roll) in a Job and rolls only if the check succeeds. Custom images need the Hemlock entrypoint and `/bin/sh` for Jobs. To suspend changes, set `operator.keycloak.org/pause` to `"true"` and wait for `operator.keycloak.org/paused`.
 
