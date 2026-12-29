@@ -161,6 +161,13 @@ if [[ ${AREA:-all} == all || ${AREA:-} == users ]]; then
     press ada
     await_text '^textbox.*First name'
     shots user-details
+    size 720 520 2
+    scroll_by 5000
+    scroll_by -290
+    await_text '^switch.*Email verified'
+    shot user-flags-zoom
+    scroll_by -5000
+    tall
     check_overlay
     fill Email bad
     press Save

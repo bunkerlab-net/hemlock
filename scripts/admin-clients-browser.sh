@@ -29,6 +29,7 @@ shots() {
     local name=admin-console-clients/$1 offset=${2:-0}
     size 1440 900 1
     scroll_by -6000
+    if [[ $1 == Generated-* ]]; then scroll_by 6000; fi
     shot "$name-wide"
     size 720 450 2
     scroll_by $((offset/2))
@@ -39,7 +40,9 @@ shots() {
     shot "$name-400"
     size 390 844 1
     scroll_by -6000
+    if [[ $1 == Generated-* ]]; then scroll_by 6000; fi
     shot "$name-phone"
+    scroll_by -6000
     tall
 }
 clients() { open clients '^button.*archive'; }
@@ -120,8 +123,23 @@ saved
 press Advanced
 await_text '^heading.*Advanced'
 shots advanced 565
+press 'Access token signature algorithm: Select an option'
+await_text '^button.*RS256'
+shots signing-choices 145
+press RS256
+press 'ID token encryption key management algorithm: Select an option'
+press RSA-OAEP
+press 'ID token encryption content encryption algorithm: Select an option'
+press A128GCM
+press 'User info signed response algorithm: Select an option'
+press PS256
+press 'Request object signature algorithm: Select an option'
+press None
 fill 'Logo URL' https://example.org/logo.svg
 saved
+await_text '^button.*Access token signature algorithm: RS256'
+await_text '^button.*ID token encryption key management algorithm: RSA-OAEP'
+await_text '^button.*ID token encryption content encryption algorithm: A128GCM'
 press Sessions
 await_text '^heading.*Sessions'
 shots sessions 550
@@ -288,7 +306,7 @@ press ada
 for kind in 'Generated access token' 'Generated ID token' 'Generated user info'; do
     press "$kind"
     await_text '^StaticText.*\{'
-    shots "${kind// /-}" 830
+    shots "${kind// /-}" 6000
 done
 press Back
 press Scope
@@ -311,6 +329,7 @@ shots mapper-types 365
 press 'Hardcoded claim'
 await_text '^textbox.*Token Claim Name'
 shots mapper 365
+await_text '^StaticText.*Hardcoded claim'
 fill Name cards
 fill 'Token Claim Name' cards
 fill 'Claim value' library
