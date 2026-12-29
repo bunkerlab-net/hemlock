@@ -48,6 +48,7 @@ function refresh() {
 // ui.web exposes only single-line text edits. Let the browser own typed
 // controls, multiline text and, in particular, password manager interaction.
 let password, transfer
+const sealedValues = new Map()
 function consume(handle, kind) {
   const once = transfer
   transfer = undefined
@@ -67,7 +68,7 @@ function edit({ path, action, body }) {
     return input
   }
   const secret = action === 'password'
-  const input = field(action === 'protected' || action === 'reveal' ? 'password' : action, body.label)
+  const input = field(action === 'private' ? 'textarea' : ['protected', 'reveal', 'seal'].includes(action) ? 'password' : action, body.label)
   dialog.setAttribute('aria-label', body.label)
   let confirm, temporary
   if (secret) {
@@ -85,7 +86,8 @@ function edit({ path, action, body }) {
     input.readOnly = true
     input.value = body.value
     input.autocomplete = 'off'
-  } else if (action === 'protected') {
+  } else if (['protected', 'seal', 'private'].includes(action)) {
+    if (action === 'private') { input.rows = 8; input.spellcheck = false; input.style.webkitTextSecurity = 'disc' }
     input.autocomplete = 'new-password'
   } else {
     for (const key of ['min', 'max', 'step', 'placeholder', 'rows', 'cols']) {
@@ -114,6 +116,10 @@ function edit({ path, action, body }) {
       if (secret) {
         const handle = random()
         password = { handle, path, value: input.value, temporary: temporary.checked }
+        result = { handle }
+      } else if (action === 'seal' || action === 'private') {
+        const handle = random()
+        sealedValues.set(body.key, { handle, path, value: input.value })
         result = { handle }
       } else result = { value: input.value }
       dialog.close()
@@ -189,9 +195,50 @@ function download(blob, filename) {
   setTimeout(() => URL.revokeObjectURL(link.href), 30000)
 }
 
-async function request({ method, path, body, action, plain, handle, filename }) {
+async function request({ method, path, body, action, plain, handle, filename, sealed }) {
   if (method === 'edit') return edit({ path, action, body })
   if (method === 'reveal') return edit({ action: 'reveal', body: { ...body, value: consume(handle, 'secret').value } })
+  if (method === 'endpoint' || method === 'bundle') {
+    const url = new URL(base.href.replace(/\/admin$/, '') + path)
+    if (!admin || url.origin !== location.origin || !/^\/(realms|resources)\//.test(path)) throw Error('Invalid destination')
+    if (method === 'bundle') return fetch(url, { credentials: 'omit', redirect: 'error' })
+    window.open(url, '_blank', 'noopener,noreferrer')
+    return Response.json({})
+  }
+  if (method === 'select') {
+    const file = await files('partial', body)
+    if (!file) return new Response(null, { status: 204 })
+    let value
+    try { value = JSON.parse(await file.get('file').text()) } catch { return Response.json({ error: 'invalidRealm' }, { status: 400 }) }
+    const keys = ['users', 'groups', 'clients', 'identityProviders'].filter(key => value?.[key]?.length)
+    if (value?.roles?.realm?.length) keys.push('realmRoles')
+    if (Object.keys(value?.roles?.client ?? {}).length) keys.push('clientRoles')
+    if (!keys.length) return Response.json({ error: 'noResultsFound' }, { status: 400 })
+    transfer = { kind: 'partial', handle: random(), value, path }
+    return Response.json({ handle: transfer.handle, keys })
+  }
+  if (action === 'partial') {
+    const once = consume(handle, 'partial')
+    if (method !== 'POST' || path !== once.path) throw Error('Invalid destination')
+    const { selected, policy } = body
+    body = { ifResourceExists: policy }
+    for (const key of ['users', 'groups', 'clients', 'identityProviders']) if (selected.includes(key)) body[key] = once.value[key]
+    if (selected.includes('realmRoles') || selected.includes('clientRoles')) {
+      body.roles = {}
+      if (selected.includes('realmRoles')) body.roles.realm = once.value.roles.realm
+      if (selected.includes('clientRoles')) body.roles.client = once.value.roles.client
+    }
+    handle = undefined
+  }
+  for (const [key, id] of Object.entries(sealed ?? {})) {
+    const entry = sealedValues.get(key)
+    sealedValues.delete(key)
+    const test = method === 'POST' && path === entry?.path + '/testSMTPConnection'
+    if (!entry || entry.handle !== id || (!test && entry.path !== path)) throw Error('Invalid destination')
+    if (path.includes('/components')) body.config[key] = [entry.value]
+    else (test ? body : body.smtpServer)[key] = entry.value
+  }
+  if (action === 'now') body.notBefore = Math.floor(Date.now() / 1000)
   if (action === 'import') {
     const once = consume(handle, 'import')
     if (method !== 'POST' || once.path !== path) throw Error('Invalid destination')
@@ -449,6 +496,7 @@ async function dispatch(e, handle, data) {
     return
   }
   if (data.warning !== undefined) warning = data.warning
+  if (data.description && current !== undefined && current !== data.route) sealedValues.clear()
   if (data.description) describe(data)
   if (!data.method) return
   if (!['open', 'impersonated', 'edit'].includes(data.method)) document.querySelector('main').setAttribute('aria-busy', 'true')
