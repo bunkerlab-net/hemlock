@@ -1,0 +1,82 @@
+/// Session pages in the administration console, regular sessions before offline ones.
+namespace marrow.session
+
+@derive(sql.Row)
+pub struct Entry {
+    pub id: str,
+    pub offline: bool,
+    pub user_id: str,
+    pub username: str,
+    pub ip_address: str,
+    pub started_at: i64,
+    pub last_seen_at: i64,
+}
+
+priv fn contains_text(column: sql.Query, text: str) -> sql.Query needs { sql.Db } {
+    sql"strpos($column, $text) > 0"
+}
+
+priv fn with_client(realm_id: str, text: str, offline: bool) -> sql.Query {
+    sql"""
+        (s.offline = $offline AND s.id IN (
+            SELECT cs.user_session_id FROM client c CROSS JOIN client_session cs
+            WHERE c.realm_id = $realm_id AND instr(c.client_id, $text) > 0
+                AND cs.client_id = c.id AND cs.offline = $offline))
+        """
+}
+
+/// Match any client of the session, even on a page for a particular client.
+priv fn matches(realm_id: str, username: sql.Query, text: str) -> sql.Query needs { sql.Db } {
+    if text.is_empty() { return sql.frag("") }
+    if !(sql.Db.dialect() is .Postgres) {
+        // Materialise matching ids once per type. The two sessions can share an id.
+        return sql"""
+            (instr(s.ip_address, $text) > 0
+                OR s.user_id IN (SELECT id FROM user_account WHERE realm_id = $realm_id AND instr(username, $text) > 0)
+                OR (instr(s.login_username, $text) > 0 AND s.user_id NOT IN (SELECT id FROM user_account WHERE realm_id = $realm_id))
+                OR ${with_client(realm_id, text, false)} OR ${with_client(realm_id, text, true)})
+            """
+    }
+    sql"""
+        (${contains_text(username, text)} OR ${contains_text(sql.frag("s.ip_address"), text)} OR EXISTS (
+            SELECT 1 FROM client_session link WHERE link.user_session_id = s.id AND link.offline = s.offline
+            AND EXISTS (SELECT 1 FROM client c WHERE c.id = link.client_id AND c.realm_id = $realm_id
+                AND ${contains_text(sql.frag("c.client_id"), text)}) OFFSET 0))
+        """
+}
+
+pub fn browse(realm_id: str, client: Option<str>, offline: Option<bool>, text: str, life: Lifetimes, sight: marrow.Sight, page: marrow.Page)
+    -> Vec<Entry> needs { sql.Db } fails { sql.Error } {
+    if sight == marrow.Sight.none() { return [] }
+    let source = sql.frag("user_session s")
+    let order = sql.frag("s.offline, s.id")
+    let parts: Vec<sql.Query> = [sql"s.realm_id = $realm_id", sight.clause("s.user_id")]
+    if client is .Some(id) {
+        // Keep the walk in client index order even at a deep offset. A hash join would
+        // read both whole tables and sort the result before returning ten rows.
+        if sql.Db.dialect() is .Postgres {
+            source = sql"""
+                client_session cs CROSS JOIN LATERAL (
+                    SELECT * FROM user_session us WHERE us.id = cs.user_session_id AND us.offline = cs.offline
+                    AND us.realm_id = $realm_id OFFSET 0) s
+                """
+        } else {
+            source = sql.frag("client_session cs CROSS JOIN user_session s")
+            parts.push(sql"s.id = cs.user_session_id AND s.offline = cs.offline")
+        }
+        order = sql.frag("cs.offline, cs.user_session_id")
+        parts.push(sql"cs.client_id = $id")
+    }
+    if offline is .Some(which) {
+        parts.push(sql"s.offline = $which AND NOT ${is_over(which, life, "s.")}")
+    } else {
+        parts.push(sql"((s.offline = FALSE AND NOT ${is_over(false, life, "s.")}) OR (s.offline = TRUE AND NOT ${is_over(true, life, "s.")}))")
+    }
+    // Directory users need not have a local account. A local user may have been renamed.
+    let username = sql"COALESCE((SELECT u.username FROM user_account u WHERE u.id = s.user_id AND u.realm_id = $realm_id), s.login_username)"
+    parts.push(matches(realm_id, username, text))
+    sql"""
+        SELECT s.id, s.offline, s.user_id, $username AS username, s.ip_address, s.started_at, s.last_seen_at
+        FROM $source ${sql.where_all(parts)} ORDER BY $order ${page.clause()}
+        """.query_as<Entry>()?
+}
