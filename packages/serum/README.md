@@ -42,6 +42,10 @@ The first five have no default, so a door without a right or without a deed does
 
 A door with `need: .Later` decides itself, because its right depends on the body. It has to call `turn.allow(...)`. If it does not, nothing is committed and the answer is 500. The same happens to a `Change` that records no event, unless it says with `turn.leave()` that nothing changed.
 
+## Clients and client scopes
+
+Client and scope updates accept individual fields, including individual entries in `attributes`. A mapper update replaces `config`. Read the mapper again before saving to keep settings that another administrator changed.
+
 Use `GET /admin/realms/{realm}/clients/{id}/installation/providers/{provider}` to download a service provider configuration. SAML clients can request `saml-sp-descriptor` for metadata, `keycloak-saml` for adapter XML, or `keycloak-saml-subsystem` and `keycloak-saml-subsystem-cli` for WildFly. Only administrators who can manage the client get its private keys.
 
 ## Files
@@ -111,6 +115,16 @@ On **Role mapping** for a user or group, choose **Assign role** and search by na
 Choose **Realm roles** to create a role or open one by name. You can edit its description and attributes, add or remove **Associated roles** and see **Users in role**.
 
 **Default groups** under **Groups** and **Default roles** under **Realm roles** determine which groups and roles new users receive.
+
+### Manage clients and client scopes
+
+In the admin console, open **Clients** to create an OpenID Connect or SAML client. To import a client instead, choose **Import client**. Hemlock accepts a client representation, OpenID Connect registration metadata or a SAML service provider descriptor.
+
+The client’s `access` map distinguishes `view`, `configure` and `manage`. For example, you need `manage` to read the client secret. Open **Credentials** and choose **Show** to copy it. Copy a registration access token before closing the dialog. You can generate another token, but you can’t retrieve the old one.
+
+Use **Client scopes** in the navigation menu to edit a shared scope. On a client’s **Client scopes** tab, assign it as **Default** to include it automatically or **Optional** to let the client request it. Choose **Evaluate** to check the effective mappers and role mappings. Select a user to see example tokens. Changes to a dedicated mapper apply only to that client.
+
+On **Roles**, create a client role, assign associated roles or check which users have it. **Service account roles** controls which roles the client can use when it requests a token on its own behalf. Choose **Download adapter config** to get the installation file for your application.
 
 ## Realm search and profile settings
 

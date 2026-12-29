@@ -48,7 +48,13 @@ function refresh() {
 
 // ui.web exposes only single-line text edits. Let the browser own typed
 // controls, multiline text and, in particular, password manager interaction.
-let password
+let password, transfer
+function consume(handle, kind) {
+  const once = transfer
+  transfer = undefined
+  if (!once || once.handle !== handle || once.kind !== kind) throw Error('Invalid handle')
+  return once
+}
 function edit({ path, action, body }) {
   const dialog = document.createElement('dialog'), form = document.createElement('form')
   form.method = 'dialog'
@@ -62,7 +68,7 @@ function edit({ path, action, body }) {
     return input
   }
   const secret = action === 'password'
-  const input = field(action, body.label)
+  const input = field(action === 'protected' || action === 'reveal' ? 'password' : action, body.label)
   dialog.setAttribute('aria-label', body.label)
   let confirm, temporary
   if (secret) {
@@ -75,6 +81,13 @@ function edit({ path, action, body }) {
     }
     temporary = field('checkbox', body.temporary)
     temporary.checked = true
+  } else if (action === 'reveal') {
+    input.type = 'text'
+    input.readOnly = true
+    input.value = body.value
+    input.autocomplete = 'off'
+  } else if (action === 'protected') {
+    input.autocomplete = 'new-password'
   } else {
     for (const key of ['min', 'max', 'step', 'placeholder', 'rows', 'cols']) {
       if (body[key]) input.setAttribute(key, body[key])
@@ -92,6 +105,13 @@ function edit({ path, action, body }) {
     let result
     form.onsubmit = event => {
       event.preventDefault()
+      if (action === 'reveal') {
+        navigator.clipboard.writeText(input.value).then(() => { save.textContent = body.copied }, () => {
+          input.select()
+          save.textContent = body.error
+        })
+        return
+      }
       if (secret) {
         const handle = random()
         password = { handle, path, value: input.value, temporary: temporary.checked }
@@ -108,9 +128,75 @@ function edit({ path, action, body }) {
   })
 }
 
-async function request({ method, path, body, action, plain, handle }) {
+// File inputs, key-store passwords and binary downloads stay with the browser.
+function files(action, labels) {
+  const dialog = document.createElement('dialog'), form = document.createElement('form')
+  dialog.setAttribute('aria-label', labels.label)
+  dialog.append(form)
+  function field(name, type, value = '') {
+    const label = document.createElement('label')
+    const input = document.createElement(type === 'select' ? 'select' : 'input')
+    if (type !== 'select') input.type = type
+    input.name = name
+    input.value = value
+    input.required = true
+    if (type === 'password') input.autocomplete = 'new-password'
+    label.append(labels[name], input)
+    form.append(label)
+    return input
+  }
+  if (labels.file) field('file', 'file')
+  if (labels.archiveFormat) {
+    const format = field('archiveFormat', 'select')
+    if (action === 'upload') for (const name of ['Certificate PEM', 'Public Key PEM', 'JSON Web Key Set']) format.add(new Option(name))
+    for (const name of ['PKCS12', 'JKS', 'BCFKS']) format.add(new Option(name))
+    const store = [field('keyAlias', 'text', labels.alias), field('storePassword', 'password')]
+    if (action !== 'upload') store.push(field('realmCertificateAlias', 'text', labels.realm))
+    if (action !== 'download') store.push(field('keyPassword', 'password'))
+    if (action === 'generate-and-download') {
+      field('keySize', 'number', '2048')
+      field('validity', 'number', '365')
+    }
+    format.onchange = () => {
+      for (const input of store) input.disabled = input.parentElement.hidden = format.value.includes(' ')
+    }
+    format.onchange()
+  }
+  const ok = document.createElement('button'), cancel = document.createElement('button')
+  ok.textContent = labels.save
+  cancel.type = 'button'
+  cancel.textContent = labels.cancel
+  cancel.onclick = () => dialog.close()
+  form.append(ok, cancel)
+  document.body.append(dialog)
+  return new Promise(resolve => {
+    let data
+    form.onsubmit = event => {
+      event.preventDefault()
+      data = new FormData(form)
+      dialog.close()
+    }
+    dialog.onclose = () => { form.reset(); dialog.remove(); resolve(data) }
+    dialog.showModal()
+  })
+}
+
+function download(blob, filename) {
+  const link = document.createElement('a')
+  link.href = URL.createObjectURL(blob)
+  link.download = filename
+  link.click()
+  setTimeout(() => URL.revokeObjectURL(link.href), 30000)
+}
+
+async function request({ method, path, body, action, plain, handle, filename }) {
   if (method === 'edit') return edit({ path, action, body })
-  if (handle !== undefined) {
+  if (method === 'reveal') return edit({ action: 'reveal', body: { ...body, value: consume(handle, 'secret').value } })
+  if (action === 'import') {
+    const once = consume(handle, 'import')
+    if (method !== 'POST' || once.path !== path) throw Error('Invalid destination')
+    body = once.value
+  } else if (handle !== undefined) {
     const once = password
     password = undefined
     if (!once || once.handle !== handle || once.path !== path || method !== 'PUT' || !path.endsWith('/reset-password')) throw Error('Invalid handle')
@@ -171,12 +257,53 @@ async function request({ method, path, body, action, plain, handle }) {
   if (typeof path !== 'string' || !/^(?:$|\?|\/(?![\/\\]))/.test(path)) throw Error('Invalid address')
   const url = new URL(base.href + path)
   if (url.origin !== location.origin || !(url.pathname === base.pathname || url.pathname.startsWith(`${base.pathname}/`))) throw Error('Invalid address')
+  transfer = undefined
+  if (['convert', 'upload', 'generate-and-download', 'download'].includes(action) && !filename) {
+    const data = await files(action, body)
+    if (!data) return new Response(null, { status: 204 })
+    if (action === 'convert') {
+      body = await data.get('file').text()
+      plain = true
+    } else {
+      const format = data.get('archiveFormat')
+      data.delete('archiveFormat')
+      if (action === 'upload') {
+        data.set('keystoreFormat', format)
+        body = data
+      } else {
+        body = { ...Object.fromEntries(data), format, realmAlias: data.get('realmCertificateAlias'), realmCertificate: true }
+        delete body.realmCertificateAlias
+        if (body.keySize) { body.keySize = Number(body.keySize); body.validity = Number(body.validity) }
+        filename = 'keystore.' + (format === 'PKCS12' ? 'p12' : format.toLowerCase())
+      }
+    }
+  }
   if (Date.now() >= expires) await refresh()
   if (leaving) return
   const headers = { Authorization: `Bearer ${token.access_token}`, Accept: 'application/json' }
-  if (body !== undefined) headers['Content-Type'] = plain ? 'text/plain' : 'application/json'
+  if (filename) headers.Accept = '*/*'
+  if (body !== undefined && !(body instanceof FormData)) headers['Content-Type'] = plain ? 'text/plain' : 'application/json'
   const credentials = method === 'POST' && url.pathname.endsWith('/impersonation') ? 'same-origin' : 'omit'
-  return fetch(url, { method, redirect: 'error', credentials, headers, body: plain ? body : JSON.stringify(body) })
+  const response = await fetch(url, { method, redirect: 'error', credentials, headers, body: plain || body instanceof FormData ? body : JSON.stringify(body) })
+  if (!response.ok) return response
+  if (action === 'secret') {
+    const data = await response.json()
+    transfer = { kind: 'secret', handle: random(), value: data.value ?? data.registrationAccessToken }
+    return Response.json({ handle: transfer.handle })
+  }
+  if (action === 'convert') {
+    const value = await response.json()
+    transfer = { kind: 'import', handle: random(), path: path.replace(/client-description-converter$/, 'clients'), value }
+    return Response.json({ handle: transfer.handle, clientId: value.clientId, name: value.name, protocol: value.protocol })
+  }
+  if (filename) {
+    download(await response.blob(), filename)
+    return Response.json({})
+  }
+  if (response.status === 201 && path.endsWith('/client-scopes')) {
+    return Response.json({ id: decodeURIComponent(response.headers.get('Location')?.split('/').at(-1) ?? '') })
+  }
+  return response
 }
 
 // The loader owns the controls in #access. The page's reading order starts just before them.

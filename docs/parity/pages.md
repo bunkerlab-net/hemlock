@@ -157,8 +157,10 @@ A React application in Keycloak. It uses the admin REST API. One row for each `r
 | PAGE-ADMIN-01 | Dashboard | Server info, provider list, realm overview | `js/apps/admin-ui/src/dashboard/routes.ts` | default | skin | missing |
 | PAGE-ADMIN-02 | Realms | List and create | `js/apps/admin-ui/src/realm/routes.ts` | default | skin | missing |
 | PAGE-ADMIN-03 | Realm settings | All tabs of the realm, keys, user profile, localization, client policies, themes | `js/apps/admin-ui/src/realm-settings/routes.ts` | default | skin | missing |
-| PAGE-ADMIN-04 | Clients | List, create, import, settings, keys, credentials, roles, scopes, evaluation, authorization, sessions, registration | `js/apps/admin-ui/src/clients/routes.ts` | default | skin | missing |
-| PAGE-ADMIN-05 | Client scopes | List, create, mappers | `js/apps/admin-ui/src/client-scopes/routes.ts` | default | skin | missing |
+| PAGE-ADMIN-04 | Clients | List, create, import, settings, keys, credentials, roles, scopes, evaluation, sessions, service accounts, advanced settings and installation files | `js/apps/admin-ui/src/clients/routes.ts` | default | skin | done |
+| PAGE-ADMIN-04A | Client authorization | Resources, scopes, policies, permissions and evaluation | `js/apps/admin-ui/src/clients/routes.ts` | default | skin | missing |
+| PAGE-ADMIN-04B | Client registration | Initial access tokens and registration policies | `js/apps/admin-ui/src/clients/routes.ts` | default | skin | missing |
+| PAGE-ADMIN-05 | Client scopes | List, create, settings, mappers and role scope mappings | `js/apps/admin-ui/src/client-scopes/routes.ts` | default | skin | done |
 | PAGE-ADMIN-06 | Realm roles | List, create, details, attributes, composite roles, users in role and default roles | `js/apps/admin-ui/src/realm-roles/routes.ts` | default | skin | done |
 | PAGE-ADMIN-07 | Users | Search, create and delete | `js/apps/admin-ui/src/user/routes.ts` | default | skin | done |
 | PAGE-ADMIN-07A | User details | Profile, attributes, credentials, roles, groups, consents, sessions, linked accounts and impersonation | `js/apps/admin-ui/src/user/routes.ts` | default | skin | done |
