@@ -194,7 +194,20 @@ function labelNavigation() {
   }
   document.querySelector('nav').setAttribute('aria-owns', ids.join(' '))
 }
-new MutationObserver(labelNavigation).observe(document.getElementById('access'), { childList: true })
+const access = document.getElementById('access')
+new MutationObserver(labelNavigation).observe(access, { childList: true })
+
+// ui.web positions the editor in the visible intersection of its field
+// and the viewport. Keep the full line height even at the top edge.
+new MutationObserver(changes => {
+  for (const { target } of changes) {
+    if (!(target instanceof HTMLInputElement)) continue
+    const style = target.style
+    const clipped = parseFloat(style.height) - 46
+    const shift = clipped < 0 && style.transform.endsWith(', 0px, 0px)') ? `0px ${clipped}px` : ''
+    if (style.translate !== shift) style.translate = shift
+  }
+}).observe(access, { subtree: true, attributes: true, attributeFilter: ['style'] })
 function describe({ description: content, navigation, route }) {
   const reading = document.getElementById('reading'), status = document.getElementById('status')
   reading.replaceChildren()

@@ -86,10 +86,53 @@ open() {
     await_text "$2"
 }
 size() {
+    scale=$3
     call Emulation.setDeviceMetricsOverride "{\"width\":$1,\"height\":$2,\"deviceScaleFactor\":$3,\"mobile\":false}"
     # Wait for a compositor frame after resizing, not a timer.
     call Page.captureScreenshot '{"format":"jpeg","quality":5}'
 }
+scroll_by() {
+    call Input.dispatchMouseEvent "{\"type\":\"mouseWheel\",\"x\":160,\"y\":105,\"deltaX\":0,\"deltaY\":$((scale * $1))}"
+    call Page.captureScreenshot '{"format":"jpeg","quality":5}'
+}
+
+# Read the actual native overlay. The browser must clip a full-height
+# input, not fit its text into the visible fragment of the field.
+email_rect() {
+    local root n
+    call DOM.getDocument
+    root=$(field root.nodeId)
+    call DOM.querySelector "{\"nodeId\":$root,\"selector\":\"#access input[aria-label^='Email']\"}"
+    n=$(field nodeId)
+    [[ $n != 0 ]] || { shot failure; return 1; }
+    call DOM.getBoxModel "{\"nodeId\":$n}"
+    top=$(field 'model.border[1] | round')
+    height=$(field 'model.height')
+    printf 'Email top=%s height=%s\n' "$top" "$height"
+    if (( height != 46 )); then shot failure; return 1; fi
+}
+
+check_overlay() {
+    local top height initial
+    size 720 780 2
+    email_rect
+    initial=$top
+    size 720 "$((initial+21))" 2
+    email_rect
+    (( top == initial )) || { shot failure; return 1; }
+    shot editor-bottom
+    scroll_by 83
+    email_rect
+    (( top == initial-83 )) || { shot failure; return 1; }
+    shot editor-visible
+    scroll_by "$((top+18))"
+    email_rect
+    (( top == -18 )) || { shot failure; return 1; }
+    shot editor-top
+    scroll_by -4000
+    tall
+}
+
 shots() {
     printf 'Inspect %s\n' "$1"
     local address
@@ -101,7 +144,15 @@ shots() {
     size 720 450 2
     shot "$1-zoom"
     size 320 225 4
+    # The zoomed viewport is shorter than the menus and the tab strip.
+    case "$1" in
+        user-*|reset-mail) scroll_by 426 ;;
+        group-tree|group-defaults|group-create|roles|role-create) scroll_by 130 ;;
+        group-*) scroll_by 368 ;;
+        role-*) scroll_by 298 ;;
+    esac
     shot "$1-400"
+    scroll_by -4000
     size 390 844 1
     shot "$1-phone"
     tall
@@ -146,6 +197,7 @@ if [[ ${AREA:-all} == all || ${AREA:-} == users ]]; then
     press ada
     await_text '^textbox.*First name'
     shots user-details
+    check_overlay
     fill Email bad
     press Save
     await_text '^StaticText.*Invalid email'
@@ -159,18 +211,14 @@ if [[ ${AREA:-all} == all || ${AREA:-} == users ]]; then
     call Input.insertText '{"text":"Desk 4"}'
     node 'dialog button:first-of-type'
     key Enter 13
-    await_text '^StaticText.*Desk 4'
+    await_text '^button.*Desk 4'
     press North
     press 'Verify Email'
-    press 'Enabled: Yes'
-    press No
-    press 'Email verified: Yes'
-    press No
+    press Enabled
+    press 'Email verified'
     saved
-    press 'Enabled: No'
-    press Yes
-    press 'Email verified: No'
-    press Yes
+    press Enabled
+    press 'Email verified'
     saved
     press Attributes
     await_text '^textbox.*office'
