@@ -36,6 +36,7 @@ size() {
     call Page.captureScreenshot '{"format":"jpeg","quality":5}'
 }
 scroll_by() {
+    local scale=${scale:-1}
     call Input.dispatchMouseEvent "{\"type\":\"mouseWheel\",\"x\":160,\"y\":105,\"deltaX\":0,\"deltaY\":$((scale * $1))}"
     call Page.captureScreenshot '{"format":"jpeg","quality":5}'
 }

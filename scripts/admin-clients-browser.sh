@@ -2,7 +2,7 @@
 # Exercise the admin client pages on a disposable SQLite realm, without page scripts.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-PORT=${PORT:-18957}
+PORT=${PORT:-28703}
 declare run url password reply page
 # shellcheck disable=SC1091
 . scripts/console-browser.sh
@@ -24,7 +24,6 @@ PASSWORD="$password" jq -n '
     }' >"$run/import/campus-realm.json"
 BROWSER_TIMEOUT=720 SERVER_TIMEOUT=800 START_TIMEOUT=120 launch campus
 page=${url%/realms}/admin/campus/console/
-scale=1
 shots() {
     [[ ${SHOTS:-yes} == yes ]] || return 0
     local name=admin-console-clients/$1 offset=${2:-0}
@@ -52,7 +51,7 @@ saved() {
     scroll_by -8000
 }
 readonly_page() {
-    if grep -Eq '^(button|switch).*(Save|Delete|Assign role|Unassign|Create |Import |Regenerate|Generate RSA|^Show$|By configuration|From predefined|Remove:|Add client scope|Sign out)' "$run/tree"; then shot failure; exit 1; fi
+    if grep -Eq '^(button|switch)[[:space:]]+(Save|Delete|Assign role|Unassign|Create |Import |Regenerate|Generate RSA|Show[[:space:]]|By configuration|From predefined|Remove:|Add client scope|Sign out)' "$run/tree"; then shot failure; exit 1; fi
 }
 choose_file() {
     local root input
@@ -219,6 +218,13 @@ await_text '^heading.*Encryption'
 press Advanced
 await_text '^heading.*Advanced'
 shots saml-advanced 520
+press 'Client scopes'
+press Evaluate
+press 'User: Select an option'
+press ada
+press 'Generated SAML response'
+await_text '^StaticText.*(Response|Assertion)'
+shots saml-response 735
 clients
 fi
 if [[ ${AREA:-all} == all || ${AREA:-} == import ]]; then
@@ -326,12 +332,12 @@ replace_text "$password"
 node 'dialog input[name=storePassword]'
 replace_text "$password"
 submit_dialog
-await_text '^button.*Export'
+await_text '^StaticText.*saved'
 press Export
 node 'dialog input[name=storePassword]'
 replace_text "$password"
 submit_dialog
-await_text '^button.*Import keys'
+await_text '^StaticText.*saved'
 press 'Import keys'
 choose_file "$run/files/keystore.p12"
 node 'dialog select'
@@ -343,7 +349,7 @@ replace_text "$password"
 node 'dialog input[name=storePassword]'
 replace_text "$password"
 submit_dialog
-await_text '^button.*Export'
+await_text '^StaticText.*saved'
 press 'Download adapter config'
 await_text '^button.*Download:'
 shots installation 565
@@ -353,4 +359,10 @@ press Credentials
 press Show
 secret
 fi
+attach
+call Emulation.setEmulatedMedia '{"features":[{"name":"prefers-color-scheme","value":"dark"}]}'
+call Emulation.setDeviceMetricsOverride '{"width":390,"height":844,"deviceScaleFactor":2,"mobile":true}'
+call Page.navigate "{\"url\":\"${page}?kc_locale=ar#/campus/clients\"}"
+await_text '^button.*archive'
+shot admin-console-clients/rtl-dark
 printf 'Clients and client scopes passed\n'

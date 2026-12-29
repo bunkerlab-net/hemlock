@@ -148,13 +148,14 @@ function files(action, labels) {
   if (labels.archiveFormat) {
     const format = field('archiveFormat', 'select')
     if (action === 'upload') for (const name of ['Certificate PEM', 'Public Key PEM', 'JSON Web Key Set']) format.add(new Option(name))
-    for (const name of ['PKCS12', 'JKS', 'BCFKS']) format.add(new Option(name))
+    for (const name of ['PKCS12', 'JKS']) format.add(new Option(name))
     const store = [field('keyAlias', 'text', labels.alias), field('storePassword', 'password')]
     if (action !== 'upload') store.push(field('realmCertificateAlias', 'text', labels.realm))
     if (action !== 'download') store.push(field('keyPassword', 'password'))
     if (action === 'generate-and-download') {
-      field('keySize', 'number', '2048')
-      field('validity', 'number', '365')
+      const size = field('keySize', 'select')
+      for (const bits of ['2048', '3072', '4096']) size.add(new Option(bits))
+      field('validity', 'number', '10').min = '1'
     }
     format.onchange = () => {
       for (const input of store) input.disabled = input.parentElement.hidden = format.value.includes(' ')
@@ -277,6 +278,7 @@ async function request({ method, path, body, action, plain, handle, filename }) 
   const credentials = method === 'POST' && url.pathname.endsWith('/impersonation') ? 'same-origin' : 'omit'
   const response = await fetch(url, { method, redirect: 'error', credentials, headers, body: plain || body instanceof FormData ? body : JSON.stringify(body) })
   if (!response.ok) return response
+  if (action === 'upload') return Response.json({})
   if (action === 'secret') {
     const data = await response.json()
     transfer = { kind: 'secret', handle: random(), value: data.value ?? data.registrationAccessToken }
