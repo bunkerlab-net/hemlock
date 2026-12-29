@@ -241,40 +241,40 @@ The six version 1 switches for users, clients and groups return `501` by default
 |---|---|---|---|---|---|---|
 | ADM-WFEVT-01 | `user-authenticated` | A user logs in, optionally at a given client | `model/jpa/src/main/java/org/keycloak/models/workflow/events/UserAuthenticatedWorkflowEventFactory.java` | default | plasma | done |
 | ADM-WFEVT-02 | `user-created` | A user is created | `model/jpa/src/main/java/org/keycloak/models/workflow/events/UserCreatedWorkflowEventFactory.java` | default | plasma | done |
-| ADM-WFEVT-03 | `user-federated-identity-added` | An identity provider link is added | `model/jpa/src/main/java/org/keycloak/models/workflow/events/UserFedIdentityAddedWorkflowEventFactory.java` | default | plasma | missing |
-| ADM-WFEVT-04 | `user-federated-identity-removed` | An identity provider link is removed | `model/jpa/src/main/java/org/keycloak/models/workflow/events/UserFedIdentityRemovedWorkflowEventFactory.java` | default | plasma | missing |
-| ADM-WFEVT-05 | `user-group-membership-added` | A user joins a group | `model/jpa/src/main/java/org/keycloak/models/workflow/events/UserGroupMembershipAddedWorkflowEventFactory.java` | default | plasma | missing |
-| ADM-WFEVT-06 | `user-group-membership-removed` | A user leaves a group | `model/jpa/src/main/java/org/keycloak/models/workflow/events/UserGroupMembershipRemovedWorkflowEventFactory.java` | default | plasma | missing |
-| ADM-WFEVT-07 | `user-role-granted` | A role is granted | `model/jpa/src/main/java/org/keycloak/models/workflow/events/UserRoleGrantedWorkflowEventFactory.java` | default | plasma | missing |
-| ADM-WFEVT-08 | `user-role-revoked` | A role is revoked | `model/jpa/src/main/java/org/keycloak/models/workflow/events/UserRoleRevokedWorkflowEventFactory.java` | default | plasma | missing |
-| ADM-WFEVT-09 | `client-authenticated` | A client authenticates | `model/jpa/src/main/java/org/keycloak/models/workflow/events/ClientAuthenticatedWorkflowEventFactory.java` | default | plasma | missing |
-| ADM-WFEVT-10 | `client-created` | A client is created | `model/jpa/src/main/java/org/keycloak/models/workflow/events/ClientCreatedWorkflowEventFactory.java` | default | plasma | missing |
+| ADM-WFEVT-03 | `user-federated-identity-added` | An identity provider link is added | `model/jpa/src/main/java/org/keycloak/models/workflow/events/UserFedIdentityAddedWorkflowEventFactory.java` | default | plasma | done |
+| ADM-WFEVT-04 | `user-federated-identity-removed` | An identity provider link is removed | `model/jpa/src/main/java/org/keycloak/models/workflow/events/UserFedIdentityRemovedWorkflowEventFactory.java` | default | plasma | done |
+| ADM-WFEVT-05 | `user-group-membership-added` | A user joins a group | `model/jpa/src/main/java/org/keycloak/models/workflow/events/UserGroupMembershipAddedWorkflowEventFactory.java` | default | plasma | done |
+| ADM-WFEVT-06 | `user-group-membership-removed` | A user leaves a group | `model/jpa/src/main/java/org/keycloak/models/workflow/events/UserGroupMembershipRemovedWorkflowEventFactory.java` | default | plasma | done |
+| ADM-WFEVT-07 | `user-role-granted` | A role is granted | `model/jpa/src/main/java/org/keycloak/models/workflow/events/UserRoleGrantedWorkflowEventFactory.java` | default | plasma | done |
+| ADM-WFEVT-08 | `user-role-revoked` | A role is revoked | `model/jpa/src/main/java/org/keycloak/models/workflow/events/UserRoleRevokedWorkflowEventFactory.java` | default | plasma | done |
+| ADM-WFEVT-09 | `client-authenticated` | A client authenticates | `model/jpa/src/main/java/org/keycloak/models/workflow/events/ClientAuthenticatedWorkflowEventFactory.java` | default | plasma | done |
+| ADM-WFEVT-10 | `client-created` | A client is created | `model/jpa/src/main/java/org/keycloak/models/workflow/events/ClientCreatedWorkflowEventFactory.java` | default | plasma | done |
 
 | ID | Condition | True if | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | ADM-WFCOND-01 | `is-member-of` | The user is in a group | `model/jpa/src/main/java/org/keycloak/models/workflow/conditions/GroupMembershipWorkflowConditionFactory.java` | default | plasma | done |
-| ADM-WFCOND-02 | `has-identity-provider-link` | The user is linked to a provider | `model/jpa/src/main/java/org/keycloak/models/workflow/conditions/IdentityProviderWorkflowConditionFactory.java` | default | plasma | missing |
+| ADM-WFCOND-02 | `has-identity-provider-link` | The user is linked to a provider | `model/jpa/src/main/java/org/keycloak/models/workflow/conditions/IdentityProviderWorkflowConditionFactory.java` | default | plasma | done |
 | ADM-WFCOND-03 | `has-user-attribute` | The user has an attribute value | `model/jpa/src/main/java/org/keycloak/models/workflow/conditions/UserAttributeWorkflowConditionFactory.java` | default | plasma | done |
 | ADM-WFCOND-04 | `has-role` | The user has a role | `model/jpa/src/main/java/org/keycloak/models/workflow/conditions/RoleWorkflowConditionFactory.java` | default | plasma | done |
 
 | ID | Step | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
-| ADM-WFSTEP-01 | `restart` | Start the workflow again | `model/jpa/src/main/java/org/keycloak/models/workflow/RestartWorkflowStepProviderFactory.java` | default | plasma | missing |
-| ADM-WFSTEP-02 | `notify-user` | Send an email from a template | `services/src/main/java/org/keycloak/models/workflow/NotifyUserStepProviderFactory.java` | default | plasma | missing |
-| ADM-WFSTEP-03 | `invite-user` | Send an email with an action link | `services/src/main/java/org/keycloak/models/workflow/InviteUserStepProviderFactory.java` | default | plasma | missing |
+| ADM-WFSTEP-01 | `restart` | Start the workflow again | `model/jpa/src/main/java/org/keycloak/models/workflow/RestartWorkflowStepProviderFactory.java` | default | plasma | done |
+| ADM-WFSTEP-02 | `notify-user` | Send an email from a template | `services/src/main/java/org/keycloak/models/workflow/NotifyUserStepProviderFactory.java` | default | plasma | done |
+| ADM-WFSTEP-03 | `invite-user` | Send an email with an action link | `services/src/main/java/org/keycloak/models/workflow/InviteUserStepProviderFactory.java` | default | plasma | done |
 | ADM-WFSTEP-04 | `disable-user` | Disable the user | `services/src/main/java/org/keycloak/models/workflow/DisableUserStepProviderFactory.java` | default | plasma | done |
 | ADM-WFSTEP-05 | `delete-user` | Delete the user | `services/src/main/java/org/keycloak/models/workflow/DeleteUserStepProviderFactory.java` | default | plasma | done |
-| ADM-WFSTEP-06 | `unlink-user` | Remove identity provider links | `services/src/main/java/org/keycloak/models/workflow/UnlinkUserStepProviderFactory.java` | default | plasma | missing |
+| ADM-WFSTEP-06 | `unlink-user` | Remove identity provider links | `services/src/main/java/org/keycloak/models/workflow/UnlinkUserStepProviderFactory.java` | default | plasma | done |
 | ADM-WFSTEP-07 | `set-user-attribute` | Set attributes | `services/src/main/java/org/keycloak/models/workflow/SetUserAttributeStepProviderFactory.java` | default | plasma | done |
-| ADM-WFSTEP-08 | `remove-user-attribute` | Remove attributes | `services/src/main/java/org/keycloak/models/workflow/RemoveUserAttributeStepProviderFactory.java` | default | plasma | missing |
-| ADM-WFSTEP-09 | `add-required-action` | Add a required action | `services/src/main/java/org/keycloak/models/workflow/AddRequiredActionStepProviderFactory.java` | default | plasma | missing |
-| ADM-WFSTEP-10 | `remove-required-action` | Remove a required action | `services/src/main/java/org/keycloak/models/workflow/RemoveRequiredActionStepProviderFactory.java` | default | plasma | missing |
-| ADM-WFSTEP-11 | `grant-role` | Grant roles | `services/src/main/java/org/keycloak/models/workflow/GrantRoleStepProviderFactory.java` | default | plasma | missing |
-| ADM-WFSTEP-12 | `revoke-role` | Revoke roles | `services/src/main/java/org/keycloak/models/workflow/RevokeRoleStepProviderFactory.java` | default | plasma | missing |
-| ADM-WFSTEP-13 | `join-group` | Add to groups | `services/src/main/java/org/keycloak/models/workflow/JoinGroupStepProviderFactory.java` | default | plasma | missing |
-| ADM-WFSTEP-14 | `leave-group` | Remove from groups | `services/src/main/java/org/keycloak/models/workflow/LeaveGroupStepProviderFactory.java` | default | plasma | missing |
-| ADM-WFSTEP-15 | `disable-client` | Disable the client | `services/src/main/java/org/keycloak/models/workflow/client/DisableClientStepProviderFactory.java` | default | plasma | missing |
-| ADM-WFSTEP-16 | `delete-client` | Delete the client | `services/src/main/java/org/keycloak/models/workflow/client/DeleteClientStepProviderFactory.java` | default | plasma | missing |
+| ADM-WFSTEP-08 | `remove-user-attribute` | Remove attributes | `services/src/main/java/org/keycloak/models/workflow/RemoveUserAttributeStepProviderFactory.java` | default | plasma | done |
+| ADM-WFSTEP-09 | `add-required-action` | Add a required action | `services/src/main/java/org/keycloak/models/workflow/AddRequiredActionStepProviderFactory.java` | default | plasma | done |
+| ADM-WFSTEP-10 | `remove-required-action` | Remove a required action | `services/src/main/java/org/keycloak/models/workflow/RemoveRequiredActionStepProviderFactory.java` | default | plasma | done |
+| ADM-WFSTEP-11 | `grant-role` | Grant roles | `services/src/main/java/org/keycloak/models/workflow/GrantRoleStepProviderFactory.java` | default | plasma | done |
+| ADM-WFSTEP-12 | `revoke-role` | Revoke roles | `services/src/main/java/org/keycloak/models/workflow/RevokeRoleStepProviderFactory.java` | default | plasma | done |
+| ADM-WFSTEP-13 | `join-group` | Add to groups | `services/src/main/java/org/keycloak/models/workflow/JoinGroupStepProviderFactory.java` | default | plasma | done |
+| ADM-WFSTEP-14 | `leave-group` | Remove from groups | `services/src/main/java/org/keycloak/models/workflow/LeaveGroupStepProviderFactory.java` | default | plasma | done |
+| ADM-WFSTEP-15 | `disable-client` | Disable the client | `services/src/main/java/org/keycloak/models/workflow/client/DisableClientStepProviderFactory.java` | default | plasma | done |
+| ADM-WFSTEP-16 | `delete-client` | Delete the client | `services/src/main/java/org/keycloak/models/workflow/client/DeleteClientStepProviderFactory.java` | default | plasma | done |
 
 ## Import and export
 
