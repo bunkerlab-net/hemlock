@@ -166,4 +166,8 @@ if [ -n "$server" ] && ! kill -0 "$server" 2>/dev/null; then
     tail -n 30 "$work/hemlock.log" >&2
     exit 1
 fi
+if [ "$status" -ne 0 ] && [ -n "$server" ]; then
+    cp "$work/hemlock.log" target/hemlock-comparison.log
+    echo "The log of Hemlock is in target/hemlock-comparison.log" >&2
+fi
 exit "$status"
