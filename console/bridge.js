@@ -1,14 +1,13 @@
 // The console's host: code flow with PKCE, then same-origin JSON requests.
-const { client, realm, api, modules } = document.body.dataset
-const areas = modules ? JSON.parse(modules) : null
+const { client, realm, api } = document.body.dataset
+const admin = document.body.dataset.admin === 'true'
 const issuer = new URL(realm, location.origin), base = new URL(api, location.origin)
 const endpoint = name => new URL(`${issuer.href}/protocol/openid-connect/${name}`)
-const home = areas ? new URL(location.pathname, location.origin).href : `${base.href}/`, key = `${client}:${issuer.href}`
+const home = admin ? new URL(location.pathname, location.origin).href : `${base.href}/`, key = `${client}:${issuer.href}`
 const redirect = new URLSearchParams(location.search).has('kc_locale')
   ? `${home}?kc_locale=${encodeURIComponent(document.documentElement.lang)}` : home
-const pagePath = () => areas ? location.hash.slice(1) : location.pathname.slice(base.pathname.length).replace(/\/+$/, '')
-const area = page => areas && Object.hasOwn(areas, page.split('/')[2]) ? areas[page.split('/')[2]] : ''
-const addressOf = page => areas ? redirect + '#' + page : (page ? base.href + page : home) + new URL(redirect).search
+const pagePath = () => admin ? location.hash.slice(1) : location.pathname.slice(base.pathname.length).replace(/\/+$/, '')
+const addressOf = page => admin ? redirect + '#' + page : (page ? base.href + page : home) + new URL(redirect).search
 const encode = new TextEncoder(), decode = new TextDecoder()
 const url64 = bytes => btoa(String.fromCharCode(...bytes)).replaceAll('/', '_').replaceAll('+', '-').replace(/=+$/, '')
 const random = () => url64(crypto.getRandomValues(new Uint8Array(32)))
@@ -229,14 +228,6 @@ async function request({ method, path, body, action, plain, handle, filename }) 
   if (method === 'language') {
     warning = ''
     location.replace(`${location.pathname}?kc_locale=${encodeURIComponent(path)}${location.hash}`)
-    return
-  }
-  if (method === 'navigate') {
-    warning = ''
-    if (path.startsWith('/')) {
-      history.pushState(null, '', addressOf(path))
-      location.reload()
-    }
     return
   }
   if (method === 'login') return login(action)
@@ -479,7 +470,7 @@ async function dispatch(e, handle, data) {
 }
 
 async function start() {
-  if ((!areas && issuer.origin !== location.origin) || base.origin !== location.origin) throw Error('Invalid host')
+  if ((!admin && issuer.origin !== location.origin) || base.origin !== location.origin) throw Error('Invalid host')
   const query = new URLSearchParams(location.search)
   if (!query.has('code') && !query.has('error')) return login()
   history.replaceState(null, '', redirect)
@@ -491,8 +482,6 @@ async function start() {
   if (prior.page?.startsWith('/')) history.replaceState(null, '', addressOf(prior.page))
   const [host] = await Promise.all([import('./host.js'), exchange({ grant_type: 'authorization_code', redirect_uri: redirect,
     code: query.get('code'), code_verifier: prior.verifier })])
-  const module = area(pagePath())
-  if (module) document.querySelector('base').href = new URL(`${module}/`, import.meta.url).href
   const instantiate = WebAssembly.instantiate
   WebAssembly.instantiate = async (...args) => {
     WebAssembly.instantiate = instantiate

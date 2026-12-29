@@ -50,7 +50,7 @@ mkdir "$work/files" "$work/packed"
     web=$(blood pkg info ui.web | awk '/^ *cached:/ {print $2}')
     cp "$ui/linux/shaders.wgsl.inc" "$work/files/ui.wgsl"
     cp "$web"/js/{abi,editor,host,render,trap,window}.js bridge.js surface.css "$work/files/"
-    for module in account admin directory; do
+    for module in account admin; do
         name=$module
         if [[ $module == account ]]; then name=surface; fi
         CC="$cc" BLOOD_WASM_LD="$ld" PATH="${bin[0]}:$PATH" ../scripts/heavy.sh blood build "$module" --emit cdylib --target wasm32-unknown-unknown --release --opt z -o "$work/files/$name.wasm"
