@@ -91,7 +91,7 @@ If nobody can log in any more, add an administrator at any time. The command nee
 kubectl exec -it deploy/hemlock -- hemlock bootstrap-admin user --username rescue
 ```
 
-It asks for the password. In a script, name variables instead: `--password:env PASSWORD --no-prompt`. `hemlock bootstrap-admin service` adds a client with a secret in place of a user.
+It asks for the password, which has to fit the password policy of the realm `master`. In a script, name variables instead: `--password:env PASSWORD --no-prompt`. `hemlock bootstrap-admin service` adds a client with a secret in place of a user.
 
 For the first start in the cluster, put the variables in a Secret and set `extraEnvVarsSecret` to its name. Hemlock ignores them on every later start, so remove the Secret after the first one. Both accounts are temporary: replace them with accounts of your own.
 
