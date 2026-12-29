@@ -117,6 +117,9 @@ several conditions joined by `OR`. Where a table grows with the number of users 
 the list: `FROM ${marrow.given(ids)} CROSS JOIN user_role l WHERE l.user_id = w.value`. For 20 of 100,000
 users that takes 0.03 ms, and `IN` takes 28 ms. PostgreSQL is quick with both.
 
+A subquery that runs for each row, such as `EXISTS (...)`, uses an index only if it has one table. A join in it
+reads the whole table each time. Put one `EXISTS` into the other instead.
+
 ## Sharing resources
 
 Account pages call `marrow.sharing.list(realm, server, filter, page)` and `count(realm, server, filter)`.
