@@ -78,7 +78,7 @@ See the [chart parameters](../deploy/helm/hemlock/README.md).
 
 ## Create the first administrator
 
-The first replica that starts on an empty database creates the realm `master`. Set these variables before that start, or nobody can log in:
+The first replica that starts on an empty database creates the realm `master`. Set these variables before that start. Without them, only a browser on the machine of the server can create the administrator, at `http://localhost:8080/`:
 
 | Variable | Default | Creates |
 |---|---|---|
@@ -104,7 +104,7 @@ hemlock import --dir export
 hemlock export --dir backup --realm shop --users different_files --users-per-file 1000
 ```
 
-- Both need `HEMLOCK_DB_URL`. Use `--file` for a single file.
+- Both need `HEMLOCK_DB_URL` or `HEMLOCK_DB_URL_HOST`. Use `--file` for a single file.
 - An import replaces a realm that is there already. With `--override false` it leaves that realm alone.
 - A realm goes in completely or not at all. Read the warnings: they name what Hemlock left out or does not use yet.
 - A folder needs less memory than one file: 100,000 users took 90 MB from a folder and 620 MB from one file.
