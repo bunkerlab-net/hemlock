@@ -1,0 +1,143 @@
+/// SCIM uses a confidential client with a realm-specific audience, not a master token.
+namespace assay
+
+priv const SCIM: str = "/realms/assay/scim/v2"
+priv const SCIM_USER: str = "urn:ietf:params:scim:schemas:core:2.0:User"
+priv const SCIM_GROUP: str = "urn:ietf:params:scim:schemas:core:2.0:Group"
+priv const SCIM_MEDIA: str = "application/scim+json"
+
+priv fn scim_token(mut s: Sample, step: str) -> str needs { http.Client, std.sys.Clock } {
+    s.send(step, post("/realms/assay/protocol/openid-connect/token").with_basic("assay-web", "assay-web-secret").with_form("grant_type", "password")
+        .with_form("username", "ada").with_form("password", "assay-ada-password")).member("access_token")
+}
+
+priv fn scim_open(mut s: Sample, paths: [str]) -> str needs { http.Client, std.sys.Clock } {
+    s.see("disabled in the realm", get("$SCIM/Users"))
+    s.see("enable SCIM", update("", r#"{"scimApiEnabled":true}"#))
+    s.see("no token", get("$SCIM/Users"))
+    let no_audience = scim_token(mut s, "ordinary token")
+    s.see("missing audience", get("$SCIM/Users").with_bearer(no_audience))
+    let clients = s.send("clients", read("/clients"))
+    let web = clients.item("clientId", "assay-web", "id")
+    let management = clients.item("clientId", "realm-management", "id")
+    let mapper = r#"{"name":"scim","protocol":"openid-connect","protocolMapper":"oidc-audience-mapper","config":{"included.custom.audience":"BASE","access.token.claim":"true"}}"#
+    s.see("add audience", create("/clients/$web/protocol-mappers/models", mapper.replace("BASE", s.absolute(SCIM))))
+    let denied = scim_token(mut s, "no roles")
+    for path in paths {
+        s.see("denied GET $path", get("$SCIM/$path").with_bearer(denied))
+        s.see("denied search $path", post("$SCIM/$path/.search").with_bearer(denied).with_json("{}"))
+    }
+    let ada = s.send("person", read("/users?username=ada")).item("username", "ada", "id")
+    let eve = s.send("second person", read("/users?username=eve")).item("username", "eve", "id")
+    let staff = s.send("staff group", read("/groups")).item("name", "staff", "id")
+    for (kind, id) in [("Users", eve), ("Groups", staff)] {
+        let path = "$SCIM/$kind/$id"
+        s.see("denied read $kind", get(path).with_bearer(denied))
+        s.see("denied create $kind", post("$SCIM/$kind").with_json("{}").with_bearer(denied))
+        s.see("denied PUT $kind", put(path).with_json("{}").with_bearer(denied))
+        s.see("denied PATCH $kind", ask(.Patch, path).with_json("{}").with_bearer(denied))
+        s.see("denied delete $kind", delete(path).with_bearer(denied))
+    }
+    if paths.any({ path => path == "Users" }) {
+        let query = s.send("query role", read("/clients/$management/roles/query-users"))
+        s.see("grant query-users", create("/users/$ada/role-mappings/clients/$management", "[${query.json.encode()}]"))
+        let limited = scim_token(mut s, "query only")
+        s.see("query without view", get("$SCIM/Users").with_bearer(limited))
+        s.see("count without view", get("$SCIM/Users").with_bearer(limited).with_query("count", "0"))
+        s.see("query schema", get("$SCIM/Schemas/$SCIM_USER").with_bearer(limited))
+    }
+    let role = s.send("role", read("/clients/$management/roles/manage-users"))
+    s.see("grant manage-users", create("/users/$ada/role-mappings/clients/$management", "[${role.json.encode()}]"))
+    scim_token(mut s, "provisioning token")
+}
+
+fn scim_discovery(mut s: Sample) needs { http.Client, std.sys.Clock } {
+    let paths = ["ServiceProviderConfig", "Schemas", "ResourceTypes"]
+    let token = scim_open(mut s, paths)
+    for path in paths {
+        s.see("GET $path", get("$SCIM/$path").with_bearer(token))
+        s.see("search $path", post("$SCIM/$path/.search").with_bearer(token).with_body(SCIM_MEDIA, "{}"))
+        s.see("filter $path", get("$SCIM/$path").with_bearer(token).with_query("filter", "name pr"))
+        s.see("create $path", post("$SCIM/$path").with_bearer(token).with_json("{}"))
+    }
+    for path in ["Schemas/$SCIM_USER", "Schemas/$SCIM_GROUP", "Schemas/unknown", "ResourceTypes/User", "ServiceProviderConfig/1", "Bulk"] {
+        s.see(path, get("$SCIM/$path").with_bearer(token))
+    }
+    let config = s.send("profile", read("/users/profile")).json.encode()
+    let extra = r#""attributes":[{"name":"job","permissions":{"view":["admin"],"edit":["admin"]},"annotations":{"kc.scim.schema.attribute":"title"}},{"name":"number","permissions":{"view":["admin"],"edit":["admin"]},"annotations":{"kc.scim.schema.attribute":"urn:ietf:params:scim:schemas:extension:enterprise:2.0:User:employeeNumber"}},{"name":"bands","multivalued":true,"permissions":{"view":["admin"],"edit":["admin"]},"annotations":{"kc.scim.schema.attribute":"urn:example:schemas:extension:custom:2.0:User:bands"}},"#
+    s.see("map attributes", update("/users/profile", config.replace("\"attributes\":[", extra)))
+    let enterprise = "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User"
+    let extension = "urn:example:schemas:extension:custom:2.0:User"
+    for schema in [enterprise.clone(), extension.clone()] { s.see(schema, get("$SCIM/Schemas/$schema").with_bearer(token)) }
+    let body = r#"{"schemas":["CORE","ENTERPRISE","EXTENSION"],"userName":"susan","title":"Director","ENTERPRISE":{"employeeNumber":"301"},"EXTENSION":{"bands":["blue"]}}"#
+    let uid = s.send("create employee", post("$SCIM/Users").with_json(body.replace("CORE", SCIM_USER).replace("ENTERPRISE", enterprise).replace("EXTENSION", extension)).with_bearer(token)).member("id")
+    let path = "$SCIM/Users/$uid"
+    s.see("employee number", get(path).with_query("attributes", "$enterprise:employeeNumber").with_bearer(token))
+    s.see("find employee", get("$SCIM/Users").with_query("filter", "$enterprise:employeeNumber eq \"301\"").with_bearer(token))
+    s.see("add band", scim_patch(path, token, r#"{"op":"add","path":"EXTENSION:bands","value":["purple"]}"#.replace("EXTENSION", extension)))
+    s.see("remove band", scim_patch(path, token, r#"{"op":"remove","path":"EXTENSION:bands[value eq \"blue\"]"}"#.replace("EXTENSION", extension)))
+    s.see("find band", get("$SCIM/Users").with_query("filter", "$extension:bands eq \"purple\"").with_bearer(token))
+}
+
+fn scim_search(mut s: Sample) needs { http.Client, std.sys.Clock } {
+    let token = scim_open(mut s, ["Users", "Groups"])
+    for kind in ["Users", "Groups"] {
+        let path = "$SCIM/$kind"
+        s.see("list $kind", get(path).with_bearer(token))
+        s.see("request sort $kind", get(path).with_bearer(token).with_query("sortBy", "userName").with_query("sortOrder", "descending"))
+        s.see("first $kind", get(path).with_bearer(token).with_query("count", "1").with_query("startIndex", "0"))
+        s.see("count $kind", get(path).with_bearer(token).with_query("count", "0"))
+        s.see("search $kind", post("$path/.search").with_bearer(token).with_json(r#"{"startIndex":2,"count":1000,"attributes":["name","displayName"]}"#))
+        s.see("missing $kind", get("$path/missing").with_bearer(token))
+    }
+    for filter in ["userName eq \"EVE\"", "userName ne \"ada\"", "emails.value co \"@assay\"", "name.familyName sw \"mon\"", "emails ew \".test\"", "name.givenName pr",
+        "userName gt \"ada\"", "userName ge \"eve\"", "userName lt \"eve\"", "userName le \"ada\"", "active eq false", "meta.created gt \"2023-11-14T22:13:20Z\"",
+        "emails[value eq \"eve@assay.test\"]", "not (active eq true) and (name.givenName pr or title pr)", "unknown pr", "userName eq null", "active co true", "userName eq",
+        "emails[type eq \"work\" and value pr]", "userName co \"%_\"", "userName eq \"x' or 1=1\"", "groups pr"] {
+        s.see(filter, get("$SCIM/Users").with_query("filter", filter).with_bearer(token))
+    }
+    s.see("groups by name", get("$SCIM/Groups").with_query("filter", "displayName eq \"Staff\"").with_bearer(token))
+    s.see("excluded", get("$SCIM/Users").with_query("excludedAttributes", "emails,name.familyName").with_bearer(token))
+    s.see("included", get("$SCIM/Users").with_query("attributes", "active,name.givenName").with_bearer(token))
+    s.see("search body", post("$SCIM/Users/.search").with_bearer(token).with_body(SCIM_MEDIA, r#"{"filter":"emails.value sw \"eve\"","excludedAttributes":["userName"]}"#))
+}
+
+priv fn scim_patch(path: str, token: str, operations: str) -> Ask {
+    ask(.Patch, path).with_bearer(token).with_body(SCIM_MEDIA, "{\"schemas\":[\"urn:ietf:params:scim:api:messages:2.0:PatchOp\"],\"Operations\":[$operations]}")
+}
+
+fn scim_changes(mut s: Sample) needs { http.Client, std.sys.Clock } {
+    let token = scim_open(mut s, ["Users", "Groups"])
+    let body = r#"{"schemas":["urn:ietf:params:scim:schemas:core:2.0:User"],"userName":"Florence","name":{"givenName":"Florence","familyName":"Nightingale"},"active":true,"emails":[{"value":"flo@assay.test"}]}"#
+    let uid = s.send("create user", post("$SCIM/Users").with_body(SCIM_MEDIA, body).with_bearer(token)).member("id")
+    let user = "$SCIM/Users/$uid"
+    s.see("duplicate", post("$SCIM/Users").with_json(body).with_bearer(token))
+    s.see("missing name", post("$SCIM/Users").with_json("{}").with_bearer(token))
+    s.see("invalid email", post("$SCIM/Users").with_json(body.replace("Florence", "Example").replace("flo@assay.test", "bad")).with_bearer(token))
+    s.see("read user", get(user).with_bearer(token))
+    s.see("missing id", put(user).with_json(body).with_bearer(token))
+    s.see("replace user", put(user).with_json("{\"id\":\"$uid\",\"userName\":\"florence\",\"active\":false}").with_bearer(token))
+    s.see("missing schema", ask(.Patch, user).with_json("{}").with_bearer(token))
+    for operations in [
+        r#"{"op":"add","path":"name.givenName","value":"Flo"}"#, r#"{"op":"Add","value":{"active":true}}"#,
+        r#"{"op":"replace","value":{"name":{"givenName":"Faye"}}}"#, r#"{"op":"replace","path":"active","value":false}"#,
+        r#"{"op":"remove","path":"name.familyName"}"#, r#"{"op":"remove","path":"emails[value eq \"flo@assay.test\"]"}"#,
+        r#"{"op":"add","path":"emails","value":[{"value":"new@assay.test"}]}"#, r#"{"op":"replace","path":"emails[type eq \"work\"].value","value":"other@assay.test"}"#,
+        r#"{"op":"remove","path":"emails[value co \"other\"]"}"#, r#"{"op":"remove"}"#, r#"{"op":"remove","path":"userName"}"#,
+        r#"{"op":"replace","path":"meta.created","value":"2000-01-01T00:00:00Z"}"#, r#"{"op":"add","path":"active","value":true},{"op":"invalid"}"#,
+    ] { s.see(operations, scim_patch(user, token, operations)) }
+    s.see("after rejected patch", get(user).with_bearer(token))
+    let gid = s.send("create group", post("$SCIM/Groups").with_json(r#"{"displayName":"nurses","externalId":"north"}"#).with_bearer(token)).member("id")
+    let group = "$SCIM/Groups/$gid"
+    s.see("read group", get(group).with_bearer(token))
+    s.see("replace group", put(group).with_json("{\"id\":\"$gid\",\"displayName\":\"ward\"}").with_bearer(token))
+    s.see("rename group", scim_patch(group, token, r#"{"op":"replace","path":"displayName","value":"night"}"#))
+    s.see("add member", scim_patch(group, token, r#"{"op":"add","path":"members","value":[{"value":"ID"}]}"#.replace("ID", uid)))
+    s.see("read members", get(group).with_bearer(token).with_query("attributes", "members"))
+    s.see("read memberships", get(user).with_bearer(token).with_query("attributes", "groups"))
+    s.see("remove member", scim_patch(group, token, r#"{"op":"remove","path":"members[value eq \"ID\"]"}"#.replace("ID", uid)))
+    s.see("add membership", scim_patch(user, token, r#"{"op":"add","path":"groups","value":[{"value":"ID"}]}"#.replace("ID", gid)))
+    s.see("remove membership", scim_patch(user, token, r#"{"op":"remove","path":"groups","value":[{"value":"ID"}]}"#.replace("ID", gid)))
+    s.see("delete group", delete(group).with_bearer(token))
+    s.see("delete user", delete(user).with_bearer(token))
+}
