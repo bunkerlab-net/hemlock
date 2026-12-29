@@ -1,0 +1,123 @@
+/// Search the local users and top-level realm groups. A predicate has no user-supplied SQL.
+namespace marrow.scim
+
+pub enum Field { Username, Email, First, Last, Active, Display, Created, Modified, Membership, Attribute(str) }
+pub struct Predicate { clause: sql.Query }
+
+pub fn none() -> Predicate { Predicate { clause: sql"FALSE" } }
+pub fn all() -> Predicate { Predicate { clause: sql"TRUE" } }
+pub fn negate(p: Predicate) -> Predicate { Predicate { clause: sql"NOT (${p.clause})" } }
+pub fn combine(left: Predicate, right: Predicate, both: bool) -> Predicate {
+    Predicate { clause: if both { sql"(${left.clause} AND ${right.clause})" } else { sql"(${left.clause} OR ${right.clause})" } }
+}
+
+priv fn compare(column: sql.Query, op: str, value: sql.Val, text: str) -> sql.Query {
+    match op {
+        "pr" => sql"$column IS NOT NULL",
+        "eq" => sql"$column = $value",
+        "ne" => sql"$column <> $value",
+        "gt" => sql"$column > $value",
+        "ge" => sql"$column >= $value",
+        "lt" => sql"$column < $value",
+        "le" => sql"$column <= $value",
+        "sw" | "ew" | "co" => {
+            let escaped = text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            let pattern = match op { "sw" => "$escaped%", "ew" => "%$escaped", _ => "%$escaped%" }
+            sql"$column LIKE $pattern ESCAPE '\\'"
+        }
+        _ => sql"FALSE",
+    }
+}
+
+/// All paths have already been resolved against the realm's profile. Only a closed set of
+/// columns can be referenced. Custom attribute names are parameters, just like values.
+pub fn matches(users: bool, field: Field, op: str, text: str, exact: bool, instant: i64) -> Predicate {
+    let normalized = if exact { text.clone() } else { plasma.java.lower(text) }
+    let value = match field {
+        .Active => sql.bool(normalized == "true"),
+        .Created | .Modified => sql.int(instant),
+        _ => sql.text(normalized),
+    }
+    let column = match field {
+        .Username => sql.frag("u.username"), .Email => sql.frag("u.email"), .First => sql.frag("u.first_name_lower"), .Last => sql.frag("u.last_name_lower"),
+        .Active => sql.frag("u.enabled"), .Display => sql.frag("g.name_lower"),
+        .Created => if users { sql.frag("u.created_at") } else { sql.frag("g.created_at") },
+        .Modified => if users { sql.frag("u.modified_at") } else { sql.frag("g.modified_at") },
+        .Membership => if users { sql.frag("m.group_id") } else { sql.frag("m.user_id") },
+        .Attribute(_) => if exact { sql.frag("a.value") } else { sql.frag("lower(a.value)") },
+    }
+    let check = compare(column, op, value, normalized)
+    let clause = match field {
+        .Membership => if users {
+            sql"u.id IN (SELECT m.user_id FROM user_group_member m CROSS JOIN user_group h WHERE h.id = m.group_id AND h.is_organization = FALSE AND $check)"
+        } else {
+            sql"g.id IN (SELECT m.group_id FROM user_group_member m CROSS JOIN user_account v WHERE v.id = m.user_id AND v.service_client_id IS NULL AND $check)"
+        },
+        .Attribute(name) => if users {
+            sql"EXISTS (SELECT 1 FROM user_attribute a WHERE a.user_id = u.id AND a.name = $name AND $check)"
+        } else {
+            sql"EXISTS (SELECT 1 FROM group_attribute a WHERE a.group_id = g.id AND a.name = $name AND $check)"
+        },
+        _ => move check,
+    }
+    Predicate { clause: move clause }
+}
+
+priv fn total(source: sql.Query, page: marrow.Page, size: u64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let start = (page.first ?? 0).to_i64()
+    if size.to_i64() < (page.max ?? -1).to_i64() && (start == 0 || size > 0) { return start + size.to_i64() }
+    sql"SELECT count(*) FROM $source".scalar<i64>()?
+}
+
+pub fn users(realm: str, filter: Predicate, sight: marrow.Sight, page: marrow.Page, id: Option<str>) -> (Vec<plasma.User>, i64) needs { sql.Db } fails { sql.Error } {
+    let conditions = sql.where_all([sql"u.realm_id = $realm AND u.service_client_id IS NULL AND NOT u.is_copy AND NOT u.is_absent",
+        sql.opt(id) { key => sql"u.id = $key" }, sight.clause("u.id"), filter.clause.clone()])
+    let rows = marrow.user.query(sql"$conditions ORDER BY u.username ${page.clause()}", false)?
+    let count = if id.is_some() { rows.len().to_i64() } else { total(sql"user_account u $conditions", page, rows.len())? }
+    (move rows, count)
+}
+
+pub fn groups(realm: str, filter: Predicate, sight: marrow.Sight, page: marrow.Page, id: Option<str>) -> (Vec<plasma.Group>, i64) needs { sql.Db } fails { sql.Error } {
+    let place = if id is .Some(key) { sql"g.id = $key" } else { sql"g.parent_id IS NULL" }
+    let conditions = sql.where_all([sql"g.realm_id = $realm AND NOT g.is_organization", place, sight.clause("g.id"), filter.clause.clone()])
+    let rows = marrow.group.query(sql"$conditions ORDER BY g.name, g.id ${page.clause()}")?
+    let count = if id.is_some() { rows.len().to_i64() } else { total(sql"user_group g $conditions", page, rows.len())? }
+    (move rows, count)
+}
+
+@derive(sql.Row)
+pub struct Times { pub id: str, pub created_at: Option<i64>, pub modified_at: Option<i64> }
+
+pub fn times(realm: str, ids: [str], users: bool) -> std.BTreeMap<str, Times> needs { sql.Db } fails { sql.Error } {
+    let found = std.BTreeMap.new<str, Times>()
+    if ids.len == 0 { return found }
+    let table = if users { sql.frag("user_account") } else { sql.frag("user_group") }
+    for row in move sql"SELECT r.id, r.created_at, r.modified_at FROM ${marrow.given(ids)} CROSS JOIN $table r WHERE r.id = w.value AND r.realm_id = $realm".query_as<Times>()? {
+        found.insert(row.id.clone(), move row)
+    }
+    found
+}
+
+@derive(sql.Row)
+pub struct Link { pub owner: str, pub id: str, pub display: str }
+
+/// Only requested memberships, fetched together for the page.
+pub fn links(realm: str, ids: [str], users: bool) -> Vec<Link> needs { sql.Db } fails { sql.Error } {
+    if ids.len == 0 { return [] }
+    if users {
+        sql"""
+            SELECT m.user_id AS owner, g.id, g.name AS display FROM ${marrow.given(ids)} CROSS JOIN user_group_member m CROSS JOIN user_group g
+            WHERE m.user_id = w.value AND g.id = m.group_id AND g.realm_id = $realm AND NOT g.is_organization ORDER BY g.name, g.id
+        """.query_as<Link>()?
+    } else {
+        sql"""
+            SELECT m.group_id AS owner, u.id, u.username AS display FROM ${marrow.given(ids)} CROSS JOIN user_group_member m CROSS JOIN user_account u
+            WHERE m.group_id = w.value AND u.id = m.user_id AND u.realm_id = $realm AND u.service_client_id IS NULL AND NOT u.is_absent ORDER BY u.username
+        """.query_as<Link>()?
+    }
+}
+
+/// Serialize changes with the admin API without invalidating cached settings.
+pub fn hold(realm: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"SELECT id FROM realm WHERE id = $realm ${marrow.locking("FOR UPDATE")}".scalar<str>()?
+}
