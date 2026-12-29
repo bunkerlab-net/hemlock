@@ -1,0 +1,164 @@
+/// Stage scalar values in the same profile input that an admin request uses. A PATCH can
+/// temporarily remove a required value; validate the final state only once.
+namespace capillary
+
+struct Membership { action: str, ids: Vec<str> }
+struct Draft {
+    values: phenotype.profile.Given,
+    active: Option<bool> = .None,
+    group: plasma.Group = plasma.Group {},
+    memberships: Vec<Membership> = [],
+    created: Option<i64> = .None,
+}
+
+priv fn immutable(path: str) -> Error { Error { kind: "mutability", detail: "Attribute '$path' is immutable" } }
+priv fn scalar(value: std.json.Value) -> str {
+    match value {
+        .Null => "",
+        .Str { value: s } => s.clone(),
+        .Object { .. } => field(value, "value"),
+        .List { items } => if items.len() == 0 { "" } else { scalar(items[0]) },
+        _ => value.encode(),
+    }
+}
+
+priv fn entries(value: std.json.Value, complex: bool, name: str) -> Vec<str> fails { Error } {
+    let out: Vec<str> = []
+    if value is .List { items } {
+        for i in 0..items.len() {
+            if complex && !items[i].is_object() { fail syntax("Each entry of $name must be an object") }
+            out.push(scalar(items[i]))
+        }
+    } else if !(value is .Null) { out.push(scalar(value)) }
+    out
+}
+
+priv fn filter_values(filter: str) -> Vec<str> fails { Error, Invalid } {
+    let ids: Vec<str> = []
+    for step in parse(filter)? {
+        match step {
+            .And(_) => fail syntax("and operator is not supported for multivalued or non-complex attributes"),
+            .Not => fail syntax("NOT operator is not supported when converting a SCIM filter to a JSON value"),
+            .Compare(t) => {
+                if t.op == "pr" { fail syntax("Present (pr) operator is not supported when converting a SCIM filter to a JSON value") }
+                if t.op != "eq" { fail syntax("Only eq operator is supported when converting a SCIM filter to a JSON value, got: ${t.op}") }
+                if !t.path.eq_ignore_ascii_case("value") { fail syntax("Only value sub-attribute is supported for filtering complex multivalued attributes, got: ${t.path}") }
+                ids.push(t.value.clone() ?? "")
+            }
+            _ => {},
+        }
+    }
+    ids
+}
+
+priv fn apply_value(c: Call, mut draft: Draft, op: str, raw: str, value: std.json.Value, depth: u64) fails { Invalid, Error } {
+    if depth > 4 { fail syntax("Invalid attribute path") }
+    let path = raw.clone()
+    let filter: Option<str> = .None
+    if (try raw.find("[")) is .Ok(start) {
+        let end = raw.rfind("]") ?? fail syntax("Invalid path: $raw")
+        if end <= start { fail syntax("Invalid path: $raw") }
+        path = "${raw[..start]}${raw[end + 1..]}"
+        if op == "remove" && !(value is .Null) { fail syntax("Patch operation remove cannot have both a filter in the path and a value") }
+        if op == "remove" { filter = .Some(raw[start + 1..end].clone()) }
+        if op == "replace" {
+            // A filtered replacement removes the selected values before adding new ones.
+            apply_value(c, mut draft, "remove", raw, .Null, depth + 1)?
+            apply_value(c, mut draft, "add", path, value, depth + 1)?
+            return
+        }
+    }
+    if value is .Object { keys, values } && (path.is_empty() || path.eq_ignore_ascii_case("name") || path == "meta" || c.mappings.any({ m => m.schema == path || m.path.starts_with("$path.") })) {
+        for i in 0..keys.len() {
+            let name = if path.is_empty() || path == "$CORE${c.kind()}" { keys[i].clone() } else if c.mappings.any({ m => m.schema == path }) { "$path:${keys[i]}" } else { "$path.${keys[i]}" }
+            apply_value(c, mut draft, op, name, values[i], depth + 1)?
+        }
+        return
+    }
+    let key = path.ascii_lower_str()
+    if key == "meta.created" {
+        if draft.created.is_some() && (op != "set" || instant(scalar(value)) != draft.created) { fail immutable("meta.created") }
+        return
+    }
+    let removing = op == "remove"
+    if (c.users && (key == "groups" || key == "groups.value")) || (!c.users && (key == "members" || key == "members.value")) {
+        let ids = if filter is .Some(expression) && removing { filter_values(expression)? } else { entries(value, op != "set", path)? }
+        if !c.users && op == "set" {
+            if !ids.is_empty() { fail syntax(if c.id.is_some() { "Managing members on updates is not supported" } else { "Managing members on updates are not supported" }) }
+            return
+        }
+        if ids.any({ id => plasma.java.is_blank(id) }) { fail syntax(if c.users { "Group value is required" } else { "Member value is required" }) }
+        draft.memberships.push(Membership { action: if op == "replace" { "add" } else { op.clone() }, ids: move ids })
+        return
+    }
+    if !c.users {
+        if key == "displayname" && !removing && !(value is .Null) { draft.group.name = .Some(scalar(value)) }
+        if key == "externalid" {
+            let old = external(draft.group)
+            if old.is_some() && (op != "set" || old != .Some(scalar(value))) { fail immutable("externalId") }
+            if !removing {
+                let attrs = draft.group.attributes.take() ?? std.BTreeMap.new()
+                attrs.insert("externalId", [scalar(value)])
+                draft.group.attributes = .Some(move attrs)
+            }
+        }
+        return
+    }
+    if key == "active" { draft.active = .Some(!removing && scalar(value).eq_ignore_ascii_case("true")); return }
+    let .Some(mapping) = c.mapping(path) else { return }
+    if !mapping.writable && mapping.schema != "${CORE}User" { return }
+    let next = if filter is .Some(expression) && removing { filter_values(expression)? } else { entries(value, mapping.model == "email" && op != "set", path)? }
+    if mapping.many {
+        let before = draft.values.get(mapping.model).to_vec()
+        if op == "add" {
+            for item in next { if !before.contains(item) { before.push(item.clone()) } }
+            next = move before
+        } else if removing && filter.is_some() {
+            next = [item.clone() for item in before if !next.contains(item)]
+        } else if removing { next.clear() }
+    } else if removing { next.clear() } else if next.len() > 1 { next = [next[0].clone()] }
+    draft.values.put(mapping.model, move next)
+}
+
+fn stage(c: Call, old: Option<Record>, body: std.json.Value, created: Option<i64>) -> Draft fails { Error, Invalid } {
+    let draft = Draft { values: phenotype.profile.Given.new(), created }
+    if old is .Some(.User(user)) { draft.values = phenotype.profile.Given.of_user(user) }
+    if old is .Some(.Group(group)) { draft.group = group.clone() }
+    if c.stay.visit.route == PATCH {
+        if body.get_view("schemas") is .Some(schemas) && !strings(schemas).contains("${MESSAGES}PatchOp") { fail syntax("No PATCH op schema provided in request") }
+        let .Some(.List { items }) = body.get_view("Operations") else { fail unexpected() }
+        if items.len() > 100 { fail Error { kind: "tooMany", detail: "PATCH request exceeds maximum allowed number of 100 operations" } }
+        for i in 0..items.len() {
+            let own = items[i]
+            let operation = field(own, "op")
+            let op = operation.ascii_lower_str()
+            if plasma.java.is_blank(op) { fail syntax("Missing operation for patch operation") }
+            if op != "add" && op != "replace" && op != "remove" { fail syntax("Unsupported patch operation $operation") }
+            let path = field(own, "path")
+            if op == "remove" && plasma.java.is_blank(path) { fail syntax("Missing path for patch operation remove") }
+            if op != "remove" && own.get_view("value").is_none() { fail unexpected() }
+            apply_value(c, mut draft, op, path, own.get("value") ?? .Null, 0)?
+        }
+    } else {
+        if !c.users && plasma.java.is_blank(field(body, "displayName")) { fail syntax("Display name is required") }
+        if body is .Object { keys, values } {
+            let schemas = strings(body.get("schemas") ?? .Null)
+            for i in 0..keys.len() {
+                if values[i] is .Null { continue }
+                if keys[i].contains(":") && keys[i] != ENTERPRISE && !schemas.contains(keys[i]) { continue }
+                apply_value(c, mut draft, "set", keys[i], values[i], 0)?
+            }
+        }
+    }
+    if c.users {
+        if c.id.is_none() && c.profile.rules.email_as_username {
+            let email = draft.values.get("email")
+            if email.len == 0 { fail syntax("email is required") }
+            let username = email.to_vec()
+            draft.values.put("username", move username)
+        }
+        let username = draft.values.get("username")
+        if username.len == 0 || plasma.java.is_blank(username[0]) { fail syntax(if c.id.is_none() { "username is required" } else { "userName is required" }) }
+    }
+    draft
+}

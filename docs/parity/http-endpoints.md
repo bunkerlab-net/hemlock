@@ -748,13 +748,13 @@ The API accepts the current version without a prefix or with `/v1alpha1`. Organi
 
 | ID | Method | Path | Does | Parameters | Permission | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|---|
-| HTTP-SCIM-01 | POST | `/realms/{realm}/scim/v2/{resourceType}` | Create a resource; a body with an `id` is rejected |  | scim: manage | `scim/services/src/main/java/org/keycloak/scim/services/ScimResourceTypeResource.java` `create` | default | capillary | missing |
-| HTTP-SCIM-02 | GET | `/realms/{realm}/scim/v2/{resourceType}/{id}` | Read one resource | `attributes`, `excludedAttributes` | scim: view | `scim/services/src/main/java/org/keycloak/scim/services/ScimResourceTypeResource.java` `get` | default | capillary | missing |
-| HTTP-SCIM-03 | GET | `/realms/{realm}/scim/v2/{resourceType}` | Search with SCIM filter and paging parameters | `filter`, `attributes`, `excludedAttributes`, `sortBy`, `sortOrder`, `startIndex`, `count` | scim: query or view | `scim/services/src/main/java/org/keycloak/scim/services/ScimResourceTypeResource.java` `getAll` | default | capillary | missing |
-| HTTP-SCIM-04 | POST | `/realms/{realm}/scim/v2/{resourceType}/.search` | Search with a `SearchRequest` body |  | scim: query or view | `scim/services/src/main/java/org/keycloak/scim/services/ScimResourceTypeResource.java` `search` | default | capillary | missing |
-| HTTP-SCIM-05 | DELETE | `/realms/{realm}/scim/v2/{resourceType}/{id}` | Delete a resource |  | scim: manage | `scim/services/src/main/java/org/keycloak/scim/services/ScimResourceTypeResource.java` `delete` | default | capillary | missing |
-| HTTP-SCIM-06 | PUT | `/realms/{realm}/scim/v2/{resourceType}/{id}` | Replace a resource |  | scim: manage | `scim/services/src/main/java/org/keycloak/scim/services/ScimResourceTypeResource.java` `update` | default | capillary | missing |
-| HTTP-SCIM-07 | PATCH | `/realms/{realm}/scim/v2/{resourceType}/{id}` | Apply a SCIM `PatchOp` |  | scim: manage | `scim/services/src/main/java/org/keycloak/scim/services/ScimResourceTypeResource.java` `patch` | default | capillary | missing |
+| HTTP-SCIM-01 | POST | `/realms/{realm}/scim/v2/{resourceType}` | Create a resource; a body with an `id` is rejected |  | scim: manage | `scim/services/src/main/java/org/keycloak/scim/services/ScimResourceTypeResource.java` `create` | default | capillary | done |
+| HTTP-SCIM-02 | GET | `/realms/{realm}/scim/v2/{resourceType}/{id}` | Read one resource | `attributes`, `excludedAttributes` | scim: view | `scim/services/src/main/java/org/keycloak/scim/services/ScimResourceTypeResource.java` `get` | default | capillary | done |
+| HTTP-SCIM-03 | GET | `/realms/{realm}/scim/v2/{resourceType}` | Search with SCIM filter and paging parameters | `filter`, `attributes`, `excludedAttributes`, `sortBy`, `sortOrder`, `startIndex`, `count` | scim: query or view | `scim/services/src/main/java/org/keycloak/scim/services/ScimResourceTypeResource.java` `getAll` | default | capillary | done |
+| HTTP-SCIM-04 | POST | `/realms/{realm}/scim/v2/{resourceType}/.search` | Search with a `SearchRequest` body |  | scim: query or view | `scim/services/src/main/java/org/keycloak/scim/services/ScimResourceTypeResource.java` `search` | default | capillary | done |
+| HTTP-SCIM-05 | DELETE | `/realms/{realm}/scim/v2/{resourceType}/{id}` | Delete a resource |  | scim: manage | `scim/services/src/main/java/org/keycloak/scim/services/ScimResourceTypeResource.java` `delete` | default | capillary | done |
+| HTTP-SCIM-06 | PUT | `/realms/{realm}/scim/v2/{resourceType}/{id}` | Replace a resource |  | scim: manage | `scim/services/src/main/java/org/keycloak/scim/services/ScimResourceTypeResource.java` `update` | default | capillary | done |
+| HTTP-SCIM-07 | PATCH | `/realms/{realm}/scim/v2/{resourceType}/{id}` | Apply a SCIM `PatchOp` |  | scim: manage | `scim/services/src/main/java/org/keycloak/scim/services/ScimResourceTypeResource.java` `patch` | default | capillary | done |
 
 ## Shared Signals Framework
 
@@ -814,11 +814,11 @@ The API accepts the current version without a prefix or with `/v1alpha1`. Organi
 
 | ID | Resource type | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
-| HTTP-SCIMRT-01 | `Users` | Users with the core and enterprise user schemas; writable | `scim/model/src/main/java/org/keycloak/scim/model/user/UserResourceTypeProviderFactory.java` | default | capillary | missing |
-| HTTP-SCIMRT-02 | `Groups` | Groups and their members; writable | `scim/model/src/main/java/org/keycloak/scim/model/group/GroupResourceTypeProviderFactory.java` | default | capillary | missing |
-| HTTP-SCIMRT-03 | `ServiceProviderConfig` | Which SCIM features the server supports; read-only singleton | `scim/model/src/main/java/org/keycloak/scim/model/config/ServiceProviderConfigResourceTypeProviderFactory.java` | default | capillary | missing |
-| HTTP-SCIMRT-04 | `ResourceTypes` | List of resource types; read-only | `scim/model/src/main/java/org/keycloak/scim/model/resourcetype/ResourceTypeProviderFactory.java` | default | capillary | missing |
-| HTTP-SCIMRT-05 | `Schemas` | Schema definitions; read-only | `scim/model/src/main/java/org/keycloak/scim/model/schema/SchemaResourceTypeProviderFactory.java` | default | capillary | missing |
+| HTTP-SCIMRT-01 | `Users` | Users with the core and enterprise user schemas; writable | `scim/model/src/main/java/org/keycloak/scim/model/user/UserResourceTypeProviderFactory.java` | default | capillary | done |
+| HTTP-SCIMRT-02 | `Groups` | Groups and their members; writable | `scim/model/src/main/java/org/keycloak/scim/model/group/GroupResourceTypeProviderFactory.java` | default | capillary | done |
+| HTTP-SCIMRT-03 | `ServiceProviderConfig` | Which SCIM features the server supports; read-only singleton | `scim/model/src/main/java/org/keycloak/scim/model/config/ServiceProviderConfigResourceTypeProviderFactory.java` | default | capillary | done |
+| HTTP-SCIMRT-04 | `ResourceTypes` | List of resource types; read-only | `scim/model/src/main/java/org/keycloak/scim/model/resourcetype/ResourceTypeProviderFactory.java` | default | capillary | done |
+| HTTP-SCIMRT-05 | `Schemas` | Schema definitions; read-only | `scim/model/src/main/java/org/keycloak/scim/model/schema/SchemaResourceTypeProviderFactory.java` | default | capillary | done |
 
 ## Well-known documents
 

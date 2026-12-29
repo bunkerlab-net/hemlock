@@ -1,0 +1,116 @@
+namespace capillary
+
+const USER_FIELDS: [str; 14] = ["profileUrl", "preferredLanguage", "timezone", "nickName", "displayName", "groups", "active", "externalId", "locale", "title", "userName", "emails", "name", "userType"]
+const NAME_FIELDS: [str; 6] = ["formatted", "middleName", "familyName", "givenName", "honorificPrefix", "honorificSuffix"]
+
+priv fn config(c: Call) -> aorta.Reply needs { std.sys.Clock } {
+    let out = std.json.object()
+    out.push("id", text(""))
+    out.push("schemas", array([text("${CORE}ServiceProviderConfig")]))
+    out.push("meta", c.meta("ServiceProviderConfig", "", .Some(millis())))
+    for (name, body) in [("patch", r#"{"supported":true}"#), ("bulk", r#"{"supported":false,"maxOperations":0,"maxPayloadSize":0}"#), ("filter", r#"{"supported":true,"maxResults":100}"#),
+        ("sort", r#"{"supported":false}"#), ("etag", r#"{"supported":false}"#), ("changePassword", r#"{"supported":false}"#),
+        ("authenticationSchemes", r#"[{"type":"oauthbearertoken","name":"OAuth Bearer Token","description":"Authentication scheme using the OAuth Bearer Token standard","specUri":"https://tools.ietf.org/html/rfc6750"}]"#)] {
+        out.push(name.clone(), std.json.Value.parse(body) ?? .Null)
+    }
+    json(200, out.finish())
+}
+
+priv fn attribute(name: str, kind: str, many: bool, move parts: Vec<std.json.Value> = []) -> std.json.Value {
+    let out = std.json.object()
+    out.push("name", text(name))
+    out.push("type", text(if kind == "immutable" { "string" } else { kind.clone() }))
+    out.push("multiValued", .Bool(many))
+    if name != "value" { out.push("required", .Bool(name == "userName")) }
+    out.push("caseExact", .Bool(name == "externalId"))
+    out.push("mutability", text(if name == "externalId" && kind == "immutable" { "immutable" } else { "readWrite" }))
+    out.push("uniqueness", text(match name { "userName" => "server", "emails" => "global", _ => "none" }))
+    if parts.is_empty() { out.push("returned", text(if name == "groups" || name == "members" { "request" } else { "default" })) }
+    else { out.push("subAttributes", array(move parts)) }
+    out.finish()
+}
+
+priv fn attributes(c: Call, schema: str) -> Vec<std.json.Value> {
+    let all: Vec<std.json.Value> = []
+    if schema == "${CORE}Group" {
+        return [attribute("displayName", "string", false), attribute("members", "complex", true), attribute("externalId", "immutable", false)]
+    }
+    if schema == "${CORE}User" {
+        for field in USER_FIELDS {
+            match field {
+                "name" => all.push(attribute(field, "complex", false, [attribute(part, "string", false) for part in NAME_FIELDS])),
+                "groups" | "emails" => all.push(attribute(field, "complex", true)),
+                "active" => all.push(attribute(field, "boolean", false)),
+                _ => all.push(attribute(field, "string", false)),
+            }
+        }
+    } else {
+        let done = std.BTreeSet.new<str>()
+        for item in c.mappings {
+            if item.schema != schema { continue }
+            if (try item.simple.find(".")) is .Ok(dot) {
+                let parent = item.simple[..dot].clone()
+                if !done.insert(parent.clone()) { continue }
+                let children: Vec<std.json.Value> = []
+                for child in c.mappings {
+                    if child.schema == schema && child.simple.starts_with("$parent.") { children.push(attribute(child.simple[dot + 1..], "string", false)) }
+                }
+                all.push(attribute(parent, "complex", item.many, move children))
+            } else { all.push(attribute(item.simple, "string", item.many)) }
+        }
+    }
+    all
+}
+
+priv fn definition(c: Call, schema: str) -> std.json.Value {
+    let out = std.json.object()
+    let is_schema = c.resource == "Schemas"
+    let kind = if is_schema { "Schema" } else { "ResourceType" }
+    let name = if schema == "${CORE}User" { "User" } else if schema == "${CORE}Group" { "Group" } else if schema == ENTERPRISE { "EnterpriseUser" } else { schema.clone() }
+    let id = if is_schema { schema.clone() } else { name.clone() }
+    out.push("schemas", array([text("$CORE$kind")]))
+    out.push("id", text(id))
+    out.push("name", text(name))
+    if name == "User" || name == "Group" { out.push("description", text(if name == "User" { "User Account" } else { "Group" })) }
+    if schema == ENTERPRISE { out.push("description", text("Enterprise User")) }
+    out.push("meta", c.meta(kind, id))
+    if is_schema { out.push("attributes", array(attributes(c, schema))) } else {
+        out.push("schema", text(schema))
+        out.push("endpoint", text("/${name}s"))
+        let extensions: Vec<std.json.Value> = []
+        if name == "User" {
+            let extension = std.json.object()
+            extension.push("schema", text(ENTERPRISE))
+            extension.push("required", .Bool(false))
+            extensions.push(extension.finish())
+        }
+        out.push("schemaExtensions", array(move extensions))
+    }
+    out.finish()
+}
+
+fn discovery(mut c: Call) -> aorta.Reply needs { sql.Db, std.sys.Clock } fails { Error, sql.Error, lymph.Undecided, aorta.Fault } {
+    let route = c.stay.visit.route
+    let singleton = c.resource == "ServiceProviderConfig"
+    if route == CREATE {
+        let _ = payload(c.stay.visit)?
+        if singleton { fail syntax("Unsupported operation for resource type class org.keycloak.scim.resource.config.ServiceProviderConfig") }
+        fail unexpected()
+    }
+    if c.id.is_some() && c.resource == "ResourceTypes" { fail aorta.Fault.internal() }
+    if c.id.is_some() && singleton { fail aorta.Fault { status: 400, error: "invalid_request", description: .Some("Unsupported operation for resource type class org.keycloak.scim.resource.config.ServiceProviderConfig") } }
+    if !c.ward.may_list(.Users)? && !c.ward.may_list(.Groups)? { fail forbidden() }
+    let request = options(c.stay.visit)?
+    if singleton { return config(c) }
+    if !plasma.java.is_blank(request.filter ?? "") { fail forbidden() }
+    let schemas: Vec<str> = ["${CORE}Group", "${CORE}User"]
+    if c.resource == "Schemas" {
+        for item in c.mappings { if !schemas.contains(item.schema) { schemas.push(item.schema.clone()) } }
+    }
+    if c.id is .Some(id) {
+        if !schemas.contains(id) { fail missing(id) }
+        if route != READ { fail unexpected() }
+        return json(200, definition(c, id))
+    }
+    listed([definition(c, schema) for schema in schemas], schemas.len().to_i64(), request.start ?? 1)
+}

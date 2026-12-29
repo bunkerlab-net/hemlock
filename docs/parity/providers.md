@@ -37,10 +37,10 @@ The endpoints are HTTP-SCIM and the resource types are HTTP-SCIMTYPE.
 
 | ID | Part | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
-| PRV-SCIM-01 | Filters | SCIM filter language as a database query | `scim/core/src/main/java/org/keycloak/scim/filter/FilterUtils.java`, `scim/model/src/main/java/org/keycloak/scim/model/filter/ScimJPAPredicateProvider.java` | default | capillary | missing |
-| PRV-SCIM-02 | Patch | `add`, `replace` and `remove` with paths | `scim/core/src/main/java/org/keycloak/scim/protocol/request/PatchRequest.java` | default | capillary | missing |
-| PRV-SCIM-03 | Schemas | Core user, enterprise user, group and an extension for user profile attributes | `scim/model/src/main/java/org/keycloak/scim/model/user/UserCoreModelSchema.java`, `scim/model/src/main/java/org/keycloak/scim/model/user/UserEnterpriseModelSchema.java`, `scim/model/src/main/java/org/keycloak/scim/model/user/UserExtensionModelSchema.java`, `scim/model/src/main/java/org/keycloak/scim/model/group/GroupCoreModelSchema.java` | default | capillary | missing |
-| PRV-SCIM-04 | Resource root | Mounts SCIM in the realm | `scim/services/src/main/java/org/keycloak/scim/services/ScimRealmResourceFactory.java` | default | capillary | missing |
+| PRV-SCIM-01 | Filters | SCIM filter language as a database query | `scim/core/src/main/java/org/keycloak/scim/filter/FilterUtils.java`, `scim/model/src/main/java/org/keycloak/scim/model/filter/ScimJPAPredicateProvider.java` | default | capillary | done |
+| PRV-SCIM-02 | Patch | `add`, `replace` and `remove` with paths | `scim/core/src/main/java/org/keycloak/scim/protocol/request/PatchRequest.java` | default | capillary | done |
+| PRV-SCIM-03 | Schemas | Core user, enterprise user, group and an extension for user profile attributes | `scim/model/src/main/java/org/keycloak/scim/model/user/UserCoreModelSchema.java`, `scim/model/src/main/java/org/keycloak/scim/model/user/UserEnterpriseModelSchema.java`, `scim/model/src/main/java/org/keycloak/scim/model/user/UserExtensionModelSchema.java`, `scim/model/src/main/java/org/keycloak/scim/model/group/GroupCoreModelSchema.java` | default | capillary | done |
+| PRV-SCIM-04 | Resource root | Mounts SCIM in the realm | `scim/services/src/main/java/org/keycloak/scim/services/ScimRealmResourceFactory.java` | default | capillary | done |
 
 ## Realm resource extensions
 

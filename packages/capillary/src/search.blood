@@ -1,0 +1,182 @@
+namespace capillary
+
+@derive(std.Json, aorta.Described)
+struct SearchRequest {
+    filter: Option<str> = .None,
+    attributes: Vec<str> = [],
+    @std.Json(rename: "excludedAttributes")
+    excluded: Vec<str> = [],
+    @std.Json(rename: "startIndex")
+    start: Option<i32> = .None,
+    count: Option<i32> = .None,
+    @std.Json(rename: "sortBy")
+    sort_by: Option<str> = .None,
+    @std.Json(rename: "sortOrder")
+    sort_order: Option<str> = .None,
+}
+
+fn payload(visit: aorta.Visit) -> std.json.Value fails { Error } {
+    let body = std.json.Value.parse_bytes(visit.request.body_bytes()) catch { _ => fail Error { detail: "Unknown error parsing the request" } }
+    if !body.is_object() { fail Error { detail: "Unknown error parsing the request" } }
+    body
+}
+
+fn options(visit: aorta.Visit) -> SearchRequest fails { Error, aorta.Fault } {
+    let result = SearchRequest {}
+    if visit.route == SEARCH {
+        result = std.json.decode<SearchRequest>(payload(visit)?.encode()) catch { _ => fail syntax("Unknown error parsing the request") }
+    } else {
+        for (key, value) in visit.query() {
+            match key {
+                "filter" => result.filter = .Some(value.clone()),
+                "attributes" => result.attributes = value.split(","),
+                "excludedAttributes" => result.excluded = value.split(","),
+                "startIndex" | "count" => {
+                    if value.is_empty() { continue }
+                    let n = phenotype.number.parse_int(value) ?? fail aorta.Fault.not_found()
+                    if key == "count" { result.count = .Some(n) } else { result.start = .Some(n) }
+                }
+                _ => {},
+            }
+        }
+    }
+    result.count = .Some(std.num.clamp(result.count ?? 100, 0, 100))
+    result.start = .Some(std.num.max(result.start ?? 1, 1))
+    result
+}
+
+fn listed(move rows: Vec<std.json.Value>, count: i64, start: i32) -> aorta.Reply {
+    let out = std.json.Writer.new()
+    out.object { mut obj =>
+        obj.field_array("schemas") { mut all => all.str("${MESSAGES}ListResponse") }
+        obj.field_i64("totalResults", count)
+        obj.field_i64("startIndex", start.to_i64())
+        obj.field_i64("itemsPerPage", rows.len().to_i64())
+        obj.field_array("Resources") { mut all => for row in rows { all.raw(row.encode()) ?? all.null() } }
+    }
+    wire(200, out.finish())
+}
+
+fn selected(paths: Vec<str>, name: str, schema: str) -> bool {
+    paths.any { path =>
+        path.eq_ignore_ascii_case(name) || ((schema == ENTERPRISE || schema.starts_with(CORE)) && path.eq_ignore_ascii_case(schema)) ||
+            (name.ends_with(".value") && name.eq_ignore_ascii_case("$path.value")) ||
+            (name.starts_with("name.") && path.eq_ignore_ascii_case("name")) ||
+            ((name == "emails" || name == "groups" || name == "members") && path.eq_ignore_ascii_case("$name.value"))
+    }
+}
+fn SearchRequest.shows(o: SearchRequest, name: str, schema: str) -> bool {
+    let requested = selected(o.attributes, name, schema)
+    if name == "groups" || name == "members" { return requested }
+    (o.attributes.is_empty() || requested) && !selected(o.excluded, name, schema)
+}
+
+struct Mapping { model: str, path: str, schema: str, simple: str, many: bool, writable: bool }
+fn mappings(plan: phenotype.plan.Plan) -> Vec<Mapping> {
+    let request = phenotype.Request { context: .Scim }
+    let p = phenotype.profile.make(plan, request, .None, phenotype.profile.Given.new())
+    let readable = p.readable()
+    let found: Vec<Mapping> = []
+    for item in plan.traits(.Scim) {
+        let .Some(notes) = item.annotations else { continue }
+        let .Some(value) = notes.get_view("kc.scim.schema.attribute") else { continue }
+        let .Some(path) = value.as_str() else { continue }
+        if !readable.contains(item.name) || path.is_empty() { continue }
+        let colon = (try path.rfind(":")).ok()
+        let schema = if colon is .Some(pos) { path[..pos].clone() } else { "${CORE}User" }
+        let simple = if colon is .Some(pos) { path[pos + 1..].clone() } else { path.clone() }
+        if schema == "${CORE}User" && !USER_FIELDS.any({ key => key == simple }) && !simple.starts_with("name.") && !simple.starts_with("meta.") { continue }
+        found.push(Mapping { path: path.clone(), model: item.name.clone(), schema: move schema, simple: move simple, many: item.multivalued, writable: !p.is_read_only(item.name) })
+    }
+    found
+}
+
+fn Call.mapping(c: Call, path: str) -> Option<view Mapping> from { c } {
+    for item in c.mappings {
+        if item.path.eq_ignore_ascii_case(path) || (item.path == "emails" && path.eq_ignore_ascii_case("emails.value")) || (item.path.ends_with(".value") && item.path.eq_ignore_ascii_case("$path.value")) { return .Some(item) }
+    }
+    .None
+}
+
+priv fn Call.column(c: Call, path: str) -> Option<marrow.scim.Field> {
+    match path.ascii_lower_str() {
+        "meta.created" => return .Some(.Created),
+        "meta.lastmodified" => return .Some(.Modified),
+        "groups" | "groups.value" if c.users => return .Some(.Membership),
+        "members" | "members.value" if !c.users => return .Some(.Membership),
+        "displayname" if !c.users => return .Some(.Display),
+        "externalid" if !c.users => return .Some(.Attribute("externalId")),
+        _ => {},
+    }
+    if !c.users { return .None }
+    let .Some(mapping) = c.mapping(path) else { return .None }
+    match mapping.model {
+        "username" => .Some(.Username), "email" => .Some(.Email), "firstName" => .Some(.First), "lastName" => .Some(.Last), "enabled" => .Some(.Active),
+        _ => .Some(.Attribute(mapping.model.clone())),
+    }
+}
+
+struct Test { predicate: marrow.scim.Predicate, protected: bool = false, unsupported: bool = false }
+priv fn unsupported() -> Test { Test { predicate: marrow.scim.none(), unsupported: true } }
+fn instant(raw: str) -> Option<i64> {
+    if (try std.time.parse_rfc3339(raw)) is .Ok(at) { return .Some(at.ns / 1_000_000) }
+    (try std.num.parse_i64(raw)).ok()
+}
+
+priv fn predicate(mut c: Call, term: Term) -> Test needs { sql.Db } fails { sql.Error, lymph.Undecided, Invalid } {
+    let path = if term.parent.is_empty() { term.path.clone() } else { "${term.parent}.${term.path}" }
+    let .Some(column) = c.column(path) else { return unsupported() }
+    let op = term.op
+    let value = term.value ?? ""
+    let timestamp = 0i64
+    let protected = false
+    if column is .Active {
+        if op != "pr" && op != "eq" && op != "ne" { fail Invalid { detail: "Operator '$op' is not supported for boolean attribute: $path" } }
+        if term.value.is_some() && !value.eq_ignore_ascii_case("true") && !value.eq_ignore_ascii_case("false") { fail Invalid { detail: "Invalid boolean value found in boolean expression: $value" } }
+    }
+    if column is .Created | .Modified {
+        if op == "co" || op == "sw" || op == "ew" { fail Invalid { detail: "String operators (co, sw, ew) are not supported for timestamp attribute: $path" } }
+        if term.value.is_some() { timestamp = instant(value) ?? fail Invalid { detail: "Invalid date/time format: $value. Expected ISO 8601 format (e.g., 2011-05-13T04:42:34Z) or timestamp" } }
+    }
+    if column is .Membership {
+        let broad = if c.users { c.ward.group(.None)?.view } else { c.ward.users_in_general()?.view }
+        if op == "eq" {
+            if c.users {
+                if marrow.group.find(c.realm(), value)?.is_none() || marrow.group.is_of_organization(c.realm(), value)? || !c.ward.group(.Some(value.clone()))?.view { return unsupported() }
+            } else if marrow.user.find(c.realm(), value)?.is_none() || !c.ward.users([value.clone()])?[0].view { return unsupported() }
+            protected = !broad
+        } else if !broad { return unsupported() }
+    }
+    if op != "pr" && term.value.is_none() { return unsupported() }
+    Test { predicate: marrow.scim.matches(c.users, column, op, value, path.eq_ignore_ascii_case("externalId"), timestamp), protected }
+}
+
+fn compile(mut c: Call, expression: str) -> marrow.scim.Predicate needs { sql.Db } fails { Invalid, sql.Error, lymph.Undecided } {
+    if expression.trim().is_empty() { return marrow.scim.all() }
+    let stack: Vec<Test> = []
+    for step in parse(expression)? {
+        match step {
+            .Compare(t) => stack.push(predicate(mut c, t)?),
+            .Group | .Within(_) => {},
+            .Not => {
+                let child = stack.pop() ?? fail sql.Error.Usage
+                stack.push(if child.unsupported || child.protected { unsupported() } else { Test { predicate: marrow.scim.negate(child.predicate) } })
+            }
+            .And(_) | .Or => {
+                let right = stack.pop() ?? fail sql.Error.Usage
+                let left = stack.pop() ?? fail sql.Error.Usage
+                if step is .And(parent) && !parent.is_empty() && c.column(parent).is_some() {
+                    fail Invalid { detail: "'and' operator is not supported within a value path filter for multivalued or non-complex attributes: $parent" }
+                }
+                let both = step is .And(_)
+                if left.unsupported || right.unsupported {
+                    stack.push(if both { unsupported() } else if left.unsupported { move right } else { move left })
+                } else {
+                    stack.push(Test { predicate: marrow.scim.combine(left.predicate, right.predicate, both), protected: left.protected || right.protected })
+                }
+            }
+        }
+    }
+    let result = stack.pop() ?? fail sql.Error.Usage
+    move result.predicate
+}

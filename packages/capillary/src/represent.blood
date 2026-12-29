@@ -1,0 +1,209 @@
+namespace capillary
+
+enum Record { User(plasma.User), Group(plasma.Group) }
+fn Record.id(r: Record) -> str { match r { .User(user) => user.id.clone() ?? "", .Group(group) => group.id.clone() ?? "" } }
+fn Record.name(r: Record) -> str { match r { .User(user) => user.username.clone() ?? "", .Group(group) => group.name.clone() ?? "" } }
+fn external(group: plasma.Group) -> Option<str> {
+    let .Some(attrs) = group.attributes else { return .None }
+    let .Some(values) = attrs.get_view("externalId") else { return .None }
+    values.get_cloned(0)
+}
+fn request() -> phenotype.Request { phenotype.Request { context: .Scim } }
+
+priv fn membership(id: str, display: str, kind: str) -> std.json.Value {
+    let out = std.json.object()
+    out.push("value", text(id))
+    out.push("display", text(display))
+    out.push("type", text(kind))
+    out.finish()
+}
+
+priv fn related(mut c: Call, ids: [str]) -> std.BTreeMap<str, Vec<std.json.Value>> needs { sql.Db } fails { sql.Error, lymph.Undecided } {
+    let result = std.BTreeMap.new<str, Vec<std.json.Value>>()
+    let links = marrow.scim.links(c.realm(), ids, c.users)?
+    if links.is_empty() { return result }
+    let keys = [link.id.clone() for link in links]
+    if !c.users {
+        let rights = c.ward.users(keys, true)?
+        for i in 0..links.len() {
+            let row = links[i]
+            if !rights[i].view || !c.ward.group(.Some(row.owner.clone()))?.view_members { continue }
+            let list = result.remove(row.owner) ?? []
+            list.push(membership(row.id, row.display, "User"))
+            result.insert(row.owner.clone(), move list)
+        }
+        return result
+    }
+    let nodes = marrow.group.nodes(c.realm(), keys)?
+    let direct = std.BTreeSet.new<str>()
+    for row in links { let _ = direct.insert("${row.owner}\0${row.id}") }
+    let shown = std.BTreeSet.new<str>()
+    for row in links {
+        let at = Option<str>.Some(row.id.clone())
+        while at is .Some(id) {
+            let .Some(node) = nodes.get_view(id) else { break }
+            let key = "${row.owner}\0$id"
+            if !shown.insert(key.clone()) || !c.ward.group(.Some(id.clone()))?.view { break }
+            let list = result.remove(row.owner) ?? []
+            list.push(membership(id, node.name, if direct.contains(key) { "direct" } else { "indirect" }))
+            result.insert(row.owner.clone(), move list)
+            at = node.parent_id.clone()
+        }
+    }
+    result
+}
+
+priv fn email(value: str) -> std.json.Value {
+    let out = std.json.object()
+    out.push("value", text(value))
+    out.push("type", text("work"))
+    out.push("primary", .Bool(true))
+    array([out.finish()])
+}
+
+priv fn mapped_value(mapping: Mapping, values: Vec<str>) -> std.json.Value {
+    if mapping.simple == "emails" && mapping.schema == "${CORE}User" { return email(values[0]) }
+    if !mapping.many { return text(values[0]) }
+    let items: Vec<std.json.Value> = []
+    for value in values {
+        if mapping.simple.ends_with(".value") {
+            let object = std.json.object()
+            object.push("value", text(value))
+            items.push(object.finish())
+        } else { items.push(text(value)) }
+    }
+    array(move items)
+}
+
+priv fn to_object(move properties: std.BTreeMap<str, std.json.Value>) -> std.json.Value {
+    let object = std.json.object()
+    for key in properties.keys_cloned() { object.push(key.clone(), properties.remove(key) ?? .Null) }
+    object.finish()
+}
+
+priv fn user_fields(c: Call, user: plasma.User, o: SearchRequest, mut fields: std.BTreeMap<str, std.json.Value>, mut schemas: Vec<std.json.Value>) {
+    let visible = phenotype.person.show(c.profile, request(), user, .Full)
+    let core = "${CORE}User"
+    let by_schema = std.BTreeMap.new<str, std.BTreeMap<str, std.json.Value>>()
+    if o.shows("active", core) { fields.insert("active", .Bool(user.enabled ?? false)) }
+    for item in c.mappings {
+        if item.model == "enabled" || item.model == "createdTimestamp" || !o.shows(item.path, item.schema) { continue }
+        let values = phenotype.profile.values_of(visible, item.model)
+        if values.is_empty() { continue }
+        let value = mapped_value(item, values)
+        let name = item.simple.clone()
+        if item.many && name.ends_with(".value") { name = name[..name.len() - 6].clone() }
+        let group = by_schema.remove(item.schema) ?? std.BTreeMap.new()
+        group.insert(move name, move value)
+        by_schema.insert(item.schema.clone(), move group)
+    }
+    let main = by_schema.remove(core) ?? std.BTreeMap.new()
+    let name = std.BTreeMap.new<str, std.json.Value>()
+    let words: Vec<str> = []
+    let show_name = false
+    for key in ["honorificPrefix", "givenName", "middleName", "familyName", "honorificSuffix", "formatted"] {
+        let path = "name.$key"
+        if o.shows(path, core) { show_name = true }
+        let .Some(value) = main.remove(path) else { continue }
+        if key != "formatted" && value.as_str() is .Some(word) && !plasma.java.is_blank(word) { words.push(word.clone()) }
+        name.insert(key.clone(), move value)
+    }
+    if !name.contains("formatted") && !words.is_empty() { name.insert("formatted", text(std.text.join(words, " "))) }
+    if show_name { fields.insert("name", to_object(move name)) }
+    for key in main.keys_cloned() { fields.insert(key.clone(), main.remove(key) ?? .Null) }
+    if !by_schema.is_empty() && fields.len() == 2 { schemas.clear() }
+    for schema in by_schema.keys_cloned() {
+        let group = by_schema.remove(schema) ?? continue
+        let nested = std.BTreeMap.new<str, std.BTreeMap<str, std.json.Value>>()
+        for key in group.keys_cloned() {
+            let .Ok(dot) = try key.find(".") else { continue }
+            let parent = key[..dot].clone()
+            let sub = nested.remove(parent) ?? std.BTreeMap.new()
+            sub.insert(key[dot + 1..].clone(), group.remove(key) ?? .Null)
+            nested.insert(move parent, move sub)
+        }
+        for key in nested.keys_cloned() { group.insert(key.clone(), to_object(nested.remove(key) ?? continue)) }
+        fields.insert(schema.clone(), to_object(move group))
+        schemas.push(text(schema))
+    }
+}
+
+fn representations(mut c: Call, rows: Vec<Record>, o: SearchRequest) -> Vec<std.json.Value> needs { sql.Db } fails { sql.Error, lymph.Undecided } {
+    let ids = [row.id() for row in rows]
+    let admins = c.ward.administrators(ids, c.users)?
+    let times = marrow.scim.times(c.realm(), ids, c.users)?
+    let kind = c.kind()
+    let schema = "$CORE$kind"
+    let links = if c.users { "groups" } else { "members" }
+    let memberships = if o.shows(links, schema) { related(mut c, ids)? } else { std.BTreeMap.new<str, Vec<std.json.Value>>() }
+    let resources: Vec<std.json.Value> = []
+    for row in rows {
+        let id = row.id()
+        let fields = std.BTreeMap.new<str, std.json.Value>()
+        let schemas: Vec<std.json.Value> = [text(schema)]
+        fields.insert("id", text(id))
+        if admins.contains(id) {
+            fields.insert(if c.users { "userName" } else { "displayName" }, text(row.name()))
+            fields.insert("meta", c.meta(kind, id))
+        } else {
+            if times.get_view(id) is .Some(at) { fields.insert("meta", c.meta(kind, id, at.created_at, at.modified_at)) }
+            match row {
+                .User(user) => user_fields(c, user, o, mut fields, mut schemas),
+                .Group(group) => {
+                    if o.shows("displayName", schema) { fields.insert("displayName", text(row.name())) }
+                    if o.shows("externalId", schema) && external(group) is .Some(value) { fields.insert("externalId", text(value)) }
+                }
+            }
+            if memberships.remove(id) is .Some(values) { fields.insert(links.clone(), array(move values)) }
+        }
+        fields.insert("schemas", array(move schemas))
+        resources.push(to_object(move fields))
+    }
+    resources
+}
+
+fn fetch(c: Call, filter: marrow.scim.Predicate, sight: marrow.Sight, page: marrow.Page, id: Option<str>) -> (Vec<Record>, i64) needs { sql.Db } fails { sql.Error } {
+    let rows: Vec<Record> = []
+    if c.users {
+        let (users, total) = marrow.scim.users(c.realm(), filter, sight, page, id)?
+        for user in move users { rows.push(.User(move user)) }
+        return (move rows, total)
+    }
+    let (groups, total) = marrow.scim.groups(c.realm(), filter, sight, page, id)?
+    for group in move groups { rows.push(.Group(move group)) }
+    (move rows, total)
+}
+
+fn existing(mut c: Call, id: str, writing: bool) -> Record needs { sql.Db } fails { sql.Error, lymph.Undecided, Error } {
+    let (rows, _) = fetch(c, marrow.scim.all(), marrow.Sight.all(), marrow.Page.all(), .Some(id.clone()))?
+    if rows.is_empty() {
+        if !c.ward.may_list(if c.users { .Users } else { .Groups })? { fail forbidden() }
+        fail missing(id)
+    }
+    let ids = [id.clone()]
+    if c.users {
+        let rights = c.ward.users(ids)?[0]
+        if !rights.view || (writing && !rights.manage) { fail forbidden() }
+    } else {
+        let rights = c.ward.group(.Some(id.clone()))?
+        if !rights.view || (writing && !rights.manage) { fail forbidden() }
+    }
+    if writing && c.ward.administrators(ids, c.users)?.contains(id) { fail forbidden() }
+    rows.pop() ?? fail missing(id)
+}
+
+fn lookup(mut c: Call) -> aorta.Reply needs { sql.Db } fails { sql.Error, lymph.Refused, lymph.Undecided, Error, Invalid, aorta.Fault } {
+    let o = options(c.stay.visit)?
+    if c.id is .Some(id) {
+        let key = id.clone()
+        let row = existing(mut c, key, false)?
+        let results = representations(mut c, [move row], o)?
+        return json(200, results[0])
+    }
+    let sight = if c.users { c.ward.users_in_view()? } else { c.ward.groups_in_view()? }
+    let start = o.start ?? 1
+    let page = marrow.Page { first: .Some(start - 1), max: o.count }
+    let filter = compile(mut c, o.filter ?? "")?
+    let (rows, total) = fetch(c, filter, sight, page, .None)?
+    listed(representations(mut c, rows, o)?, total, start)
+}

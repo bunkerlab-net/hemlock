@@ -1,0 +1,160 @@
+namespace capillary
+
+priv struct Stored { reply: aorta.Reply, events: Vec<hilum.AdminReport> }
+
+/// A directory sees only a change which passed all checks. Reuse the admin API's rehearsal,
+/// settlement and cleanup, never holding a database lock over a directory call.
+fn change(stay: hilum.Stay, mut c: Call) -> aorta.Reply needs { serum.Tools } fails { Error, Invalid, sql.Error, lymph.Undecided, aorta.Fault } {
+    let creating = c.stay.visit.route == CREATE
+    let body = if c.stay.visit.route == DELETE { std.json.Value.Null } else { payload(c.stay.visit)? }
+    if creating && body.get_view("id") is .Some(value) && !value.is_null() { fail syntax("Unexpected identifier") }
+    let id = c.id.clone() ?? ""
+    if creating {
+        id = plasma.new_id() catch { _ => fail unexpected() }
+        if c.users { id = phenotype.echo.id_for(c.profile, plasma.java.lower(field(body, "userName")), id) }
+    }
+    let root: Option<phenotype.echo.Root> = .None
+    if c.users && !c.profile.stores.is_empty() {
+        let seen = rehearse(mut c, id, body)?
+        root = phenotype.echo.reflect(c.profile, seen, .None) catch {
+            phenotype.kin.Away {} => fail Error { status: 503, detail: "The directory of this user did not answer" },
+            phenotype.echo.Unwritten.Taken => fail conflict(),
+            phenotype.echo.Unwritten.ReadOnly | phenotype.echo.Unwritten.Refused { .. } | phenotype.echo.Unwritten.BadPassword { .. } => fail syntax("Federated storage is not writable"),
+            problem => fail problem,
+        }
+    }
+    let reply = commit_change(stay, mut c, id, body, root) catch { problem => {
+        phenotype.echo.undo(c.profile, root)
+        fail problem
+    } }
+    if root is .Some(own) && own.is_new && marrow.user.find(c.realm(), id)? is .Some(user) {
+        let _ = phenotype.kin.Kin.renew(c.profile, user) catch { phenotype.kin.Away {} => .None, problem => fail problem }
+    }
+    reply
+}
+
+priv fn rehearse(mut c: Call, id: str, body: std.json.Value) -> phenotype.echo.Rehearsed needs { serum.Tools } fails { Error, Invalid, sql.Error, lymph.Undecided } {
+    phenotype.echo.rehearse(c.realm(), id, { tx => provide { sql.InTx(tx) } { let _ = persist(mut c, id, body)? } })?
+}
+
+priv fn commit_change(stay: hilum.Stay, mut c: Call, id: str, body: std.json.Value, root: Option<phenotype.echo.Root>) -> aorta.Reply needs { serum.Tools } fails { Error, Invalid, sql.Error, lymph.Undecided, aorta.Fault } {
+    stay.transact({ mut diary =>
+        let stored = provide { sql.InTx(diary.tx()) } { persist(mut c, id, body)? }
+        if root is .Some(entry) { provide { sql.InTx(diary.tx()) } { entry.settle(c.realm(), millis())? } }
+        for event in stored.events { diary.record_admin(stay, event) }
+        move stored.reply
+    })?
+}
+
+priv fn refused(c: Call, problem: phenotype.Refused) -> Error {
+    if problem is .Duplicate { return conflict() }
+    let .Invalid { violations } = problem else { return syntax("Could not store user") }
+    // A create claims the username before validating the rest of the profile.
+    if c.id.is_none() && violations.any({ issue => issue.message == "usernameExistsMessage" }) { return conflict() }
+    let .Some(first) = violations.get_view(0) else { return unexpected() }
+    if first.message == "emailExistsMessage" { return syntax(first.message) }
+    let values: Vec<str> = [first.attribute.clone()]
+    for parameter in first.params {
+        values.push(match parameter {
+            .Text { value } => value.clone(), .Whole { value } => "$value", .Real { value } => phenotype.number.show_double(value),
+            .Nothing => "null", .EmptyList => "[]",
+        })
+    }
+    let words = [skin.Word.of(values[i]) for i in 0..values.len()]
+    let language = c.stay.visit.header("Accept-Language") ?? "en"
+    let tongue = skin.Tongue.new(language, .None, .None)
+    syntax(tongue.say(first.message, words).replace("'", ""))
+}
+
+priv fn persist(mut c: Call, id: str, body: std.json.Value) -> Stored needs { serum.Tools } fails { Error, Invalid, sql.Error, lymph.Undecided } {
+    let realm = c.realm()
+    let route = c.stay.visit.route
+    let creating = route == CREATE
+    marrow.scim.hold(realm)?
+    let old: Option<Record> = .None
+    if creating {
+        let may = if c.users { c.ward.may_add_user([])? } else { c.ward.group(.None)?.manage }
+        if !may { fail forbidden() }
+    } else {
+        old = .Some(existing(mut c, id, true)?)
+        if route == REPLACE && field(body, "id") != id { fail syntax("Invalid reference to resource") }
+    }
+    let events: Vec<hilum.AdminReport> = []
+    let operation: plasma.OperationType = if creating { .Create } else if route == DELETE { .Delete } else { .Update }
+    let report = c.stay.admin_event(operation, if c.users { .User } else { .Group }, c.author)
+    report.path(["scim", "v2", c.resource.clone(), id.clone()])
+    if route == DELETE {
+        if old is .Some(.User(user)) {
+            serum.remove_person(realm, id)?
+            report.representation(plasma.User { id: user.id.clone(), username: user.username.clone() })
+        } else if old is .Some(.Group(group)) {
+            let subtree = marrow.group.with_descendants(realm, [id.clone()])?
+            if !c.ward.may_delete_group(id)? || !c.ward.administrators(subtree, false)?.is_empty() { fail forbidden() }
+            if !marrow.group.delete(realm, id)? { fail missing(id) }
+            report.representation(group.clone())
+        }
+        return Stored { reply: aorta.Reply.empty(204), events: [move report] }
+    }
+    let created: Option<i64> = if creating { .None } else if marrow.scim.times(realm, [id.clone()], c.users)?.get_cloned(id) is .Some(times) { times.created_at } else { .None }
+    let draft = stage(c, old, body, created)?
+    if c.users {
+        if old is .Some(.User(user)) && user.enabled == .Some(false) && marrow.organization.is_frozen(realm, id)? { fail forbidden() }
+        let edit = phenotype.person.Edit { given: draft.values, enabled: draft.active, removes: true }
+        let result = serum.save_person(c.profile, request(), id, edit, creating) catch {
+            phenotype.Refused.Invalid { violations } => fail refused(c, .Invalid { violations }),
+            phenotype.Refused.Duplicate => fail conflict(),
+            phenotype.Refused.Unstorable { .. } | phenotype.Refused.Damaged { .. } => fail syntax("Could not store user"),
+            problem => fail problem,
+        }
+        report.representation(result.user)
+    } else {
+        if creating { marrow.group.create(realm, .None, id, draft.group)? } else { marrow.group.update(realm, id, draft.group)? }
+        report.representation(draft.group.clone())
+    }
+    events.push(move report)
+    for item in draft.memberships { membership_change(mut c, id, item, mut events)? }
+    let (rows, _) = fetch(c, marrow.scim.all(), marrow.Sight.all(), marrow.Page.all(), .Some(id.clone()))?
+    if rows.is_empty() { fail missing(id) }
+    let selection = SearchRequest {}
+    if !c.users && route == REPLACE && body.get_view("externalId").is_none() { selection.excluded.push("externalId") }
+    let after = representations(mut c, rows, selection)?
+    Stored { reply: json(if creating { 201 } else { 200 }, after[0]), events: move events }
+}
+
+priv fn membership_change(mut c: Call, id: str, item: Membership, mut events: Vec<hilum.AdminReport>) needs { sql.Db } fails { Error, sql.Error, lymph.Undecided } {
+    let realm = c.realm()
+    let current = marrow.scim.links(realm, [id.clone()], c.users)?
+    let before = [row.id.clone() for row in current]
+    if item.action == "set" {
+        for key in before { if !item.ids.contains(key) { join(mut c, id, key, false, true, mut events)? } }
+    }
+    let seen = std.BTreeSet.new<str>()
+    for other in item.ids {
+        if seen.insert(other.clone()) { join(mut c, id, other, item.action != "remove", before.contains(other), mut events)? }
+    }
+}
+
+priv fn join(mut c: Call, id: str, other: str, add: bool, present: bool, mut events: Vec<hilum.AdminReport>) needs { sql.Db } fails { Error, sql.Error, lymph.Undecided } {
+    let realm = c.realm()
+    let user_id = if c.users { id.clone() } else { other.clone() }
+    let group_id = if c.users { other.clone() } else { id.clone() }
+    let absent_user = syntax("User with id $user_id not found")
+    let absent_group = syntax("Group with id $group_id not found")
+    let user = marrow.user.find(realm, user_id)? ?? fail absent_user
+    if user.service_account_client_id.is_some() || !c.ward.users([user_id.clone()])?[0].view { fail absent_user }
+    let group = marrow.group.find(realm, group_id)? ?? fail absent_group
+    if !c.ward.group(.Some(group_id.clone()))?.view { fail absent_group }
+    if marrow.group.is_of_organization(realm, group_id)? { fail syntax("Cannot access organization related group via non Organization API.") }
+    if c.ward.administrators([other.clone()], !c.users)?.contains(other) { fail forbidden() }
+    let may = if add { c.ward.may_add_member(user_id, group_id)? } else { c.ward.may_remove_member(user_id, group_id)? }
+    if !may { fail forbidden() }
+    if add == present { return }
+    if add { marrow.user.join_group(realm, user_id, group_id, .Unmanaged)? } else { marrow.user.leave_group(realm, user_id, group_id)? }
+    if c.stay.visit.route == CREATE { return }
+    let report = c.stay.admin_event(if add { .Create } else { .Delete }, .GroupMembership, c.author)
+    report.path(["scim", "v2", c.resource.clone(), id.clone(), other.clone()])
+    report.detail("username", user.username ?? "")
+    report.detail("email", user.email ?? "")
+    report.representation(move group)
+    events.push(move report)
+}
