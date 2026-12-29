@@ -30,6 +30,7 @@ hemlock registration create -s clientId=shop -t "$TOKEN"
 - **`$HOME` decides where the file is.** Java asks the system for the home of the user.
 - **`-x` shows the whole answer of the server** in place of a Java stack trace.
 - `get-roles` with the options for a login logs in once, and `-s 'protocolMappers=[{...}]'` works for `hemlock registration` too.
+- **Redirects aren't followed.** Name the final address in `--server`, or allow redirects for reads with `HEMLOCK_SPI_CONNECTIONS_HTTP_CLIENT__DEFAULT__ALLOW_REDIRECTS=true`.
 - `--v2` ends with an error. It needs the client API v2, which the server doesn't have yet.
 
 ## Files

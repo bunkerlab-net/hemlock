@@ -136,6 +136,9 @@ differs 'the JSON parser has its own words'; A new-object -f broken.json
 A new-object -f /nonexistent
 INPUT='{"x":1}' A new-object -f - -s y=2
 A new-object -f -
+{ printf '[0'; printf ',%s' {1..60000}; printf ']'; } > long.json
+# shellcheck disable=SC2016 # The inner shell reads the variables.
+step 'admin new-object for a reader that has enough' bash -c '$ADMIN new-object -f long.json | true; echo "${PIPESTATUS[0]}"'
 
 # Without a session, and with a server that is away.
 a get realms
@@ -356,7 +359,7 @@ r create -s clientId=x
 at=(--server "$SERVER" --realm walk)
 r create -s clientId=first "${at[@]}"
 r create -s clientId=first "${at[@]}" -t "$initial"
-differs 'the server has its own words for a broken token'; r get first "${at[@]}" -t nonsense
+r get first "${at[@]}" -t nonsense
 r config initial-token "$initial" "${at[@]}"
 r create -s clientId=second -i
 unordered; r create -f client.json -s 'redirectUris=["http://localhost/*"]' -o
@@ -378,7 +381,7 @@ r update filed -s 'nonsense=1'
 r delete second
 r delete second
 r config registration-token nonsense "${at[@]}" --client filed
-differs 'the server has its own words for a broken token'; r get filed
+r get filed
 r config registration-token --delete "${at[@]}" --client filed
 r get filed
 r config initial-token --delete "${at[@]}"
