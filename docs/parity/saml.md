@@ -29,7 +29,7 @@ This file covers Keycloak as a SAML identity provider. Keycloak as a service pro
 | SAML-MSG-08 | IdP metadata | Entity descriptor with SSO, logout and artifact services for each binding, name id formats and signing keys; optionally signed | `services/src/main/java/org/keycloak/protocol/saml/IDPMetadataDescriptor.java` | default | vein | done |
 | SAML-MSG-09 | Client keys | From the uploaded certificate or from the client's metadata URL with a cache | `services/src/main/java/org/keycloak/protocol/saml/SamlMetadataKeyLocator.java`, `services/src/main/java/org/keycloak/protocol/saml/SamlMetadataPublicKeyLoader.java` | default | vein | done |
 | SAML-MSG-10 | SAML 1.1 | Off by default, see CFG-SPI in [configuration.md](configuration.md) | `services/src/main/java/org/keycloak/protocol/saml/SamlProtocolFactory.java` | default | artery | missing |
-| SAML-MSG-11 | Preprocessor SPI | Java hook that can change requests; no built-in implementation, see [conflicts.md](conflicts.md) | `services/src/main/java/org/keycloak/protocol/saml/preprocessor/SamlAuthenticationPreprocessorSpi.java` | default | artery | missing |
+| SAML-MSG-11 | Preprocessor SPI | Java hook that can change requests; no built-in implementation, see [conflicts.md](conflicts.md) | `services/src/main/java/org/keycloak/protocol/saml/preprocessor/SamlAuthenticationPreprocessorSpi.java` | default | artery | n/a |
 
 ## Name id formats
 
@@ -63,7 +63,7 @@ This file covers Keycloak as a SAML identity provider. Keycloak as a service pro
 | SAML-SIG-02 | `RSA_SHA256_MGF1` | `http://www.w3.org/2007/05/xmldsig-more#sha256-rsa-MGF1` | `saml-core/src/main/java/org/keycloak/saml/SignatureAlgorithm.java` | default | artery | done |
 | SAML-SIG-03 | `RSA_SHA512` | `http://www.w3.org/2001/04/xmldsig-more#rsa-sha512` | `saml-core/src/main/java/org/keycloak/saml/SignatureAlgorithm.java` | default | artery | done |
 | SAML-SIG-04 | `RSA_SHA512_MGF1` | `http://www.w3.org/2007/05/xmldsig-more#sha512-rsa-MGF1` | `saml-core/src/main/java/org/keycloak/saml/SignatureAlgorithm.java` | default | artery | done |
-| SAML-SIG-05 | `RSA_SHA1` | `http://www.w3.org/2000/09/xmldsig#rsa-sha1`; for old clients | `saml-core/src/main/java/org/keycloak/saml/SignatureAlgorithm.java` | default | artery | missing |
+| SAML-SIG-05 | `RSA_SHA1` | `http://www.w3.org/2000/09/xmldsig#rsa-sha1`; for old clients | `saml-core/src/main/java/org/keycloak/saml/SignatureAlgorithm.java` | default | artery | n/a |
 | SAML-SIG-06 | `DSA_SHA1` | `http://www.w3.org/2000/09/xmldsig#dsa-sha1`; for old clients; n/a: see CONF-17 in [decisions.md](decisions.md) | `saml-core/src/main/java/org/keycloak/saml/SignatureAlgorithm.java` | default | artery | n/a |
 
 

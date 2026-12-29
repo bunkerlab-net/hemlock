@@ -117,7 +117,7 @@ Two ways to use users from elsewhere. An identity provider sends the user to ano
 |---|---|---|---|---|---|---|
 | FED-UST-01 | `ldap` | LDAP v3 directories, Active Directory included | `federation/ldap/src/main/java/org/keycloak/storage/ldap/LDAPStorageProviderFactory.java` | default | graft | done |
 | FED-UST-02 | `kerberos` | Kerberos tickets without a directory | `federation/kerberos/src/main/java/org/keycloak/federation/kerberos/KerberosFederationProviderFactory.java` | default | graft | done |
-| FED-UST-03 | `sssd` | Users of the host's SSSD, over D-Bus and PAM | `federation/sssd/src/main/java/org/keycloak/federation/sssd/SSSDFederationProviderFactory.java` | default | graft | missing |
+| FED-UST-03 | `sssd` | Users of the host's SSSD, over D-Bus and PAM | `federation/sssd/src/main/java/org/keycloak/federation/sssd/SSSDFederationProviderFactory.java` | default | graft | n/a |
 | FED-UST-04 | `ipatuura` | Users of an IPA-Tuura bridge, over SCIM | `federation/ipatuura/src/main/java/org/keycloak/ipatuura_user_spi/IpatuuraUserStorageProviderFactory.java` | experimental | graft | missing |
 
 
@@ -127,7 +127,7 @@ Two ways to use users from elsewhere. An identity provider sends the user to ano
 | FED-STOR-02 | Import mode | `importEnabled` copies users into the database; without it, users are read each time and extra data goes to federated storage | `model/storage/src/main/java/org/keycloak/storage/UserStorageProviderModel.java` | default | graft | done |
 | FED-STOR-03 | Sync | Full and changed-user sync by period or on request; `removeInvalidUsersEnabled` deletes users that are gone | `model/storage-private/src/main/java/org/keycloak/storage/UserStorageSyncTask.java` | default | graft | done |
 | FED-STOR-04 | Cache policy | `DEFAULT`, `EVICT_DAILY`, `EVICT_WEEKLY`, `MAX_LIFESPAN`, `NO_CACHE` | `model/storage/src/main/java/org/keycloak/storage/CacheableStorageProviderModel.java` | default | graft | done |
-| FED-STOR-05 | Java user storage SPI | Custom providers in JAR files, see [conflicts.md](conflicts.md) | `model/storage/src/main/java/org/keycloak/storage/UserStorageProviderFactory.java` | default | graft | missing |
+| FED-STOR-05 | Java user storage SPI | Custom providers in JAR files, see [conflicts.md](conflicts.md) | `model/storage/src/main/java/org/keycloak/storage/UserStorageProviderFactory.java` | default | graft | n/a |
 
 ## LDAP
 

@@ -162,6 +162,22 @@ The tests take 31 recorded walks through a login of Keycloak 26.8.4, with its re
 | An identity provider with a flow that does not exist | Status 400 with a reason. |
 | Names and descriptions of flows, clients, client scopes, roles and groups | At most 255 characters each. A longer one gets status 400 with a reason. |
 
+## Rows that do not apply
+
+These rows of the ledger have the status `n/a`:
+
+| Rows | Reason |
+|---|---|
+| PRV-SPI-01 to PRV-SPI-11, PRV-SRV-16, PRV-SRV-26, FED-STOR-05, SAML-MSG-11 | They are Java interfaces, and what loads classes for them. CONF-08: there are no Java extensions. |
+| PRV-SRV-18, PRV-CACHE-04 | Helpers inside the Java server. No client, administrator or operator can see them. |
+| PRV-CACHE-08 | `AUTH_SESSION_ID` needs no route, because every replica finds the login in the database. |
+| FED-UST-03 | CONF-12: no SSSD. Use LDAP for the same directory. |
+| SAML-SIG-05 | Signatures with SHA-1 can be forged. Hemlock neither makes nor takes them in SAML. |
+| OIDC-CLAIM-22 | Keycloak has the field in a class and never fills it, so no token has it. |
+| PAGE-JS-01 to PAGE-JS-06, PAGE-JS-08, PAGE-JS-09, PAGE-JS-12, PAGE-JS-13, PAGE-LOGIN-51 | CONF-01: the sign-in pages use a script only where a browser offers no other way. Another tab that has logged in counts with the next request, a further value of an attribute comes with a button that sends the form, and the answer to the form says which rules a new password misses. |
+| PAGE-LOGIN-45 | The file is empty and only a place for customer themes. CONF-10: there is one theme. |
+| PAGE-THEME-08, HTTP-REALM-15 | CONF-10: the welcome page belongs to the one theme, and its files have the addresses of all others. |
+
 ## Open
 
 CONF-06, CONF-07, CONF-13, CONF-14 and CONF-24 are not decided. Decide each one in the unit that needs it, and record it here.

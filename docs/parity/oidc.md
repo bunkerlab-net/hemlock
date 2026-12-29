@@ -118,7 +118,7 @@ Public clients send `client_id` only (`none`). `client_secret_basic_unencoded` a
 | OIDC-CLAIM-19 | `authorization.permissions` | access | Granted UMA permissions | `core/src/main/java/org/keycloak/representations/AccessToken.java` | default | lymph | missing |
 | OIDC-CLAIM-20 | `cnf` | access, refresh | `x5t#S256` or `jkt` | `core/src/main/java/org/keycloak/representations/AccessToken.java` | default | vein | done |
 | OIDC-CLAIM-21 | `act`, `may_act` | access | Actor of a delegated token | `services/src/main/java/org/keycloak/protocol/oidc/tokenexchange/TokenExchangeDelegationProviderFactory.java` | preview | vein | missing |
-| OIDC-CLAIM-22 | `trusted-certs` | access | Optional field of the token class; the server never sets it | `core/src/main/java/org/keycloak/representations/AccessToken.java` | default | vein | missing |
+| OIDC-CLAIM-22 | `trusted-certs` | access | Optional field of the token class; the server never sets it | `core/src/main/java/org/keycloak/representations/AccessToken.java` | default | vein | n/a |
 | OIDC-CLAIM-23 | `authorization_details` | access, token response | Granted details | `core/src/main/java/org/keycloak/representations/AccessToken.java` | preview | capillary | missing |
 | OIDC-CLAIM-24 | Profile claims | ID, access, UserInfo | `name`, `given_name`, `family_name`, `middle_name`, `nickname`, `preferred_username`, `profile`, `picture`, `website`, `gender`, `birthdate`, `zoneinfo`, `locale`, `updated_at` | `core/src/main/java/org/keycloak/representations/IDToken.java` | default | vein | done |
 | OIDC-CLAIM-25 | Email claims | ID, access, UserInfo | `email`, `email_verified` | `core/src/main/java/org/keycloak/representations/IDToken.java` | default | vein | done |

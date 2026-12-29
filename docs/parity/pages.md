@@ -50,13 +50,13 @@ Everything Keycloak shows to people. Templates are FreeMarker files in `themes/s
 | PAGE-LOGIN-42 | `login-oid4vp.ftl` | QR code or link to a wallet | `themes/src/main/resources/theme/keycloak.v2/login/login-oid4vp.ftl` | experimental | skin | missing |
 | PAGE-LOGIN-43 | `oid4vc-credential-offer.ftl` | QR code or link with a credential offer | `themes/src/main/resources/theme/keycloak.v2/login/oid4vc-credential-offer.ftl` | preview | skin | missing |
 | PAGE-LOGIN-44 | `qr-code.ftl` | Shared part: QR code | `themes/src/main/resources/theme/keycloak.v2/login/qr-code.ftl` | default | skin | missing |
-| PAGE-LOGIN-45 | `footer.ftl` | Shared part: footer | `themes/src/main/resources/theme/base/login/footer.ftl` | default | skin | missing |
+| PAGE-LOGIN-45 | `footer.ftl` | Shared part: footer | `themes/src/main/resources/theme/base/login/footer.ftl` | default | skin | n/a |
 | PAGE-LOGIN-46 | `buttons.ftl` | Shared part: buttons | `themes/src/main/resources/theme/keycloak.v2/login/buttons.ftl` | default | skin | missing |
 | PAGE-LOGIN-47 | `divider.ftl` | Shared part: divider | `themes/src/main/resources/theme/keycloak.v2/login/divider.ftl` | default | skin | missing |
 | PAGE-LOGIN-48 | `field.ftl` | Shared part: input fields | `themes/src/main/resources/theme/keycloak.v2/login/field.ftl` | default | skin | missing |
 | PAGE-LOGIN-49 | `social-providers.ftl` | Shared part: identity provider list | `themes/src/main/resources/theme/keycloak.v2/login/social-providers.ftl` | default | skin | missing |
 | PAGE-LOGIN-50 | `password-commons.ftl` | Shared part: "sign out from other devices" | `themes/src/main/resources/theme/base/login/password-commons.ftl` | default | skin | done |
-| PAGE-LOGIN-51 | `password-validation.ftl` | Shared part: live check of the password policy | `themes/src/main/resources/theme/keycloak.v2/login/password-validation.ftl` | default | skin | missing |
+| PAGE-LOGIN-51 | `password-validation.ftl` | Shared part: live check of the password policy | `themes/src/main/resources/theme/keycloak.v2/login/password-validation.ftl` | default | skin | n/a |
 | PAGE-LOGIN-52 | `register-commons.ftl` | Shared part: accept terms | `themes/src/main/resources/theme/base/login/register-commons.ftl` | default | skin | done |
 | PAGE-LOGIN-53 | `user-profile-commons.ftl` | Shared part: attribute fields with input annotations | `themes/src/main/resources/theme/base/login/user-profile-commons.ftl` | default | skin | done |
 
@@ -77,19 +77,19 @@ These files are JavaScript. [conflicts.md](conflicts.md) lists what can replace 
 
 | ID | Script | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
-| PAGE-JS-01 | `authChecker.js` | Notices a login in another tab and an expired session | `themes/src/main/resources/theme/base/login/resources/js/authChecker.js` | default | skin | missing |
-| PAGE-JS-02 | `common.js` | Message formats and small helpers | `themes/src/main/resources/theme/base/login/resources/js/common.js` | default | skin | missing |
-| PAGE-JS-03 | `kcMultivalued.js` | Adds and removes values of an attribute | `themes/src/main/resources/theme/base/login/resources/js/kcMultivalued.js` | default | skin | missing |
-| PAGE-JS-04 | `kcNumberFormat.js` | Formats numbers while the user types | `themes/src/main/resources/theme/base/login/resources/js/kcNumberFormat.js` | default | skin | missing |
-| PAGE-JS-05 | `kcNumberUnFormat.js` | Removes the format before the form is sent | `themes/src/main/resources/theme/base/login/resources/js/kcNumberUnFormat.js` | default | skin | missing |
-| PAGE-JS-06 | `menu-button-links.js` | Keyboard control of the language menu | `themes/src/main/resources/theme/base/login/resources/js/menu-button-links.js` | default | skin | missing |
+| PAGE-JS-01 | `authChecker.js` | Notices a login in another tab and an expired session | `themes/src/main/resources/theme/base/login/resources/js/authChecker.js` | default | skin | n/a |
+| PAGE-JS-02 | `common.js` | Message formats and small helpers | `themes/src/main/resources/theme/base/login/resources/js/common.js` | default | skin | n/a |
+| PAGE-JS-03 | `kcMultivalued.js` | Adds and removes values of an attribute | `themes/src/main/resources/theme/base/login/resources/js/kcMultivalued.js` | default | skin | n/a |
+| PAGE-JS-04 | `kcNumberFormat.js` | Formats numbers while the user types | `themes/src/main/resources/theme/base/login/resources/js/kcNumberFormat.js` | default | skin | n/a |
+| PAGE-JS-05 | `kcNumberUnFormat.js` | Removes the format before the form is sent | `themes/src/main/resources/theme/base/login/resources/js/kcNumberUnFormat.js` | default | skin | n/a |
+| PAGE-JS-06 | `menu-button-links.js` | Keyboard control of the language menu | `themes/src/main/resources/theme/base/login/resources/js/menu-button-links.js` | default | skin | n/a |
 | PAGE-JS-07 | `passkeysConditionalAuth.js` | Passkey autofill | `themes/src/main/resources/theme/base/login/resources/js/passkeysConditionalAuth.js` | default | skin | done |
-| PAGE-JS-08 | `passwordVisibility.js` | Shows and hides the password | `themes/src/main/resources/theme/base/login/resources/js/passwordVisibility.js` | default | skin | missing |
-| PAGE-JS-09 | `userProfile.js` | Runs the attribute scripts | `themes/src/main/resources/theme/base/login/resources/js/userProfile.js` | default | skin | missing |
+| PAGE-JS-08 | `passwordVisibility.js` | Shows and hides the password | `themes/src/main/resources/theme/base/login/resources/js/passwordVisibility.js` | default | skin | n/a |
+| PAGE-JS-09 | `userProfile.js` | Runs the attribute scripts | `themes/src/main/resources/theme/base/login/resources/js/userProfile.js` | default | skin | n/a |
 | PAGE-JS-10 | `webauthnAuthenticate.js` | Calls `navigator.credentials.get` | `themes/src/main/resources/theme/base/login/resources/js/webauthnAuthenticate.js` | default | skin | done |
 | PAGE-JS-11 | `webauthnRegister.js` | Calls `navigator.credentials.create` | `themes/src/main/resources/theme/base/login/resources/js/webauthnRegister.js` | default | skin | done |
-| PAGE-JS-12 | `password-policy.js` | Checks a new password against the policy | `themes/src/main/resources/theme/keycloak.v2/login/resources/js/password-policy.js` | default | skin | missing |
-| PAGE-JS-13 | `keycloak.v2` `userProfile.js` | Variant for the new theme | `themes/src/main/resources/theme/keycloak.v2/login/resources/js/userProfile.js` | default | skin | missing |
+| PAGE-JS-12 | `password-policy.js` | Checks a new password against the policy | `themes/src/main/resources/theme/keycloak.v2/login/resources/js/password-policy.js` | default | skin | n/a |
+| PAGE-JS-13 | `keycloak.v2` `userProfile.js` | Variant for the new theme | `themes/src/main/resources/theme/keycloak.v2/login/resources/js/userProfile.js` | default | skin | n/a |
 
 ## Emails
 
@@ -128,7 +128,7 @@ Each has an HTML and a text form and a subject message.
 | PAGE-THEME-05 | Messages | English: 526 login, 73 email, 386 account and 123 admin keys in `base` | `themes/src/main/resources/theme/base/login/messages/messages_en.properties` | default | skin | done |
 | PAGE-THEME-06 | Translations | 41 locales, from the community files | `themes/src/main/resources-community/theme/base/login/messages/messages_de.properties` | default | skin | done |
 | PAGE-THEME-07 | Text direction | Right-to-left languages | `services/src/main/java/org/keycloak/theme/beans/LocaleBean.java` | default | skin | done |
-| PAGE-THEME-08 | Welcome theme | Chosen by configuration, not by realm | `services/src/main/java/org/keycloak/services/resources/WelcomeResource.java` | default | skin | missing |
+| PAGE-THEME-08 | Welcome theme | Chosen by configuration, not by realm | `services/src/main/java/org/keycloak/services/resources/WelcomeResource.java` | default | skin | n/a |
 
 ## Account console
 
