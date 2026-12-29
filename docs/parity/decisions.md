@@ -40,6 +40,18 @@ The customer's answers to [conflicts.md](conflicts.md), given on 2026-12-24.
 | CONF-23 | Traces go out over gRPC by default, as in Keycloak, and over HTTP with `http/protobuf`. Blood's official package `pkg/grpc` has the gRPC client. |
 | CONF-25 | `phenotype.pattern` reads Java's syntax, writes the pattern anew for `pkg/regex`, and refuses what it cannot run when the setting is saved. The engine without backtracking runs it where possible, and else the PCRE engine with its work limit. A text that is too hard for a pattern does not match. [The package's page](../../packages/phenotype/README.md#differences-from-keycloak) lists what is refused. Use it for every pattern that an administrator can set. |
 
+## Kubernetes operator
+
+Use the original Kubernetes API group, kinds, labels, versions and conditions. One installation manages its own namespace. The server and Job images run Hemlock commands. Accept `startOptimized`, but report that there is no build step. PostgreSQL 19 is required because a local SQLite file cannot serve separate import Jobs or multiple replicas. Other database vendors give `HasErrors` without starting a different database. `poolInitialSize` has no effect because the pool opens connections on demand.
+
+The operator accepts these fields and reports their lack of effect in `HasErrors.message`:
+
+- `OPER-SPEC-11`: no XA transactions. All replicas use one database.
+- `OPER-SPEC-12`: no Infinispan (CONF-21). Keep the discovery service for callers that use its DNS name.
+- `OPER-SPEC-16`: no admin API client certificate. The default controllers don't call the admin API.
+
+The management listener uses HTTP. The default network policy admits the same gateway and metrics sources as the chart. An explicit policy uses the supplied Kubernetes peers. The compatibility Job and realm import Job expose exit status only. Conditions and events don't contain API error bodies, pod logs, Secret data or realm contents.
+
 ## Logging in
 
 The tests take 31 recorded walks through a login of Keycloak 26.8.4, with its required actions, mails, registration and security keys, and compare every answer, cookie, page and event. `packages/heart/src/walk_tests.blood` lists where Hemlock differs on purpose. These differences are visible to users, clients or administrators:

@@ -76,6 +76,26 @@ Each replica brings the database schema up to date when it starts. One replica d
 
 See the [chart parameters](../deploy/helm/hemlock/README.md).
 
+## Install the Kubernetes operator
+
+Use the operator **instead of** the server chart to run existing `Keycloak` and `KeycloakRealmImport` manifests. Give it a namespace of its own and PostgreSQL 19. Grant permission to edit these resources only to people you trust to run pods and read Secrets in that namespace. A custom image or pod template can mount any Secret there.
+
+Set `IMAGE` to the full Hemlock release image with its digest and `NAMESPACE` to the namespace for the servers. Install one pair of controllers per namespace:
+
+```sh
+helm install hemlock-operator deploy/operator --namespace "$NAMESPACE" --set-string image="$IMAGE"
+```
+
+The chart installs both CRDs. On upgrade, update the CRDs in `deploy/operator/crds` first. Don't run another operator for the same resources. If you use Operator Lifecycle Manager, run `scripts/operator-bundle.sh "$IMAGE"` instead to generate an own-namespace bundle in `.tmp/operator-bundle`.
+
+1. Adapt [the server example](../deploy/operator/examples/server.yaml). Set the public hostname and reference the database username and password by Secret and key. Don't put passwords in the URL. Set `http.tlsSecret` for TLS or use a gateway. By default, the network policy admits the chart's Istio gateway and Prometheus pods. For another ingress controller, specify `networkPolicy.http` or `networkPolicy.https` and `networkPolicy.management` explicitly.
+2. Create the resource and wait for `Ready`. Read `HasErrors.message` for warnings even when `HasErrors` is false. The Secret `NAME-initial-admin` holds the generated username and password unless `bootstrapAdmin.user.secret` names your own.
+3. Create a [realm import](../deploy/operator/examples/realm.yaml). Give each placeholder a Secret key. Wait for `Done`. An existing realm isn't replaced, and deleting the import doesn't delete the realm.
+
+Scale through `spec.instances` or the scale subresource. Changed Secrets and ConfigMaps restart replicas. `RecreateOnImageChange` stops all replicas on an image change. `Explicit` does the same for a changed revision. `Auto` runs the two [compatibility commands](#find-out-if-an-update-can-roll) in a Job and rolls only if the check succeeds. Custom images need the Hemlock entrypoint and `/bin/sh` for Jobs. To suspend changes, set `operator.keycloak.org/pause` to `"true"` and wait for `operator.keycloak.org/paused`.
+
+For a local test, run `mise exec -- scripts/operator-e2e.sh`. It creates and removes `hemlock-operator` with a separate kubeconfig in `.tmp/kubeconfig`.
+
 ## Create the first administrator
 
 The first replica that starts on an empty database creates the realm `master`. Set these variables before that start. Without them, only a browser on the machine of the server can create the administrator, at `http://localhost:8080/`:
