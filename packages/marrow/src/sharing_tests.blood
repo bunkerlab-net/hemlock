@@ -1,0 +1,93 @@
+namespace marrow
+
+/// Two owners in one realm. Each has an album and shares it with the other one.
+priv fn raise_albums() needs { sql.Db } fails { sql.Error } {
+    let _ = migrate()?
+    seed_realm("r1")?
+    seed_client("r1", "shop")?
+    for name in ["ann", "ben", "cam"] { marrow.user.create("r1", name, plasma.User { username: .Some(name.clone()) }, 0)? }
+    marrow.authorization.create_server("r1", "shop", plasma.ResourceServer {})?
+    marrow.authorization.add_scopes("r1", "shop", [plasma.AuthorizationScope { id: .Some(name.clone()), name: .Some("to $name"), display_name: .Some("Shall $name") } for name in ["see", "buy", "bin"]])?
+    marrow.authorization.add_resources("r1", "shop", [plasma.Resource {
+        id: .Some("$name-album"), name: .Some("Album of $name"), owner: .Some(plasma.ResourceOwner { id: .Some(name.clone()) }), owner_managed_access: .Some(true), uris: .Some(["/$name"]),
+        scopes: [plasma.AuthorizationScope { id: .Some(scope.clone()) } for scope in ["see", "buy", "bin"]],
+    } for name in ["ann", "ben"]])?
+}
+
+/// The scopes that somebody has at an album, and `?` before those that still wait.
+priv fn gifts_of(owner: str, user: str) -> str needs { sql.Db } fails { sql.Error } {
+    let all = ["${if ticket.granted_at.is_some() { "" } else { "?" }}${ticket.scope ?? ""}" for ticket in marrow.sharing.list("r1", "shop", marrow.sharing.Filter { resource: .Some("$owner-album"), requester: .Some(user.clone()) }, Page.all())?]
+    all.sort()
+    std.text.join(all, " ")
+}
+
+priv fn give(owner: str, user: str, scopes: [str]) -> marrow.sharing.Shared needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    marrow.sharing.share("r1", "shop", "$owner-album", owner, [marrow.sharing.Gift { user: user.clone(), scopes: scopes.to_vec() }])?
+}
+
+priv fn owners_share() needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    raise_albums()?
+    for scope in ["see", "bin"] { assert marrow.sharing.offer("r1", "shop", "ann-album", "ann", "ben", .Some(scope.clone()), false)? }
+    // The request for one scope is granted, the other one is refused, and a scope that nobody asked for comes with it.
+    assert give("ann", "ben", ["to see", "buy", "to see"])? == .Done && gifts_of("ann", "ben")? == "buy see"
+    let seen = marrow.sharing.holdings("r1", "ben", .Received, .Some("BUM of A"), Page.all())?
+    assert seen.len() == 1 && seen[0].id == "ann-album" && seen[0].uris == ["/ann"] && seen[0].scopes[0].display_name == .Some("Shall bin")
+    assert marrow.sharing.holdings("r1", "ben", .Received, .Some("_"), Page.all())?.is_empty() && marrow.sharing.holdings("r2", "ben", .Received, .None, Page.all())?.is_empty()
+    assert marrow.sharing.holdings("r1", "ann", .Lent, .None, Page.all())?.len() == 1 && marrow.sharing.holdings("r1", "ben", .Lent, .None, Page.all())?.is_empty()
+    assert marrow.sharing.holdings("r1", "ben", .Owned, .None, Page.all())?[0].id == "ben-album"
+
+    // A refusal changes nothing, also for the people who come before the mistake.
+    let two: Vec<marrow.sharing.Gift> = [marrow.sharing.Gift { user: "ben", scopes: [] }, marrow.sharing.Gift { user: "cam", scopes: ["to fly"] }]
+    assert marrow.sharing.share("r1", "shop", "ann-album", "ann", two)? == .NoScope("to fly")
+    assert give("ann", "nobody", ["see"])? == .NoUser("nobody")
+    assert marrow.sharing.share("r1", "shop", "ann-album", "ben", [marrow.sharing.Gift { user: "ben", scopes: ["bin"] }])? == .NoResource
+    assert marrow.sharing.share("r1", "other", "ann-album", "ann", [marrow.sharing.Gift { user: "ben", scopes: ["bin"] }])? == .NoResource
+    assert gifts_of("ann", "ben")? == "buy see"
+    assert give("ann", "ben", [])? == .Done && gifts_of("ann", "ben")? == ""
+}
+
+/// Every worker gives, and the two owners do it in opposite directions, while one worker takes a scope away and another
+/// one deletes a user. Returns what went wrong.
+priv fn give_or_take(pool: sql.pg.Pool, worker: u64) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    provide { sql.pg.Pooled(pool) } {
+        try {
+            if worker == 0 { return if marrow.authorization.delete_scope("r1", "shop", "bin")? { "" } else { "no scope" } }
+            if worker == 1 { return if marrow.user.delete("r1", "cam")? { "" } else { "no user" } }
+            let (owner, user) = if worker % 2 == 0 { ("ann", "ben") } else { ("ben", "ann") }
+            for i in 0..12u64 {
+                let is_even = (i + worker / 2) % 2 == 0
+                let scopes: Vec<str> = if is_even { ["see"] } else { ["buy", "bin"] }
+                let result = marrow.sharing.share("r1", "shop", "$owner-album", owner, [marrow.sharing.Gift { user: user.clone(), scopes }, marrow.sharing.Gift { user: "cam", scopes: ["see"] }])?
+                match result { .Done | .NoUser(_) | .NoScope(_) => {}, .NoResource => return "no resource" }
+                let _ = give(owner, user, ["see"])?
+            }
+            ""
+        } catch {
+            std.os.Errno { .. } => "no random numbers",
+            problem => std.text.show(problem),
+        }
+    }
+}
+
+test "an owner decides who gets a resource" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(migrations())?, trusted: true) } { owners_share()? }
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { owners_share()? }
+        }
+    }
+}
+
+test "owners who share with each other at once never wait for each other" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { raise_albums()? }
+            for problem in std.tasks.run_workers(8, |w: u64| -> str { give_or_take(pool, w) }) { if !problem.is_empty() { std.test.fail_msg(problem) } }
+            provide { sql.pg.Pooled(pool) } { for (owner, user) in [("ann", "ben"), ("ben", "ann")] { assert gifts_of(owner, user)? == "see" } }
+        }
+    }
+}

@@ -22,16 +22,18 @@ pub struct Filter {
     pub owner: Option<str> = .None,
     pub requester: Option<str> = .None,
     pub resource: Option<str> = .None,
+    pub resources: Option<Vec<str>> = .None,
     pub scope: Option<str> = .None,
     pub granted: Option<bool> = .None,
 }
 
-priv fn selection(realm: str, server: str, f: Filter) -> sql.Query {
+priv fn selection(realm: str, server: str, f: Filter) -> sql.Query needs { sql.Db } {
     let conditions = sql.where_all([
         sql"c.realm_id = $realm AND r.owner_managed AND u.realm_id = $realm",
         if server.is_empty() && (f.owner.is_some() || f.requester.is_some()) { sql.frag("") } else { sql"c.id = $server" },
         sql.opt(f.id) { id => sql"t.id = $id" }, sql.opt(f.owner) { id => sql"r.owner_id = $id" },
         sql.opt(f.requester) { id => sql"t.requester_id = $id" }, sql.opt(f.resource) { id => sql"r.id = $id" },
+        sql.opt(f.resources) { ids => marrow.among(sql.frag("r.id"), ids) },
         sql.opt(f.scope) { id => sql"(s.id = $id OR s.name = $id)" },
         sql.opt(f.granted) { granted => if granted { sql"t.granted_at IS NOT NULL" } else { sql"t.granted_at IS NULL" } },
     ])
@@ -85,4 +87,137 @@ pub fn remove(realm: str, server: str, id: str, actor: str) -> bool needs { sql.
         DELETE FROM permission_ticket WHERE id = $id AND resource_id IN (SELECT r.id FROM resource r JOIN client c ON c.id = r.server_id
             WHERE c.realm_id = $realm AND c.id = $server AND r.owner_managed AND (r.owner_id = $actor OR c.id = $actor OR permission_ticket.requester_id = $actor))
         """.exec()? == 1
+}
+
+/// Why the account page wants a resource.
+@derive(Copy, Eq, Show)
+pub enum Side {
+    Owned,
+    /// The user got a permission for it.
+    Received,
+    /// The user gave somebody a permission for it.
+    Lent,
+}
+
+/// A resource of any server in the realm, as its owner and the people that it is shared with see it.
+pub struct Holding {
+    pub id: str,
+    pub server: str,
+    pub name: str,
+    pub display_name: Option<str>,
+    pub icon_uri: Option<str>,
+    pub owner: str,
+    pub is_shareable: bool,
+    pub uris: Vec<str> = [],
+    pub scopes: Vec<plasma.AuthorizationScope> = [],
+}
+
+@derive(sql.Row)
+priv struct HoldingRow { id: str, server_id: str, name: str, display_name: Option<str>, icon_uri: Option<str>, owner_id: str, owner_managed: bool }
+
+@derive(sql.Row)
+priv struct HeldUri { resource_id: str, uri: str }
+
+@derive(sql.Row)
+priv struct HeldScope { resource_id: str, id: str, name: str, display_name: Option<str>, icon_uri: Option<str> }
+
+/// The resources of a user, or those that people share with them. `search` is a part of the name, where `*` stands for anything.
+pub fn holdings(realm: str, user: str, side: Side, search: Option<str>, page: marrow.Page) -> Vec<Holding> needs { sql.Db } fails { sql.Error } {
+    let given = sql.frag("SELECT t.resource_id FROM permission_ticket t WHERE t.granted_at IS NOT NULL")
+    let mine = match side {
+        .Owned => sql"r.owner_id = $user",
+        .Received => sql"r.owner_managed AND r.id IN ($given AND t.requester_id = $user)",
+        .Lent => sql"r.owner_managed AND r.owner_id = $user AND r.id IN ($given AND t.resource_id = r.id)",
+    }
+    let named = sql.opt(search) { text => sql"AND r.name_lower LIKE ${"%${marrow.wildcards(plasma.java.lower(text))}%"} ESCAPE '\\'" }
+    held(realm, sql"$mine $named ORDER BY ${sql.frag(if side == .Owned { "r.name, r.id" } else { "r.id" })} ${page.clause()}")?
+}
+
+/// Some resources of the realm by their ids.
+pub fn holdings_at(realm: str, ids: [str]) -> Vec<Holding> needs { sql.Db } fails { sql.Error } {
+    held(realm, sql"${marrow.among(sql.frag("r.id"), ids)} ORDER BY r.id")?
+}
+
+priv fn held(realm: str, choice: sql.Query) -> Vec<Holding> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"""
+        SELECT r.id, r.server_id, r.name, r.display_name, r.icon_uri, r.owner_id, r.owner_managed
+        FROM resource r JOIN client c ON c.id = r.server_id WHERE c.realm_id = $realm AND $choice
+        """.query_as<HoldingRow>()?
+    if rows.is_empty() { return [] }
+    let ids = [row.id.clone() for row in rows]
+    let uris = std.BTreeMap.new<str, Vec<str>>()
+    for row in move sql"SELECT l.resource_id, l.uri FROM ${marrow.given(ids)} CROSS JOIN resource_uri l WHERE l.resource_id = w.value ORDER BY l.uri".query_as<HeldUri>()? {
+        marrow.gather(mut uris, row.resource_id, row.uri)
+    }
+    let scopes = std.BTreeMap.new<str, Vec<plasma.AuthorizationScope>>()
+    for row in move sql"""
+        SELECT l.resource_id, s.id, s.name, s.display_name, s.icon_uri FROM ${marrow.given(ids)} CROSS JOIN resource_scope l
+        JOIN authorization_scope s ON s.id = l.scope_id WHERE l.resource_id = w.value ORDER BY s.name
+        """.query_as<HeldScope>()? {
+        let scope = plasma.AuthorizationScope { id: .Some(row.id), name: .Some(row.name), display_name: row.display_name, icon_uri: row.icon_uri }
+        marrow.gather(mut scopes, row.resource_id, scope)
+    }
+    [Holding {
+        id: row.id.clone(), server: row.server_id.clone(), name: row.name.clone(), display_name: row.display_name.clone(), icon_uri: row.icon_uri.clone(), owner: row.owner_id.clone(), is_shareable: row.owner_managed,
+        uris: uris.remove(row.id) ?? [], scopes: scopes.remove(row.id) ?? [],
+    } for row in rows]
+}
+
+/// What an owner wants somebody to have: ids or names of scopes. Without any, they lose what they have.
+pub struct Gift { pub user: str, pub scopes: Vec<str> }
+
+@derive(Eq, Show)
+pub enum Shared {
+    Done,
+    /// The resource is gone, has another owner, or its server no longer lets the owner share it.
+    NoResource,
+    NoUser(str),
+    NoScope(str),
+}
+
+@derive(sql.Row)
+priv struct Given { id: str, scope_id: Option<str>, granted_at: Option<i64> }
+
+/// Replaces what these people may do with a resource. Requests for the same scopes are granted, all others of these people
+/// are refused. Unless it is `Done`, nothing has changed.
+pub fn share(realm: str, server: str, resource: str, owner: str, gifts: Vec<Gift>) -> Shared needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    sql.tx_write(|mut tx: sql.Tx| -> Shared {
+        provide { sql.InTx(tx.id()) } {
+            // Users first, in the order of their ids, and then the server, which a change of its resources and scopes locks too.
+            let people = std.BTreeSet.new<str>()
+            let _ = people.insert(owner.clone())
+            for gift in gifts { let _ = people.insert(gift.user.clone()) }
+            let ids = people.to_vec_cloned()
+            let here = sql.column<str>(sql"SELECT id FROM user_account WHERE realm_id = $realm AND ${marrow.among(sql.frag("id"), ids)} ORDER BY id ${marrow.locking("FOR KEY SHARE")}")?
+            for id in ids { if !here.contains(id) { return .NoUser(id.clone()) } }
+            let _ = sql"SELECT client_id FROM resource_server WHERE client_id = $server ${marrow.locking("FOR NO KEY UPDATE")}".scalar_opt<str>()?
+            let own = holdings_at(realm, [resource.clone()])?
+            if own.is_empty() || own[0].server != server || own[0].owner != owner || !own[0].is_shareable { return .NoResource }
+            let wishes: Vec<Vec<str>> = []
+            for gift in gifts {
+                let wanted: Vec<str> = []
+                for name in gift.scopes {
+                    let at = own[0].scopes.find_index({ scope => scope.name == .Some(name.clone()) }) ?? own[0].scopes.find_index({ scope => scope.id == .Some(name.clone()) }) ?? return .NoScope(name.clone())
+                    let id = own[0].scopes[at].id.clone() ?? ""
+                    if !wanted.contains(id) { wanted.push(move id) }
+                }
+                wishes.push(move wanted)
+            }
+            for i in 0..gifts.len() { replace(resource, gifts[i].user, wishes[i].clone())? }
+            Shared.Done
+        }
+    })?
+}
+
+priv fn replace(resource: str, user: str, move wanted: Vec<str>) needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    for old in move sql"SELECT id, scope_id, granted_at FROM permission_ticket WHERE resource_id = $resource AND requester_id = $user".query_as<Given>()? {
+        if wanted.any({ id => old.scope_id == .Some(id.clone()) }) {
+            wanted.retain { id => old.scope_id != .Some(id.clone()) }
+            if old.granted_at.is_none() { let _ = sql"UPDATE permission_ticket SET granted_at = ${marrow.clock()} WHERE id = ${old.id}".exec()? }
+        } else { let _ = sql"DELETE FROM permission_ticket WHERE id = ${old.id}".exec()? }
+    }
+    for scope in wanted {
+        let id = plasma.new_id()?
+        let _ = sql"INSERT INTO permission_ticket (id, resource_id, scope_id, requester_id, created_at, granted_at) VALUES ($id, $resource, $scope, $user, ${marrow.clock()}, ${marrow.clock()})".exec()?
+    }
 }

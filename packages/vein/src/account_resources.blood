@@ -1,0 +1,190 @@
+/// What a user owns in resource servers, and whom they share it with.
+namespace vein.account
+
+@derive(plasma.Transfuse)
+struct Owner { client_id: str = "", name: Option<str> = .None, base_url: Option<str> = .None }
+
+@derive(plasma.Transfuse)
+struct Belonging {
+    @plasma.Transfuse(rename: "_id") id: str = "",
+    name: str = "",
+    display_name: Option<str> = .None,
+    @plasma.Transfuse(rename: "icon_uri") icon_uri: Option<str> = .None,
+    uris: Vec<str> = [],
+    scopes: Vec<plasma.AuthorizationScope> = [],
+    client: Owner = Owner {},
+    permissions: Option<Vec<Share>> = .None,
+}
+
+/// Somebody with what they may do, or would like to.
+@derive(plasma.Transfuse)
+@plasma.Transfuse(ignore_unknown: true)
+struct Share {
+    username: Option<str> = .None,
+    first_name: Option<str> = .None,
+    last_name: Option<str> = .None,
+    email: Option<str> = .None,
+    scopes: Option<Vec<str>> = .None,
+}
+
+/// More people or scopes in one request take too long.
+priv const MOST_SHARES: u64 = 500
+
+fn resources(a: Account) -> aorta.Reply needs { Services } fails { sql.Error, aorta.Fault } {
+    match a.route {
+        OWNED => page_of(a, .Owned, a.field("name"))?,
+        RECEIVED => page_of(a, .Received, a.field("name"))?,
+        LENT => page_of(a, .Lent, .None)?,
+        WISHES => wishes(a)?,
+        _ => {
+            let own = marrow.sharing.holdings_at(a.realm(), [a.key()])?.get_cloned(0) ?? fail problem(404, "resource_not_found")
+            if own.owner != a.user() { fail problem(400, "invalid_resource") }
+            match a.route {
+                RESOURCE => json(describe(a, [own])?[0].clone()),
+                SHARES => json(people(a, marrow.sharing.list(a.realm(), own.server, marrow.sharing.Filter { resource: .Some(own.id.clone()), granted: .Some(true) }, marrow.Page.all())?)?),
+                REQUESTS => json(people(a, marrow.sharing.list(a.realm(), own.server, marrow.sharing.Filter { resource: .Some(own.id.clone()), granted: .Some(false) }, marrow.Page.all())?)?),
+                NEIGHBOR => neighbor(a, own)?,
+                _ => share(a, own)?,
+            }
+        }
+    }
+}
+
+/// The resources with their clients, and with all of their scopes.
+priv fn describe(a: Account, found: Vec<marrow.sharing.Holding>) -> Vec<Belonging> needs { sql.Db } fails { sql.Error } {
+    let servers = [own.server.clone() for own in found]
+    let clients = std.BTreeMap.new<str, Owner>()
+    for client in move marrow.client.glances(a.realm(), servers)? {
+        clients.insert(client.id.clone() ?? "", Owner { client_id: client.client_id.clone() ?? "", name: client.name.clone(), base_url: client.base_url.clone() })
+    }
+    [Belonging {
+        id: own.id.clone(), name: own.name.clone(), display_name: own.display_name.clone(), icon_uri: own.icon_uri.clone(), uris: own.uris.clone(),
+        scopes: [shown(scope) for scope in own.scopes], client: clients.get_cloned(own.server) ?? Owner { client_id: "" },
+    } for own in found]
+}
+
+priv fn shown(scope: plasma.AuthorizationScope) -> plasma.AuthorizationScope {
+    plasma.AuthorizationScope { name: scope.name.clone(), display_name: scope.display_name.clone(), icon_uri: scope.icon_uri.clone() }
+}
+
+/// The people of these tickets, each with their scopes.
+priv fn people(a: Account, tickets: Vec<marrow.sharing.Ticket>) -> Vec<Share> needs { sql.Db } fails { sql.Error } {
+    let scopes = std.BTreeMap.new<str, Vec<str>>()
+    let ids: Vec<str> = []
+    for ticket in tickets {
+        if !ids.contains(ticket.requester) { ids.push(ticket.requester.clone()) }
+        let .Some(name) = ticket.scope_name else { continue }
+        let own = scopes.remove(ticket.requester) ?? []
+        own.push(name.clone())
+        scopes.insert(ticket.requester.clone(), move own)
+    }
+    [Share {
+        username: user.username.clone(), first_name: user.first_name.clone(), last_name: user.last_name.clone(), email: user.email.clone(),
+        scopes: scopes.get_cloned(user.id ?? ""),
+    } for user in marrow.user.find_each(a.realm(), .Id, ids)?]
+}
+
+/// A list is whole unless the request names both the first entry and the size of a page.
+priv fn page_of(a: Account, side: marrow.sharing.Side, search: Option<str>) -> aorta.Reply needs { sql.Db } fails { sql.Error, aorta.Fault } {
+    let is_paged = a.field("first").is_some() && a.field("max").is_some()
+    let (first, max) = (page(a, "first", 0)?, page(a, "max", 0)?)
+    if is_paged && (first < 0 || max < 0) { fail problem(400, "invalid_request") }
+    let wanted = if is_paged { marrow.Page { first: .Some(first), max: .Some(max.saturating_add(1)) } } else { marrow.Page.all() }
+    let found = marrow.sharing.holdings(a.realm(), a.user(), side, search, wanted)?
+    let has_more = is_paged && found.len() > max.to_u64()
+    if has_more { let _ = try found.pop() }
+    let out = describe(a, found)?
+    if side != .Owned { name_scopes(a, side, found, mut out)? }
+    let reply = json(out)
+    if has_more { link(a, "next", first.saturating_add(max), max, mut reply) }
+    if is_paged && first > 0 && (has_more || !out.is_empty()) { link(a, "prev", std.num.max(first - max, 0), max, mut reply) }
+    reply
+}
+
+priv fn link(a: Account, relation: str, first: i32, max: i32, mut reply: aorta.Reply) {
+    let version = if a.stay.visit.route > VERSION { "/v1alpha1" } else { "" }
+    let list = match a.route { RECEIVED => "/shared-with-me", LENT => "/shared-with-others", _ => "" }
+    let _ = reply.headers.push("Link", "<${a.stay.issuer()}/account$version/resources$list?first=$first&max=$max>; rel=\"$relation\"")
+}
+
+/// A shared resource shows the scopes that the user got, or the people who got them.
+priv fn name_scopes(a: Account, side: marrow.sharing.Side, found: Vec<marrow.sharing.Holding>, mut out: Vec<Belonging>) needs { sql.Db } fails { sql.Error } {
+    if found.is_empty() { return }
+    let filter = marrow.sharing.Filter { resources: .Some([own.id.clone() for own in found]), granted: .Some(true) }
+    if side == .Received { filter.requester = .Some(a.user()) } else { filter.owner = .Some(a.user()) }
+    let tickets = std.BTreeMap.new<str, Vec<marrow.sharing.Ticket>>()
+    for ticket in move marrow.sharing.list(a.realm(), "", filter, marrow.Page.all())? {
+        let own = tickets.remove(ticket.resource) ?? []
+        own.push(ticket.clone())
+        tickets.insert(ticket.resource.clone(), move own)
+    }
+    for i in 0..found.len() {
+        let own = tickets.remove(found[i].id) ?? []
+        out[i].scopes = if side == .Received { [shown(scope) for scope in found[i].scopes if own.any({ ticket => ticket.scope == scope.id })] } else { [] }
+        if side == .Lent { out[i].permissions = .Some(people(a, own)?) }
+    }
+}
+
+/// What the user asked for and nobody has answered, one entry for each scope.
+priv fn wishes(a: Account) -> aorta.Reply needs { sql.Db } fails { sql.Error } {
+    let tickets = marrow.sharing.list(a.realm(), "", marrow.sharing.Filter { requester: .Some(a.user()), granted: .Some(false) }, marrow.Page.all())?
+    let found = marrow.sharing.holdings_at(a.realm(), [ticket.resource.clone() for ticket in tickets])?
+    let all = describe(a, found)?
+    let out: Vec<Belonging> = []
+    for ticket in tickets {
+        let at = all.find_index({ own => own.id == ticket.resource }) ?? continue
+        let entry = all[at].clone()
+        entry.scopes = [shown(scope) for scope in found[at].scopes if ticket.scope == scope.id]
+        out.push(move entry)
+    }
+    json(out)
+}
+
+/// The user with this name or address.
+priv fn person(a: Account, name: str) -> plasma.User needs { sql.Db } fails { sql.Error, aorta.Fault } {
+    let named = marrow.user.find_by_username(a.realm(), name)?
+    let twins = marrow.user.find_by_email(a.realm(), name)?
+    let both = twins.len() == 1 && named.is_some() && (named ?? plasma.User {}).id != twins[0].id
+    if twins.len() > 1 || both { fail problem(400, "ambiguous_user") }
+    named ?? twins.get_cloned(0) ?? fail problem(404, name)
+}
+
+priv fn known_as(name: str) -> Vec<phenotype.kin.Clue> { [.Username(name.clone()), .Email(name.clone())] }
+
+/// Tells an owner about somebody who asked for the resource, or about themselves.
+priv fn neighbor(a: Account, own: marrow.sharing.Holding) -> aorta.Reply needs { Services } fails { sql.Error, aorta.Fault } {
+    let name = a.field("value") ?? ""
+    vein.protection.fetch(a.realm(), known_as(name))?
+    let user = person(a, name) catch {
+        aorta.Fault { status: 404, .. } => return aorta.Reply.empty(204),
+        problem => fail problem,
+    }
+    let id = user.id.clone() ?? ""
+    let filter = marrow.sharing.Filter { resource: .Some(own.id.clone()), requester: .Some(id.clone()) }
+    if id != a.user() && marrow.sharing.count(a.realm(), own.server, filter)? == 0 { return aorta.Reply.empty(403) }
+    json(plasma.User { id: .Some(id), username: user.username, first_name: user.first_name, last_name: user.last_name, email: user.email })
+}
+
+priv fn share(a: Account, own: marrow.sharing.Holding) -> aorta.Reply needs { Services } fails { sql.Error, aorta.Fault } {
+    let sent = body<Vec<Share>>(a)?
+    if sent.is_empty() || sent.len() > MOST_SHARES || sent.any({ one => one.scopes.is_none() || (one.scopes ?? []).len() > MOST_SHARES }) { fail problem(400, "invalid_permissions") }
+    let clues: Vec<phenotype.kin.Clue> = []
+    for one in sent { for clue in move known_as(one.username ?? "") { clues.push(clue) } }
+    // Directories can take seconds, so they are asked before the transaction.
+    vein.protection.fetch(a.realm(), clues)?
+    let gifts: Vec<marrow.sharing.Gift> = []
+    for one in sent {
+        let id = person(a, one.username ?? "")?.id.clone() ?? ""
+        gifts.push(marrow.sharing.Gift { user: id, scopes: one.scopes.clone() ?? [] })
+    }
+    let result = marrow.sharing.share(a.realm(), own.server, own.id, a.user(), gifts) catch {
+        std.os.Errno { .. } => fail aorta.Fault.internal(),
+        problem => fail problem,
+    }
+    match result {
+        .Done => aorta.Reply.empty(204),
+        .NoResource => fail problem(400, "invalid_resource"),
+        .NoUser(_) => fail problem(404, "User not found"),
+        .NoScope(_) => fail problem(400, "invalid_scope"),
+    }
+}
