@@ -204,7 +204,7 @@ All cookies have the path `/realms/{realm}/`, except `WELCOME_STATE_CHECKER`. `S
 | DEF-COOKIE-06 | `KEYCLOAK_REMEMBER_ME` | None | yes | 31536000 | User name for the login page | `server-spi-private/src/main/java/org/keycloak/cookie/CookieType.java` | default | antigen | done |
 | DEF-COOKIE-07 | `KEYCLOAK_LOCALE` | None | yes | session | Language choice | `server-spi-private/src/main/java/org/keycloak/cookie/CookieType.java` | default | skin | missing |
 | DEF-COOKIE-08 | `KC_STATE_CHECKER` | Strict | yes | set by the caller | Protects pages without an authentication session | `server-spi-private/src/main/java/org/keycloak/cookie/CookieType.java` | default | antigen | missing |
-| DEF-COOKIE-09 | `WELCOME_STATE_CHECKER` | Strict | yes | 300 | CSRF token of the welcome page | `server-spi-private/src/main/java/org/keycloak/cookie/CookieType.java` | default | skin | missing |
+| DEF-COOKIE-09 | `WELCOME_STATE_CHECKER` | Strict | yes | 300 | CSRF token of the welcome page | `server-spi-private/src/main/java/org/keycloak/cookie/CookieType.java` | default | skin | done |
 | DEF-COOKIE-10 | `AUTH_SESSION_ID_LEGACY`, `KEYCLOAK_IDENTITY_LEGACY`, `KEYCLOAK_SESSION_LEGACY` |  |  |  | Only deleted, never set | `server-spi-private/src/main/java/org/keycloak/cookie/CookieType.java` | deprecated | antigen | missing |
 
 ## Security headers
