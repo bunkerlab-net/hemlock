@@ -1,0 +1,139 @@
+/// RFC 7644 filters. Parentheses and value paths recurse at most ten levels.
+/// Chains of logical operators use a flat, postfix instruction stream.
+namespace capillary
+
+struct Invalid { detail: str }
+struct Term {
+    path: str,
+    op: str,
+    value: Option<str> = .None,
+    quoted: bool = false,
+    parent: str = "",
+}
+enum Step { Compare(Term), And(str), Or, Not, Group, Within(str) }
+priv struct Reader { tokens: Vec<(u64, str)> = [], next: u64 = 0, code: Vec<Step> = [] }
+
+priv fn boundary(b: u8) -> bool { b <= 32 || b == 34 || b == 40 || b == 41 || b == 91 || b == 93 }
+
+priv fn lex(text: str) -> Reader fails { Invalid } {
+    let reader = Reader {}
+    let at = 0u64
+    while at < text.len() {
+        let first = at
+        let b = text.byte(at)
+        at += 1
+        if b == 32 || b == 9 || b == 10 || b == 13 { continue }
+        if b == 34 {
+            while at < text.len() {
+                let c = text.byte(at)
+                at += 1
+                if c == 34 { break }
+                if c == 92 && at < text.len() { at += 1 }
+            }
+        } else if !boundary(b) {
+            while at < text.len() && !boundary(text.byte(at)) { at += 1 }
+        }
+        reader.tokens.push((first, text[first..at].clone()))
+    }
+    reader.tokens.push((text.len(), ""))
+    reader
+}
+
+priv fn Reader.peek(r: Reader) -> str { r.tokens[r.next].1.clone() }
+priv fn Reader.take(mut r: Reader) -> str {
+    let word = r.peek()
+    if !word.is_empty() { r.next += 1 }
+    word
+}
+priv fn Reader.eat(mut r: Reader, token: str) -> bool {
+    if r.peek().ascii_lower_str() != token { return false }
+    r.next += 1
+    true
+}
+priv fn Reader.syntax(r: Reader, why: str) -> Invalid {
+    Invalid { detail: "Invalid filter syntax: position ${r.tokens[r.next].0}: $why" }
+}
+priv fn Reader.expect(mut r: Reader, token: str) fails { Invalid } {
+    if !r.eat(token) { fail r.syntax("missing '$token' at '<EOF>'") }
+}
+
+priv fn letter(c: u8) -> bool { (c >= 65 && c <= 90) || (c >= 97 && c <= 122) }
+priv fn path_ok(path: str) -> bool {
+    if path.is_empty() || !letter(path.byte(0)) { return false }
+    let start = if (try path.rfind(":")) is .Ok(pos) { pos + 1 } else { 0u64 }
+    if start > 0 && !path.starts_with("urn:") && !path.starts_with("https://") && !path.starts_with("http://") { return false }
+    let head = true
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if i < start && (c == 58 || c == 47 || c == 64 || c == 35) { continue }
+        if i >= start && head && !letter(c) { return false }
+        if !letter(c) && !(c >= 48 && c <= 57) && c != 45 && c != 95 && c != 46 { return false }
+        head = c == 46
+    }
+    start < path.len() && !head
+}
+
+priv const VALUES: str = "{TRUE, FALSE, NULL, STRING, NUMBER}"
+priv fn Reader.comparison(mut r: Reader, move path: str, parent: str) fails { Invalid } {
+    let op = r.peek().ascii_lower_str()
+    if !["eq", "ne", "co", "sw", "ew", "gt", "ge", "lt", "le", "pr"].any({ known => known == op }) {
+        fail r.syntax("no viable alternative at input '$path${r.peek()}'")
+    }
+    r.next += 1
+    let term = Term { path: move path, op: op.clone(), parent: parent.clone() }
+    if op != "pr" {
+        let raw = r.peek()
+        if raw.is_empty() { fail r.syntax("missing $VALUES at '<EOF>'") }
+        let folded = raw.ascii_lower_str()
+        if folded == "null" {
+            if op != "eq" && op != "ne" { fail Invalid { detail: "Operator '$op' does not accept null values" } }
+        } else if folded == "true" || folded == "false" {
+            term.value = .Some(move folded)
+        } else if raw.starts_with("\"") && (try std.json.Value.parse(raw)) is .Ok(.Str { value }) && !value.contains("\0") {
+            term.value = .Some(value.clone())
+            term.quoted = true
+        } else if (raw.byte(0) == 45 || (raw.byte(0) >= 48 && raw.byte(0) <= 57)) && (try std.json.Value.parse(raw)).is_ok() {
+            term.value = .Some(raw.clone())
+        } else { fail r.syntax("mismatched input '$raw' expecting $VALUES") }
+        r.next += 1
+    }
+    r.code.push(.Compare(move term))
+}
+
+priv fn Reader.atom(mut r: Reader, parent: str, depth: u64) fails { Invalid } {
+    if depth > 10 { fail Invalid { detail: "Filter expression exceeds maximum allowed nesting depth of 10" } }
+    if r.eat("not") {
+        r.atom(parent, depth + 1)?
+        r.code.push(.Not)
+    } else if r.eat("(") {
+        r.expression(parent, depth + 1)?
+        r.expect(")")?
+        r.code.push(.Group)
+    } else {
+        if !path_ok(r.peek()) { fail r.syntax("expected an attribute path") }
+        let name = r.take()
+        if r.eat("[") {
+            r.expression(if parent.is_empty() { name.clone() } else { "$parent.$name" }, depth + 1)?
+            r.expect("]")?
+            r.code.push(.Within(move name))
+        } else { r.comparison(move name, parent)? }
+    }
+}
+
+priv fn Reader.conjunction(mut r: Reader, parent: str, depth: u64) fails { Invalid } {
+    r.atom(parent, depth)?
+    while r.eat("and") { r.atom(parent, depth)?; r.code.push(.And(parent.clone())) }
+}
+priv fn Reader.expression(mut r: Reader, parent: str, depth: u64) fails { Invalid } {
+    r.conjunction(parent, depth)?
+    while r.eat("or") { r.conjunction(parent, depth)?; r.code.push(.Or) }
+}
+
+fn parse(text: str) -> Vec<Step> fails { Invalid } {
+    if text.len() > 8192 || plasma.java.length(text) > 2048 { fail Invalid { detail: "Filter expression exceeds maximum allowed length of 2048 characters" } }
+    if text.trim().is_empty() { fail Invalid { detail: "Filter expression cannot be null or empty" } }
+    let reader = lex(text)?
+    reader.expression("", 0)?
+    if !reader.peek().is_empty() { fail reader.syntax("extraneous input '${reader.peek()}' expecting <EOF>") }
+    move reader.code
+}
