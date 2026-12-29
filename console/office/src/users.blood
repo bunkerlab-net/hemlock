@@ -1,9 +1,33 @@
 namespace office
 
-fn creating(m: frame.Model<Page>) -> bool { m.page.area == "users" && m.page.id == "add-user" }
+fn creating(m: frame.Model<Page>) -> bool {
+    match m.page.area {
+        "users" => m.page.id == "add-user",
+        "groups" | "roles" => m.page.id == "new",
+        _ => false,
+    }
+}
 
-priv fn custom(name: str) -> bool {
-    !frame.root_attribute(name) && name != "groups" && name != "emailVerified" && name != "requiredActions"
+fn change(mut m: frame.Model<Page>, pending: Pending, method: str, path: str) {
+    m.waiting = true
+    m.page.pending = pending
+    m.request = "{\"method\":${std.json.encode(method)},\"path\":${std.json.encode(path)}}"
+}
+
+fn action_choices(m: frame.Model<Page>) -> Vec<(str, str)> {
+    let choices: Vec<(str, str)> = []
+    for i in 0..m.page.actions.len() {
+        let .Some(item) = m.page.actions.at_view(i) else { continue }
+        if !frame.truth(item, "enabled") { continue }
+        let key = frame.text(item, "alias")
+        let label = m.messages.get_cloned("requiredAction.$key") ?? frame.text(item, "name")
+        choices.push((key.clone(), if label.is_empty() { key.clone() } else { label.clone() }))
+    }
+    choices
+}
+
+fn may_read_actions(m: frame.Model<Page>) -> bool {
+    allowed(m, "query-users") || realm_view(m)
 }
 
 fn mutate(mut m: frame.Model<Page>, pending: Pending, method: str, path: str, body: str) {
@@ -14,42 +38,106 @@ fn mutate(mut m: frame.Model<Page>, pending: Pending, method: str, path: str, bo
 
 fn user_form(mut m: frame.Model<Page>, data: std.json.Value, creating: bool) {
     let editable = creating || can_edit(m)
-    let profile = if creating { data.clone() } else { data.get("userProfileMetadata") ?? .Null }
-    let inputs = frame.profile_fields(m, m.page.record, profile, editable)
+    let inputs = if creating { frame.profile_fields(m, m.page.record, data, editable) }
+        else if data.get_view("userProfileMetadata") is .Some(profile) { frame.profile_fields(m, data, profile, editable) }
+        else { [] }
     let settings: Vec<Setting> = []
     if creating { settings.push(Setting { key: "groups", many: true, picker: "groups" }) }
     else { settings.push(Setting { key: "enabled", flag: true, choices: ["true", "false"] }) }
     settings.push(Setting { key: "emailVerified", flag: true, initial: "false", choices: ["true", "false"] })
-    settings.push(Setting { key: "requiredActions", label: "requiredUserActions", many: true })
+    let required = frame.Field { name: "requiredActions", label: m.say("requiredUserActions"), multiple: true, readonly: !editable,
+        choices: action_choices(m), kind: "multiselect-checkboxes" }
+    required.values = frame.strings(m.page.record.get("requiredActions") ?? .Null)
+    for key in required.values {
+        if !required.choices.any({ pair => pair.0 == key }) { required.choices.push((key.clone(), m.messages.get_cloned("requiredAction.$key") ?? key.clone())) }
+    }
+    required.original = required.values.clone()
     bind(mut m, move settings)
     let specs: Vec<Setting> = []
+    let stored = m.page.record.get("attributes") ?? .Null
     for field in inputs {
-        specs.push(Setting { key: field.name.clone(), many: field.multiple,
-            required: field.required, initial: field.values[0].clone() })
+        let initial = if frame.root_attribute(field.name) || stored.get_view(field.name).is_some() { "" } else { field.values[0].clone() }
+        specs.push(Setting { key: field.name.clone(), many: field.multiple, attribute: !frame.root_attribute(field.name),
+            required: field.required, initial })
     }
     std.Vec.append_move(mut inputs, move m.fields)
     std.Vec.append_move(mut specs, move m.page.specs)
+    if !required.choices.is_empty() {
+        inputs.push(move required)
+        specs.push(Setting { key: "requiredActions", many: true })
+    }
     m.fields = move inputs
     m.page.specs = move specs
 }
 
-fn create_user(mut m: frame.Model<Page>) {
-    let body = std.json.Writer.new()
-    body.object { mut out =>
-        out.field_bool("enabled", true)
+/// Only profile fields and changed switches belong in a user update. In
+/// particular, a read must never turn into a request to unlock the user.
+fn write_user(m: frame.Model<Page>, mut out: std.json.Writer) {
+    let adding = creating(m)
+    if adding { out.field_bool("enabled", true) }
+    for key in ["username", "firstName", "lastName", "email"] {
+        let at = m.fields.find_index({ field => field.name == key && m.page.section.is_empty() })
+        if at is .Some(i) && !m.fields[i].readonly && (adding || m.fields[i].values != m.fields[i].original) {
+            let value = m.fields[i].values[0]
+            if !adding || !value.is_empty() { out.field_str(key, value) }
+        } else if m.page.record.get_view(key) is .Some(value) { out.field(key, value) }
+    }
+    if m.page.section.is_empty() {
         for i in 0..m.fields.len() {
             let field = m.fields[i]
-            if field.readonly || custom(field.name) { continue }
+            if field.readonly || m.page.specs[i].attribute || frame.root_attribute(field.name) || (!adding && field.values == field.original) { continue }
             if field.multiple { out.field(field.name, [v.clone() for v in field.values if !v.is_empty()]) }
             else if m.page.specs[i].flag { out.field_bool(field.name, field.values[0] == "true") }
-            else if !field.values[0].is_empty() { out.field_str(field.name, field.values[0]) }
-        }
-        out.field_object("attributes") { mut attrs =>
-            for i in 0..m.fields.len() {
-                let field = m.fields[i]
-                if custom(field.name) && !field.readonly { attrs.field(field.name, [v.clone() for v in field.values if !v.is_empty()]) }
-            }
         }
     }
-    mutate(mut m, .Create, "POST", "${base(m)}/users", body.finish())
+    out.field_object("attributes") { mut attrs =>
+        if m.page.record.get_view("attributes") is .Some(stored) && stored is .Object { keys, values } {
+            for key in 0..keys.len() {
+                if !m.fields.any({ f => f.name == keys[key] && f.values != f.original }) { attrs.field(keys[key], values[key]) }
+            }
+        }
+        for i in 0..m.fields.len() {
+            let field = m.fields[i]
+            if !m.page.specs[i].attribute || field.readonly || (!adding && field.values == field.original) || field.values.is_empty() { continue }
+            attrs.field(field.name, [v.clone() for v in field.values if !v.is_empty()])
+        }
+    }
+}
+
+fn choose_option(mut m: frame.Model<Page>, index: u64, choice: u64) {
+    let key = m.fields[index].choices[choice].0.clone()
+    let values = m.fields[index].values.clone()
+    if m.fields[index].multiple {
+        values.retain { value => !value.is_empty() }
+        if values.find_index({ value => value == key }) is .Some(at) { let _ = values.remove(at) ?? return }
+        else { values.push(key.clone()) }
+    } else { values = [if values.contains(key) && !m.fields[index].required { "" } else { key.clone() }] }
+    m.fields[index].values = move values
+    m.fields[index].error = ""
+}
+
+fn native_type(kind: str) -> str {
+    match kind {
+        "textarea" => "textarea",
+        "html5-email" | "html5-tel" | "html5-url" | "html5-number" | "html5-range" | "html5-datetime-local" | "html5-date" | "html5-month" | "html5-time" => kind[6..].clone(),
+        _ => "",
+    }
+}
+
+fn open_input(mut m: frame.Model<Page>, index: u64, slot: u64) {
+    let field = m.fields[index]
+    let body = std.json.Writer.new()
+    body.object { mut writer =>
+        writer.field_str("label", field.label)
+        writer.field_str("value", field.values[slot])
+        writer.field_str("save", m.say("confirm"))
+        writer.field_str("cancel", m.say("cancel"))
+        for (name, key) in [("min", "html5DataMin"), ("max", "html5DataMax"), ("step", "html5DataStep"), ("rows", "inputTypeRows"), ("cols", "inputTypeCols")] {
+            if field.hints.get_view(key) is .Some(value) { writer.field(name, value) }
+        }
+        writer.field_str("placeholder", m.text(frame.text(field.hints, "inputTypePlaceholder")))
+    }
+    m.request = "{\"method\":\"edit\",\"action\":${std.json.encode(native_type(field.kind))},\"body\":${body.finish()}}"
+    m.page.pending = .Input
+    m.waiting = true
 }

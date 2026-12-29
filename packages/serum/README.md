@@ -94,6 +94,24 @@ Choose **Create user**, fill in the required fields and choose **Save**. The rea
 
 To delete one user, choose **Delete** on that row. To delete several users, select their rows and choose **Delete** above the table. **Select all** selects the current page. Your selections stay in place when you search or change pages. Check the names before you confirm.
 
+### Manage a user
+
+Choose a username to open **Details**. You can enable or disable the account, mark the email address as verified and choose actions for the next sign-in. Choose **Save**. If the realm allows attributes outside the profile, **Attributes** lists them separately.
+
+On **Credentials**, choose **Set password** to enter a new password twice. Leave **Temporary** selected to require a change at the next sign-in. To send a link instead, choose **Send Email**, select the actions and send the message. The realm needs an email server. You can also label, reorder and delete credentials.
+
+Use **Groups** to join or leave a group, **Consents** to revoke a client's access and **Identity provider links** to link or unlink an external account. On **Sessions**, sign out one session or all sessions. If you choose **Impersonate** in the realm you signed in to, the new session replaces your own.
+
+### Manage groups and roles
+
+Choose **Groups**. Expand a group to see its children or choose its name to edit it. Use **Create child group** to add a group beneath it. **Move to** changes its parent. **Root** moves it to the top level. On **Members**, you can add or remove users.
+
+On **Role mapping** for a user or group, choose **Assign role** and search by name. For a client role, choose **Client roles** and select the client first. To remove an inherited role, change the group or composite role that grants it.
+
+Choose **Realm roles** to create a role or open one by name. You can edit its description and attributes, add or remove **Associated roles** and see **Users in role**.
+
+**Default groups** under **Groups** and **Default roles** under **Realm roles** determine which groups and roles new users receive.
+
 ## Realm search and profile settings
 
 The admin console uses these endpoints under `/admin/realms/{realm}/ui-ext`:

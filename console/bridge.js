@@ -46,7 +46,90 @@ function refresh() {
     .catch(() => login(null, true)).finally(() => { refreshing = null })
 }
 
-async function request({ method, path, body, action }) {
+// ui.web exposes only single-line text edits. Let the browser own typed
+// controls, multiline text and, in particular, password manager interaction.
+let password
+function edit({ path, action, body }) {
+  const dialog = document.createElement('dialog'), form = document.createElement('form')
+  form.method = 'dialog'
+  dialog.append(form)
+  function field(type, text) {
+    const label = document.createElement('label')
+    const input = document.createElement(type === 'textarea' ? 'textarea' : 'input')
+    if (type !== 'textarea') input.type = type
+    label.append(text, input)
+    form.append(label)
+    return input
+  }
+  const secret = action === 'password'
+  const input = field(action, body.label)
+  dialog.setAttribute('aria-label', body.label)
+  let confirm, temporary
+  if (secret) {
+    password = undefined
+    confirm = field('password', body.confirm)
+    for (const box of [input, confirm]) {
+      box.required = true
+      box.autocomplete = 'new-password'
+      box.oninput = () => confirm.setCustomValidity(input.value === confirm.value ? '' : body.mismatch)
+    }
+    temporary = field('checkbox', body.temporary)
+    temporary.checked = true
+  } else {
+    for (const key of ['min', 'max', 'step', 'placeholder', 'rows', 'cols']) {
+      if (body[key]) input.setAttribute(key, body[key])
+    }
+    input.value = body.value
+  }
+  const save = document.createElement('button'), cancel = document.createElement('button')
+  save.textContent = body.save
+  cancel.textContent = body.cancel
+  cancel.type = 'button'
+  cancel.onclick = () => dialog.close()
+  form.append(save, cancel)
+  document.body.append(dialog)
+  return new Promise(resolve => {
+    let result
+    form.onsubmit = event => {
+      event.preventDefault()
+      if (secret) {
+        const handle = random()
+        password = { handle, path, value: input.value, temporary: temporary.checked }
+        result = { handle }
+      } else result = { value: input.value }
+      dialog.close()
+    }
+    dialog.onclose = () => {
+      form.reset()
+      dialog.remove()
+      resolve(Response.json(result ?? {}))
+    }
+    dialog.showModal()
+  })
+}
+
+async function request({ method, path, body, action, plain, handle }) {
+  if (method === 'edit') return edit({ path, action, body })
+  if (handle !== undefined) {
+    const once = password
+    password = undefined
+    if (!once || once.handle !== handle || once.path !== path || method !== 'PUT' || !path.endsWith('/reset-password')) throw Error('Invalid handle')
+    body = { type: 'password', value: once.value, temporary: once.temporary }
+  }
+  if (method === 'impersonated') {
+    const account = new URL(path)
+    if (account.origin !== location.origin) throw Error('Invalid host')
+    if (action === 'replace') {
+      leaving = true
+      clearTimeout(timer)
+      token = null
+      location.replace(account)
+    } else {
+      window.open(account, '_blank', 'noopener,noreferrer')
+      return Response.json({})
+    }
+    return
+  }
   if (method === 'context') {
     const { messages, locales, actions, light, dark } = document.body.dataset
     const html = document.documentElement
@@ -91,8 +174,9 @@ async function request({ method, path, body, action }) {
   if (Date.now() >= expires) await refresh()
   if (leaving) return
   const headers = { Authorization: `Bearer ${token.access_token}`, Accept: 'application/json' }
-  if (body !== undefined) headers['Content-Type'] = 'application/json'
-  return fetch(url, { method, redirect: 'error', credentials: 'omit', headers, body: JSON.stringify(body) })
+  if (body !== undefined) headers['Content-Type'] = plain ? 'text/plain' : 'application/json'
+  const credentials = method === 'POST' && url.pathname.endsWith('/impersonation') ? 'same-origin' : 'omit'
+  return fetch(url, { method, redirect: 'error', credentials, headers, body: plain ? body : JSON.stringify(body) })
 }
 
 // The loader owns the controls in #access. The page's reading order starts just before them.
@@ -234,7 +318,7 @@ async function dispatch(e, handle, data) {
   if (data.warning !== undefined) warning = data.warning
   if (data.description) describe(data)
   if (!data.method) return
-  if (data.method !== 'open') document.querySelector('main').setAttribute('aria-busy', 'true')
+  if (!['open', 'impersonated', 'edit'].includes(data.method)) document.querySelector('main').setAttribute('aria-busy', 'true')
   let status = 0, bytes = new Uint8Array()
   try {
     const response = await request(data)
