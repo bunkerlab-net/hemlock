@@ -211,8 +211,8 @@ Failed events are in the log as warnings, from the logger `org.keycloak.events` 
 
 ## Run without a container
 
-CI builds `hemlock-<version>-<triple>.zip` for Linux on amd64 and arm64 and for macOS on arm64. They are in the artifacts of each run. A build without a tag has its commit in the version.
+CI builds `hemlock-<version>-<triple>.zip` for Linux on amd64 and arm64. They are in the artifacts of each run. A build without a tag has its commit in the version.
 
-The Linux binary is static, so it runs on every distribution. The macOS binary is not notarized, so macOS blocks a copy that a browser downloaded. Allow it with `xattr -d com.apple.quarantine hemlock`.
+The binary is static, so it runs on every distribution.
 
-To build the same file for your own system, run `scripts/build-binary.sh <version>`. Linux needs `musl-tools`.
+To build the same file yourself, run `scripts/build-binary.sh <version>` on Linux. It needs `musl-tools`.

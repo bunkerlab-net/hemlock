@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Builds the release binary for this machine's system, tries it, and packs it for people to download.
+# Builds the release binary for Linux on this machine, tries it, and packs it for people to download.
 #
 # Usage: scripts/build-binary.sh VERSION
 #
-# Writes target/dist/hemlock-VERSION-TRIPLE.zip. On Linux the binary is static, so it runs on every
-# distribution. That needs the package musl-tools or musl-dev.
+# Writes target/dist/hemlock-VERSION-TRIPLE.zip. The binary is static, so it runs on every distribution.
+# That needs the package musl-tools or musl-dev.
 set -euo pipefail
 
 version=${1:?Usage: scripts/build-binary.sh VERSION}
@@ -13,7 +13,6 @@ cd "$(dirname "$0")/.."
 case "$(uname -s)-$(uname -m)" in
     Linux-x86_64) triple=x86_64-unknown-linux-musl ;;
     Linux-aarch64) triple=aarch64-unknown-linux-musl ;;
-    Darwin-arm64) triple=aarch64-apple-darwin ;;
     *) echo "No release binary for $(uname -s) on $(uname -m)" >&2; exit 1 ;;
 esac
 
@@ -24,15 +23,10 @@ trap 'if [ -n "$server" ]; then kill -KILL "$server" 2>/dev/null || true; fi; rm
 # Without this the compiler uses every instruction of the machine that builds.
 BLOOD_CPU=generic blood build hemlock.main --release --target "$triple" -o "$work/hemlock"
 strip "$work/hemlock"
-if [[ $triple == *-darwin ]]; then
-    # Stripping breaks the signature that macOS requires.
-    codesign --force --sign - "$work/hemlock"
-else
-    readelf -l "$work/hemlock" > "$work/headers"
-    if grep -q INTERP "$work/headers"; then
-        echo "The binary is not static" >&2
-        exit 1
-    fi
+readelf -l "$work/hemlock" > "$work/headers"
+if grep -q INTERP "$work/headers"; then
+    echo "The binary is not static" >&2
+    exit 1
 fi
 
 own=$("$work/hemlock" --version)
