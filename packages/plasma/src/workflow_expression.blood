@@ -1,0 +1,195 @@
+/// The workflow expression language. Compile to postfix so both an event matcher and a database
+/// predicate can use the same grammar, without recursing over long chains of operators.
+namespace plasma.workflow
+
+pub struct Invalid { pub message: str }
+
+pub enum Term {
+    Call { name: str, argument: str },
+    Not, And, Or,
+}
+
+priv struct Parser {
+    text: str,
+    events: bool,
+    at: u64 = 0,
+    result: Vec<Term> = [],
+}
+
+priv fn space(mut p: Parser) {
+    while p.at < p.text.len() {
+        match p.text.byte(p.at) { 32 | 9 | 10 | 13 => p.at += 1, _ => break }
+    }
+}
+
+priv fn eat(mut p: Parser, c: u8) -> bool {
+    if p.at >= p.text.len() || p.text.byte(p.at) != c { return false }
+    p.at += 1
+    true
+}
+
+priv fn word(mut p: Parser) -> str {
+    space(mut p)
+    let start = p.at
+    while p.at < p.text.len() {
+        let c = p.text.byte(p.at)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 128 || (p.at != start && (std.text.is_ascii_digit(c) || c == '-' || c == '/'))) { break }
+        p.at += 1
+    }
+    std.text.ascii_lower_str(p.text[start..p.at].clone()).replace("_", "-")
+}
+
+priv fn invalid(p: Parser) -> Invalid { Invalid { message: "Invalid expression: ${p.text}\nError details:\n- Syntax error at position ${p.at}" } }
+
+priv fn parameter(mut p: Parser) -> str fails { Invalid } {
+    space(mut p)
+    if !eat(mut p, '(') { return "" }
+    let start = p.at
+    while p.at < p.text.len() {
+        if eat(mut p, ')') { return p.text[start..p.at - 1].clone().replace("\\)", ")").replace("\\\\", "\\") }
+        if eat(mut p, '\\') && p.at == p.text.len() { break }
+        p.at += 1
+    }
+    fail invalid(p)
+}
+
+priv fn expression(mut p: Parser, depth: u64, minimum: u64) fails { Invalid } {
+    let negate = false
+    let name = word(mut p)
+    while name == "not" { negate = !negate; name = word(mut p) }
+    if name.is_empty() {
+        if !eat(mut p, '(') { fail invalid(p) }
+        if depth == 10 { fail Invalid { message: "Expression exceeds maximum allowed nesting depth of 10." } }
+        expression(mut p, depth + 1, 1)?
+        space(mut p)
+        if !eat(mut p, ')') { fail invalid(p) }
+    } else {
+        if name == "and" || name == "or" { fail invalid(p) }
+        let events = match name {
+            "user-created" | "user-authenticated" | "client-created" | "client-authenticated" |
+            "user-federated-identity-added" | "user-federated-identity-removed" | "user-role-granted" |
+            "user-role-revoked" | "user-group-membership-added" | "user-group-membership-removed" => true,
+            "has-user-attribute" | "is-member-of" | "has-identity-provider-link" | "has-role" => false,
+            _ => !p.events,
+        }
+        if events != p.events { fail Invalid { message: "Could not find provider factory with id: $name." } }
+        let argument = parameter(mut p)?
+        p.result.push(.Call { name, argument })
+    }
+    if negate { p.result.push(.Not) }
+    while true {
+        let start = p.at
+        let op = word(mut p)
+        let precedence: u64 = match op { "or" => 1, "and" => 2, _ => 0 }
+        if precedence < minimum { p.at = start; break }
+        expression(mut p, depth, precedence + 1)?
+        p.result.push(if precedence == 1 { .Or } else { .And })
+    }
+}
+
+pub fn parse(text: str, events: bool) -> Vec<Term> fails { Invalid } {
+    if text.len() > 2048 { fail Invalid { message: "Expression exceeds maximum allowed length of 2048 characters." } }
+    let p = Parser { text: text.clone(), events }
+    expression(mut p, 0, 1)?
+    space(mut p)
+    if p.at != text.len() { fail invalid(p) }
+    p.result
+}
+
+/// DurationConverter: seconds by default, ms, a day count, an HMS sequence or an ISO duration.
+pub fn duration(text: str) -> Option<i64> {
+    if text.trim().is_empty() { return .Some(0) }
+    let s = std.text.ascii_lower_str(text)
+    if s.ends_with("ms") { return (try std.num.parse_i64(s[..s.len() - 2])).ok() }
+    let seconds: Option<i64> = try std.num.parse_i64(s)
+    if seconds is .Some(n) { return (try n.checked_mul(1000)).ok() }
+    let negative = s.starts_with("-p")
+    let iso = negative || s.starts_with("+p") || s.starts_with("p")
+    let at: u64 = if s.starts_with("p") { 1 } else if iso { 2 } else { 0 }
+    let time = false
+    let total: i64 = 0
+    let previous: i64 = 86_400_001
+    if at == s.len() { return .None }
+    while at < s.len() {
+        if iso && !time && s.byte(at) == 't' { at += 1; time = true }
+        let start = at
+        if at < s.len() && (s.byte(at) == '-' || s.byte(at) == '+') { at += 1 }
+        let digits = at
+        while at < s.len() && std.text.is_ascii_digit(s.byte(at)) { at += 1 }
+        if digits == at || at == s.len() { return .None }
+        let n = (try std.num.parse_i64(s[start..at])).ok()?
+        let fraction: i64 = 0
+        if s.byte(at) == '.' || s.byte(at) == ',' {
+            at += 1
+            let point = at
+            let place: i64 = 100
+            while at < s.len() && std.text.is_ascii_digit(s.byte(at)) {
+                fraction += place * (s.byte(at) - 48).to_i64()
+                place /= 10
+                at += 1
+            }
+            if at == s.len() || at - point > 9 || s.byte(at) != 's' { return .None }
+            if s.byte(start) == '-' { fraction = -fraction }
+        }
+        let scale: i64 = match s.byte(at) {
+            'd' if !time && (iso || at + 1 == s.len()) => 86_400_000,
+            'h' if !iso || time => 3_600_000,
+            'm' if !iso || time => 60_000,
+            's' if !iso || time => 1_000,
+            _ => return .None,
+        }
+        if scale >= previous { return .None }
+        previous = scale
+        total = (try { total.checked_add(n.checked_mul(scale)?)?.checked_add(fraction)? }).ok()?
+        at += 1
+    }
+    if negative { (try (0i64).checked_sub(total)).ok() } else { .Some(total) }
+}
+
+pub fn validate(w: plasma.Workflow) fails { Invalid } {
+    if (w.name ?? "").trim().is_empty() { fail Invalid { message: "Workflow name cannot be null or empty." } }
+    let concurrency = w.concurrency ?? plasma.WorkflowConcurrency {}
+    for own in [w.on.clone(), concurrency.cancel.clone(), concurrency.restart.clone()] {
+        if own is .Some(text) && !text.trim().is_empty() && !text.eq_ignore_ascii_case("true") { let _ = parse(text, true)? }
+    }
+    if w.condition is .Some(text) && !text.trim().is_empty() { let _ = parse(text, false)? }
+    if w.schedule is .Some(schedule) {
+        if (schedule.batch_size ?? 100) <= 0 || (schedule.after is .Some(after) && (duration(after) ?? 0) < 1000) { fail Invalid { message: "Invalid workflow schedule" } }
+    }
+    let steps = w.steps ?? []
+    let supported = w.supports()
+    let restart: Option<u64> = .None
+    let delayed: Option<u64> = .None
+    for i in 0..steps.len() {
+        let step = steps[i]
+        let uses = step.uses ?? ""
+        if uses.trim().is_empty() { fail Invalid { message: "Step 'uses' cannot be null or empty." } }
+        if step.after is .Some(after) {
+            let .Some(ms) = duration(after) else { fail Invalid { message: "Step 'after' configuration is not valid: $after." } }
+            if ms < 0 { fail Invalid { message: "Step 'after' configuration cannot be negative." } }
+            if ms > 0 { delayed = .Some(i) }
+        }
+        let type = match uses {
+            "restart" => {
+                if restart.is_some() { fail Invalid { message: "Workflow can have only one restart step." } }
+                restart = .Some(i)
+                continue
+            },
+            "disable-client" | "delete-client" => "CLIENTS",
+            "disable-user" | "delete-user" | "unlink-user" | "notify-user" | "invite-user" |
+            "grant-role" | "revoke-role" | "join-group" | "leave-group" | "add-required-action" |
+            "remove-required-action" | "set-user-attribute" | "remove-user-attribute" => "USERS",
+            _ => fail Invalid { message: "Could not find step provider: $uses." },
+        }
+        if type != supported { fail Invalid { message: "Steps provided are not compatible with each other." } }
+    }
+    if restart is .Some(index) {
+        if index + 1 != steps.len() { fail Invalid { message: "Workflow restart step must be the last step." } }
+        let raw = steps[index].first("position") ?? "0"
+        let position = std.num.parse_u64(raw) ?? steps.len()
+        if position >= steps.len() { fail Invalid { message: "Workflow restart step has invalid position: $raw." } }
+        if delayed.is_none() || position > (delayed ?? 0) { fail Invalid { message: "No scheduled step found if restarting at position $position." } }
+    }
+    if supported == "" { fail Invalid { message: "Steps provided should support a single type, actual: USERS, CLIENTS." } }
+    if supported == "CLIENTS" && !(w.condition ?? "").trim().is_empty() { fail Invalid { message: "Provided condition types (USERS) are not compatible with workflow type (CLIENTS)." } }
+}
