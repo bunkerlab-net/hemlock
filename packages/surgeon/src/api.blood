@@ -1,0 +1,83 @@
+/// A single, fixed origin. Only the API server ever sees the projected token.
+namespace surgeon
+
+const ACCOUNT: str = "/var/run/hemlock"
+
+@derive(Eq, Show)
+enum Failure { Lost, Conflict, Transport, Refused(u16), Invalid, Occupied, Entropy }
+struct Reply { code: u16, value: suture.Tissue = suture.Tissue {} }
+service Api {
+    fn send(method: http.Method, path: str, body: suture.Tissue, deadline: u64) -> Reply fails { Failure }
+}
+fn projected(file: str) -> str needs { std.sys.Fs } fails { Failure } {
+    let bytes = std.sys.Fs.read_regular_bounded("$ACCOUNT/$file", 65536) catch { _ => fail Failure.Transport }
+    std.text.from_utf8_lossy(bytes.view_of()).trim().clone()
+}
+layer Kubernetes: Api needs { cannula.Cannula, std.sys.Fs, std.sys.Clock } {
+    fn send(method: http.Method, path: str, body: suture.Tissue, deadline: u64) -> Reply fails { Failure } {
+        let request = cannula.Request { method, url: "https://kubernetes.default.svc$path", source: .Administrator, direct: true, limit_ms: 5000 }
+        let token = projected("token")?
+        request.headers.set("Authorization", "Bearer $token") catch { _ => fail Failure.Transport }
+        if !body.is_null() {
+            let mime = if method == .Patch { "application/merge-patch+json" } else { "application/json" }
+            request.headers.set("Content-Type", mime) catch { _ => fail Failure.Transport }
+            request.body = std.bytes.of_str(body.encode())
+        } else if path.contains("/secrets/") || path.contains("/configmaps/") {
+            request.headers.set("Accept", "application/json;as=PartialObjectMetadata;g=meta.k8s.io;v=v1") catch { _ => fail Failure.Transport }
+        }
+        if std.sys.Clock.now() >= deadline { fail Failure.Lost }
+        let answer = cannula.Cannula.send(request) catch { _ => fail Failure.Transport }
+        if !answer.is_ok() || method == .Delete || method == .Patch { return Reply { code: answer.status } }
+        let wire = answer.text() catch { _ => fail Failure.Transport }
+        if path.contains("?watch=") { return Reply { code: answer.status, value: flag(!wire.trim().is_empty()) } }
+        Reply { code: answer.status, value: suture.Tissue.parse(wire) catch { _ => fail Failure.Transport } }
+    }
+}
+fn accept(move reply: Reply) -> suture.Tissue fails { Failure } {
+    if reply.code == 409 { fail Failure.Conflict }
+    if reply.code < 200 || reply.code >= 300 { fail Failure.Refused(reply.code) }
+    move reply.value
+}
+struct Scope { space: str, image: str, deadline: u64 = 0 }
+fn Scope.path(s: Scope, kind: str, name: str) -> str fails { Failure } {
+    if !safe_name(name) { fail Failure.Invalid }
+    "${collection(s.space, kind)}/$name"
+}
+fn fetch(path: str) -> suture.Tissue needs { Api } fails { Failure } {
+    accept(Api.send(.Get, path, suture.Tissue {}, std.u64.MAX)?)?
+}
+fn Scope.get(s: Scope, kind: str, name: str) -> suture.Tissue needs { Api } fails { Failure } {
+    let result = Api.send(.Get, s.path(kind, name)?, suture.Tissue {}, std.u64.MAX)?
+    if result.code == 404 { return suture.Tissue {} }
+    accept(move result)?
+}
+fn Scope.change(s: Scope, method: http.Method, path: str, body: suture.Tissue) -> suture.Tissue needs { Api, std.sys.Clock } fails { Failure } {
+    if std.sys.Clock.now() >= s.deadline { fail Failure.Lost }
+    accept(Api.send(method, path, body, s.deadline)?)?
+}
+fn Scope.create(s: Scope, resource: suture.Tissue) -> suture.Tissue needs { Api, std.sys.Clock } fails { Failure } {
+    s.change(.Post, collection(s.space, resource.str_of("kind")), resource)?
+}
+fn Scope.remove(s: Scope, parent: suture.Tissue, kind: str, resource: suture.Tissue) needs { Api, std.sys.Clock } fails { Failure } {
+    if !owned(parent, resource) || metadata(resource, "deletionTimestamp") != "" { return }
+    let pre = object([("uid", text(metadata(resource, "uid"))), ("resourceVersion", text(version(resource)))])
+    let _ = s.change(.Delete, s.path(kind, name_of(resource))?, object([("preconditions", move pre), ("propagationPolicy", text("Background"))]))?
+}
+fn Scope.apply(s: Scope, parent: suture.Tissue, current: suture.Tissue, move desired: suture.Tissue) -> suture.Tissue needs { Api, std.sys.Clock } fails { Failure } {
+    let kind = desired.str_of("kind")
+    let fingerprint = hash(desired.encode())
+    annotate(mut desired, "desired-hash", fingerprint)
+    if current.is_null() { return s.create(desired)? }
+    if !owned(parent, current) { fail Failure.Occupied }
+    if matches(current, desired) { return current.clone() }
+    let meta = desired.cut("metadata")
+    meta.put("resourceVersion", text(version(current)))
+    desired.put("metadata", move meta)
+    if kind == "Service" {
+        let spec = desired.cut("spec")
+        let assigned = current.part("spec")
+        for key in ["clusterIP", "clusterIPs", "ipFamilies", "ipFamilyPolicy"] { if assigned.has(key) { spec.graft(assigned, key) } }
+        desired.put("spec", move spec)
+    }
+    s.change(.Put, s.path(kind, name_of(desired))?, desired)?
+}

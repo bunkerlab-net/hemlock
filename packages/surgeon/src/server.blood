@@ -1,0 +1,90 @@
+namespace surgeon
+
+fn decision(s: Scope, parent: suture.Tissue, existing: suture.Tissue, pod: suture.Tissue, update: suture.Tissue, fingerprint: str, mut state: State) -> bool needs { Api, std.sys.Clock } fails { Failure } {
+    if existing.is_null() { return true }
+    let recorded = annotation(existing, "recreate-update")
+    if recorded != "" { state.recreate = truth(recorded == "true") }
+    state.reason = annotation(existing, "update-reason")
+    if annotation(existing, "update-hash") == fingerprint { return true }
+    let actual = pod_of(existing)
+    let recreate = false
+    match update.opt_str("strategy") ?? "RecreateOnImageChange" {
+        "RecreateOnImageChange" => {
+            recreate = first(actual)?.str_of("image") != first(pod)?.str_of("image")
+            state.reason = if recreate { "Image changed." } else { "Image unchanged." }
+        }
+        "Explicit" => {
+            recreate = annotation(existing, "update-revision") != update.str_of("revision")
+            state.reason = if recreate { "Explicit strategy configured. Revision changed." } else { "Explicit strategy configured. Revision matches." }
+        }
+        "Auto" => {
+            let pair = hash("${annotation(existing, "update-hash")}:$fingerprint")
+            let .Some(safe) = compatible(s, parent, update, actual, pod, pair)? else { state.waiting = "Waiting for update compatibility check"; return false }
+            recreate = !safe
+            state.reason = if safe { "Compatible changes detected." } else { "Compatibility check failed. Check update job for details." }
+        }
+        _ => fail Failure.Invalid,
+    }
+    state.recreate = truth(recreate)
+    true
+}
+fn drained(s: Scope, existing: suture.Tissue) -> bool needs { Api } fails { Failure } {
+    if existing.part("spec").int_of("replicas") != .Some(0) { return false }
+    let status = existing.part("status")
+    if (status.int_of("replicas") ?? 0) != 0 || status.int_of("observedGeneration") != existing.part("metadata").int_of("generation") { return false }
+    let pods = fetch("${collection(s.space, "Pod")}?labelSelector=app.kubernetes.io%2Finstance%3D${name_of(existing)}")?
+    for pod in pods.items_of("items") { if owned(existing, pod) { return false } }
+    true
+}
+fn server(s: Scope, parent: suture.Tissue, mut state: State) needs { Api, std.sys.Clock, std.sys.Random } fails { Failure } {
+    let name = name_of(parent)
+    let spec = parent.part("spec")
+    let instances = spec.int_of("instances") ?? 1
+    let update = spec.part("update")
+    if update.str_of("strategy") == "Explicit" && !update.has("revision") { fail Failure.Invalid }
+    let env = suture.Tissue.object()
+    options(spec, mut env, mut state)?
+    if state.error != "" { return }
+    let existing = s.get(SET, name)?
+    if !existing.is_null() && !owned(parent, existing) { fail Failure.Occupied }
+    state.instances = existing.part("status").int_of("readyReplicas") ?? 0
+    admin(s, parent, spec, mut env)?
+    let next = template(parent, spec, s.image, mut env, mut state)
+    watch_inputs(s, mut next, mut state)?
+    network(s, parent, spec, env, mut state)?
+    let pod = next.part("spec")
+    let container = first(pod)?
+    let identity = object([("image", container.part("image")), ("args", container.part("args")), ("env", container.part("env")), ("revision", update.part("revision"))])
+    let fingerprint = hash(identity.encode())
+    if !decision(s, parent, existing, pod, update, fingerprint, mut state)? { return }
+    let desired = child(parent, SET, name, suture.Tissue {})
+    let migrating = annotation(existing, "migrating") == "true"
+    let changed = annotation(existing, "update-hash") != fingerprint
+    let stop = (migrating || (changed && state.recreate == "True")) && !drained(s, existing)?
+    annotate(mut desired, "migrating", if stop { "true" } else { "false" })
+    annotate(mut desired, "update-hash", fingerprint)
+    if update.has("revision") { annotate(mut desired, "update-revision", update.str_of("revision")) }
+    if state.recreate != "Unknown" {
+        annotate(mut desired, "recreate-update", if state.recreate == "True" { "true" } else { "false" })
+        annotate(mut desired, "update-reason", state.reason)
+    }
+    let body = object([("serviceName", text("$name-discovery")), ("selector", object([("matchLabels", labels(name))])),
+        ("replicas", number(if stop { 0 } else { instances })), ("template", move next), ("updateStrategy", object([("type", text("RollingUpdate"))]))])
+    desired.put("spec", move body)
+    let applied = s.apply(parent, existing, move desired)?
+    let status = applied.part("status")
+    let observed = status.int_of("observedGeneration") == applied.part("metadata").int_of("generation")
+    if stop { state.waiting = "Scaling down before update"; return }
+    state.rolling = state.instances > 0 && (!observed || status.str_of("currentRevision") != status.str_of("updateRevision"))
+    state.ready = observed && state.instances == instances && !state.rolling
+    if !state.ready && state.instances < instances {
+        let pods = fetch("${collection(s.space, "Pod")}?labelSelector=app.kubernetes.io%2Finstance%3D$name")?
+        for pod in pods.items_of("items") {
+            if !owned(applied, pod) { continue }
+            for c in pod.part("status").items_of("containerStatuses") {
+                let reason = c.part("state").part("waiting").str_of("reason")
+                if reason.contains("Error") || reason.ends_with("BackOff") || reason.starts_with("Err") { state.error = "Server container failed to start" }
+            }
+        }
+    }
+}

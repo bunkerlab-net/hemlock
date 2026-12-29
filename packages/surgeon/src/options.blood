@@ -1,0 +1,107 @@
+/// First-class settings take precedence over additionalOptions, then env.
+namespace surgeon
+
+fn variable(name: str, value: str) -> suture.Tissue { object([("name", text(name)), ("value", text(value))]) }
+fn secret_variable(name: str, source: suture.Tissue) -> suture.Tissue {
+    object([("name", text(name)), ("valueFrom", object([("secretKeyRef", source.clone())]))])
+}
+fn setting(mut env: suture.Tissue, key: str, value: str) {
+    let name = "HEMLOCK_$key"
+    env.put(name, variable(name, value))
+}
+fn credential(mut env: suture.Tissue, key: str, secret: str, field: str) {
+    let name = "HEMLOCK_BOOTSTRAP_ADMIN_$key"
+    env.put(name, secret_variable(name, object([("name", text(secret)), ("key", text(field))])))
+}
+fn admin(s: Scope, parent: suture.Tissue, spec: suture.Tissue, mut env: suture.Tissue) needs { Api, std.sys.Clock, std.sys.Random } fails { Failure } {
+    let bootstrap = spec.part("bootstrapAdmin")
+    let generated = "${name_of(parent)}-initial-admin"
+    let user = bootstrap.part("user").opt_str("secret") ?? generated
+    if user == generated {
+        let existing = s.get("Secret", generated)?
+        if existing.is_null() {
+            let secret = child(parent, "Secret", generated, suture.Tissue {})
+            let password = std.sys.Random.bytes(24) catch { _ => fail Failure.Entropy }
+            secret.put("type", text("kubernetes.io/basic-auth"))
+            secret.put("stringData", object([("username", text("temp-admin")), ("password", text(std.enc.hex_str(password)))]))
+            let _ = s.create(secret)?
+        } else if !owned(parent, existing) { fail Failure.Occupied }
+    }
+    credential(mut env, "USERNAME", user, "username")
+    credential(mut env, "PASSWORD", user, "password")
+    if bootstrap.part("service").opt_str("secret") is .Some(service) {
+        credential(mut env, "CLIENT_ID", service, "client-id")
+        credential(mut env, "CLIENT_SECRET", service, "client-secret")
+    }
+}
+fn options(spec: suture.Tissue, mut env: suture.Tissue, mut state: State) fails { Failure } {
+    for (key, message) in [("cache", "cache: replicas use the database, not Infinispan"), ("transaction", "transaction.xaEnabled: one database, no XA"),
+        ("admin", "admin.tlsSecret: no admin API client is needed"), ("startOptimized", "startOptimized: images have no build step")] {
+        if spec.has(key) { state.warnings.push(message.clone()) }
+    }
+    let db = spec.part("db")
+    if !suture.has_text(["", "postgres", "postgresql"], db.str_of("vendor")) {
+        state.error = "Unsupported db.vendor: use PostgreSQL 19 in Kubernetes"
+        return
+    }
+    if db.has("poolInitialSize") { state.warnings.push("db.poolInitialSize: the pool opens connections on demand") }
+    if db.has("url") {
+        let url = db.str_of("url")
+        if url.starts_with("jdbc:postgresql://") { setting(mut env, "DB_URL", url[5..]) }
+        else if url.starts_with("postgres://") || url.starts_with("postgresql://") { setting(mut env, "DB_URL", url) }
+        else { state.error = "Use a PostgreSQL URL for db.url"; return }
+    } else {
+        for (key, suffix) in [("host", "HOST"), ("port", "PORT"), ("database", "DATABASE")] {
+            if db.has(key) { setting(mut env, "DB_URL_$suffix", db.str_of(key)) }
+        }
+    }
+    for (key, suffix) in [("usernameSecret", "USERNAME"), ("passwordSecret", "PASSWORD")] {
+        let name = "HEMLOCK_DB_$suffix"
+        if db.has(key) { env.put(name, secret_variable(name, db.part(key))) }
+    }
+    let host = spec.part("hostname")
+    if host.has("adminUrl") { setting(mut env, "HOSTNAME_ADMIN", host.str_of("adminUrl")) }
+    if host.has("strictBackchannel") { setting(mut env, "HOSTNAME_BACKCHANNEL_DYNAMIC", if host.is_set("strictBackchannel") { "false" } else { "true" }) }
+    for (group, key, name) in [
+        ("db", "schema", "DB_SCHEMA"), ("db", "poolMinSize", "DB_POOL_MIN_SIZE"), ("db", "poolMaxSize", "DB_POOL_MAX_SIZE"),
+        ("hostname", "hostname", "HOSTNAME"), ("hostname", "admin", "HOSTNAME_ADMIN"), ("hostname", "strict", "HOSTNAME_STRICT"),
+        ("hostname", "backchannelDynamic", "HOSTNAME_BACKCHANNEL_DYNAMIC"), ("proxy", "headers", "PROXY_HEADERS"),
+        ("http", "httpEnabled", "HTTP_ENABLED"), ("http", "httpPort", "HTTP_PORT"), ("http", "httpsPort", "HTTPS_PORT"), ("httpManagement", "port", "HTTP_MANAGEMENT_PORT"),
+        ("tracing", "enabled", "TRACING_ENABLED"), ("tracing", "samplerRatio", "TRACING_SAMPLER_RATIO"), ("tracing", "samplerType", "TRACING_SAMPLER_TYPE"),
+        ("tracing", "protocol", "TRACING_PROTOCOL"), ("tracing", "endpoint", "TRACING_ENDPOINT"), ("tracing", "compression", "TRACING_COMPRESSION"),
+        ("tracing", "serviceName", "TELEMETRY_SERVICE_NAME"), ("telemetry", "serviceName", "TELEMETRY_SERVICE_NAME"),
+        ("telemetry", "protocol", "TELEMETRY_PROTOCOL"), ("telemetry", "endpoint", "TELEMETRY_ENDPOINT"),
+    ] {
+        if spec.get(group) is .Some(part) && part.has(key) { setting(mut env, name, part.str_of(key)) }
+    }
+    let attributes = section(spec.part("tracing"), "resourceAttributes")
+    attributes.absorb(spec.part("telemetry").part("resourceAttributes"))
+    if !attributes.keys.is_empty() {
+        setting(mut env, "TELEMETRY_RESOURCE_ATTRIBUTES", std.text.join(["$k=${attributes.str_of(k)}" for k in attributes.keys], ","))
+    }
+    let features = spec.part("features")
+    for (key, name) in [("enabled", "FEATURES"), ("disabled", "FEATURES_DISABLED")] {
+        if features.has(key) { setting(mut env, name, std.text.join(features.strings_of(key), ",")) }
+    }
+    for group in ["additionalOptions", "env"] {
+        for entry in spec.items_of(group) {
+            let raw = entry.str_of("name")
+            let name = if group == "additionalOptions" { "HEMLOCK_${std.text.ascii_upper_str(raw.replace("-", "_").replace(".", "_"))}" }
+                else if raw.starts_with("KC_") { "HEMLOCK_${raw[3..]}" } else { raw }
+            if env.has(name) { continue }
+            if suture.has_text(["HEMLOCK_CACHE", "HEMLOCK_CACHE_STACK", "HEMLOCK_TRANSACTION_XA_ENABLED", "HEMLOCK_HEALTH_ENABLED"], name) {
+                state.warnings.push("A cache, XA or health switch is not used by Hemlock")
+                continue
+            }
+            if entry.has("secret") { env.put(name, secret_variable(name, entry.part("secret"))) }
+            else if entry.has("value") { env.put(name, variable(name, entry.str_of("value"))) }
+            else { fail Failure.Invalid }
+        }
+    }
+}
+fn management_path(env: suture.Tissue, leaf: str) -> str {
+    let path = env.part("HEMLOCK_HTTP_MANAGEMENT_RELATIVE_PATH").opt_str("value") ?? env.part("HEMLOCK_HTTP_RELATIVE_PATH").str_of("value")
+    if path == "" { return "/$leaf" }
+    let prefix = if path.starts_with("/") { path } else { "/$path" }
+    if prefix.ends_with("/") { "$prefix$leaf" } else { "$prefix/$leaf" }
+}

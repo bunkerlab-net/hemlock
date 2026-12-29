@@ -1,0 +1,101 @@
+namespace surgeon
+
+struct Port { name: str, pod: i64, service: i64 }
+fn ports(spec: suture.Tissue) -> Vec<Port> {
+    let web = spec.part("http")
+    let tls = web.str_of("tlsSecret") != ""
+    let out: Vec<Port> = []
+    if !tls || web.is_set("httpEnabled") {
+        let pod = web.int_of("httpPort") ?? 8080
+        out.push(Port { name: "http", pod, service: web.int_of("serviceHttpPort") ?? pod })
+    }
+    if tls {
+        let pod = web.int_of("httpsPort") ?? 8443
+        out.push(Port { name: "https", pod, service: web.int_of("serviceHttpsPort") ?? pod })
+    }
+    let pod = spec.part("httpManagement").int_of("port") ?? 9000
+    out.push(Port { name: "management", pod, service: pod })
+    out
+}
+fn sync(s: Scope, parent: suture.Tissue, move desired: suture.Tissue, active: bool) needs { Api, std.sys.Clock } fails { Failure } {
+    let kind = desired.str_of("kind")
+    let old = s.get(kind, name_of(desired))?
+    if active { let _ = s.apply(parent, old, move desired)? }
+    else { s.remove(parent, kind, old)? }
+}
+fn ingress(parent: suture.Tissue, spec: suture.Tissue, service: str) -> suture.Tissue {
+    let options = spec.part("ingress")
+    let secure = spec.part("http").str_of("tlsSecret") != ""
+    let notes = object([("nginx.ingress.kubernetes.io/backend-protocol", text(if secure { "HTTPS" } else { "HTTP" })),
+        ("route.openshift.io/termination", text(if secure { "passthrough" } else { "edge" }))])
+    notes.absorb(options.part("annotations"))
+    let config = section(spec, "ingress")
+    config.put("annotations", move notes)
+    let resource = child(parent, "Ingress", "${name_of(parent)}-ingress", config)
+    let backend = named(service)
+    backend.put("port", named(if secure { "https" } else { "http" }))
+    let path = object([("pathType", text("ImplementationSpecific")), ("backend", object([("service", move backend)]))])
+    let rule = object([("http", object([("paths", list([move path]))]))])
+    let hosts: Vec<suture.Tissue> = []
+    let hostname = spec.part("hostname").str_of("hostname")
+    if hostname != "" {
+        let host = if (try http.parse_url(hostname)) is .Ok(parsed) { parsed.host.clone() } else { hostname }
+        rule.put("host", text(host))
+        hosts.push(text(host))
+    }
+    let body = object([("rules", list([move rule]))])
+    if options.has("className") { body.put("ingressClassName", options.part("className")) }
+    if options.has("tlsSecret") { body.put("tls", list([object([("hosts", list(move hosts)), ("secretName", options.part("tlsSecret"))])])) }
+    resource.put("spec", move body)
+    resource
+}
+fn peer(space: str, label: str, value: str) -> suture.Tissue {
+    object([("namespaceSelector", object([("matchLabels", object([("kubernetes.io/metadata.name", text(space))]))])),
+        ("podSelector", object([("matchLabels", object([(label.clone(), text(value))]))]))])
+}
+fn network(s: Scope, parent: suture.Tissue, spec: suture.Tissue, env: suture.Tissue, mut state: State) needs { Api, std.sys.Clock } fails { Failure } {
+    let name = name_of(parent)
+    let web = spec.part("http")
+    let policy = spec.part("networkPolicy")
+    let service = web.opt_str("serviceName") ?? "$name-service"
+    let discovery = "$name-discovery"
+    if service == discovery { fail Failure.Invalid }
+    let front = child(parent, "Service", service, web)
+    let back = child(parent, "Service", discovery, suture.Tissue {})
+    let routes: Vec<suture.Tissue> = []
+    let rules: Vec<suture.Tissue> = []
+    for port in ports(spec) {
+        routes.push(object([("name", text(port.name)), ("port", number(port.service)), ("targetPort", number(port.pod)), ("protocol", text("TCP"))]))
+        let rule = object([("ports", list([object([("port", number(port.pod)), ("protocol", text("TCP"))])]))])
+        if !policy.items_of(port.name).is_empty() { rule.put("from", policy.part(port.name)) }
+        else if !spec.has("networkPolicy") {
+            let source = if port.name == "management" { peer("monitoring", "app.kubernetes.io/name", "prometheus") } else { peer("istio-system", "istio", "ingressgateway") }
+            rule.put("from", list([move source]))
+        }
+        rules.push(move rule)
+    }
+    front.put("spec", object([("selector", labels(name)), ("ports", list(move routes))]))
+    back.put("spec", object([("selector", labels(name)), ("clusterIP", text("None")), ("publishNotReadyAddresses", flag(true)),
+        ("ports", list([object([("name", text("tcp")), ("port", number(7800))])]))]))
+    let np = child(parent, "NetworkPolicy", "$name-network-policy", policy)
+    np.put("spec", object([("podSelector", object([("matchLabels", labels(name))])), ("policyTypes", list([text("Ingress")])), ("ingress", list(move rules))]))
+    sync(s, parent, move np, enabled(policy))?
+    sync(s, parent, move front, true)?
+    sync(s, parent, move back, true)?
+    sync(s, parent, ingress(parent, spec, service), enabled(spec.part("ingress")))?
+    let services = fetch("${collection(s.space, "Service")}?labelSelector=app.kubernetes.io%2Finstance%3D$name")?
+    for existing in services.items_of("items") {
+        if name_of(existing) != service && name_of(existing) != discovery { s.remove(parent, "Service", existing)? }
+    }
+    let options = spec.part("serviceMonitor")
+    let monitor = child(parent, MONITOR, name, options)
+    let scrape = env.part("HEMLOCK_METRICS_ENABLED").str_of("value") != "false"
+    let available = (try fetch("/apis/monitoring.coreos.com/v1")) is .Ok(api) && suture.find_by(api.items_of("resources"), "name", "servicemonitors").is_some()
+    if enabled(options) && !scrape { state.warnings.push("A ServiceMonitor will not be created because metrics are disabled.") }
+    else if enabled(options) && !available { state.warnings.push("A ServiceMonitor will not be created because the ServiceMonitor CRD is not installed.") }
+    if !available { return }
+    let endpoint = object([("port", text("management")), ("path", text(management_path(env, "metrics"))), ("scheme", text("http")),
+        ("interval", text(options.opt_str("interval") ?? "30s")), ("scrapeTimeout", text(options.opt_str("scrapeTimeout") ?? "10s"))])
+    monitor.put("spec", object([("selector", object([("matchLabels", labels(name))])), ("endpoints", list([move endpoint]))]))
+    sync(s, parent, move monitor, enabled(options) && scrape)?
+}

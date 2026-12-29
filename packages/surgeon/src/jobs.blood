@@ -1,0 +1,115 @@
+namespace surgeon
+
+fn succeeded(job: suture.Tissue) -> bool { (job.part("status").int_of("succeeded") ?? 0) > 0 }
+fn failed(job: suture.Tissue) -> bool { condition(job.part("status"), "Failed").str_of("status") == "True" }
+fn pod_of(set: suture.Tissue) -> suture.Tissue { set.part("spec").part("template").part("spec") }
+fn first(pod: suture.Tissue) -> suture.Tissue fails { Failure } {
+    for container in pod.items_of("containers") { return container.clone() }
+    fail Failure.Invalid
+}
+fn task(parent: suture.Tissue, name: str, options: suture.Tissue, move pod: suture.Tissue, app: str) -> suture.Tissue {
+    let job = child(parent, "Job", name, options)
+    let meta = job.cut("metadata")
+    let tags = meta.cut("labels")
+    tags.put("app", text(app))
+    meta.put("labels", tags.clone())
+    job.put("metadata", move meta)
+    tags.put("sidecar.istio.io/inject", text("false"))
+    pod.put("restartPolicy", text("Never"))
+    pod.put("automountServiceAccountToken", flag(false))
+    let template = object([("metadata", object([("labels", move tags)])), ("spec", move pod)])
+    job.put("spec", object([("template", move template), ("backoffLimit", number(0))]))
+    job
+}
+fn command(container: suture.Tissue, name: str, args: [str], move volume: suture.Tissue) -> suture.Tissue {
+    let out = named(name)
+    for key in ["image", "imagePullPolicy", "securityContext", "env", "resources"] { out.graft(container, key) }
+    // The file and substitutions can influence even an import error. Only the exit code may leave the job.
+    out.put("command", suture.Tissue.texts(["/bin/sh", "-c", "exec hemlock \"$@\" >/dev/null 2>&1", "hemlock"]))
+    out.put("args", suture.Tissue.texts(args))
+    let mounts = container.part("volumeMounts").items
+    mounts.push(move volume)
+    out.put("volumeMounts", list(move mounts))
+    out
+}
+fn work_pod(base: suture.Tissue, scheduling: suture.Tissue) -> suture.Tissue {
+    let pod = suture.Tissue.object()
+    for key in ["volumes", "imagePullSecrets", "securityContext", "nodeSelector", "serviceAccountName", "enableServiceLinks"] { pod.graft(base, key) }
+    schedule(mut pod, if scheduling.is_null() { base } else { scheduling })
+    pod
+}
+fn import_realm(s: Scope, parent: suture.Tissue, mut state: State) needs { Api, std.sys.Clock } fails { Failure } {
+    let name = name_of(parent)
+    let job = s.get("Job", name)?
+    if !job.is_null() {
+        if !owned(parent, job) { fail Failure.Occupied }
+        if succeeded(job) { state.ready = true }
+        else if failed(job) { state.error = "Import Job failed" }
+        else { state.started = true }
+        return
+    }
+    let spec = parent.part("spec")
+    let target = spec.str_of("keycloakCRName")
+    let server = s.get(SERVER, target)?
+    let set = s.get(SET, target)?
+    if server.is_null() || set.is_null() { state.error = "No existing Deployment found, waiting for it to be created"; return }
+    if !owned(server, set) { fail Failure.Occupied }
+    if (set.part("status").int_of("readyReplicas") ?? 0) == 0 { state.error = "Deployment not yet ready"; return }
+    let realm = spec.part("realm")
+    let title = realm.str_of("realm")
+    if title == "" { fail Failure.Invalid }
+    let simple = safe_name(title) && title.len() <= 180
+    let file = if simple { "$title-realm.json" } else { "realm.json" }
+    let secret_name = if simple { std.text.ascii_lower_str("$target-$title-realm") } else { "$name-realm" }
+    let secret = child(parent, "Secret", secret_name, spec)
+    secret.put("data", object([(file.clone(), text(std.enc.base64_str(realm.encode(), .Standard)))]))
+    let existing = s.get("Secret", secret_name)?
+    if existing.is_null() { let _ = s.create(secret)? }
+    else if !owned(parent, existing) { fail Failure.Occupied }
+    let base = pod_of(set)
+    let pod = work_pod(base, server.part("spec").part("import").part("scheduling"))
+    let volumes = pod.cut("volumes").items
+    volumes.push(object([("name", text("realm-import")), ("secret", object([("secretName", text(secret_name))]))]))
+    pod.put("volumes", list(move volumes))
+    let container = command(first(base)?, "keycloak", ["import", "--file", "/mnt/realm-import/$file", "--override", "false"], mount("realm-import", "/mnt/realm-import", true))
+    let variables = [e.clone() for e in container.items_of("env") if e.str_of("name").starts_with("HEMLOCK_") && !e.str_of("name").starts_with("HEMLOCK_BOOTSTRAP_")]
+    let placeholders = spec.part("placeholders")
+    for key in placeholders.keys {
+        if key.starts_with("HEMLOCK_") || key == "PATH" || key.starts_with("LD_") { fail Failure.Invalid }
+        variables.push(secret_variable(key, placeholders.part(key).part("secret")))
+    }
+    container.put("env", list(move variables))
+    if spec.has("resources") { container.graft(spec, "resources") }
+    pod.put("containers", list([move container]))
+    let _ = s.create(task(parent, name, spec, move pod, "keycloak-realm-import"))?
+    state.started = true
+}
+
+/// The old image writes metadata on an emptyDir. Only a successful check by the new image allows a roll.
+fn compatible(s: Scope, parent: suture.Tissue, options: suture.Tissue, actual: suture.Tissue, desired: suture.Tissue, fingerprint: str) -> Option<bool> needs { Api, std.sys.Clock } fails { Failure } {
+    let name = "${name_of(parent)}-update-job"
+    let job = s.get("Job", name)?
+    if !job.is_null() {
+        if !owned(parent, job) { fail Failure.Occupied }
+        if annotation(job, "keycloak-hash") != fingerprint { s.remove(parent, "Job", job)?; return .None }
+        if succeeded(job) { return .Some(true) }
+        if failed(job) { return .Some(false) }
+        return .None
+    }
+    let pod = work_pod(desired, options.part("scheduling"))
+    for key in ["volumes", "imagePullSecrets"] {
+        let merged = pod.cut(key).items
+        for entry in actual.items_of(key) { if suture.find_by(merged, "name", entry.str_of("name")).is_none() { merged.push(entry.clone()) } }
+        if key == "volumes" { merged.push(object([("name", text("update")), ("emptyDir", suture.Tissue.object())])) }
+        if !merged.is_empty() { pod.put(key, list(move merged)) }
+    }
+    let work = mount("update", "/mnt/update", false)
+    let file = "/mnt/update/updates.json"
+    pod.put("initContainers", list([command(first(actual)?, "actual", ["update-compatibility", "metadata", "--file", file.clone()], work.clone())]))
+    pod.put("containers", list([command(first(desired)?, "desired", ["update-compatibility", "check", "--file", file], move work)]))
+    pod.put("activeDeadlineSeconds", number(300))
+    let next = task(parent, name, options, move pod, "keycloak-update-job")
+    annotate(mut next, "keycloak-hash", fingerprint)
+    let _ = s.create(next)?
+    .None
+}

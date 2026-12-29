@@ -1,0 +1,158 @@
+namespace surgeon
+
+fn edit_server(move spec: suture.Tissue) needs { Api, std.sys.Clock } fails { Failure } {
+    let s = lab()
+    let parent = s.get(SERVER, "sample")?
+    parent.put("spec", move spec)
+    let _ = s.change(.Put, s.path(SERVER, "sample")?, parent)?
+}
+fn status_of(kind: str, name: str, key: str) -> str needs { Api } fails { Failure } {
+    condition(lab().get(kind, name)?.part("status"), key).str_of("status")
+}
+fn running() needs { Api, std.sys.Clock, std.sys.Random } fails { Failure } {
+    cycle(SERVER, "sample")?
+    set_status(SET, "sample", object([("readyReplicas", number(1)), ("observedGeneration", number(1)), ("replicas", number(1))]))?
+    cycle(SERVER, "sample")?
+}
+fn generation() -> str needs { Api } fails { Failure } { metadata(lab().get(SET, "sample")?, "generation") }
+
+test "resync leaves the generation, status and generated password alone, input rotation rolls just once" {
+    provide { Cluster, Local, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let s = lab()
+        let spec = suture.Tissue.parse("{\"db\":{\"passwordSecret\":{\"name\":\"pg\",\"key\":\"password\"}},\"truststores\":{\"ca\":{\"configMap\":{\"name\":\"roots\"}}}}")?
+        let _ = seed(SERVER, "sample", spec)?
+        let _ = seed("ConfigMap", "roots", suture.Tissue.object())?
+        let _ = seed("Secret", "pg", text("never-show-this"))?
+        running()?
+        assert status_of(SERVER, "sample", "Ready")? == "True"
+        let before = Fixture.snapshot().writes
+        for _ in 0..4 { std.sys.Clock.Test.advance(std.time.seconds(10)); cycle(SERVER, "sample")? }
+        assert generation()? == "1" && Fixture.snapshot().writes == before
+        assert !s.get(SET, "sample")?.encode().contains("never-show-this")
+        assert !s.get(SERVER, "sample")?.part("status").encode().contains("never-show-this")
+        assert !Fixture.snapshot().calls.any({ call => call.ends_with("/secrets") && call.starts_with("GET") })
+        for (kind, name, next) in [("Secret", "pg", "2"), ("ConfigMap", "roots", "3")] {
+            let changed = s.get(kind, name)?
+            changed.put("data", named("rotated"))
+            let _ = s.change(.Put, s.path(kind, name)?, changed)?
+            cycle(SERVER, "sample")?
+            cycle(SERVER, "sample")?
+            assert generation()? == next
+        }
+    }
+}
+
+test "TLS ports, ingress, monitoring, network sources and probes agree with the merged pod" {
+    provide { Cluster, Local, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let s = lab()
+        let spec = suture.Tissue.parse("{\"http\":{\"tlsSecret\":\"cert\",\"serviceName\":\"web\",\"httpsPort\":8543,\"serviceHttpsPort\":443},\"httpManagement\":{\"port\":9100},\"hostname\":{\"hostname\":\"https://login.test/root\"},\"ingress\":{\"className\":\"public\",\"tlsSecret\":\"edge\"},\"networkPolicy\":{\"management\":[{\"podSelector\":{}}]},\"serviceMonitor\":{\"interval\":\"15s\"},\"startupProbe\":{\"periodSeconds\":8},\"scheduling\":{\"priorityClassName\":\"high\"},\"unsupported\":{\"podTemplate\":{\"spec\":{\"containers\":[{\"env\":[{\"name\":\"APP\",\"value\":\"abc\"}]},{\"name\":\"sidecar\"}]}}}}")?
+        let _ = seed(SERVER, "sample", spec)?
+        cycle(SERVER, "sample")?
+        let pod = pod_of(s.get(SET, "sample")?)
+        let container = first(pod)?
+        assert pod.str_of("priorityClassName") == "high" && pod.items_of("containers").len() == 2
+        assert container.part("startupProbe").int_of("periodSeconds") == .Some(8)
+        assert suture.find_by(container.items_of("env"), "name", "APP").is_some()
+        let ports = s.get("Service", "web")?.part("spec").part("ports")
+        assert ports.items.len() == 2 && ports.items[0].int_of("targetPort") == .Some(8543) && ports.items[0].int_of("port") == .Some(443)
+        assert ports.items[1].int_of("port") == .Some(9100)
+        let ingress = s.get("Ingress", "sample-ingress")?.part("spec")
+        assert ingress.str_of("ingressClassName") == "public" && ingress.items_of("rules")[0].str_of("host") == "login.test"
+        assert s.get(MONITOR, "sample")?.part("spec").items_of("endpoints")[0].str_of("interval") == "15s"
+        assert s.get("NetworkPolicy", "sample-network-policy")?.part("spec").items_of("ingress")[1].has("from")
+        edit_server(suture.Tissue.parse("{\"ingress\":{\"enabled\":false},\"networkPolicy\":{\"enabled\":false},\"serviceMonitor\":{\"enabled\":false}}")?)?
+        cycle(SERVER, "sample")?
+        for (kind, name) in [("Service", "web"), ("Ingress", "sample-ingress"), ("NetworkPolicy", "sample-network-policy"), (MONITOR, "sample")] { assert s.get(kind, name)?.is_null() }
+    }
+}
+
+test "pause and name collisions never adopt or prune a foreign object" {
+    provide { Cluster, Local, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let s = lab()
+        let foreign = seed("Ingress", "sample-ingress", named("foreign"))?
+        let parent = seed(SERVER, "sample", suture.Tissue.object())?
+        annotate(mut parent, "pause", "true")
+        let path = s.path(SERVER, "sample")?
+        let _ = s.change(.Put, path, parent)?
+        cycle(SERVER, "sample")?
+        assert annotation(s.get(SERVER, "sample")?, "paused") == "true" && s.get(SET, "sample")?.is_null()
+        cycle(SERVER, "sample")?
+        let paused = s.get(SERVER, "sample")?
+        assert annotation(paused, "paused") == "true" && !paused.has("status")
+        annotate(mut paused, "pause", "false")
+        let _ = s.change(.Put, path, paused)?
+        cycle(SERVER, "sample")?
+        cycle(SERVER, "sample")?
+        assert status_of(SERVER, "sample", "HasErrors")? == "True"
+        edit_server(object([("ingress", object([("enabled", flag(false))]))]))?
+        cycle(SERVER, "sample")?
+        assert s.get("Ingress", "sample-ingress")?.same(foreign)
+        assert !s.get(SET, "sample")?.is_null()
+    }
+}
+
+test "default and Explicit updates drain all replicas before starting incompatible containers" {
+    for strategy in ["RecreateOnImageChange", "Explicit"] {
+        provide { Cluster, Local, std.sys.Clock.Test, std.sys.Random.Fixed } {
+            let s = lab()
+            let _ = seed(SERVER, "sample", suture.Tissue.object())?
+            running()?
+            edit_server(object([("image", text("localhost/server:next")), ("update", object([("strategy", text(strategy)), ("revision", text("2"))]))]))?
+            cycle(SERVER, "sample")?
+            cycle(SERVER, "sample")?
+            let draining = s.get(SET, "sample")?
+            assert annotation(draining, "migrating") == "true" && draining.part("spec").int_of("replicas") == .Some(0)
+            assert status_of(SERVER, "sample", "RecreateUpdateUsed")? == "True"
+            set_status(SET, "sample", object([("observedGeneration", number(2)), ("replicas", number(0))]))?
+            cycle(SERVER, "sample")?
+            assert s.get(SET, "sample")?.part("spec").int_of("replicas") == .Some(1)
+        }
+    }
+}
+
+test "Auto waits for the right compatibility job and rolls on success" {
+    provide { Cluster, Local, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let s = lab()
+        let _ = seed(SERVER, "sample", suture.Tissue.object())?
+        running()?
+        let spec = object([("image", text("localhost/server:next")), ("update", object([("strategy", text("Auto"))]))])
+        edit_server(spec.clone())?
+        cycle(SERVER, "sample")?
+        let job = pod_of(s.get("Job", "sample-update-job")?)
+        assert first(job)?.str_of("image") == "localhost/server:next" && job.items_of("initContainers")[0].str_of("image") == s.image
+        set_status("Job", "sample-update-job", object([("succeeded", number(1))]))?
+        spec.put("image", text("localhost/server:later"))
+        edit_server(move spec)?
+        cycle(SERVER, "sample")?
+        cycle(SERVER, "sample")?
+        assert generation()? == "1"
+        set_status("Job", "sample-update-job", object([("succeeded", number(1))]))?
+        cycle(SERVER, "sample")?
+        let applied = s.get(SET, "sample")?
+        assert first(pod_of(applied))?.str_of("image") == "localhost/server:later" && applied.part("spec").int_of("replicas") == .Some(1)
+        assert status_of(SERVER, "sample", "RecreateUpdateUsed")? == "False"
+    }
+}
+
+test "a realm import waits for the server, uses references for placeholders and stays Done after Job deletion" {
+    provide { Cluster, Local, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let s = lab()
+        let _ = seed(SERVER, "sample", suture.Tissue.object())?
+        let spec = suture.Tissue.parse("{\"keycloakCRName\":\"sample\",\"realm\":{\"realm\":\"shop\"},\"placeholders\":{\"PASSWORD\":{\"secret\":{\"name\":\"credentials\",\"key\":\"password\"}}}}")?
+        let parent = seed(IMPORT, "once", spec)?
+        cycle(IMPORT, "once")?
+        assert status_of(IMPORT, "once", "HasErrors")? == "True" && s.get("Job", "once")?.is_null()
+        running()?
+        cycle(IMPORT, "once")?
+        let job = s.get("Job", "once")?
+        assert status_of(IMPORT, "once", "Started")? == "True"
+        let container = first(pod_of(job))?
+        assert suture.find_by(container.items_of("env"), "name", "PASSWORD") is .Some(entry) && entry.part("valueFrom").part("secretKeyRef").str_of("name") == "credentials"
+        assert owned(parent, s.get("Secret", "sample-shop-realm")?)
+        set_status("Job", "once", object([("succeeded", number(1))]))?
+        cycle(IMPORT, "once")?
+        s.remove(parent, "Job", s.get("Job", "once")?)?
+        cycle(IMPORT, "once")?
+        assert status_of(IMPORT, "once", "Done")? == "True" && s.get("Job", "once")?.is_null()
+    }
+}

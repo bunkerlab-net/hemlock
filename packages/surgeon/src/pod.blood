@@ -1,0 +1,99 @@
+namespace surgeon
+
+fn probe(spec: suture.Tissue, env: suture.Tissue, key: str, endpoint: str, period: i64, threshold: i64) -> suture.Tissue {
+    let timing = spec.part(key)
+    let get = object([("path", text(management_path(env, "health/$endpoint"))), ("port", text("management"))])
+    object([("httpGet", move get), ("periodSeconds", number(timing.int_of("periodSeconds") ?? period)), ("failureThreshold", number(timing.int_of("failureThreshold") ?? threshold))])
+}
+fn schedule(mut pod: suture.Tissue, settings: suture.Tissue) {
+    for key in ["affinity", "tolerations", "priorityClassName", "topologySpreadConstraints"] {
+        if settings.has(key) { pod.graft(settings, key) }
+    }
+}
+fn mount(name: str, path: str, readonly: bool) -> suture.Tissue {
+    let out = object([("name", text(name)), ("mountPath", text(path))])
+    if readonly { out.put("readOnly", flag(true)) }
+    out
+}
+fn certificates(spec: suture.Tissue, mut pod: suture.Tissue, mut container: suture.Tissue, mut env: suture.Tissue) {
+    let volumes = pod.cut("volumes").items
+    let mounts = container.cut("volumeMounts").items
+    let tls = spec.part("http").str_of("tlsSecret")
+    if tls != "" {
+        let items = [object([("key", text(key)), ("path", text(file))]) for (key, file) in [("tls.crt", "chain"), ("tls.key", "private")]]
+        volumes.push(object([("name", text("keycloak-tls-certificates")), ("secret", object([("secretName", text(tls)), ("items", list(move items))]))]))
+        mounts.push(mount("keycloak-tls-certificates", "/mnt/certificates", true))
+        setting(mut env, "HTTPS_CERTIFICATE_FILE", "/mnt/certificates/chain")
+        setting(mut env, "HTTPS_CERTIFICATE_KEY_FILE", "/mnt/certificates/private")
+        if !spec.part("http").has("httpEnabled") { setting(mut env, "HTTP_ENABLED", "false") }
+    }
+    let paths: Vec<str> = []
+    for store in spec.items_of("truststores") {
+        for kind in ["secret", "configMap"] {
+            let .Some(source) = store.get(kind) else { continue }
+            let id = "truststore-${paths.len()}"
+            let path = "/mnt/truststores/$id"
+            let details = object([(if kind == "secret" { "secretName" } else { "name" }, source.part("name"))])
+            details.graft(source, "optional")
+            volumes.push(object([("name", text(id)), (kind.clone(), move details)]))
+            mounts.push(mount(id, path, true))
+            paths.push(path)
+        }
+    }
+    if !paths.is_empty() { setting(mut env, "TRUSTSTORE_PATHS", std.text.join(paths, ",")) }
+    if !volumes.is_empty() { pod.put("volumes", list(move volumes)) }
+    if !mounts.is_empty() { container.put("volumeMounts", list(move mounts)) }
+}
+fn template(parent: suture.Tissue, spec: suture.Tissue, image: str, mut env: suture.Tissue, mut state: State) -> suture.Tissue {
+    let overlay = spec.part("unsupported").part("podTemplate")
+    let meta = section(overlay, "metadata")
+    let tags = section(meta, "labels")
+    tags.absorb(labels(name_of(parent)))
+    tags.put("app.kubernetes.io/component", text("server"))
+    meta.put("labels", move tags)
+    let _ = meta.cut("name")
+    let _ = meta.cut("namespace")
+    let pod = section(overlay, "spec")
+    let containers = pod.cut("containers")
+    let container = containers.items.remove(0) ?? suture.Tissue.object()
+    if container.has("image") || container.has("resources") || (container.has("name") && container.str_of("name") != "keycloak") {
+        state.warnings.push("podTemplate cannot replace the server name, image or resources")
+    }
+    container.put("name", text("keycloak"))
+    container.put("image", text(spec.opt_str("image") ?? image))
+    container.put("imagePullPolicy", text("IfNotPresent"))
+    container.put("args", list([text("start")]))
+    let seccomp = object([("type", text("RuntimeDefault"))])
+    let security = object([("runAsNonRoot", flag(true)), ("runAsUser", number(65532)), ("runAsGroup", number(65532)), ("allowPrivilegeEscalation", flag(false)),
+        ("readOnlyRootFilesystem", flag(true)), ("capabilities", object([("drop", list([text("ALL")]))])), ("seccompProfile", seccomp.clone())])
+    security.absorb(container.part("securityContext"))
+    container.put("securityContext", move security)
+    let context = object([("seccompProfile", move seccomp)])
+    context.absorb(pod.part("securityContext"))
+    pod.put("securityContext", move context)
+    pod.put("enableServiceLinks", flag(false))
+    pod.put("automountServiceAccountToken", flag(!spec.has("automountServiceAccountToken") || spec.is_set("automountServiceAccountToken")))
+    if !pod.has("terminationGracePeriodSeconds") { pod.put("terminationGracePeriodSeconds", number(50)) }
+    pod.graft(spec, "imagePullSecrets")
+    let spread = [object([("maxSkew", number(1)), ("topologyKey", text(topology)), ("whenUnsatisfiable", text("ScheduleAnyway")),
+        ("labelSelector", object([("matchLabels", labels(name_of(parent)))]))]) for topology in ["topology.kubernetes.io/zone", "kubernetes.io/hostname"]]
+    if !pod.has("topologySpreadConstraints") { pod.put("topologySpreadConstraints", list(move spread)) }
+    schedule(mut pod, spec.part("scheduling"))
+    certificates(spec, mut pod, mut container, mut env)
+    for entry in container.items_of("env") { env.put(entry.str_of("name"), entry.clone()) }
+    container.put("env", list(env.items.clone()))
+    let endpoints = container.cut("ports").items
+    for port in ports(spec) {
+        if suture.find_by(endpoints, "name", port.name).is_none() { endpoints.push(object([("name", text(port.name)), ("containerPort", number(port.pod))])) }
+    }
+    container.put("ports", list(move endpoints))
+    container.put("startupProbe", probe(spec, env, "startupProbe", "started", 2, 60))
+    container.put("readinessProbe", probe(spec, env, "readinessProbe", "ready", 2, 1))
+    container.put("livenessProbe", probe(spec, env, "livenessProbe", "live", 5, 3))
+    let resources = object([("requests", object([("cpu", text("100m")), ("memory", text("128Mi"))])), ("limits", object([("cpu", text("1")), ("memory", text("256Mi"))]))])
+    container.put("resources", if spec.has("resources") { spec.part("resources") } else { resources })
+    let all: Vec<suture.Tissue> = [move container]
+    for sidecar in containers.items { all.push(sidecar.clone()) }
+    pod.put("containers", list(move all))
+    object([("metadata", move meta), ("spec", move pod)])
+}

@@ -1,0 +1,129 @@
+namespace surgeon
+
+/// An in-memory API server with optimistic writes, status patches, LIST, watch expiry and API defaults.
+struct Registry {
+    resources: suture.Tissue = suture.Tissue.object(),
+    writes: u64 = 0,
+    calls: Vec<str> = [],
+    expired: bool = false,
+}
+service Fixture {
+    fn serve(method: http.Method, path: str, body: suture.Tissue) -> Reply
+    fn snapshot() -> Registry
+}
+layer Cluster: Fixture {
+    let store: std.sync.Mutex<Registry> = std.sync.Mutex.new<Registry>(Registry {})
+    fn serve(method: http.Method, path: str, body: suture.Tissue) -> Reply {
+        std.sync.Mutex.with<Registry, Reply>(store, |mut r: Registry| -> Reply { exchange(mut r, method, path, body) })
+    }
+    fn snapshot() -> Registry { std.sync.Mutex.with<Registry, Registry>(store, |mut r: Registry| -> Registry { r.clone() }) }
+}
+layer Local: Api needs { Fixture } {
+    fn send(method: http.Method, path: str, body: suture.Tissue, _deadline: u64) -> Reply fails { Failure } { Fixture.serve(method, path, body) }
+}
+fn exchange(mut r: Registry, method: http.Method, uri: str, body: suture.Tissue) -> Reply {
+    r.calls.push("${method.name()} $uri")
+    if uri == "/apis/monitoring.coreos.com/v1" { return Reply { code: 200, value: object([("resources", list([named("servicemonitors")]))]) } }
+    if uri.contains("?watch=") {
+        if !r.expired { r.expired = true; return Reply { code: 410 } }
+        return Reply { code: 200, value: flag(false) }
+    }
+    let path = uri[..uri.find("?") ?? uri.len()].clone()
+    if method == .Get && uri.contains("?") {
+        let items = [r.resources.part(key) for key in r.resources.keys if key.starts_with("$path/")]
+        let meta = object([("resourceVersion", text("${r.writes}"))])
+        return Reply { code: 200, value: object([("items", list(move items)), ("metadata", move meta)]) }
+    }
+    if path.ends_with("/status") { path = path[..path.len() - 7].clone() }
+    if method == .Post { path.push("/${name_of(body)}") }
+    let old = r.resources.part(path)
+    if method == .Get {
+        if old.is_null() { return Reply { code: 404 } }
+        return Reply { code: 200, value: move old }
+    }
+    if method == .Delete {
+        let pre = body.part("preconditions")
+        if pre.str_of("uid") != metadata(old, "uid") || pre.str_of("resourceVersion") != version(old) { return Reply { code: 409 } }
+        r.writes += 1
+        let _ = r.resources.cut(path)
+        return Reply { code: 200 }
+    }
+    if method == .Post && !old.is_null() { return Reply { code: 409 } }
+    if method != .Post && version(old) != version(body) { return Reply { code: 409 } }
+    let next = if method == .Patch { old.clone() } else { body.clone() }
+    let meta = next.cut("metadata")
+    if method == .Patch {
+        if body.has("status") { next.graft(body, "status") }
+        if body.part("metadata").has("annotations") {
+            let notes = section(meta, "annotations")
+            let patch = body.part("metadata").part("annotations")
+            for key in patch.keys { notes.graft(patch, key) }
+            meta.put("annotations", move notes)
+        }
+    }
+    if method == .Put { next.graft(old, "status") }
+    let generation = old.part("metadata").int_of("generation") ?? 0
+    if !old.part("spec").same(next.part("spec")) { generation += 1 }
+    if next.str_of("kind") == SET {
+        let spec = next.cut("spec")
+        spec.put("podManagementPolicy", text("OrderedReady"))
+        next.put("spec", move spec)
+    }
+    r.writes += 1
+    meta.put("generation", number(generation))
+    meta.put("resourceVersion", text("${r.writes}"))
+    meta.put("uid", text(if old.is_null() { "uid-${r.writes}" } else { metadata(old, "uid") }))
+    next.put("metadata", move meta)
+    r.resources.put(path, next.clone())
+    Reply { code: 200, value: move next }
+}
+fn lab() -> Scope { Scope { space: "lab", image: "localhost/server:test", deadline: std.u64.MAX } }
+fn seed(kind: str, name: str, spec: suture.Tissue) -> suture.Tissue needs { Api, std.sys.Clock } fails { Failure } {
+    lab().create(object([("kind", text(kind)), ("metadata", named(name)), ("spec", spec.clone())]))?
+}
+fn set_status(kind: str, name: str, status: suture.Tissue) needs { Api, std.sys.Clock } fails { Failure } {
+    let s = lab()
+    let existing = s.get(kind, name)?
+    let meta = object([("resourceVersion", text(version(existing)))])
+    let _ = s.change(.Patch, "${s.path(kind, name)?}/status", object([("metadata", move meta), ("status", status.clone())]))?
+}
+fn cycle(kind: str, name: str) needs { Api, std.sys.Clock, std.sys.Random } fails { Failure } {
+    let s = lab()
+    reconcile(s, s.get(kind, name)?)?
+}
+
+test "a suspended leader cannot write after the other replica takes over, even before it next reads the Lease" {
+    provide { Cluster, Local, std.sys.Clock.Test } {
+        let one = lab()
+        let two = lab()
+        let a = Election { identity: "pod-a" }
+        let b = Election { identity: "pod-b" }
+        let _ = seed("Lease", LEASE, suture.Tissue.object())?
+        assert elect(mut a, mut one)?
+        assert !elect(mut b, mut two)?
+        let event = object([("kind", text("Event")), ("metadata", named("change"))])
+        std.sys.Clock.Test.advance(std.time.seconds(16))
+        assert (try one.create(event)) is .Err(.Lost)
+        assert !elect(mut b, mut two)?
+        std.sys.Clock.Test.advance(std.time.seconds(15))
+        assert elect(mut b, mut two)?
+        let _ = two.create(event)?
+        let writes = Fixture.snapshot().writes
+        assert (try one.create(event)) is .Err(.Lost)
+        assert !elect(mut a, mut one)?
+        assert Fixture.snapshot().writes == writes
+    }
+}
+
+test "an expired watch relists both kinds and starts fresh watches" {
+    provide { Cluster, Local, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let s = lab()
+        let vote = Election { identity: "pod-a" }
+        let _ = seed("Lease", LEASE, suture.Tissue.object())?
+        assert (try round(mut vote, mut s)) is .Err(.Refused(410))
+        round(mut vote, mut s)?
+        let paths = Fixture.snapshot().calls
+        assert [p.clone() for p in paths if p.contains("keycloaks?limit=")].len() == 2
+        assert paths.any({ p => p.ends_with("keycloakrealmimports?watch=true&timeoutSeconds=2&resourceVersion=3") })
+    }
+}

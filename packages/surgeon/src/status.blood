@@ -1,0 +1,96 @@
+namespace surgeon
+
+struct State {
+    error: str = "",
+    warnings: Vec<str> = [],
+    ready: bool = false,
+    started: bool = false,
+    rolling: bool = false,
+    recreate: str = "Unknown",
+    reason: str = "",
+    instances: i64 = 0,
+    waiting: str = "Waiting for more replicas",
+}
+fn truth(yes: bool) -> str { if yes { "True" } else { "False" } }
+fn condition(status: suture.Tissue, kind: str) -> suture.Tissue {
+    if suture.find_by(status.items_of("conditions"), "type", kind) is .Some(item) { return item.to_owned() }
+    suture.Tissue {}
+}
+fn describe(parent: suture.Tissue, state: State) -> suture.Tissue needs { std.sys.Clock } {
+    let server = parent.str_of("kind") == SERVER
+    let old = parent.part("status")
+    let generation = parent.part("metadata").int_of("generation") ?? 1
+    let status = suture.Tissue.object()
+    let rows: Vec<(str, str, str)> = []
+    let ready = state.ready && state.error == ""
+    if server {
+        status.put("instances", number(state.instances))
+        status.put("selector", text("app=keycloak,app.kubernetes.io/managed-by=keycloak-operator,app.kubernetes.io/instance=${name_of(parent)}"))
+        status.put("observedGeneration", number(generation))
+        rows.push(("Ready", truth(ready), if ready { "" } else { state.waiting.clone() }))
+    } else {
+        rows.push(("Done", truth(ready), ""))
+        rows.push(("Started", truth(state.started), if state.started { "Import Job running" } else { "" }))
+    }
+    let messages = ["warning: $warning" for warning in state.warnings]
+    if state.error != "" { messages.push(state.error.clone()) }
+    rows.push(("HasErrors", truth(state.error != ""), std.text.join(messages, "\n")))
+    if server {
+        rows.push(("RollingUpdate", truth(state.rolling), if state.rolling { "Rolling out deployment update" } else { "" }))
+        rows.push(("RecreateUpdateUsed", state.recreate.clone(), state.reason.clone()))
+    }
+    let conditions: Vec<suture.Tissue> = []
+    for (kind, value, message) in rows {
+        let row = object([("type", text(kind)), ("status", text(value)), ("message", text(message))])
+        let since = condition(old, kind)
+        if matches(since, row) && since.has("lastTransitionTime") { row.graft(since, "lastTransitionTime") }
+        else { row.put("lastTransitionTime", text(instant())) }
+        if server { row.put("observedGeneration", number(generation)) }
+        conditions.push(move row)
+    }
+    status.put("conditions", list(move conditions))
+    status
+}
+fn event(s: Scope, parent: suture.Tissue, reason: str, message: str) needs { Api, std.sys.Clock } fails { Failure } {
+    let subject = reference(parent)
+    subject.put("namespace", text(s.space))
+    let now = instant()
+    let record = object([("apiVersion", text("v1")), ("kind", text("Event")), ("metadata", object([("generateName", text("${name_of(parent)}-"))])),
+        ("involvedObject", move subject), ("message", text(message)), ("reason", text(reason)), ("type", text("Warning")), ("count", number(1)),
+        ("firstTimestamp", text(now)), ("lastTimestamp", text(now)), ("source", object([("component", text("keycloak-operator"))]))])
+    let _ = s.create(record)?
+}
+fn reconcile(s: Scope, parent: suture.Tissue) needs { Api, std.sys.Clock, std.sys.Random } fails { Failure } {
+    let kind = parent.str_of("kind")
+    let path = s.path(kind, name_of(parent))?
+    let meta = object([("resourceVersion", text(version(parent)))])
+    let old = parent.part("status")
+    if kind == SERVER {
+        let pause = std.text.ascii_lower_str(annotation(parent, "pause")) == "true"
+        if pause != (annotation(parent, "paused") == "true") {
+            meta.put("annotations", object([("${PREFIX}paused", if pause { text("true") } else { suture.Tissue {} })]))
+            let _ = s.change(.Patch, path, object([("metadata", move meta)]))?
+            return
+        }
+        if pause { return }
+    } else if condition(old, "Done").str_of("status") == "True" { return }
+    let state = State {}
+    try {
+        if kind == SERVER { server(s, parent, mut state)? }
+        else { import_realm(s, parent, mut state)? }
+    } catch {
+        Failure.Lost => fail Failure.Lost,
+        Failure.Conflict => fail Failure.Conflict,
+        Failure.Occupied => state.error = "A required name belongs to another resource",
+        Failure.Invalid => state.error = "Invalid resource specification",
+        Failure.Refused(code) => state.error = "Kubernetes refused a request (HTTP $code)",
+        _ => state.error = "Cannot prepare the requested resources",
+    }
+    let status = describe(parent, state)
+    if old.same(status) { return }
+    let _ = s.change(.Patch, "$path/status", object([("metadata", move meta), ("status", move status)]))?
+    if state.error != "" { event(s, parent, "ReconciliationFailed", state.error)? }
+    for warning in state.warnings {
+        if warning.starts_with("A ServiceMonitor") && !condition(old, "HasErrors").str_of("message").contains(warning) { event(s, parent, "ServiceMonitorWarning", warning)? }
+    }
+}

@@ -223,6 +223,7 @@ There is one binary and one image, `hemlock`. It is the server and the admin too
 | Command | Does | Works on |
 |---|---|---|
 | `start` | Runs the server. This is the default command of the image | Database |
+| `operator` | Reconciles `Keycloak` and `KeycloakRealmImport` in its namespace | Kubernetes API |
 | `import`, `export` | Reads and writes realm files, with the options of `kc.sh` | Database |
 | `apply` | Configuration as code: brings a server to the state of the given files, with the options of keycloak-config-cli | Admin API |
 | `bootstrap-admin` | Creates a temporary administrator | Database |
