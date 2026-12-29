@@ -227,6 +227,7 @@ There is one binary and one image, `hemlock`. It is the server and the admin too
 | `import`, `export` | Reads and writes realm files, with the options of `kc.sh` | Database |
 | `apply` | Configuration as code: brings a server to the state of the given files, with the options of keycloak-config-cli | Admin API |
 | `bootstrap-admin` | Creates a temporary administrator | Database |
+| `build-password-denylist` | Stores a list of passwords that nobody may use | Database |
 | `admin` | The commands of `kcadm.sh` | Admin API |
 | `registration` | The commands of `kcreg.sh` | Client registration |
 | `show-config` | Prints the settings that count, without secrets | Nothing |

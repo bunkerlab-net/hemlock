@@ -152,6 +152,16 @@ hemlock export --dir backup --realm shop --users different_files --users-per-fil
 
 `hemlock start --import-realm`, or `HEMLOCK_IMPORT_REALM=true`, imports the files in `HEMLOCK_IMPORT_DIR` (`data/import`) at the start and skips realms that exist. In these files `${NAME:default}` takes the value of the environment variable `NAME`.
 
+## Refuse common passwords
+
+The password policy `passwordBlacklist(NAME)` refuses every password on a list. The lists are in the database, so all replicas have the same ones. Store a file with one password on each line, or a `.bloom` file of Keycloak:
+
+```sh
+hemlock build-password-denylist common.txt
+```
+
+The policy names the list by its file name, here `passwordBlacklist(common.txt)`. `-o NAME` chooses another name. `--fpp` says how many other passwords the list may refuse by mistake; the default is `0.0001`, which is one in 10,000. The same command with a new file replaces the list for every replica at once. Store the lists of a realm before you import it.
+
 ## Work with the admin API from a shell
 
 `hemlock admin` has the commands of `kcadm.sh`, and `hemlock registration` those of `kcreg.sh`. Scripts work when you change the name of the program:
