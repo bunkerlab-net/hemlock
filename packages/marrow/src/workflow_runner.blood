@@ -1,0 +1,137 @@
+/// Each batch changes its resources and advances their cursors in the same transaction. The
+/// lease fence remains locked until commit. A stopped replica therefore leaves both or neither.
+namespace marrow.workflow
+
+priv const LEASE_MS: i64 = 60_000
+priv const BATCH: i64 = 10_000
+
+/// All replicas look. Only a realm with an enabled definition needs a lease.
+pub fn run(holder: str, now: i64, hostname: str) -> i64 needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let realms = sql.column<str>(sql"SELECT DISTINCT realm_id FROM component WHERE provider_type = ${plasma.WORKFLOW} AND is_open = TRUE ORDER BY realm_id")?
+    let count: i64 = 0
+    for realm in realms {
+        let .Some(lease) = marrow.lease.acquire("workflows:$realm", holder, LEASE_MS)? else { continue }
+        count += try { tick(realm, lease, now, hostname)? } catch { marrow.lease.Lost {} => continue, error => fail error }
+        marrow.lease.release(lease)?
+    }
+    count
+}
+
+fn tick(realm: str, lease: marrow.lease.Lease, now: i64, hostname: str) -> i64 needs { sql.Db, std.sys.Random } fails { sql.Error, marrow.lease.Lost } {
+    sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        marrow.lease.guard(tx, lease)?
+        provide { sql.InTx(tx.id()) } {
+            lock(realm)?
+            let count: i64 = 0
+            for w in list(realm)? {
+                if !(w.enabled ?? true) || (try plasma.workflow.validate(w)) is .Err { .. } { continue }
+                let steps = w.steps ?? []
+                if steps.is_empty() { continue }
+                let id = marrow.required(w.id)?
+                if w.schedule is .Some(schedule) && schedule.after is .Some(after) {
+                    let interval = plasma.workflow.duration(after) ?? continue
+                    let last = sql"SELECT last_run FROM workflow_clock WHERE workflow_id = $id".scalar_opt<i64>()?
+                    if last.is_none() {
+                        let _ = sql"INSERT INTO workflow_clock (workflow_id, last_run) VALUES ($id, $now)".exec()?
+                    } else if ((last ?? now).checked_add(interval) ?? std.i64.MAX) <= now {
+                        marrow.workflow.schedule(realm, w, steps[0], now, schedule.batch_size ?? 100)?
+                        let _ = sql"UPDATE workflow_clock SET last_run = $now WHERE workflow_id = $id".exec()?
+                    }
+                }
+                if sql"SELECT resource_id FROM workflow_state WHERE workflow_id = $id AND due <= $now LIMIT 1".scalar_opt<str>()?.is_none() { continue }
+                let predicate = condition(realm, w, false)?
+                for i in 0..steps.len() {
+                    let step = marrow.required(steps[i].id)?
+                    let ids = sql.column<str>(sql"""
+                        SELECT resource_id FROM workflow_state WHERE workflow_id = $id AND step_id = $step AND due <= $now
+                        ORDER BY due, resource_id LIMIT $BATCH ${marrow.locking("FOR UPDATE")}
+                    """)?
+                    if ids.is_empty() { continue }
+                    let eligible = sql.column<str>(sql"""
+                        SELECT u.id FROM ${marrow.given(ids)} CROSS JOIN ${resources(w)} WHERE u.id = w.value AND u.realm_id = $realm AND ($predicate)
+                        ORDER BY u.id ${marrow.locking("FOR UPDATE OF u")}
+                    """)?
+                    let _ = sql"DELETE FROM workflow_state WHERE workflow_id = $id AND step_id = $step AND ${marrow.among(sql"resource_id", ids)}".exec()?
+                    if !eligible.is_empty() { count += advance(realm, w, steps, i, eligible, now, hostname)? }
+                }
+            }
+            count
+        }
+    })?
+}
+
+priv fn schedule(realm: str, w: plasma.Workflow, first: plasma.WorkflowStep, now: i64, size: i64) needs { sql.Db } fails { sql.Error } {
+    let id = marrow.required(w.id)?
+    let step = marrow.required(first.id)?
+    let due = now.checked_add(delay(first)) ?? std.i64.MAX
+    let predicate = condition(realm, w, true)?
+    let _ = sql"""
+        INSERT INTO workflow_state (workflow_id, resource_id, step_id, due, ${reference(w)})
+        SELECT $id, u.id, $step, $due, u.id FROM ${resources(w)} WHERE u.realm_id = $realm AND ($predicate)
+        AND NOT EXISTS (SELECT 1 FROM workflow_state s WHERE s.workflow_id = $id AND s.resource_id = u.id)
+        ORDER BY u.id LIMIT $size ON CONFLICT (workflow_id, resource_id) DO NOTHING
+    """.exec()?
+}
+
+fn advance(realm: str, w: plasma.Workflow, steps: Vec<plasma.WorkflowStep>, start: u64, ids: [str], now: i64, hostname: str) -> i64 needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let i = start
+    let count: i64 = 0
+    let first = true
+    while i < steps.len() {
+        let step = steps[i]
+        if !first && delay(step) > 0 {
+            let due = now.checked_add(delay(step)) ?? std.i64.MAX
+            let _ = sql"""
+                INSERT INTO workflow_state (workflow_id, resource_id, step_id, due, ${reference(w)})
+                SELECT ${w.id}, w.value, ${step.id}, $due, w.value FROM ${marrow.given(ids)} WHERE TRUE
+                ON CONFLICT (workflow_id, resource_id) DO UPDATE SET step_id = excluded.step_id, due = excluded.due
+            """.exec()?
+            break
+        }
+        first = false
+        count += ids.len.to_i64()
+        match step.uses ?? "" {
+            "restart" => { i = std.num.parse_u64(step.first("position") ?? "0") ?? fail sql.Error.Decode; continue },
+            "delete-user" => { delete_users(realm, ids)?; break },
+            "delete-client" => { for id in ids { let _ = marrow.client.delete(realm, id)? }; break },
+            "disable-client" => {
+                marrow.realm.touch(realm)?
+                let _ = sql"UPDATE client SET enabled = FALSE WHERE realm_id = $realm AND ${marrow.among(sql"id", ids)}".exec()?
+            },
+            "notify-user" | "invite-user" => {
+                let next = steps.get_cloned(i + 1) ?? plasma.WorkflowStep {}
+                mail(realm, step, next, ids, now, hostname)?
+            },
+            _ => change_users(realm, step, ids)?,
+        }
+        i += 1
+    }
+    count
+}
+
+/// A mail instruction, not a signed action token. The courier signs at delivery time.
+@derive(std.Json)
+pub struct Letter {
+    pub kind: str = "workflow",
+    pub realm: str,
+    pub user_id: str,
+    pub hostname: str,
+    pub step: str,
+    pub next: str,
+    pub days: i64,
+}
+
+priv fn mail(realm: str, step: plasma.WorkflowStep, next: plasma.WorkflowStep, ids: [str], now: i64, hostname: str) needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let name = sql"SELECT name FROM realm WHERE id = $realm".scalar<str>()?
+    let job = Letter { realm: name, user_id: "", hostname: hostname.clone(), step: plasma.encode(step), next: next.uses.clone() ?? "", days: delay(next) / 86_400_000 }
+    let rows: Vec<(str, str)> = []
+    for id in ids {
+        job.user_id = id.clone()
+        let key = plasma.new_id() catch { _ => fail sql.Error.Usage }
+        rows.push((key, std.json.encode(job)))
+    }
+    let _ = sql.insert_many_chunked("waiting_mail", ["id", "realm_id", "errand", "created_at", "held_until", "is_out", "tries"], rows, marrow.MAX_BINDS, |row: (str, str), mut out: Vec<sql.Val>| -> () {
+        out.push(sql.text(row.0)); out.push(sql.text(realm)); out.push(sql.text(row.1))
+        out.push(sql.int(now)); out.push(sql.int(0)); out.push(sql.bool(false)); out.push(sql.int(0))
+    })?
+}

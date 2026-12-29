@@ -70,6 +70,7 @@ sql.tx_write(|mut tx: sql.Tx| -> () {
 | Change a user by what the user is now | `user.lock` |
 | Give a user a username or an email address | `user.claim`, which also finds who has it. `user.namesakes` only looks |
 | Do a job on one replica | `lease.acquire`, then `lease.guard` in each transaction of the job |
+| Run a workflow step | `workflow.run` guards the lease and commits the resource changes, mail instructions and next step in the same transaction. Realm exports contain the definitions, not the pending steps. |
 | Send a mail later | `mailbox.put` in the transaction of what it is about. `mailbox.take` gives it to one replica at a time |
 | Store or read all users of a realm | `census.settle` and `census.page`, as many at a time as you like. `stand_still` keeps an export at one moment |
 

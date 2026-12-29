@@ -1,0 +1,77 @@
+namespace marrow
+
+priv fn workflows() needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let _ = migrate()?
+    seed_realm("r1")?
+    seed_realm("r2")?
+    seed_role("r1", .None, "member")?
+    seed_group("r1", .None, "staff")?
+    for user in ["ann", "bob"] {
+        marrow.user.create("r1", user, plasma.User { username: .Some(user.clone()), enabled: .Some(true) }, 0)?
+        marrow.user.add_role("r1", user, "member")?
+    }
+    marrow.user.join_group("r1", "ann", "staff", .Unmanaged)?
+    let w = from_json<plasma.Workflow>(r#"{
+        "id":"trial", "name":"Trial", "on":"user-authenticated(web)", "if":"has-role(member) and is-member-of(/staff)",
+        "concurrency":{"restart-in-progress":"true","cancel-in-progress":"user-authenticated(cancel)"},
+        "steps":[{"id":"s1","uses":"notify-user","after":"1s"},
+                 {"id":"s2","uses":"set-user-attribute","with":{"tags":["a","b"]}},
+                 {"id":"s3","uses":"disable-user","after":"3s"}]}"#)?
+    marrow.workflow.save("r1", w, false, false, 0)?
+    let login = marrow.workflow.Event { name: "user-authenticated", resource: "ann", detail: "web" }
+    marrow.workflow.submit("r1", login, .Some(0))?
+    login.resource = "bob"
+    marrow.workflow.submit("r1", login, .Some(0))?
+    assert marrow.workflow.scheduled("r1", "bob")?.is_empty()
+    assert marrow.workflow.scheduled("r2", "ann")?.is_empty()
+    login.resource = "ann"
+    marrow.workflow.submit("r1", login, .Some(500))?
+    assert marrow.workflow.run("a", 1000, "")? == 0
+    login.detail = "cancel"
+    marrow.workflow.submit("r1", login, .Some(1200))?
+    assert marrow.workflow.scheduled("r1", "ann")?.is_empty()
+    login.detail = "web"
+    marrow.workflow.submit("r1", login, .Some(2000))?
+    // Lose the next step after applying the changes. A foreign key aborts the same transaction
+    // a disconnected replica would leave, with no row in the mail queue or in user_attribute.
+    let vanished = w.steps.clone() ?? []
+    vanished[2].id = .Some("gone")
+    let rolled_back = try sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            marrow.workflow.deactivate("r1", "trial", "ann")?
+            let _ = marrow.workflow.advance("r1", w, vanished, 0, ["ann"], 3000, "")?
+        }
+    })
+    assert rolled_back is .Err(.ForeignKeyViolation)
+    assert sql"SELECT count(*) FROM user_attribute WHERE user_id = 'ann'".scalar<i64>()? == 0
+    assert sql"SELECT count(*) FROM waiting_mail".scalar<i64>()? == 0
+    let lease = marrow.lease.acquire("workflows:r1", "a", 60000)? ?? fail sql.Error.Usage
+    assert marrow.workflow.run("b", 3000, "")? == 0
+    marrow.lease.release(lease)?
+    assert marrow.workflow.run("b", 3000, "")? == 2
+    assert marrow.workflow.run("a", 3000, "")? == 0
+    assert sql"SELECT count(*) FROM waiting_mail".scalar<i64>()? == 1
+    let scheduled = marrow.workflow.scheduled("r1", "ann")?
+    let steps = scheduled[0].steps ?? []
+    assert steps[0].status == .Some("COMPLETED") && steps[2].scheduled_at == .Some(6000)
+    assert marrow.workflow.run("a", 6000, "")? == 1
+    assert marrow.user.find("r1", "ann")?.is_some()
+    assert sql"SELECT enabled FROM user_account WHERE id = 'ann'".scalar<bool>()? == false
+    let second = from_json<plasma.Workflow>(r#"{
+        "id":"clean", "name":"Clean", "schedule":{"after":"2s","batch-size":10000},
+        "if":"has-user-attribute(tags:b,a)","steps":[{"id":"s4","uses":"delete-user"}]}"#)?
+    marrow.workflow.save("r1", second, false, false, 6000)?
+    assert marrow.workflow.run("b", 8000, "")? == 1
+    assert marrow.user.find("r1", "ann")?.is_none() && marrow.user.find("r1", "bob")?.is_some()
+}
+
+test "workflow steps and their cursors survive a replica stopping together" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(migrations())?, trusted: true) } { workflows()? }
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { workflows()? }
+        }
+    }
+}

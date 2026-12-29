@@ -1,0 +1,98 @@
+/// Workflow steps operate on a set of ids that the runner has locked in this realm.
+namespace marrow.workflow
+
+fn delete_users(realm: str, ids: [str]) needs { sql.Db } fails { sql.Error } {
+    marrow.authorization.forget_objects(realm, ids)?
+    let owners = sql.column<str>(sql"""
+        SELECT r.owner_id FROM resource r JOIN client c ON c.id = r.server_id WHERE c.realm_id = $realm AND ${marrow.among(sql"r.owner_id", ids)}
+        UNION SELECT p.owner_id FROM policy p JOIN client c ON c.id = p.server_id WHERE c.realm_id = $realm AND ${marrow.among(sql"p.owner_id", ids)}
+    """)?
+    for id in owners { marrow.authorization.forget_owner(realm, id)? }
+    let which = sql"realm_id = $realm AND ${marrow.among(sql"user_id", ids)}"
+    marrow.session.hold(which)?
+    let _ = sql"DELETE FROM user_session WHERE $which".exec()?
+    let _ = sql"DELETE FROM login_failure WHERE $which".exec()?
+    let _ = sql"DELETE FROM user_account WHERE realm_id = $realm AND ${marrow.among(sql"id", ids)}".exec()?
+}
+
+priv fn attributes(step: plasma.WorkflowStep, ids: [str], remove: bool) needs { sql.Db } fails { sql.Error } {
+    let .Some(settings) = step.settings else { return }
+    let keys = if remove { step.values("attribute") } else { settings.keys_cloned() }
+    for key in keys {
+        if !remove && (key.starts_with("priority") || key.starts_with("after")) { continue }
+        let values = if remove { [] } else { step.values(key) }
+        if key == "firstName" || key == "lastName" {
+            let first = values.get_cloned(0)
+            let lower: Option<str> = if first is .Some(text) { .Some(plasma.java.lower(text)) } else { .None }
+            let change = if key == "firstName" { sql"first_name = $first, first_name_lower = $lower" } else { sql"last_name = $first, last_name_lower = $lower" }
+            let _ = sql"UPDATE user_account SET $change WHERE ${marrow.among(sql"id", ids)}".exec()?
+            continue
+        }
+        if marrow.user.is_field(key) { continue }
+        let _ = sql"DELETE FROM user_attribute WHERE name = $key AND ${marrow.among(sql"user_id", ids)}".exec()?
+        for i in 0..values.len() {
+            let _ = sql"""
+                INSERT INTO user_attribute (user_id, name, position, value, value_key)
+                SELECT w.value, $key, ${i.to_i64()}, ${values[i]}, ${marrow.user.value_key(values[i])} FROM ${marrow.given(ids)}
+            """.exec()?
+        }
+    }
+}
+
+priv fn membership(realm: str, step: plasma.WorkflowStep, ids: [str], uses: str) needs { sql.Db } fails { sql.Error } {
+    let roles = uses.ends_with("role")
+    for name in step.values(if roles { "role" } else { "group" }) {
+        let detail = (if roles { role(realm, name)? } else { group(realm, name)? }) ?? continue
+        let (event, change) = match uses {
+            "grant-role" => ("user-role-granted", sql"INSERT INTO user_role (user_id, role_id) SELECT w.value, $detail FROM ${marrow.given(ids)} WHERE TRUE ON CONFLICT DO NOTHING"),
+            "revoke-role" => ("user-role-revoked", sql"DELETE FROM user_role WHERE role_id = $detail AND ${marrow.among(sql"user_id", ids)}"),
+            "join-group" => ("user-group-membership-added", sql"INSERT INTO user_group_member (user_id, group_id, membership_type) SELECT w.value, $detail, 'UNMANAGED' FROM ${marrow.given(ids)} WHERE TRUE ON CONFLICT DO NOTHING"),
+            _ => ("user-group-membership-removed", sql"DELETE FROM user_group_member WHERE group_id = $detail AND ${marrow.among(sql"user_id", ids)}"),
+        }
+        let changed = sql.column<str>(sql"$change RETURNING user_id")?
+        if !changed.is_empty() { changed_members(realm, event, detail, changed)? }
+    }
+}
+
+fn change_users(realm: str, step: plasma.WorkflowStep, ids: [str]) needs { sql.Db } fails { sql.Error } {
+    let uses = step.uses ?? ""
+    match uses {
+        "disable-user" => { let _ = sql"UPDATE user_account SET enabled = FALSE WHERE realm_id = $realm AND ${marrow.among(sql"id", ids)}".exec()? },
+        "set-user-attribute" | "remove-user-attribute" => attributes(step, ids, uses == "remove-user-attribute")?,
+        "add-required-action" => {
+            let action = step.first("action") ?? return
+            let _ = sql"""
+                INSERT INTO user_required_action (user_id, action)
+                SELECT w.value, a.alias FROM ${marrow.given(ids)} CROSS JOIN required_action a
+                WHERE a.realm_id = $realm AND a.alias = $action AND a.enabled = TRUE ON CONFLICT DO NOTHING
+            """.exec()?
+        },
+        "remove-required-action" => {
+            let action = step.first("action") ?? return
+            let _ = sql"DELETE FROM user_required_action WHERE action = $action AND ${marrow.among(sql"user_id", ids)}".exec()?
+        },
+        "unlink-user" => {
+            let aliases = [name.trim() for name in step.values("idp") if !name.trim().is_empty()]
+            if aliases.is_empty() { return }
+            unlink(realm, ids, aliases)?
+        },
+        "grant-role" | "revoke-role" | "join-group" | "leave-group" => membership(realm, step, ids, uses)?,
+        _ => fail sql.Error.Decode,
+    }
+}
+
+@derive(sql.Row)
+priv struct Link { user_id: str, external_id: str }
+
+priv fn unlink(realm: str, ids: [str], aliases: Vec<str>) needs { sql.Db } fails { sql.Error } {
+    let which = if aliases.contains("*") { sql"1 = 1" } else { marrow.among(sql"alias", aliases) }
+    for alias in sql.column<str>(sql"SELECT alias FROM identity_provider WHERE realm_id = $realm AND ($which)")? {
+        let links = sql"""
+            DELETE FROM federated_identity WHERE identity_provider_id = (SELECT id FROM identity_provider WHERE realm_id = $realm AND alias = $alias)
+            AND ${marrow.among(sql"user_id", ids)} RETURNING user_id, external_id
+        """.query_as<Link>()?
+        if links.is_empty() { continue }
+        marrow.once.discard(realm, [marrow.credential.link_proof(link.user_id, alias, link.external_id) for link in links])?
+        changed_members(realm, "user-federated-identity-removed", alias, [link.user_id.clone() for link in links])?
+    }
+}

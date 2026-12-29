@@ -1,0 +1,163 @@
+/// The workflow listener. Both provider changes and login events enter here, even if the realm
+/// keeps no audit log. A pending row is the handoff from the event transaction to the runner.
+namespace marrow.workflow
+
+pub struct Event {
+    pub name: str,
+    pub resource: str,
+    /// Internal id for a group or a role, public name for a client or identity provider.
+    pub detail: str = "",
+}
+
+priv fn matches(realm: str, e: Event, text: str) -> bool needs { sql.Db } fails { sql.Error } {
+    if text.trim().is_empty() { return false }
+    let terms = plasma.workflow.parse(text, true) catch { _ => return false }
+    let stack: Vec<bool> = []
+    for term in terms {
+        let value = match term {
+            .Call { name, argument } => name == e.name && (argument.is_empty() || match name {
+                "user-role-granted" | "user-role-revoked" => (role(realm, argument)? ?? "") == e.detail,
+                "user-group-membership-added" | "user-group-membership-removed" => (group(realm, argument)? ?? "") == e.detail,
+                "user-created" | "client-created" | "client-authenticated" => true,
+                _ => e.detail == argument,
+            }),
+            .Not => !(stack.pop() ?? false),
+            .And => { let a = stack.pop() ?? false; (stack.pop() ?? false) && a },
+            .Or => { let a = stack.pop() ?? false; (stack.pop() ?? false) || a },
+        }
+        stack.push(value)
+    }
+    stack.pop() ?? false
+}
+
+priv fn eligible(realm: str, w: plasma.Workflow, resource: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let predicate = condition(realm, w, false)?
+    sql"SELECT u.id FROM ${resources(w)} WHERE u.realm_id = $realm AND u.id = $resource AND ($predicate)".scalar_opt<str>()?.is_some()
+}
+
+priv fn concurrent(realm: str, w: plasma.Workflow, e: Event, setting: str, activates: bool) -> bool needs { sql.Db } fails { sql.Error } {
+    if setting.eq_ignore_ascii_case("true") { return !(w.on ?? "").trim().is_empty() && activates && eligible(realm, w, e.resource)? }
+    matches(realm, e, setting)?
+}
+
+pub fn activate(realm: str, w: plasma.Workflow, e: Event, now: i64, not_before: i64 = 0) needs { sql.Db } fails { sql.Error } {
+    if !(w.enabled ?? true) || e.resource.is_empty() { return }
+    let id = marrow.required(w.id)?
+    let steps = w.steps ?? []
+    if steps.is_empty() { return }
+    let activates = e.name == "adhoc" || matches(realm, e, w.on ?? "")?
+    if !activates && w.concurrency.is_none() { return }
+    let current = sql"SELECT step_id FROM workflow_state WHERE workflow_id = $id AND resource_id = ${e.resource} ${marrow.locking("FOR UPDATE")}".scalar_opt<str>()?
+    let wait = delay(steps[0])
+    if current.is_some() {
+        let .Some(policy) = w.concurrency else { return }
+        if !concurrent(realm, w, e, policy.restart ?? "", activates)? {
+            if concurrent(realm, w, e, policy.cancel ?? "", activates)? { deactivate(realm, id, e.resource)? }
+            return
+        }
+    } else {
+        if !activates || !eligible(realm, w, e.resource)? { return }
+        if not_before > 0 { wait = not_before }
+    }
+    let due = now.checked_add(wait) ?? std.i64.MAX
+    let step = marrow.required(steps[0].id)?
+    let conflict = if current.is_some() { sql"DO UPDATE SET step_id = excluded.step_id, due = excluded.due" } else { sql"DO NOTHING" }
+    let _ = sql"""
+        INSERT INTO workflow_state (workflow_id, resource_id, step_id, due, ${reference(w)})
+        VALUES ($id, ${e.resource}, $step, $due, ${e.resource}) ON CONFLICT (workflow_id, resource_id) $conflict
+    """.exec()?
+}
+
+pub fn submit(realm: str, e: Event, time: Option<i64> = .None) needs { sql.Db } fails { sql.Error } {
+    let all = list(realm)?
+    if all.is_empty() { return }
+    let now = time ?? marrow.database_time()?
+    let type = if e.name.starts_with("client-") { "CLIENTS" } else { "USERS" }
+    for w in all {
+        if w.supports() == type { activate(realm, w, e, now)? }
+    }
+}
+
+pub fn login(event: plasma.Event) needs { sql.Db } fails { sql.Error } {
+    if event.error.is_some() { return }
+    let realm = event.realm_id ?? ""
+    let name = match event.type ?? "" {
+        "REGISTER" => "user-created",
+        "LOGIN" => "user-authenticated",
+        "CLIENT_LOGIN" => "client-authenticated",
+        _ => return,
+    }
+    let client = event.client_id ?? ""
+    let resource = if name == "client-authenticated" {
+        sql"SELECT id FROM client WHERE realm_id = $realm AND client_id = $client".scalar_opt<str>()? ?? return
+    } else { event.user_id.clone() ?? return }
+    submit(realm, Event { name, resource, detail: client.clone() }, .Some(event.time))?
+}
+
+pub fn admin(event: plasma.AdminEvent) needs { sql.Db } fails { sql.Error } {
+    if event.operation_type != .Some("CREATE") || event.resource_type != .Some("USER") || event.error.is_some() { return }
+    let path = event.resource_path ?? ""
+    let parts = path.split("/")
+    if parts.len() == 2 && parts[0] == "users" {
+        submit(event.realm_id ?? "", Event { name: "user-created", resource: parts[1].clone() }, .Some(event.time))?
+    }
+}
+
+/// Validate all target resources before moving any, then restart them at the target delay.
+pub fn migrate(realm: str, source: plasma.Workflow, from_step: str, target: plasma.Workflow, to: plasma.WorkflowStep, now: i64) needs { sql.Db } fails { sql.Error, plasma.workflow.Invalid } {
+    let src = marrow.required(source.id)?
+    let dst = marrow.required(target.id)?
+    let next = marrow.required(to.id)?
+    let due = now.checked_add(delay(to)) ?? std.i64.MAX
+    if src != dst {
+        if source.supports() != target.supports() { fail plasma.workflow.Invalid { message: "Cannot migrate scheduled resources between workflows that support different resource types." } }
+        let predicate = condition(realm, target, false)?
+        let bad = sql"""
+            SELECT s.resource_id FROM workflow_state s WHERE s.workflow_id = $src AND s.step_id = $from_step
+            AND NOT EXISTS (SELECT 1 FROM ${resources(target)} WHERE u.id = s.resource_id AND u.realm_id = $realm AND ($predicate)) LIMIT 1
+            """.scalar_opt<str>()?
+        if bad is .Some(id) { fail plasma.workflow.Invalid { message: "Cannot migrate resource $id to workflow ${target.name ?? ""} as it does not satisfy the workflow's activation conditions." } }
+        let _ = sql"""
+            DELETE FROM workflow_state WHERE workflow_id = $dst AND resource_id IN
+            (SELECT resource_id FROM workflow_state WHERE workflow_id = $src AND step_id = $from_step)
+            """.exec()?
+    }
+    let _ = sql"UPDATE workflow_state SET workflow_id = $dst, step_id = $next, due = $due WHERE workflow_id = $src AND step_id = $from_step".exec()?
+}
+
+fn changed_members(realm: str, event: str, detail: str, ids: [str]) needs { sql.Db } fails { sql.Error } {
+    let now = marrow.database_time()?
+    for w in list(realm)? {
+        if !(w.enabled ?? true) || w.supports() != "USERS" { continue }
+        let e = Event { name: event.clone(), resource: "", detail: detail.clone() }
+        let activates = matches(realm, e, w.on ?? "")?
+        let policy = w.concurrency.clone() ?? plasma.WorkflowConcurrency {}
+        let restart = policy.restart ?? ""
+        let cancel = policy.cancel ?? ""
+        if restart.is_empty() && cancel.is_empty() && !activates { continue }
+        let steps = w.steps ?? []
+        if steps.is_empty() { continue }
+        let id = marrow.required(w.id)?
+        let step = marrow.required(steps[0].id)?
+        let due = now.checked_add(delay(steps[0])) ?? std.i64.MAX
+        let filter = condition(realm, w, false)?
+        let eligible = sql"SELECT u.id FROM ${marrow.given(ids)} CROSS JOIN user_account u WHERE u.id = w.value AND u.realm_id = $realm AND ($filter)"
+        let existing = marrow.among(sql"resource_id", ids)
+        let restarting = matches(realm, e, restart)?
+        if restarting || (restart.eq_ignore_ascii_case("true") && activates) {
+            let which = if restarting { existing } else { sql"resource_id IN ($eligible)" }
+            let _ = sql"UPDATE workflow_state SET step_id = $step, due = $due WHERE workflow_id = $id AND $which".exec()?
+        } else if matches(realm, e, cancel)? || (cancel.eq_ignore_ascii_case("true") && activates) {
+            let which = if cancel.eq_ignore_ascii_case("true") { sql"resource_id IN ($eligible)" } else { existing }
+            let _ = sql"DELETE FROM workflow_state WHERE workflow_id = $id AND $which".exec()?
+            continue
+        }
+        if activates {
+            let _ = sql"""
+                INSERT INTO workflow_state (workflow_id, resource_id, step_id, due, user_id)
+                SELECT $id, matched.id, $step, $due, matched.id FROM ($eligible) AS matched WHERE TRUE
+                ON CONFLICT (workflow_id, resource_id) DO NOTHING
+            """.exec()?
+        }
+    }
+}

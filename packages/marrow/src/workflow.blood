@@ -1,0 +1,174 @@
+/// Workflow components are the definitions. Only the next step belongs to a resource.
+namespace marrow.workflow
+
+fn priority(step: plasma.Component) -> u64 { std.num.parse_u64(step.setting("priority") ?? "") ?? std.u64.MAX }
+
+/// One query for the roots and one for their steps, regardless of the number of workflows.
+pub fn list(realm: str) -> Vec<plasma.Workflow> needs { sql.Db } fails { sql.Error } {
+    let roots = marrow.component.list(realm, .Some(realm.clone()), .Some(plasma.WORKFLOW.clone()), .None)?
+    if roots.is_empty() { return [] }
+    let children = std.BTreeMap.new<str, Vec<plasma.Component>>()
+    for child in move marrow.component.list(realm, .None, .Some(plasma.WORKFLOW_STEP.clone()), .None)? {
+        let parent = child.parent_id.clone() ?? ""
+        marrow.gather(mut children, parent, move child)
+    }
+    let all: Vec<plasma.Workflow> = []
+    for root in roots {
+        let parts = children.remove(root.id ?? "") ?? []
+        parts.sort_by_key({ part => priority(part) })
+        all.push(plasma.Workflow.from_component(root, [plasma.WorkflowStep.from_component(part) for part in parts]))
+    }
+    all.sort_by_key({ own => own.name.clone() ?? "" })
+    all
+}
+
+/// Serialize edits, activation and batch execution with changes to the realm's components.
+pub fn lock(realm: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"SELECT id FROM realm WHERE id = $realm ${marrow.locking("FOR UPDATE")}".scalar<str>()?
+}
+
+pub fn pending(realm: str, id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT s.step_id FROM workflow_state s JOIN component c ON c.id = s.workflow_id WHERE c.realm_id = $realm AND s.workflow_id = $id LIMIT 1".scalar_opt<str>()?.is_some()
+}
+
+/// The caller holds the realm lock. A scheduled step keeps its identity through a configuration change.
+pub fn save(realm: str, w: plasma.Workflow, update: bool, keep_steps: bool, now: i64) needs { sql.Db } fails { sql.Error } {
+    let id = marrow.required(w.id)?
+    if update {
+        marrow.component.update(realm, id, w.component())?
+        if !keep_steps {
+            let _ = sql"DELETE FROM component WHERE realm_id = $realm AND parent_component_id = $id AND provider_type = ${plasma.WORKFLOW_STEP}".exec()?
+        }
+    } else { marrow.component.create(realm, id, w.component())? }
+    let steps = w.steps ?? []
+    for i in 0..steps.len() {
+        let child = steps[i].component(id, i + 1)
+        let key = marrow.required(child.id)?
+        if keep_steps { marrow.component.update(realm, key, child)? } else { marrow.component.create(realm, key, child)? }
+    }
+    let _ = sql"DELETE FROM workflow_clock WHERE workflow_id = $id".exec()?
+    if w.schedule is .Some(schedule) && schedule.after.is_some() {
+        let _ = sql"INSERT INTO workflow_clock (workflow_id, last_run) VALUES ($id, $now)".exec()?
+    }
+}
+
+@derive(sql.Row)
+struct State { workflow_id: str, step_id: str, due: i64 }
+
+pub fn scheduled(realm: str, resource: str) -> Vec<plasma.Workflow> needs { sql.Db } fails { sql.Error } {
+    let states = sql"""
+        SELECT s.workflow_id, s.step_id, s.due FROM workflow_state s JOIN component c ON c.id = s.workflow_id
+        WHERE c.realm_id = $realm AND s.resource_id = $resource
+    """.query_as<State>()?
+    if states.is_empty() { return [] }
+    let result: Vec<plasma.Workflow> = []
+    for own in move list(realm)? {
+        for state in states {
+            if state.workflow_id != (own.id ?? "") { continue }
+            let w = own.clone()
+            let due: Option<i64> = .None
+            let steps = w.steps.take() ?? []
+            for i in 0..steps.len() {
+                if (steps[i].id ?? "") == state.step_id { due = .Some(state.due) }
+                else if due is .Some(at) { due = .Some(at.checked_add(delay(steps[i])) ?? std.i64.MAX) }
+                steps[i].status = .Some(if due.is_some() { "PENDING" } else { "COMPLETED" })
+                steps[i].scheduled_at = due
+            }
+            w.steps = .Some(move steps)
+            result.push(move w)
+        }
+    }
+    result
+}
+
+fn delay(step: plasma.WorkflowStep) -> i64 { plasma.workflow.duration(step.after ?? "") ?? 0 }
+
+fn resources(w: plasma.Workflow) -> sql.Query {
+    if w.supports() == "CLIENTS" { sql"client u" } else { sql"user_account u" }
+}
+
+pub fn deactivate(realm: str, id: str, resource: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM workflow_state WHERE resource_id = $resource AND workflow_id = $id AND workflow_id IN (SELECT id FROM component WHERE realm_id = $realm)".exec()?
+}
+
+/// The typed foreign key removes pending work when its target is deleted, even if the id is reused.
+fn reference(w: plasma.Workflow) -> sql.Query {
+    if w.supports() == "CLIENTS" { sql"client_id" } else { sql"user_id" }
+}
+
+fn role(realm: str, name: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    if (try std.text.split_once(name, "/")) is .Ok(pair) {
+        return sql"SELECT r.id FROM role r JOIN client c ON r.client_id = c.id WHERE r.realm_id = $realm AND c.client_id = ${pair.before} AND r.name = ${pair.after}".scalar_opt<str>()?
+    }
+    sql"SELECT id FROM role WHERE realm_id = $realm AND client_id IS NULL AND name = $name".scalar_opt<str>()?
+}
+
+fn group(realm: str, path: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let .Some(own) = marrow.group.find_by_path(realm, path)? else { return .None }
+    own.id
+}
+
+priv fn attribute(argument: str) -> sql.Query needs { sql.Db } {
+    let key = argument.clone()
+    let value = ""
+    for separator in [":", "=", " "] {
+        if (try std.text.split_once(argument, separator)) is .Ok(pair) { key = pair.before.trim(); value = pair.after.trim(); break }
+    }
+    let attrs = sql"FROM user_attribute a WHERE a.user_id = u.id AND a.name = $key"
+    if value.is_empty() { return sql"EXISTS (SELECT 1 $attrs)" }
+    let expected = value.split(",")
+    let count = expected.len().to_i64()
+    sql"((SELECT count(*) $attrs) = $count AND (SELECT count(*) $attrs AND ${marrow.among(sql"a.value", expected)}) = $count)"
+}
+
+/// A missing reference invalidates the expression, even underneath NOT.
+fn condition(realm: str, w: plasma.Workflow, scan: bool) -> sql.Query needs { sql.Db } fails { sql.Error } {
+    let text = w.condition ?? ""
+    if text.trim().is_empty() { return sql"1 = 1" }
+    let terms = plasma.workflow.parse(text, false) catch { _ => return sql"1 = 0" }
+    let stack: Vec<sql.Query> = []
+    for term in terms {
+        let predicate = match term {
+            .Call { name, argument } => {
+                if argument.is_empty() { return sql"1 = 0" }
+                match name {
+                    "has-role" => {
+                        let id = role(realm, argument)? ?? return sql"1 = 0"
+                        let roles: Vec<str> = if scan { [id.clone()] } else { containing(id)? }
+                        sql"EXISTS (SELECT 1 FROM user_role r WHERE r.user_id = u.id AND ${marrow.among(sql"r.role_id", roles)})"
+                    },
+                    "is-member-of" => {
+                        let id = group(realm, argument)? ?? return sql"1 = 0"
+                        let groups: Vec<str> = if scan { [id.clone()] } else { marrow.group.with_descendants(realm, [id.clone()])? }
+                        sql"EXISTS (SELECT 1 FROM user_group_member m WHERE m.user_id = u.id AND ${marrow.among(sql"m.group_id", groups)})"
+                    },
+                    "has-identity-provider-link" => {
+                        let id = sql"SELECT id FROM identity_provider WHERE realm_id = $realm AND alias = $argument".scalar_opt<str>()? ?? return sql"1 = 0"
+                        sql"EXISTS (SELECT 1 FROM federated_identity f WHERE f.user_id = u.id AND f.identity_provider_id = $id)"
+                    },
+                    _ => attribute(argument),
+                }
+            },
+            .Not => { let a = stack.pop() ?? fail sql.Error.Decode; sql"NOT ($a)" },
+            .And => { let a = stack.pop() ?? fail sql.Error.Decode; let b = stack.pop() ?? fail sql.Error.Decode; sql"($b AND $a)" },
+            .Or => { let a = stack.pop() ?? fail sql.Error.Decode; let b = stack.pop() ?? fail sql.Error.Decode; sql"($b OR $a)" },
+        }
+        stack.push(move predicate)
+    }
+    stack.pop() ?? fail sql.Error.Decode
+}
+
+/// A direct role assignment also counts when it contains the requested role.
+priv fn containing(id: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let seen = std.BTreeSet.new<str>()
+    let _ = seen.insert(id.clone())
+    let level: Vec<str> = [id.clone()]
+    while !level.is_empty() {
+        let next: Vec<str> = []
+        for parent in move sql.column<str>(sql"SELECT c.parent_id FROM ${marrow.given(level)} CROSS JOIN role_composite c WHERE c.child_id = w.value")? {
+            if seen.insert(parent.clone()) { next.push(move parent) }
+        }
+        level = move next
+    }
+    seen.to_vec_cloned()
+}
