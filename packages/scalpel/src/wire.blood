@@ -1,0 +1,183 @@
+/// Requests to a server, and what its answers mean for the person at the keyboard.
+namespace scalpel
+
+const JSON: str = "application/json"
+
+/// The way to the server. `trust` is a PEM file with the only certificates that count, in place of the usual ones.
+pub shareable service Wire { fn send(request: cannula.Request, trust: Option<str>) -> cannula.Response fails { cannula.Fault, Slip } }
+
+/// Sends each request through `cannula`. A command needs few of them, so none shares a connection.
+pub layer Wire.Live(outbound: heart.Outbound): Wire
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots }
+{
+    fn send(request: cannula.Request, trust: Option<str>) -> cannula.Response fails { cannula.Fault, Slip } {
+        let roots = if !request.url.starts_with("https:") { tls.TrustStore.new() } else if trust is .Some(path) { only_roots(path)? } else { usual_roots(outbound)? }
+        provide { cannula.Cannula.Live(outbound.client, roots) } { cannula.Cannula.send(request)? }
+    }
+}
+
+priv fn usual_roots(outbound: heart.Outbound) -> tls.TrustStore needs { std.sys.Fs, std.sys.TlsRoots } fails { Slip } {
+    let found = cannula.Roots.load(outbound.trust_paths, []) catch { cannula.Misfit { why } => fail slip("HEMLOCK_TRUSTSTORE_PATHS: $why") }
+    found.store
+}
+
+priv fn only_roots(path: str) -> tls.TrustStore needs { std.sys.Fs } fails { Slip } {
+    let lost = Slip { message: "Failed to load truststore: $path", detail: "It has to be a PEM file with certificates" }
+    let bytes = std.sys.Fs.read(path) catch { _ => fail lost }
+    let store = tls.TrustStore.from_pem(bytes) catch { _ => fail lost }
+    if store.len() == 0 { fail lost }
+    store
+}
+
+/// `host:port` of a URL.
+priv fn place_of(url: str) -> str {
+    let own = http.parse_url(url) catch { _ => return url.clone() }
+    "${own.host}:${own.port}"
+}
+
+/// Whether two URLs have the same scheme, host and port. A URL that cannot be read is on no server.
+fn is_same_server(a: str, b: str) -> bool {
+    http.same_origin(http.parse_url(a) catch { _ => return false }, http.parse_url(b) catch { _ => return false })
+}
+
+/// Why there is no answer, in words like those of the original.
+fn reason_of(fault: cannula.Fault, url: str) -> str {
+    let place = place_of(url)
+    match fault {
+        .Unreachable { why, .. } => "Connect to $place failed: ${if why.ends_with("Connection refused") { "Connection refused" } else { why.clone() }}",
+        .NoAddress { host } => "$host: Name or service not known",
+        .TimedOut { phase: .Connect | .Lookup | .Handshake } => "Connect to $place failed: Connect timed out",
+        .TimedOut { .. } => "Read timed out",
+        .Untrusted { why, .. } => "the certificate of $place is not trusted: $why. Name a PEM file with its authority in --truststore",
+        .Tls { why, .. } => "no secure connection to $place: $why",
+        .Dropped { why } => "$place failed to respond: $why",
+        .Garbled { why } => "$place did not answer with HTTP: $why",
+        .TooLarge { limit } => "the answer of $place has more than $limit bytes",
+        .ProxyRefused { status } => "the proxy did not connect to $place: status $status",
+        .Off => "the feature http-client is off",
+        other => "the request to $place failed: ${other.name()}",
+    }
+}
+
+/// Refuses a URL that cannot be sent as it is, and encodes the letters of other alphabets.
+fn checked_url(url: str) -> str fails { Slip } {
+    let start = (url.find("://") ?? 0)
+    let path = url.find_from("/", start + 3) ?? url.len()
+    let query = url.find("?") ?? url.len()
+    let out = ""
+    let bytes: [u8] = url
+    for i in 0..bytes.len {
+        let b = bytes[i]
+        if b <= ' ' || b == 127 || " \"<>\\^`{|}".contains(std.text.from_scalar(b.to_u32())) {
+            let part = if i > query { "query" } else if i >= path { "path" } else { "authority" }
+            fail misuse("Illegal character in $part at index $i: $url")
+        }
+        if b < 128 { out.push_byte(b) } else { std.enc.push_percent_bytes(mut out, bytes[i..i + 1], .Component) }
+    }
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        fail slip(if url.contains("://") { "${url[..start]} protocol is not supported" } else { "URI does not specify a valid host name: $url" })
+    }
+    out
+}
+
+/// Sends one request. A failure without an answer is a text for [[Slip]], and `url` is right by then.
+fn send(method: http.Method, url: str, headers: Vec<(str, str)>, body: Vec<u8>, trust: Option<str>) -> cannula.Response needs { Wire } fails { Slip } {
+    let target = checked_url(url)?
+    let request = cannula.Request { method, body: body.clone(), ..cannula.Request.get(target) }.from_administrator()
+    for own in headers { request.headers.set(own.0, own.1) catch { _ => fail slip("The header ${own.0} has a character that no header can hold") } }
+    Wire.send(request, trust) catch {
+        Slip { message, is_misuse, detail } => fail Slip { message: message.clone(), is_misuse, detail: detail.clone() },
+        fault => fail Slip { message: reason_of(fault, target), detail: fault.name() },
+    }
+}
+
+priv fn text_of(answer: cannula.Response) -> str { std.text.from_utf8_lossy(answer.body) }
+
+fn is_json(answer: cannula.Response) -> bool {
+    let kind = answer.header("Content-Type") ?? return false
+    let end = kind.find(";") ?? kind.len()
+    std.text.ascii_lower_str(kind[..end].trim()) == JSON
+}
+
+/// The JSON in an answer.
+fn tree_of(answer: cannula.Response) -> suture.Tissue fails { Slip } {
+    parsed(text_of(answer)) catch { suture.Necrosis { message } => fail Slip { message: "Failed to read JSON response", detail: message.clone() } }
+}
+
+/// `200 OK`
+priv fn status_line(status: u16) -> str { "$status ${http.reason(status)}" }
+
+/// Fails if the server refused the request.
+fn check(url: str, answer: cannula.Response) fails { Slip } {
+    if answer.status == 404 { fail Slip { message: "Resource not found for url: $url", detail: text_of(answer) } }
+    check_word(answer)?
+}
+
+/// [[check]] with the word of the server also for something that is not there.
+fn check_word(answer: cannula.Response) fails { Slip } {
+    if answer.is_ok() { return }
+    let detail = text_of(answer)
+    let error = parsed(detail) ?? suture.Tissue.null()
+    let message = "HTTP error - ${status_line(answer.status)}"
+    if error.opt_str("errorMessage") is .Some(own) { message = own } else if error.opt_str("error") is .Some(own) {
+        message = if error.opt_str("error_description") is .Some(why) { "$why [$own]" } else { own }
+    }
+    fail Slip { message, detail }
+}
+
+/// Sends a request to an endpoint of OpenID Connect or client registration, whose errors look different.
+fn ask(method: http.Method, url: str, accepts: str, content_type: Option<str>, body: str, authorization: Option<str>, trust: Option<str>) -> str needs { Wire } fails { Slip } {
+    let headers: Vec<(str, str)> = [("Accept", accepts.clone())]
+    if content_type is .Some(own) { headers.push(("Content-Type", own.clone())) }
+    if authorization is .Some(own) { headers.push(("Authorization", own.clone())) }
+    let answer = send(method, url, headers, std.bytes.of_str(body), trust) catch { problem => {
+        if problem.is_misuse { fail problem }
+        fail Slip { message: "Failed to send request - ${problem.message}", detail: problem.detail.clone() }
+    } }
+    if answer.is_ok() { return text_of(answer) }
+    if answer.status >= 301 && answer.status <= 303 {
+        fail slip("Request was unsuccessful as the server responded with a redirect to ${answer.header("Location") ?? "UNKNOWN"} - please check that your server URL is correct.")
+    }
+    let message = status_line(answer.status)
+    if answer.header("Content-Type") == .Some(JSON) {
+        let error = parsed(text_of(answer)) catch { _ => fail slip("Failed to read error response") }
+        message = "${error.opt_str("error_description") ?? "null"} [${error.opt_str("error") ?? "null"}]"
+    }
+    fail Slip { message, detail: text_of(answer) }
+}
+
+/// A name as one part of a path.
+fn segment(name: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, name, .Component)
+    out
+}
+
+/// Text for a form or a query, as Java's `URLEncoder` writes it.
+fn encoded(text: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, text, .Form)
+    out
+}
+
+fn with_query(url: str, pairs: Vec<(str, str)>) -> str {
+    if pairs.is_empty() { return url.clone() }
+    "$url${if url.contains("?") { "&" } else { "?" }}${std.text.join(["${own.0}=${encoded(own.1)}" for own in pairs], "&")}"
+}
+
+/// The last part of a path.
+fn last_part(url: str) -> str {
+    let end = if url.ends_with("/") { url.len() - 1 } else { url.len() }
+    let own: str = url[..end].clone()
+    let at = std.text.rfind(own, "/") catch { _ => return own }
+    own[at + 1..].clone()
+}
+
+fn with_slash(text: str) -> str { if text.ends_with("/") { text.clone() } else { "$text/" } }
+
+/// Writes to standard output. A reader that has enough is no problem, and a full disk is one.
+fn put_out(text: str) needs { std.sys.Stdio } fails { Slip } {
+    let _ = std.sys.Stdio.write_out_or_broken_pipe(text) catch { _ => fail slip("Could not write the output") }
+}
+
+fn say(text: str) needs { std.sys.Stdio } fails { Slip } { put_out("$text\n")? }

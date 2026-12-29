@@ -1,0 +1,196 @@
+/// Logging in, and the token for a command.
+namespace scalpel
+
+/// A program: how people start it, and the name of its file.
+pub struct Kit { program: str, file: str }
+
+const DEFAULT_CLIENT: str = "admin-cli"
+/// A token with less time left counts as expired.
+priv const SPARE_MS: i64 = 5_000
+/// How long a signed proof of a client is good.
+priv const PROOF_SECONDS: i64 = 600
+
+bundle Hands = { Wire, std.sys.Stdio, std.sys.Tty, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random }
+
+fn now_ms() -> i64 needs { std.sys.Clock } { stem.key.wall_ms() }
+
+/// Asks for a secret at the terminal, which does not show it.
+fn prompt(kind: str) -> str needs { std.sys.Stdio, std.sys.Tty } fails { Slip } {
+    if !std.sys.Stdio.is_tty(0) { fail slip("Console is not active, but $kind is required") }
+    let typed = std.sys.Tty.prompt_no_echo("Enter $kind: ", 65_536) catch { _ => fail slip("No $kind provided") }
+    defer typed.zeroize()
+    typed.to_str() catch { _ => fail slip("The $kind is not UTF-8") }
+}
+
+/// Where the login state is: the file of `--config`, the usual one, or nowhere.
+fn open_chart(kit: Kit, tray: Tray) -> Chart needs { std.sys.Env } fails { Slip } {
+    let named = tray.text("--config")
+    if tray.is_on("--no-config") {
+        if named.is_some() { fail misuse("Options --config and --no-config are mutually exclusive") }
+        let config = suture.Tissue.object()
+        if tray.text("--server") is .Some(server) { config.put("serverUrl", suture.Tissue.of(server)) }
+        if tray.text("--realm") is .Some(realm) { config.put("realm", suture.Tissue.of(realm)) }
+        return Chart { path: .None, held: config }
+    }
+    let path = named ?? "${std.sys.Env.var("HOME") ?? "."}/.keycloak/${kit.file}"
+    Chart { path: .Some(path), held: suture.Tissue.object() }
+}
+
+/// What a command knows about its server.
+struct Grip {
+    server: str,
+    realm: str,
+    /// The PEM file with the only certificates that count.
+    trust: Option<str>,
+    /// The value for the header `Authorization`.
+    authorization: Option<str> = .None,
+}
+
+priv fn first_of(a: Option<str>, b: Option<str>) -> Option<str> { if a.is_some() { a.clone() } else { b.clone() } }
+
+priv fn no_server(kit: Kit) -> Slip { slip("No server specified. Use --server, or '${kit.program} config credentials'.") }
+
+/// The server and the realm from the options or the file. `has_token` says that no login is needed.
+fn aim(kit: Kit, tray: Tray, config: suture.Tissue, has_token: bool) -> Grip fails { Slip } {
+    let server = tray.text("--server") ?? config.opt_str("serverUrl") ?? { fail no_server(kit) }
+    let realm = first_of(tray.text("--realm"), config.opt_str("realm"))
+    if realm.is_none() && !has_token { fail slip("No realm or token specified. Use --realm, --token, or '${kit.program} config credentials'.") }
+    if server.starts_with("https:") && tray.is_on("--insecure") {
+        fail slip("--insecure is not supported. Name a PEM file with the certificate of the server or its authority in --truststore")
+    }
+    Grip { server, realm: realm ?? "null", trust: first_of(tray.text("--truststore"), config.opt_str("truststore")) }
+}
+
+/// Whether the options ask for a login of their own.
+priv fn wants_login(tray: Tray) -> bool { ["--user", "--password", "--secret", "--keystore", "--keypass", "--storepass", "--alias"].any({ name => tray.has(name) }) }
+
+/// Finds the server, and gets a token: `given`, or one from a login by the options, or that of the stored session.
+fn hold(kit: Kit, tray: Tray, mut chart: Chart, given: Option<str>) -> Grip needs { Hands } fails { Slip } {
+    let config = chart.load()?
+    let grip = aim(kit, tray, config, given.is_some())?
+    let token = given ?? {
+        if wants_login(tray) {
+            let once = Chart { path: .None, held: config }
+            log_in(tray, grip.server, grip.realm, .Some(tray.text("--client") ?? DEFAULT_CLIENT), grip.trust, mut once)?
+            session_of(once.held, grip.server, grip.realm).str_of("token")
+        } else { live_token(kit, grip, mut chart)? ?? { return grip } }
+    }
+    Grip { authorization: .Some("Bearer $token"), ..grip }
+}
+
+/// The token of the stored session, renewed if it is old. Without a session there is none.
+priv fn live_token(kit: Kit, grip: Grip, mut chart: Chart) -> Option<str> needs { Wire, std.sys.Fs, std.sys.Clock } fails { Slip } {
+    let session = session_of(chart.load()?, grip.server, grip.realm)
+    let refresh = session.opt_str("refreshToken")
+    if refresh.is_none() && !(session.has("token") && session.str_of("grantTypeForAuthentication") == "client_credentials") { return .None }
+    let now = now_ms()
+    if (session.int_of("expiresAt") ?? 0) - now >= SPARE_MS { return .Some(session.str_of("token")) }
+    for name in ["refreshExpiresAt", "sigExpiresAt"] {
+        if session.int_of(name) is .Some(end) && end - now < SPARE_MS { fail slip("Session has expired. Login again with '${kit.program} config credentials'") }
+    }
+    let client = session.opt_str("clientId") ?? DEFAULT_CLIENT
+    let form: Vec<(str, str)> = [("client_id", client.clone())]
+    if refresh is .Some(own) { form.push(("grant_type", "refresh_token")); form.push(("refresh_token", own.clone())) } else { form.push(("grant_type", session.str_of("grantTypeForAuthentication"))) }
+    let secret = session.opt_str("secret")
+    if session.opt_str("signingToken") is .Some(proof) { add_proof(mut form, proof); secret = .None }
+    let tokens = fetch_tokens(grip.server, grip.realm, form, client, secret, grip.trust) catch {
+        problem => fail Slip { message: "Failed to refresh access token - ${problem.message}", detail: problem.detail.clone() }
+    }
+    chart.change(|mut config: suture.Tissue| -> () { change_session(mut config, grip.server, grip.realm, |mut own: suture.Tissue| -> () { keep_tokens(mut own, tokens, now) }) })?
+    .Some(tokens.str_of("access_token"))
+}
+
+priv fn add_proof(mut form: Vec<(str, str)>, proof: str) {
+    form.push(("client_assertion_type", "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"))
+    form.push(("client_assertion", proof.clone()))
+}
+
+/// Asks the token endpoint. A client with a secret names itself in the header.
+priv fn fetch_tokens(server: str, realm: str, form: Vec<(str, str)>, client: str, secret: Option<str>, trust: Option<str>) -> suture.Tissue needs { Wire } fails { Slip } {
+    let login: Option<str> = if secret is .Some(own) { .Some("Basic ${std.enc.base64_str("${encoded(client)}:${encoded(own)}", .Standard)}") } else { .None }
+    let body = std.text.join(["${own.0}=${encoded(own.1)}" for own in form], "&")
+    let text = ask(.Post, "$server/realms/$realm/protocol/openid-connect/token", JSON, .Some("application/x-www-form-urlencoded"), body, login, trust)?
+    let tokens = suture.Tissue.parse(text) catch { _ => fail slip("Error receiving response: the token endpoint did not answer with JSON") }
+    if !tokens.has("access_token") { fail slip("Error receiving response: the token endpoint gave no token") }
+    tokens
+}
+
+/// Puts new tokens into a session. A refresh token without an end is good for ever.
+priv fn keep_tokens(mut session: suture.Tissue, tokens: suture.Tissue, now: i64) {
+    session.put("token", suture.Tissue.of(tokens.str_of("access_token")))
+    put_text(mut session, "refreshToken", tokens.opt_str("refresh_token"))
+    session.put("expiresAt", suture.Tissue.number(now + (tokens.int_of("expires_in") ?? 0) * 1_000))
+    if tokens.has("refresh_token") {
+        let left = tokens.int_of("refresh_expires_in") ?? 0
+        session.put("refreshExpiresAt", suture.Tissue.number(if left == 0 { std.i64.MAX } else { now + left * 1_000 }))
+    } else { let _ = session.cut("refreshExpiresAt") }
+}
+
+/// A token in which a client says who it is, signed with the key in a PEM file.
+priv fn proof_of(path: str, client: str, audience: str, now: i64) -> str needs { std.sys.Fs, std.sys.Random } fails { Slip } {
+    let text = std.sys.Fs.read_text(path) catch { _ => fail slip("No such keystore file: $path") }
+    defer std.text.zeroize(mut text)
+    try {
+        let key = clot.Thrombin.from_pem(text)?
+        defer key.wipe()
+        let out = std.json.Writer.new()
+        let id = clot.random_uuid()?
+        out.object { mut o =>
+            o.field_i64("exp", now / 1_000 + PROOF_SECONDS)
+            o.field_i64("nbf", now / 1_000)
+            o.field_i64("iat", now / 1_000)
+            o.field_str("jti", id)
+            o.field_str("iss", client)
+            o.field_str("aud", audience)
+            o.field_str("sub", client)
+        }
+        clot.JwsHeader { seal: .RS256 }.sign(out.finish(), key)?
+    } catch { _ => fail Slip { message: "Failed to load private key: $path", detail: "It has to be a PEM file with an RSA key" } }
+}
+
+fn is_server_url(url: str) -> bool { (try http.parse_url(url)).is_ok() }
+
+/// Logs in as the options say, and keeps the tokens in `chart`. Without a user or a secret only the server and the
+/// realm are kept.
+fn log_in(tray: Tray, server: str, realm: str, client: Option<str>, trust: Option<str>, mut chart: Chart) needs { Hands } fails { Slip } {
+    let user = tray.text("--user")
+    let keystore = tray.text("--keystore")
+    let secret = tray.text("--secret")
+    let name = client ?? DEFAULT_CLIENT
+    let password: Option<str> = .None
+    if user is .Some(own) {
+        std.sys.Stdio.eprintln("Logging into $server as user $own of realm $realm")
+        password = .Some(tray.text("--password") ?? std.sys.Env.var("KC_CLI_PASSWORD") ?? prompt("password")?)
+        if secret == .Some("-") && keystore.is_none() { secret = .Some(prompt("client secret")?) }
+    } else if keystore.is_some() || secret.is_some() || client.is_some() {
+        std.sys.Stdio.eprintln("Logging into $server as service-account-$name of realm $realm")
+        if keystore.is_none() && secret.is_none() { secret = .Some(std.sys.Env.var("KC_CLI_CLIENT_SECRET") ?? prompt("client secret")?) }
+    } else {
+        return chart.change(|mut config: suture.Tissue| -> () { put_text(mut config, "serverUrl", .Some(server.clone())); put_text(mut config, "realm", .Some(realm.clone())) })?
+    }
+    let now = now_ms()
+    let form: Vec<(str, str)> = [("client_id", name.clone())]
+    let proof: Option<str> = .None
+    if keystore is .Some(path) {
+        if secret.is_some() { fail misuse("Can't use both --keystore and --secret") }
+        let own = proof_of(path, name, "$server/realms/$realm", now)?
+        add_proof(mut form, own)
+        proof = .Some(own)
+    }
+    let grant = if user.is_some() { "password" } else { "client_credentials" }
+    form.push(("grant_type", grant.clone()))
+    if user is .Some(own) { form.push(("username", own.clone())); form.push(("password", password ?? "")) }
+    let tokens = fetch_tokens(server, realm, form, name, secret, trust)?
+    chart.change(|mut config: suture.Tissue| -> () {
+        put_text(mut config, "serverUrl", .Some(server.clone()))
+        put_text(mut config, "realm", .Some(realm.clone()))
+        change_session(mut config, server, realm, |mut own: suture.Tissue| -> () {
+            put_text(mut own, "clientId", .Some(name.clone()))
+            keep_tokens(mut own, tokens, now)
+            put_text(mut own, "signingToken", proof)
+            put_text(mut own, "secret", secret)
+            put_text(mut own, "grantTypeForAuthentication", .Some(grant.clone()))
+            if proof.is_some() { own.put("sigExpiresAt", suture.Tissue.number(now + PROOF_SECONDS * 1_000)) } else { let _ = own.cut("sigExpiresAt") }
+        })
+    })?
+}
