@@ -59,6 +59,16 @@ login() {
     await_text "$3"
 }
 prefix() { node "#access button[aria-label^='$1']"; key Enter 13; }
+focused_name() {
+    local root n
+    call DOM.getDocument
+    root=$(field root.nodeId)
+    call DOM.querySelector "{\"nodeId\":$root,\"selector\":\"#access input[aria-label^='Name']:focus\"}"
+    n=$(field nodeId)
+    [[ $n != 0 ]]
+    call DOM.describeNode "{\"nodeId\":$n}"
+    focused_id=$(field node.backendNodeId)
+}
 choose() { prefix "$1"; press "$2"; }
 saved() { await_text '^StaticText.*Changes saved'; scroll_by -60000; }
 save() { press Save; saved; }
@@ -142,7 +152,10 @@ press 'Create resource'
 fill Name catalogue
 fill Type shelves
 fill URIs /catalogue
-choose 'Authorization scopes:' read
+prefix 'Authorization scopes:'
+await_text '^button.*read'
+shots scope-picker 520
+press read
 prefix 'Add '
 fill Key floor
 fill Value ground
@@ -159,15 +172,30 @@ resource=$(admin "$server_path/resource?name=catalogue" | jq -er '.[0]._id')
 open "$auth/resource/new" '^textbox.*Name'
 fill Name catalogue
 press Save
-await_text '^textbox.*Name.*(exists|already|same|invalid_request)'
+await_text '^textbox.*Name.*already exists'
 shots refusal
-fill Name browse
+node "#access input[aria-label^='Name']"
+focused_name
+original=$focused_id
+replace_text brow
+size 390 844 1
+focused_name
+[[ $original == "$focused_id" ]]
+size 320 225 4
+focused_name
+[[ $original == "$focused_id" ]]
+call Input.insertText '{"text":"se"}'
+tall
+await_text '^textbox.*Name.*browse'
 save
 press 'Delete: browse'
 confirm
 
 policy User Reader
-choose 'Users *:' ada
+prefix 'Users *:'
+await_text '^button.*ada'
+shots user-picker 550
+press ada
 finish_policy user Reader '^button.*Users.*ada'
 policy Group Library
 choose 'Groups *:' library
@@ -191,7 +219,7 @@ fill 'Regex pattern' '.*@example.org'
 finish_policy regex Mail '^textbox.*example.org'
 policy Time Opening
 choose 'Hour: Select' 8
-choose 'Hour: to:' 17
+choose 'Hour: Expire time:' 17
 finish_policy time Opening '^button.*Hour: 8'
 policy Aggregated Admission
 choose 'Apply policy *:' Reader
@@ -202,8 +230,9 @@ shots permissions
 press 'Create permission'
 press 'Create resource-based permission'
 fill Name Stacks
+press 'Apply to resource type'
 fill 'Resource type' shelves
-choose 'Policies *:' Reader
+choose 'Policies:' Reader
 shots resource-permission
 save
 press Stacks
@@ -220,7 +249,7 @@ press 'Create scope-based permission'
 fill Name Borrow
 choose 'Resources:' catalogue
 choose 'Authorization scopes *:' read
-choose 'Policies *:' Reader
+choose 'Policies:' Reader
 shots scope-permission
 save
 press Borrow
@@ -235,8 +264,12 @@ pat=$(curl -fsS -u "books:$secret" "$token" -d grant_type=client_credentials | j
 for who in ada ben; do
     open "$auth/evaluate" '^button.*User .*:'
     choose 'User *:' "$who"
+    choose 'Roles:' librarian
     choose 'Resources:' catalogue
     choose 'Authorization scopes:' read
+    press 'Add Attribute'
+    fill Key floor
+    fill Value ground
     shots "evaluate-$who"
     press Evaluate
     if [[ $who == ada ]]; then await_text 'Result-Permit'; else await_text 'Result-Deny'; fi
@@ -266,6 +299,8 @@ until [[ -s $run/authorization.json ]]; do
 done
 jq -e 'any(.policies[]; .name=="Borrow")' "$run/authorization.json"
 press Settings
+choose 'Decision strategy' Unanimous
+save
 press Import
 node 'dialog input[type=file]'
 call DOM.getDocument
@@ -276,7 +311,36 @@ key Enter 13
 await_text 'overwrite'
 shots import
 confirm
+open "$auth/settings" '^button.*Decision strategy.*Affirmative'
 issue_ticket ada 200
+
+# Make paging necessary. Search from a later page must reset the offset.
+jq -n '{scopes:[range(24)|{name:("zone-"+tostring)}],resources:[range(24)|{name:("shelf-"+tostring),type:"stack"}]}' |
+    admin "$server_path/import" -H 'Content-Type: application/json' --data-binary @-
+for tab in resources scopes; do
+    if [[ $tab == resources ]]; then word=shelf; else word=zone; fi
+    open "$auth/$tab" "^button.*$word-0"
+    press Next
+    await_text '^button.*Previous'
+    shots "$tab-page"
+    fill 'Search by name' "$word-13"
+    await_text "^button.*$word-13"
+    if grep -Eq '^button.*Previous' "$run/tree"; then exit 1; fi
+done
+open "$auth/resources" '^button.*catalogue'
+press Advanced
+fill Type shelves
+press Search
+await_text '^button.*catalogue'
+shots resource-filters
+press Clear
+await_text '^button.*shelf-0'
+open "$auth/policies" '^button.*Admission'
+press 'Delete: Admission'
+confirm
+open "$auth/scopes" '^button.*zone-0'
+press 'Delete: zone-0'
+confirm
 fi
 
 open realm-settings/general '^switch.*Admin Permissions'
@@ -285,7 +349,7 @@ save
 open permissions '^button.*Create permission'
 shots admin-permissions 540
 press Policies
-press 'Create client policy'
+press 'Create policy'
 press User
 fill Name Clerks
 choose 'Users *:' clerk
@@ -299,7 +363,8 @@ await_text 'Choose a resource type'
 shots types 600
 press Groups
 fill Name Librarians
-choose 'Groups:' library
+press 'Specific Groups'
+choose 'Groups *:' library
 press view
 press view-members
 press manage-members
