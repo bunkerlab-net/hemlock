@@ -43,6 +43,8 @@ curl "$url/openid-connect/certs" |
 
 A new client has the mapper `docker-v2-allow-all-mapper`, which allows every user of the realm everything that the program asks for. Without this mapper, users can log in and do nothing else.
 
+The usual flow `docker auth` asks only for the password, so a user with a second factor gets a token without it. The flow that the realm has bound for Docker decides this.
+
 Tokens are valid as long as the access tokens of the realm. No session is stored. The endpoint follows the protection against guessing passwords, and refuses users who are switched off or have a required action to do.
 
 ## Check it
