@@ -37,6 +37,8 @@ trap 'exit 130' INT TERM
 
 export HEMLOCK_DB_URL="sqlite:$work/hemlock.db" HEMLOCK_HOSTNAME_STRICT=false HEMLOCK_HTTP_PORT=0 HEMLOCK_HTTP_MANAGEMENT_PORT=0 HEMLOCK_FEATURES=docker
 export HEMLOCK_BOOTSTRAP_ADMIN_USERNAME=admin HEMLOCK_BOOTSTRAP_ADMIN_PASSWORD=admin
+# The file has to be there before anybody reads it.
+: > "$work/log"
 env -u HEMLOCK_KEYCLOAK_SRC -u HEMLOCK_TEST_PG_URL timeout 230 target/hemlock start 2> "$work/log" &
 server=$!
 for _ in $(seq 100); do
