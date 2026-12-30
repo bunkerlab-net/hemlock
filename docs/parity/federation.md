@@ -64,7 +64,7 @@ Two ways to use users from elsewhere. An identity provider sends the user to ano
 | FED-CFG-22 | OID4VP: `dcqlQuery`, `responseMode`, `walletScheme`, `principalAttribute`, `trustMaterialIdps`, `trustedIssuerJwks` | Wallet login | `services/src/main/java/org/keycloak/broker/oid4vp/OID4VPIdentityProviderConfig.java` | experimental | graft | missing |
 | FED-CFG-23 | Kubernetes: `issuer`, `issuerDiscoveryUrl` | Cluster issuer | `services/src/main/java/org/keycloak/broker/kubernetes/KubernetesIdentityProviderConfig.java` | default | graft | done |
 | FED-CFG-24 | SPIFFE: `trustDomain`, `bundleEndpoint` | Trust domain | `services/src/main/java/org/keycloak/broker/spiffe/SpiffeIdentityProviderConfig.java` | preview | graft | done |
-| FED-CFG-25 | Trust material: `useX509`, `trustedCertificates`, `requiredExtendedKeyUsages`, JWKS URL or public key | Keys for `default-trust` | `services/src/main/java/org/keycloak/broker/trust/DefaultTrustIdentityProviderConfig.java` | default | graft | missing |
+| FED-CFG-25 | Trust material: `useX509`, `trustedCertificates`, `requiredExtendedKeyUsages`, JWKS URL or public key | Keys for `default-trust`. Keycloak has this provider only with `oid4vc-vci`, `oid4vc-vp` or `client-auth-abca`, which are off by default and not in Hemlock yet. Without them the admin API refuses it, see `serum/src/platform_tests.blood` | `services/src/main/java/org/keycloak/broker/trust/DefaultTrustIdentityProviderConfig.java` | preview | graft | missing |
 
 
 | ID | Feature | Does | Java source | Level | Package | Status |
