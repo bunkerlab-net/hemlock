@@ -1,0 +1,268 @@
+/// The token endpoint for Docker registries, the protocol `docker-v2`. A registry sends a program here with the
+/// name and the password of a user, and believes what the realm signs. The flow of the realm checks the
+/// password, with the locks and the events of every other login. No session is stored.
+namespace capillary.registry
+
+const PROTOCOL: str = "docker-v2"
+const ALLOW_ALL: str = "docker-v2-allow-all-mapper"
+const TOKEN: u32 = 1
+
+/// Something in a registry, and what a program wants to do with it.
+@derive(Eq, Show, std.Json, aorta.Described)
+struct RegistryAccess {
+    /// `repository` for images.
+    @std.Json(omit_empty: true)
+    type: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    name: Option<str> = .None,
+    /// Such as `pull` and `push`.
+    @std.Json(omit_empty: true)
+    actions: Option<Vec<str>> = .None,
+}
+
+@derive(std.Json, aorta.Described)
+struct RegistryToken {
+    /// What the program shows to the registry.
+    token: str,
+    /// How many seconds the token is valid.
+    expires_in: i64,
+    issued_at: str,
+}
+
+@derive(std.Json, aorta.Described)
+struct RegistryError {
+    code: str,
+    message: str,
+    /// What the program asked for.
+    detail: Vec<RegistryAccess>,
+}
+
+@derive(std.Json, aorta.Described)
+struct RegistryRefusal { errors: Vec<RegistryError> }
+
+/// What the token says, in Keycloak's order.
+@derive(std.Json)
+priv struct Claims {
+    exp: i64,
+    nbf: i64,
+    iat: i64,
+    jti: str,
+    iss: str,
+    aud: str,
+    sub: str,
+    typ: str,
+    azp: str,
+    access: Vec<RegistryAccess>,
+}
+
+pub fn describe(mut atlas: aorta.Atlas) {
+    let _ = RegistryToken.describe(mut atlas)
+    let _ = RegistryRefusal.describe(mut atlas)
+}
+
+pub fn routes() -> Vec<aorta.Route> {
+    [aorta.Route {
+        id: TOKEN, method: .Get, pattern: "/realms/{realm}/protocol/docker-v2/auth", gene: .Some(.Docker),
+        operation: .Some(aorta.Operation {
+            id: "getRegistryToken", tag: "Docker", summary: "Gives a user a token for a Docker registry. It takes the username and the password with HTTP Basic", access: .Open,
+            parameters: [
+                aorta.Parameter { name: "realm", place: .Path, required: true, description: "The name of the realm" },
+                aorta.Parameter { name: "service", place: .Query, required: true, description: "The client ID of the registry" },
+                aorta.Parameter { name: "scope", place: .Query, description: "What the program wants to do, such as `repository:team/app:pull,push`. It can come several times" },
+                aorta.Parameter { name: "account", place: .Query, description: "The username. The one in the header counts" },
+            ],
+            responses: [
+                aorta.Response { description: "The token", content: [aorta.Content { schema: .Named("RegistryToken") }] },
+                aorta.Response { status: 400, description: "An invalid request" },
+                aorta.Response { status: 401, description: "The user may not log in", content: [aorta.Content { schema: .Named("RegistryRefusal") }] },
+            ],
+        }),
+    }]
+}
+
+pub fn answer(visit: aorta.Visit) -> aorta.Reply needs { serum.Tools, antigen.Porter, antigen.Protocol } fails { aorta.Fault } {
+    hilum.within(visit, { stay => try antigen.desk.open(stay, "LOGIN", { d, mut t => try enter(d, mut t) }) })?
+}
+
+priv fn enter(d: antigen.desk.Desk, mut t: antigen.desk.Tray) -> aorta.Reply needs { serum.Tools, antigen.Porter, antigen.Protocol } fails { aorta.Fault } {
+    if move d.check_realm(mut t) is .Some(reply) { return move reply }
+    serve(d, mut t) catch {
+        aorta.Fault { status, error, description } => fail aorta.Fault { status, error, description },
+        stem.Refused { message } => fail antigen.desk.unsealed(d.stay, message),
+        clot.Error.Unsupported { .. } | clot.Error.BadKey { .. } | clot.Error.NoEntropy | clot.Error.BadSignature | clot.Error.BadToken { .. }
+            | clot.Error.Undecryptable | clot.Error.BadCredential { .. } | clot.Error.Fault => fail antigen.desk.unsealed(d.stay, "a key does not work"),
+        problem => fail hilum.trouble(d.stay.visit, problem),
+    }
+}
+
+/// A mistake of the registry or its program, as JSON. The reason goes into the event.
+priv fn refused(mut t: antigen.desk.Tray, event: str, reason: str, error: str, description: str) -> aorta.Reply {
+    t.event.detail("reason", reason)
+    t.report(event)
+    aorta.Reply.of_fault(aorta.Fault { status: 400, error: error.clone(), description: .Some(description.clone()) })
+}
+
+priv fn serve(d: antigen.desk.Desk, mut t: antigen.desk.Tray) -> aorta.Reply needs { serum.Tools, antigen.Porter, antigen.Protocol } fails { sql.Error, clot.Error, stem.Refused, aorta.Fault } {
+    let query = d.request.query
+    let .Some(service) = d.request.parameter("service") else {
+        return refused(mut t, "invalid_request", "Missing parameter: service", "invalid_request", "service parameter must be provided")
+    }
+    t.event.client_id = service.clone()
+    let .Some(client) = marrow.client.find_by_client_id(d.stay.estate.id, service)? else {
+        let reason = "Client specified by 'service' parameter does not exist"
+        return refused(mut t, "client_not_found", reason, "invalid_client", reason)
+    }
+    if client.enabled != .Some(true) {
+        let reason = "Client specified by 'service' is disabled"
+        return refused(mut t, "client_disabled", reason, "invalid_client", reason)
+    }
+    let .Some(wanted) = read_scopes([value.clone() for (name, value) in query if name == "scope"]) else {
+        return refused(mut t, "invalid_request", "Invalid parameter: scope", "invalid_request", "scope parameter is malformed")
+    }
+    if repeats(query) { return refused(mut t, "invalid_request", "duplicated parameter", "invalid_request", "duplicated parameter") }
+    if objection(client, query) is .Some(reason) {
+        t.event.detail("reason", reason)
+        t.report("invalid_request")
+        return d.failure(400, "invalidRequestMessage")
+    }
+
+    let p = antigen.direct.open(d, t, client, PROTOCOL, std.BTreeMap.new())
+    p.flow = d.volume.ways.for_docker()
+    // The login and the session that it would have share an id in the events.
+    let login = clot.random_uuid()?
+    p.event.detail("code_id", login)
+    let is_in = false
+    defer { if !is_in { let _ = try antigen.guard.give_back(mut p) } }
+    match antigen.direct.check(d, mut t, mut p)? {
+        .Challenged => return denied("Invalid username or password.", wanted),
+        .Unready => return denied(antigen.direct.NOT_READY, wanted),
+        // Nobody showed a password, or an administrator has bound a flow with pages.
+        .Refused { .. } => return d.failure(400, "invalidUserMessage"),
+        .Through => {}
+    }
+    let session = antigen.direct.session_of(d, mut p)?
+    session.id = login
+    let event = p.event.clone()
+    event.user_id = session.user_id.clone()
+    event.session = .Some(session)
+    if (client.protocol ?? "openid-connect") == "openid-connect" {
+        event.error = "invalid_user_credentials"
+        t.events.push(event)
+        return d.failure(400, "unexpectedErrorHandlingRequestMessage")
+    }
+    let user = p.user()?
+    let .Some(own) = user else { fail aorta.Fault.internal() }
+    let reply = token_for(d, client, own.username.clone() ?? "", if allows_all(client) { wanted } else { [] })?
+    d.stay.transact({ mut diary =>
+        provide { sql.InTx(diary.tx()) } { antigen.guard.forgive(p, own.id ?? "")? }
+        antigen.desk.write(mut diary, d.stay, event)
+    })?
+    is_in = true
+    move reply
+}
+
+/// Status 401 as registries write it, so a program shows the message to its user.
+priv fn denied(message: str, wanted: Vec<RegistryAccess>) -> aorta.Reply {
+    let detail = wanted.clone()
+    if detail.is_empty() { detail.push(RegistryAccess {}) }
+    aorta.Reply.json(401, RegistryRefusal { errors: [RegistryError { code: "UNAUTHORIZED", message: message.clone(), detail }] }).with_header("Cache-Control", antigen.desk.NO_STORE)
+}
+
+/// Whether a parameter comes twice. Only a scope may.
+priv fn repeats(query: Vec<(str, str)>) -> bool {
+    let seen = std.BTreeSet.new<str>()
+    query.any({ pair => !["scope", "request", "client_assertion_type", "client_assertion", "client_secret"].any({ own => own == pair.0 }) && !seen.insert(pair.0.clone()) })
+}
+
+/// Why the client or the request needs more than a login with a header can give.
+priv fn objection(client: plasma.Client, query: Vec<(str, str)>) -> Option<str> {
+    let has_object = query.any({ pair => pair.0 == "request" })
+    let has_address = query.any({ pair => pair.0 == "request_uri" })
+    match plasma.entry(client.attributes, "request.object.required") ?? "" {
+        "request or request_uri" if !has_object && !has_address => return .Some("Client is required to use 'request' or 'request_uri' parameter."),
+        "request only" if !has_object => return .Some("Client is required to use 'request' parameter."),
+        "request_uri only" if !has_address => return .Some("Client is required to use 'request_uri' parameter."),
+        _ => {}
+    }
+    if has_object || has_address { .Some("A registry sends no request object") } else { .None }
+}
+
+// Scopes
+
+/// The parts between separators without empty ones at the end, as Java splits.
+priv fn pieces(text: str, separator: str) -> Vec<str> {
+    let parts = text.split(separator)
+    let count = parts.len()
+    if count == 1 { return parts }
+    while count > 0 && parts[count - 1].is_empty() { count -= 1 }
+    [parts[i].clone() for i in 0..count]
+}
+
+/// The scopes of all parameters. Each value can have several with a space between them. `.None` if one is
+/// malformed.
+fn read_scopes(values: Vec<str>) -> Option<Vec<RegistryAccess>> {
+    let out: Vec<RegistryAccess> = []
+    for value in values { for scope in pieces(value, " ") { out.push(RegistryAccess.of(scope)?) } }
+    .Some(out)
+}
+
+/// Reads `type:name:action,action`.
+fn RegistryAccess.of(scope: str) -> Option<RegistryAccess> {
+    let plain = ""
+    std.enc.push_percent_decode_form(mut plain, scope) ?? return .None
+    let parts = pieces(plain, ":")
+    if parts.len() != 3 { return .None }
+    .Some(RegistryAccess { type: .Some(parts[0].clone()), name: .Some(parts[1].clone()), actions: .Some(pieces(parts[2], ",")) })
+}
+
+// The token
+
+/// Without this mapper the token is valid and allows nothing.
+priv fn allows_all(client: plasma.Client) -> bool {
+    client.protocol == .Some(PROTOCOL) && (client.protocol_mappers ?? []).any({ own => own.protocol == .Some(PROTOCOL) && own.protocol_mapper == .Some(ALLOW_ALL) })
+}
+
+/// The id of a key as registries make it from the certificate in their settings: 240 bits of the hash of the
+/// public key, in groups of four letters.
+fn key_id(key: clot.Platelet) -> str {
+    let hash = std.crypto.sha256(key.to_spki())
+    let out = ""
+    let width: u64 = 0
+    for c in std.enc.base32_str(hash[..30], .StandardNoPad).chars() {
+        if width == 4 { out.push(":"); width = 0 }
+        out.push_char(c)
+        width += 1
+    }
+    out
+}
+
+/// Signs with the key for RS256, which every registry knows, whatever the realm uses for other tokens.
+priv fn token_for(d: antigen.desk.Desk, client: plasma.Client, username: str, access: Vec<RegistryAccess>) -> aorta.Reply
+    needs { sql.Db, hilum.Memory, std.sys.Clock, std.sys.Random } fails { sql.Error, clot.Error, stem.Refused, aorta.Fault }
+{
+    let seconds = (d.stay.realm().access_token_lifespan ?? 300).to_i64()
+    let (now, name) = (d.now / 1_000, client.client_id.clone() ?? "")
+    let claims = Claims {
+        exp: now.saturating_add(seconds), nbf: now, iat: now, jti: clot.random_uuid()?, iss: d.stay.issuer(), aud: name.clone(), sub: username.clone(), typ: "Bearer", azp: name,
+        access: access.clone(),
+    }
+    let payload = std.json.encode(claims)
+    let niche = hilum.Memory.niche()
+    defer niche.close()
+    let ring = niche.ring_for(d.stay.estate.id, .Sig, "RS256")?
+    let signed: Result<Option<str>, clot.Error> = ring.with { keys => try sign(keys, payload, d.now) }
+    ring.release()
+    let made = match move signed { .Ok(own) => own, .Err(problem) => fail problem }
+    let .Some(token) = made else { fail aorta.Fault.internal() }
+    let issued_at = std.time.format_civil(std.time.utc(std.time.Timestamp { ns: now.saturating_mul(1_000_000_000) }), "%Y-%m-%dT%H:%M:%SZ")
+    aorta.Reply.json(200, RegistryToken { token, expires_in: seconds, issued_at }).with_header("Cache-Control", antigen.desk.NO_STORE)
+}
+
+priv fn sign(keys: stem.key.Keyring, payload: str, now: i64) -> Option<str> needs { std.sys.Random } fails { clot.Error } {
+    let .Some(key) = keys.active(.Sig, "RS256", now) else { return .None }
+    let .Some(public) = key.public() else { return .None }
+    let kid = key_id(public)
+    let .Some(pair) = move key.pair() else { return .None }
+    defer pair.wipe()
+    .Some(clot.JwsHeader { seal: .RS256, typ: .Some("JWT"), kid: .Some(kid) }.sign(payload, pair)?)
+}

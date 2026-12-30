@@ -1,0 +1,147 @@
+/// Programs that log in for a Docker registry.
+namespace heart
+
+priv const DOCKYARD: str = r#"{
+    "enabled":true,"sslRequired":"none","eventsEnabled":true,"accessTokenLifespan":120,
+    "bruteForceProtected":true,"failureFactor":3,"waitIncrementSeconds":600,"maxFailureWaitSeconds":900,"quickLoginCheckMilliSeconds":0,"maxDeltaTimeSeconds":43200,
+    "clients":[
+        {"clientId":"dock","protocol":"docker-v2","protocolMappers":[{"name":"all","protocol":"docker-v2","protocolMapper":"docker-v2-allow-all-mapper","config":{}}]},
+        {"clientId":"bare","protocol":"docker-v2","consentRequired":true},{"clientId":"shut","protocol":"docker-v2","enabled":false},{"clientId":"web"},
+        {"clientId":"strict","protocol":"docker-v2","attributes":{"request.object.required":"request_uri only"}}],
+    "users":[
+        {"username":"ann","email":"ann@example.org","enabled":true,"credentials":[{"type":"password","value":"pw"}]},{"username":"bob","enabled":true,"credentials":[{"type":"password","value":"pw"}]},
+        {"username":"idle","enabled":false,"credentials":[{"type":"password","value":"pw"}]},{"username":"new","enabled":true,"requiredActions":["UPDATE_PASSWORD"],"credentials":[{"type":"password","value":"pw"}]}]
+}"#
+
+/// Asks for a token. `login` is `name:password`, or empty.
+priv fn dock(query: str, login: str) -> Heard needs { Server } fails { http.Rejected, aorta.Fault } {
+    let header = if login.is_empty() { "Accept: text/html" } else { "Authorization: Basic ${std.enc.base64_str(login, .Standard)}" }
+    call("GET", "/realms/harbor/protocol/docker-v2/auth$query", header, "")?
+}
+
+/// The newest event as `type error user`, and the reason in it.
+priv fn last_told() -> str needs { sql.Db } fails { sql.Error } {
+    let all = marrow.event.search("harbor", marrow.event.Filter {}, marrow.Page.all())?
+    if all.is_empty() { return "nothing" }
+    "${all[0].type ?? ""} ${all[0].error ?? "-"} ${all[0].user_id ?? "-"} ${plasma.entry(all[0].details, "reason") ?? ""}".trim().clone()
+}
+
+/// Takes the token as a registry does: with the certificate of the realm.
+priv fn by_certificate(token: str) -> std.json.Value needs { Server, std.test.Asserts } fails { http.Rejected, aorta.Fault, clot.Error, sql.Error } {
+    let niche = hilum.Memory.niche()
+    defer niche.close()
+    let ring = niche.ring("harbor")?
+    let certificate: Option<clot.Certificate> = ring.with { keys => if keys.active(.Sig, "RS256", stem.key.wall_ms()) is .Some(key) { key.certificate.clone() } else { .None } }
+    ring.release()
+    let .Some(own) = certificate else { std.test.fail_msg("the realm has no key for RS256"); return .Null }
+    let read = clot.Jws.parse(token)?
+    assert read.header.typ == .Some("JWT") && (read.header.kid ?? "").split(":").len() == 12
+    std.json.Value.parse(std.bytes.to_str(read.verify(own.key, [.RS256])?) ?? "") ?? .Null
+}
+
+const REFUSED: str = r#"{"errors":[{"code":"UNAUTHORIZED","message":"Invalid username or password.","detail":[{"type":"repository","name":"app","actions":["pull"]}]}]}"#
+
+priv fn verify_tokens() needs { Server, std.test.Asserts } fails { sql.Error, http.Rejected, aorta.Fault, clot.Error } {
+    // A right password
+    let good = dock("?service=dock&account=x&scope=repository:app:pull,push&scope=repository:base:pull", "Ann:pw")?
+    assert good.status == 200 && good.header("set-cookie").is_empty() && good.header("cache-control").contains("no-store")
+    let claims = by_certificate(got(good, "token"))?
+    for (name, value) in [("sub", "ann"), ("aud", "dock"), ("azp", "dock"), ("typ", "Bearer"), ("iss", "http://localhost:8080/realms/harbor")] { assert part(claims, name).as_str() == .Some(value.clone()) }
+    assert good.body.contains("\"expires_in\":120") && part(claims, "access").encode() == r#"[{"type":"repository","name":"app","actions":["pull","push"]},{"type":"repository","name":"base","actions":["pull"]}]"#
+    assert last_told()? == "LOGIN - id-ann"
+    assert sql"SELECT count(*) FROM user_session WHERE realm_id = ${"harbor"}".scalar<i64>()? == 0
+
+    // Without the mapper, and without a scope
+    for query in ["?service=bare&scope=repository:app:pull", "?service=dock"] { assert part(by_certificate(got(dock(query, "ann:pw")?, "token"))?, "access").encode() == "[]" }
+
+    // Guessing locks the user here as anywhere else, and a right password forgets the failures before
+    for _ in 0..2 { assert dock("?service=dock", "bob:no")?.status == 401 }
+    assert dock("?service=dock", "bob:pw")?.status == 200
+    for _ in 0..3 { assert dock("?service=dock", "bob:no")?.status == 401 }
+    assert dock("?service=dock", "bob:pw")?.status == 401 && last_told()? == "LOGIN_ERROR user_temporarily_disabled id-bob"
+}
+
+priv fn verify_refusals() needs { Server, std.test.Asserts } fails { sql.Error, http.Rejected, aorta.Fault } {
+    // Whoever may not log in hears the same, whatever the reason is
+    for (login, told) in [
+        ("ann:no", "LOGIN_ERROR invalid_user_credentials id-ann"), ("nobody:pw", "LOGIN_ERROR invalid_user_credentials -"), ("ann@example.org:pw", "LOGIN_ERROR invalid_user_credentials -"),
+        // The id of somebody else is a name that nobody has.
+        ("id-bob:pw", "LOGIN_ERROR invalid_user_credentials -"), ("idle:pw", "LOGIN_ERROR user_disabled id-idle"), ("idle:no", "LOGIN_ERROR invalid_user_credentials id-idle"),
+    ] {
+        let reply = dock("?service=dock&scope=repository:app:pull", login)?
+        if reply.status != 401 || reply.body != REFUSED || last_told()? != told { std.test.fail_msg("$login: ${reply.status} ${reply.body} ${last_told()?}") }
+    }
+    let unready = dock("?service=dock", "new:pw")?
+    assert unready.status == 401 && unready.body == r#"{"errors":[{"code":"UNAUTHORIZED","message":"Account is not fully set up","detail":[{}]}]}"#
+    assert last_told()? == "LOGIN_ERROR resolve_required_actions - Account is not fully set up"
+
+    // Mistakes of the registry
+    for (query, body, told) in [
+        ("", r#"{"error":"invalid_request","error_description":"service parameter must be provided"}"#, "LOGIN_ERROR invalid_request - Missing parameter: service"),
+        ("?service=none", r#"{"error":"invalid_client","error_description":"Client specified by 'service' parameter does not exist"}"#, "LOGIN_ERROR client_not_found - Client specified by 'service' parameter does not exist"),
+        ("?service=shut", r#"{"error":"invalid_client","error_description":"Client specified by 'service' is disabled"}"#, "LOGIN_ERROR client_disabled - Client specified by 'service' is disabled"),
+        ("?service=dock&scope=app", r#"{"error":"invalid_request","error_description":"scope parameter is malformed"}"#, "LOGIN_ERROR invalid_request - Invalid parameter: scope"),
+        ("?service=dock&service=bare", r#"{"error":"invalid_request","error_description":"duplicated parameter"}"#, "LOGIN_ERROR invalid_request - duplicated parameter"),
+    ] {
+        let reply = dock(query, "ann:pw")?
+        if reply.status != 400 || reply.body != body || last_told()? != told { std.test.fail_msg("$query: ${reply.status} ${reply.body} ${last_told()?}") }
+    }
+    for (query, login, told) in [
+        ("?service=strict", "ann:pw", "LOGIN_ERROR invalid_request - Client is required to use 'request_uri' parameter."), ("?service=dock", "", "LOGIN_ERROR invalid_user_credentials -"),
+        ("?service=web", "ann:pw", "LOGIN_ERROR invalid_user_credentials id-ann"),
+    ] {
+        let reply = dock(query, login)?
+        if reply.status != 400 || !reply.body.contains("<html") || last_told()? != told { std.test.fail_msg("$query: ${reply.status} ${last_told()?}") }
+    }
+}
+
+/// Runs a scene in the realm, with the feature on.
+priv fn in_harbor(scene: str) needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Random, std.test.Asserts }
+    fails {
+        sql.Error, clot.Error, plasma.Rejected, antigen.Busy, antigen.credential.Unfit, antigen.Refused, antigen.policy.Rejected, stem.Refused, marrow.client.Unsupported, std.json.Bad,
+        http.Rejected, aorta.Fault, aorta.Refusal, metrics.Error, std.os.Errno,
+    }
+{
+    let genotype = aorta.Genotype.resolve(aorta.GeneTherapy { enabled: ["docker"] })?
+    provide {
+        std.Log.Null, pulse.Chart.Blank, pulse.Vitals.Live([], pulse.EventMeter {}), aorta.Genome.Of(genotype), hilum.Memory.Live, hilum.Trail.Live(hilum.LogStyle {}, pulse.EventMeter {}),
+        vein.Shelf.Live, antigen.Library.Live, antigen.Hemostat.Live(antigen.HemostatOptions.fit(2, 8), places()),
+    } {
+        let _ = plant_realm("harbor", std.json.Value.parse(DOCKYARD)?)?
+        if scene == "tokens" { verify_tokens()? } else { verify_refusals()? }
+    }
+}
+
+test "a program gets a token for a registry" {
+    provide { std.sys.Host, std.os.Libc, vial.SteadyPrimes } { provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } { in_harbor("tokens")? } }
+}
+
+test "a registry hears why somebody is refused" {
+    provide { std.sys.Host, std.os.Libc, vial.SteadyPrimes } { provide { sql.sqlite.Open(vial.sqlite(marrow.migrations())?, trusted: true) } { in_harbor("refusals")? } }
+}
+
+test "a program gets a token for a registry on PostgreSQL" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, vial.SteadyPrimes } {
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } {
+                let _ = marrow.migrate()?
+                in_harbor("tokens")?
+            }
+        }
+    }
+}
+
+test "a registry hears why somebody is refused on PostgreSQL" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, vial.SteadyPrimes } {
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } {
+                let _ = marrow.migrate()?
+                in_harbor("refusals")?
+            }
+        }
+    }
+}
