@@ -105,7 +105,7 @@ priv fn watch_database(halt: Halt, doomed: Halt, founding: Founding) -> str need
 pub struct Listener {
     berth: std.sync.Channel<http.BoundServer>,
     /// Empty for plain HTTP.
-    seal: std.sync.Channel<tls.TlsServer>,
+    seal: std.sync.Channel<tls.Server>,
     handle: http.ServerHandle,
     scheme: aorta.Scheme,
 }
@@ -119,13 +119,13 @@ pub fn Listener.bind(addr: u32, port: u16, drain_ms: u64) -> Listener needs { st
     if move berth.try_send(move server) is .Err(refused) {
         match move refused { .Full { item } | .Closed { item } => item.close() }
     }
-    Listener { berth: move berth, seal: std.sync.Channel.new<tls.TlsServer>(1), handle: move handle, scheme: .Http }
+    Listener { berth: move berth, seal: std.sync.Channel.new<tls.Server>(1), handle: move handle, scheme: .Http }
 }
 
 /// Serves HTTPS with `certificate` instead of plain HTTP.
-pub fn Listener.with_certificate(move l: Listener, move certificate: tls.TlsServer) -> Listener {
+pub fn Listener.with_certificate(move l: Listener, move certificate: tls.Server) -> Listener needs { tls.Tls } {
     if move l.seal.try_send(move certificate) is .Err(refused) {
-        match move refused { .Full { item } | .Closed { item } => item.close() }
+        match move refused { .Full { item } | .Closed { item } => tls.Tls.close_server(move item) }
     }
     l.scheme = .Https
     move l
@@ -133,7 +133,7 @@ pub fn Listener.with_certificate(move l: Listener, move certificate: tls.TlsServ
 
 /// Runs the server until its handle shuts it down. Returns why it stopped, or `""` for a clean stop.
 pub fn Listener.run(l: Listener) -> str
-    needs { http.Exchange, http.WorkerLane, http.SseHub, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { http.Exchange, http.WorkerLane, http.SseHub, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
 {
     let server = match move l.berth.try_recv() {
         .Ok(server) => move server,
@@ -153,10 +153,10 @@ pub fn Listener.run(l: Listener) -> str
     }
 }
 
-pub fn Listener.close(move l: Listener) needs { std.sys.Net } {
+pub fn Listener.close(move l: Listener) needs { std.sys.Net, tls.Tls } {
     let Listener { berth, seal, handle, .. } = move l
     std.sync.Channel.close_drain(move berth) { move server => server.close() }
-    std.sync.Channel.close_drain(move seal) { move certificate => certificate.close() }
+    std.sync.Channel.close_drain(move seal) { move certificate => tls.Tls.close_server(move certificate) }
     handle.release()
 }
 
@@ -178,14 +178,14 @@ pub struct Gates {
     pub management: Listener,
 }
 
-pub fn Gates.close(move g: Gates) needs { std.sys.Net } {
+pub fn Gates.close(move g: Gates) needs { std.sys.Net, tls.Tls } {
     let Gates { plain, sealed, management } = move g
     close_gate(move plain)
     close_gate(move sealed)
     management.close()
 }
 
-priv fn close_gate(move l: Option<Listener>) needs { std.sys.Net } { if move l is .Some(listener) { listener.close() } }
+priv fn close_gate(move l: Option<Listener>) needs { std.sys.Net, tls.Tls } { if move l is .Some(listener) { listener.close() } }
 
 priv fn is_done(l: Option<Listener>) -> bool { l is .Some(listener) && listener.handle.is_done() }
 
@@ -248,7 +248,7 @@ pub struct Plan {
 priv fn serve_public(gate: Option<Listener>, pool: http.WorkerPool, plan: Plan) -> str
     needs {
         http.SseHub, Chamber, pulse.Vitals, std.Log, std.tasks.Tasks, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock,
-        std.sys.Random, pulse.Tracer,
+        std.sys.Random, pulse.Tracer, tls.Tls,
     }
 {
     let .Some(listener) = gate else { return "" }
@@ -289,7 +289,7 @@ priv fn tell_clients() needs { vein.farewell.Herald, cannula.Cannula, pulse.Vita
 priv fn circulate_on(gates: Gates, plan: Plan)
     needs {
         http.SseHub, Chamber, DatabaseProbe, StopRequest, pulse.Vitals, std.Log, std.tasks.Tasks, std.os.Libc,
-        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, pulse.Tracer, cannula.Cannula, vein.farewell.Herald,
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, pulse.Tracer, cannula.Cannula, vein.farewell.Herald, tls.Tls,
     }
     fails { http.WorkerLimitExceeded, Arrest }
 {
@@ -372,26 +372,26 @@ priv fn open_workers(plan: Plan) -> http.WorkerPool needs { std.tasks.Tasks } fa
 }
 
 /// Reads the certificate. The message never quotes the files.
-priv fn open_certificate(https: Https) -> tls.TlsServer needs { std.sys.Fs } fails { Arrest } {
+priv fn open_certificate(https: Https) -> tls.Server needs { std.sys.Fs, tls.Tls } fails { Arrest } {
     let chain = std.sys.Fs.read(https.certificate_file) catch { _ => fail Arrest { message: "could not read HEMLOCK_HTTPS_CERTIFICATE_FILE" } }
     let private = std.sys.Fs.read(https.private_file) catch { _ => fail Arrest { message: "could not read HEMLOCK_HTTPS_CERTIFICATE_KEY_FILE" } }
     defer std.crypto.Wipe.wipe_in_place(mut private)
-    try {
-        let identity = tls.ServerIdentity.from_pem(chain, private, [])?
-        tls.TlsServer.from_config(tls.ServerConfig { identities: [move identity], fallback: .Some(0), alpn: ["http/1.1"], suites: https.suites.clone() })?
-    } catch {
-        problem => {
-            let reason = "$problem"
-            fail Arrest { message: "the HTTPS certificate or its private key cannot be used: $reason" }
-        }
+    let identity = tls.ServerIdentity.from_pem(chain, private, []) catch { fault => fail unusable("$fault") }
+    let config = tls.ServerConfig { identities: [move identity], fallback: .Some(0), alpn: ["http/1.1"], suites: https.suites.clone() }
+    if (try config.validate()) is .Err(fault) {
+        config.wipe()
+        fail unusable("$fault")
     }
+    tls.Tls.open_server(move config) catch { _ => fail unusable("TLS is not available") }
 }
+
+priv fn unusable(why: str) -> Arrest { Arrest { message: "the HTTPS certificate or its private key cannot be used: $why" } }
 
 /// Binds all ports and serves until a stop is requested.
 pub fn circulate(config: Config)
     needs {
         http.SseHub, Chamber, DatabaseProbe, StopRequest, pulse.Vitals, std.Log, std.tasks.Tasks, std.os.Libc, std.sys.Fs,
-        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, pulse.Tracer, cannula.Cannula, vein.farewell.Herald,
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, pulse.Tracer, cannula.Cannula, vein.farewell.Herald, tls.Tls,
     }
     fails { http.WorkerLimitExceeded, Arrest }
 {
@@ -422,7 +422,7 @@ pub fn circulate(config: Config)
     })?
 }
 
-priv fn open_gates(config: Config) -> Gates needs { std.sys.Fs, std.sys.Net } fails { Arrest } {
+priv fn open_gates(config: Config) -> Gates needs { std.sys.Fs, std.sys.Net, tls.Tls } fails { Arrest } {
     let plain: Option<Listener> = if config.http_port is .Some(port) { .Some(Listener.bind(config.http_host, port, config.shutdown_timeout_ms)?) } else { .None }
     errdefer close_gate(move plain)
     let sealed: Option<Listener> = if config.https is .Some(https) { .Some(bind_https(config, https)?) } else { .None }
@@ -431,9 +431,9 @@ priv fn open_gates(config: Config) -> Gates needs { std.sys.Fs, std.sys.Net } fa
     Gates { plain: move plain, sealed: move sealed, management: move management }
 }
 
-priv fn bind_https(config: Config, https: Https) -> Listener needs { std.sys.Fs, std.sys.Net } fails { Arrest } {
+priv fn bind_https(config: Config, https: Https) -> Listener needs { std.sys.Fs, std.sys.Net, tls.Tls } fails { Arrest } {
     let certificate = open_certificate(https)?
-    errdefer certificate.close()
+    errdefer tls.Tls.close_server(move certificate)
     let listener = Listener.bind(config.http_host, https.port, config.shutdown_timeout_ms)?
     listener.with_certificate(move certificate)
 }

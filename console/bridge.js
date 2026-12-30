@@ -459,10 +459,10 @@ const calendar = new Intl.DateTimeFormat(document.documentElement.lang, { dateSt
 function reply(e, handle, receive, values) {
   const bytes = encode.encode(JSON.stringify(values))
   const p = e.blood_alloc(bytes.length, 16)
-  try {
-    new Uint8Array(e.memory.buffer, p, bytes.length).set(bytes)
-    receive(handle, p, bytes.length)
-  } finally { e.blood_free(p, bytes.length) }
+  new Uint8Array(e.memory.buffer, p, bytes.length).set(bytes)
+  // Not in `finally`: after a trap the module takes no more calls, and the error of this one would hide the trap.
+  receive(handle, p, bytes.length)
+  e.blood_free(p, bytes.length)
 }
 
 const words = new Intl.Segmenter(document.documentElement.lang, { granularity: 'word' })
@@ -506,10 +506,10 @@ function take(e, handle) {
   const n = e.console_request(handle, 0, 0)
   if (!n) return
   const ptr = e.blood_alloc(n, 16)
-  try {
-    e.console_request(handle, ptr, n)
-    return JSON.parse(decode.decode(new Uint8Array(e.memory.buffer, ptr, n)))
-  } finally { e.blood_free(ptr, n) }
+  e.console_request(handle, ptr, n)
+  const text = decode.decode(new Uint8Array(e.memory.buffer, ptr, n))
+  e.blood_free(ptr, n)
+  return JSON.parse(text)
 }
 
 let pending, generation = 0
@@ -538,10 +538,9 @@ async function dispatch(e, handle, data) {
   const n = Math.max(1, bytes.length)
   const address = e.blood_alloc(n, 16)
   document.querySelector('main').removeAttribute('aria-busy')
-  try {
-    new Uint8Array(e.memory.buffer, address, bytes.length).set(bytes)
-    e.console_reply(handle, status, address, bytes.length)
-  } finally { e.blood_free(address, n) }
+  new Uint8Array(e.memory.buffer, address, bytes.length).set(bytes)
+  e.console_reply(handle, status, address, bytes.length)
+  e.blood_free(address, n)
 }
 
 async function start() {

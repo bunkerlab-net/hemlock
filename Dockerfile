@@ -4,11 +4,11 @@ ARG TARGETARCH
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates clang curl git lld musl-dev
 WORKDIR /opt/blood
 RUN set -eu; case "$TARGETARCH" in \
-      amd64) arch=x86_64; sha=48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6 ;; \
-      arm64) arch=arm64; sha=5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870 ;; \
+      amd64) arch=x86_64; sha=6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b ;; \
+      arm64) arch=arm64; sha=657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce ;; \
       *) exit 1 ;; \
     esac; \
-    curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-linux-${arch}.tar.gz" -o blood.tar.gz; \
+    curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-${arch}.tar.gz" -o blood.tar.gz; \
     echo "$sha  blood.tar.gz" | sha256sum -c -; \
     tar xzf blood.tar.gz; rm blood.tar.gz
 # Blood keeps a store for each checkout and starts a new one when the folder is not the same one as before, as in
