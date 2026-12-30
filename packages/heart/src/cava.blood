@@ -1,0 +1,161 @@
+/// The one way to the database, whichever it is.
+///
+/// Blood compiles everything below a layer once for each combination of layers. With a layer for each database, nearly
+/// the whole program existed twice, and once more for each layer around them. So there is one layer, `Cava`, and it asks
+/// at run time which database it has. What every statement needs, such as a span or a line about a slow one, belongs into
+/// it, and never into a layer around it.
+namespace heart
+
+/// The connections to the database.
+pub enum Source {
+    /// The file at `path`. [[Source.run]] serves its connections.
+    Sqlite { path: str, ventricle: Ventricle },
+    /// No reply takes longer than `limit_ms`, so a frozen database cannot hold a worker. Only the migrations have a
+    /// connection of their own without that limit, and the pool opens its first connections after them, `first` at once.
+    Postgres { url: str, pool: sql.pg.Pool, first: u64, limit_ms: u64, authorities: Option<Vec<u8>> },
+}
+
+/// What the way to the database needs from outside.
+pub bundle Inflow = { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, marrow.SocketOptions, std.Log }
+
+/// Opens the pool, or prepares `connections` to the file, which each open when somebody needs them.
+fn Database.open(d: Database, limit_ms: u64, connections: u64) -> Source
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Arrest }
+{
+    match d {
+        .Sqlite(path) => .Sqlite { path: path.clone(), ventricle: Ventricle.new(connections) },
+        .Postgres(own) => {
+            let authorities = own.read_authorities()?
+            let pool = provide { DatabaseRoots(authorities) } { own.open()? }
+            .Postgres { url: own.url.clone(), pool: move pool, first: own.first, limit_ms, authorities }
+        }
+    }
+}
+
+/// Serves the connections to a file until [[Source.close]]. The pool of PostgreSQL needs nobody, so this returns at once.
+pub fn Source.run(s: Source) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } { if s is .Sqlite { path, ventricle } { ventricle.run(path) } }
+
+/// Lets [[Source.run]] return. Call it when nobody needs the database any more.
+pub fn Source.close(s: Source) { if s is .Sqlite { ventricle, .. } { ventricle.close() } }
+
+pub fn Source.release(move s: Source) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    match move s {
+        .Sqlite { ventricle, .. } => ventricle.release(),
+        .Postgres { pool, .. } => pool.close(),
+    }
+}
+
+/// Applies the pending migrations and returns how many there were.
+fn Source.migrate(s: Source) -> u64 needs { sql.Db, Inflow } fails { sql.Error } {
+    let .Postgres { url, authorities, .. } = s else { return marrow.migrate()? }
+    provide { DatabaseRoots(authorities) } { marrow.migrate_postgres(url)? }
+}
+
+/// Opens the first connections of a server, once the tables are there.
+fn Source.warm(s: Source) needs { Inflow } {
+    let .Postgres { pool, first, limit_ms, authorities, .. } = s else { return }
+    provide { DatabaseRoots(authorities), marrow.Tourniquet.Net(limit_ms), marrow.Tourniquet.Poll(limit_ms) } { fill(pool, first) }
+}
+
+/// Ends what a request left open.
+priv fn leave(source: Source, move held: std.sync.Mutex<Option<Hold>>) {
+    match source {
+        .Sqlite { ventricle, .. } => end_open(ventricle, move held),
+        .Postgres { .. } => { let _ = std.sync.Mutex.into_inner(move held) }
+    }
+}
+
+/// The database for one request, one task or one command.
+///
+/// A connection serves one statement or one transaction. The pool of PostgreSQL knows by the number of a transaction
+/// which connection it has. For SQLite, `held` knows it. A statement that takes `slow_ms` or longer gets a line in the
+/// log, and 0 means none. Neither the line nor a span has the values of the statement.
+pub layer Cava(source: Source, slow_ms: u64): sql.Db needs { Inflow, pulse.Chart, pulse.Tracer } {
+    let held: std.sync.Mutex<Option<Hold>> = std.sync.Mutex.new<Option<Hold>>(.None)
+    defer leave(source, move held)
+
+    fn dialect() -> sql.Dialect { source.dialect() }
+
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        let watch = Watch.start(s, source.dialect(), slow_ms)
+        let result = try { match source {
+            .Sqlite { ventricle, .. } => ventricle.run_one(held, tx, kind, s, params, stmt_id)?,
+            .Postgres { pool, limit_ms, authorities, .. } => provide { DatabaseRoots(authorities), marrow.Tourniquet.Net(limit_ms), marrow.Tourniquet.Poll(limit_ms), sql.pg.Pooled(pool) } {
+                sql.Db.run(tx, kind, s, params, stmt_id)?
+            },
+        } }
+        watch.stop(s, slow_ms, result is .Err(_))
+        result?
+    }
+
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } {
+        let named = if ops.is_empty() { "" } else { ops[0].sql.clone() }
+        // An empty batch asks the database for nothing.
+        let watch = if ops.is_empty() { Watch {} } else { Watch.start(named, source.dialect(), slow_ms) }
+        if watch.traced { pulse.Chart.describe_number("db.operation.batch.size", ops.len().to_i64()) }
+        let result = try { match source {
+            .Sqlite { ventricle, .. } => ventricle.run_many(held, tx, ops)?,
+            .Postgres { pool, limit_ms, authorities, .. } => provide { DatabaseRoots(authorities), marrow.Tourniquet.Net(limit_ms), marrow.Tourniquet.Poll(limit_ms), sql.pg.Pooled(pool) } {
+                sql.Db.run_batch(tx, ops)?
+            },
+        } }
+        watch.stop(named, if ops.is_empty() { 0 } else { slow_ms }, result is .Err(_))
+        result?
+    }
+
+    fn exec_script(s: str) fails { sql.Error } {
+        match source {
+            .Sqlite { ventricle, .. } => ventricle.run_script(held, s)?,
+            .Postgres { pool, limit_ms, authorities, .. } => provide { DatabaseRoots(authorities), marrow.Tourniquet.Net(limit_ms), marrow.Tourniquet.Poll(limit_ms), sql.pg.Pooled(pool) } {
+                sql.Db.exec_script(s)?
+            },
+        }
+    }
+
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } {
+        let watch = Watch.start("BEGIN", source.dialect(), 0)
+        let result = try { match source {
+            .Sqlite { ventricle, .. } => ventricle.begin(held, mode)?,
+            .Postgres { pool, limit_ms, authorities, .. } => provide { DatabaseRoots(authorities), marrow.Tourniquet.Net(limit_ms), marrow.Tourniquet.Poll(limit_ms), sql.pg.Pooled(pool) } {
+                sql.Db.begin(mode)?
+            },
+        } }
+        watch.stop("BEGIN", 0, result is .Err(_))
+        result?
+    }
+
+    fn commit(tx_id: u64) fails { sql.Error } {
+        let watch = Watch.start("COMMIT", source.dialect(), 0)
+        let result = try { match source {
+            .Sqlite { ventricle, .. } => ventricle.commit(held, tx_id)?,
+            .Postgres { pool, limit_ms, authorities, .. } => provide { DatabaseRoots(authorities), marrow.Tourniquet.Net(limit_ms), marrow.Tourniquet.Poll(limit_ms), sql.pg.Pooled(pool) } {
+                sql.Db.commit(tx_id)?
+            },
+        } }
+        watch.stop("COMMIT", 0, result is .Err(_))
+        result?
+    }
+
+    fn rollback(tx_id: u64) fails { sql.Error } {
+        let watch = Watch.start("ROLLBACK", source.dialect(), 0)
+        let result = try { match source {
+            .Sqlite { ventricle, .. } => ventricle.rollback(held, tx_id)?,
+            .Postgres { pool, limit_ms, authorities, .. } => provide { DatabaseRoots(authorities), marrow.Tourniquet.Net(limit_ms), marrow.Tourniquet.Poll(limit_ms), sql.pg.Pooled(pool) } {
+                sql.Db.rollback(tx_id)?
+            },
+        } }
+        watch.stop("ROLLBACK", 0, result is .Err(_))
+        result?
+    }
+
+    fn run_savepoint(tx_id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } {
+        match source {
+            .Sqlite { ventricle, .. } => ventricle.run_savepoint(held, tx_id, op, seq)?,
+            .Postgres { pool, limit_ms, authorities, .. } => provide { DatabaseRoots(authorities), marrow.Tourniquet.Net(limit_ms), marrow.Tourniquet.Poll(limit_ms), sql.pg.Pooled(pool) } {
+                sql.Db.run_savepoint(tx_id, op, seq)?
+            },
+        }
+    }
+}
+
+priv fn Source.dialect(s: Source) -> sql.Dialect { match s { .Sqlite { .. } => .Sqlite, .Postgres { .. } => .Postgres } }

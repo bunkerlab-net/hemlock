@@ -1,0 +1,128 @@
+/// Transactions through the one layer for both databases.
+namespace heart
+
+/// What [[Cava]] needs.
+bundle Bedside = { Inflow, pulse.Chart, pulse.Tracer }
+
+/// What another request sees at this moment.
+priv fn count_beside(source: Source) -> i64 needs { Bedside } { provide { Cava(source, 0) } { count_of() ?? -1 } }
+
+/// Changes the row and then fails, in the way that `how` says.
+priv fn fail_halfway(how: str) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            let _ = sql"UPDATE beats SET n = 1000".exec()?
+            // PostgreSQL takes no more statements in this transaction, and SQLite does.
+            if how == "statement" { let _ = sql"SELECT nothing FROM beats".scalar<i64>()? }
+        }
+        fail sql.Error.NotFound
+    })?
+}
+
+/// The inner transaction is undone, and the rest of the outer one counts.
+priv fn fail_inside() needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            let _ = sql"UPDATE beats SET n = n + 1".exec()?
+            assert (try fail_halfway("statement")).is_err()
+            beat_once()?
+        }
+    })?
+}
+
+/// Plays one of the scenes below, on a table `beats` whose row says 0.
+priv fn play(scene: str, source: Source) needs { Bedside, std.tasks.Tasks } fails { sql.Error } {
+    match scene {
+        "beside" => provide { Cava(source, 0) } {
+            let id = sql.Db.begin(.Immediate)?
+            provide { sql.InTx(id) } { let _ = sql"UPDATE beats SET n = 7".exec()? }
+            let others = scope {
+                let a = fork { count_beside(source) }
+                let b = fork { count_beside(source) }
+                (a.join_ok(), b.join_ok())
+            }
+            // Nobody else sees the change yet, and neither does this request outside of its transaction.
+            assert others == (0, 0) && count_of()? == 0
+            assert provide { sql.InTx(id) } { count_of()? } == 7
+            sql.Db.commit(id)?
+            assert count_of()? == 7 && count_beside(source) == 7
+        }
+        // More often than there are connections, so each one must come back.
+        "halfway" => for i in 0..30u64 {
+            provide { Cava(source, 0) } {
+                let outcome = try fail_halfway(if i % 2 == 0 { "statement" } else { "body" })
+                assert outcome.is_err() && !marrow.is_in_transaction()
+                assert count_of()? == 0
+            }
+        },
+        _ => provide { Cava(source, 0) } {
+            fail_inside()?
+            assert count_of()? == 2
+        }
+    }
+}
+
+priv fn play_on_sqlite(scene: str, connections: u64) needs { std.sys.Env, std.sys.Fs, Bedside, std.tasks.Tasks } fails { sql.Error, Arrest } {
+    let source = Source.Sqlite { path: beat_file(scene)?, ventricle: Ventricle.new(connections) }
+    defer source.release()
+    scope {
+        let running = fork { source.run() }
+        defer { source.close(); running.join_ok() }
+        play(scene, source)?
+    }
+}
+
+/// `pool` has a schema of its own.
+priv fn play_on_postgres(scene: str, move pool: sql.pg.Pool) needs { Bedside, std.tasks.Tasks } fails { sql.Error } {
+    let source = Source.Postgres { url: "", pool: move pool, first: 0, limit_ms: 10_000, authorities: .None }
+    defer source.release()
+    provide { Cava(source, 0) } { sql.exec_script("CREATE TABLE beats (id INTEGER PRIMARY KEY, n INTEGER NOT NULL); INSERT INTO beats VALUES (1, 0)")? }
+    play(scene, source)?
+    // Every connection came back.
+    if source is .Postgres { pool: own, .. } { assert own.stats().in_use == 0 }
+}
+
+test "a request that holds its transaction open leaves the database to the others" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, marrow.SocketOptions, pulse.Chart.Blank, pulse.Tracer.Off } {
+        play_on_sqlite("beside", 3)?
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            play_on_postgres("beside", move pool)?
+        }
+    }
+}
+
+test "a transaction that fails halfway gives its connection back" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, marrow.SocketOptions, pulse.Chart.Blank, pulse.Tracer.Off } {
+        play_on_sqlite("halfway", 1)?
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            play_on_postgres("halfway", move pool)?
+        }
+    }
+}
+
+test "a part of a transaction can fail alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, marrow.SocketOptions, pulse.Chart.Blank, pulse.Tracer.Off } {
+        play_on_sqlite("part", 1)?
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            play_on_postgres("part", move pool)?
+        }
+    }
+}
+
+test "a PostgreSQL that does not answer in time costs one statement and one connection" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, marrow.SocketOptions, pulse.Chart.Blank, pulse.Tracer.Off } {
+        let .Some(url) = postgres_url() else { return }
+        let pool = postgres_specimen(url)?
+        let source = Source.Postgres { url: "", pool: move pool, first: 0, limit_ms: 100, authorities: .None }
+        defer source.release()
+        provide { Cava(source, 0) } {
+            let start = std.sys.Clock.now()
+            assert (try sql"SELECT 1 FROM pg_sleep(3)".scalar<i64>()).is_err()
+            assert (std.sys.Clock.now() - start) / 1_000_000 < 2_000
+            assert sql"SELECT 1".scalar<i64>()? == 1
+        }
+    }
+}
