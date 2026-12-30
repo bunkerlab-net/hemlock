@@ -1,0 +1,243 @@
+namespace office
+
+fn rights_error(mut m: frame.Model<Page>, pending: Pending, status: u32) {
+    let reason = std.text.ascii_lower_str(m.refusal)
+    let key = if status == 409 || reason.contains("already exists") || reason.contains("name is") { "name" }
+        else if reason.contains("pattern") { "pattern" }
+        else if reason.contains("claim") { "targetClaim" }
+        else if reason.contains("expire time") { "notOnOrAfter" }
+        else if reason.contains("resource type") { "resourceType" }
+        else if reason.contains("scope") { if m.page.rights.kind == "client-scope" { "clientScopes" } else { "scopes" } }
+        else if reason.contains("resource") { "resources" }
+        else if reason.contains("user") { if trial(m) { "userId" } else { "users" } }
+        else if reason.contains("group") { "groups" }
+        else if reason.contains("client") { "clients" }
+        else if reason.contains("role") { "roles" }
+        else if reason.contains("policy") { "policies" }
+        else { "" }
+    if pending == .RightsWrite || pending == .RightsResult {
+        for f in mut m.fields { if f.name == key && f.error.is_empty() { f.error = m.refusal.clone() } }
+    }
+}
+
+fn values_of(m: frame.Model<Page>, key: str) -> Vec<str> {
+    for f in m.fields { if f.name == key { return frame.selected(f) } }
+    []
+}
+
+fn rights_document(m: frame.Model<Page>) -> std.json.Value {
+    let state = m.page.rights
+    let data = frame.document(state.data, m.fields, m.page.specs, state.creating)
+    if state.entity == "resource" {
+        data = frame.put(data, "attributes", frame.pairs(m.fields, pair_start(m), true))
+        let scopes = std.json.Writer.new()
+        scopes.array { mut list => for name in values_of(m, "scopes") { list.object { mut item => item.field_str("name", name) } } }
+        data = frame.put(data, "scopes", frame.json(scopes.finish()))
+    } else if state.entity == "permission" || state.entity == "policy" {
+        let admin = state.entity == "permission" && admin_rights(m)
+        data = frame.put(data, "type", wire(if admin { "scope" } else { state.kind.clone() }))
+        if admin { data = frame.put(data, "resourceType", wire(state.kind)) }
+        let key = qualified_key(state.kind)
+        if !key.is_empty() && m.fields.find_index({ f => f.name == key }) is .Some(i) {
+            data = frame.put(data, key, frame.associations(m.fields[i], m.fields[i+1]))
+        }
+        if state.kind == "time" {
+            for name in ["notBefore", "notOnOrAfter"] {
+                let date = input_value(m, name).replace("T", " ")
+                if date.len() == 16 { date.push(":00") }
+                if !date.is_empty() { data = frame.put(data, name, wire(date)) }
+            }
+        }
+        // Typed policy reads omit relationships. Send even the empty lists,
+        // since absence on a PUT tells the server to keep the old links.
+        for name in ["resources", "scopes", "policies"] {
+            if m.fields.any({ f => f.name == name && !f.readonly }) { data = frame.put(data, name, frame.json(std.json.encode(values_of(m, name)))) }
+        }
+    }
+    move data
+}
+
+fn trial_document(m: frame.Model<Page>) -> str {
+    let admin = admin_rights(m)
+    let body = std.json.Writer.new()
+    let ids = values_of(m, "resources")
+    let scopes = values_of(m, "scopes")
+    let kind = input_value(m, "resourceType")
+    if ids.is_empty() && (admin || !kind.is_empty() || !scopes.is_empty()) { ids.push("") }
+    body.object { mut out =>
+        out.field_str("userId", input_value(m, "userId"))
+        if admin { out.field_str("resourceType", kind) }
+        else { out.field_str("clientId", input_value(m, "clientId")) }
+        out.field("roleIds", values_of(m, "roleIds"))
+        out.field_bool("entitlements", false)
+        out.field_object("context") { mut context => context.field("attributes", frame.pairs(m.fields, pair_start(m), false)) }
+        out.field_array("resources") { mut list =>
+            for id in ids {
+                list.object { mut item =>
+                    if !id.is_empty() { item.field_str(if admin { "name" } else { "_id" }, id) }
+                    else if !admin && !kind.is_empty() { item.field_str("type", kind) }
+                    item.field_array("scopes") { mut names =>
+                        for scope in scopes { names.object { mut entry => entry.field_str("name", scope) } }
+                    }
+                }
+            }
+        }
+    }
+    body.finish()
+}
+
+priv fn submit_rights(mut m: frame.Model<Page>) {
+    if !trial(m) && rights_query(m) { m.filters[0].from = 0; rights_page(mut m, false); return }
+    if !frame.validate_fields(mut m, m.page.specs) { return }
+    let first = pair_start(m)
+    let i = first
+    while i+1 < m.fields.len() {
+        if m.fields[i].values[0].is_empty() && !m.fields[i+1].values[0].is_empty() { m.fields[i].error = m.say("required"); return }
+        i += 2
+    }
+    if !input_value(m, "resourceType").is_empty() && !admin_rights(m) && !values_of(m, "resources").is_empty() {
+        let error = m.say("applyToResourceTypeFlagHelp")
+        for f in mut m.fields { if f.name == "resourceType" { f.error = error.clone() } }
+        return
+    }
+    if trial(m) { mutate(mut m, .RightsResult, "POST", "${resource_server(m)}/policy/evaluate", trial_document(m)) }
+    else if rights_writer(m) {
+        mutate(mut m, .RightsWrite, if m.page.rights.creating { "POST" } else { "PUT" }, m.page.rights.target, rights_document(m).encode())
+    }
+}
+
+priv fn delete_right(mut m: frame.Model<Page>, row: std.json.Value) {
+    if !rights_writer(m) { return }
+    let entity = m.page.rights.entity
+    let target = "${resource_server(m)}/$entity"
+    if entity == "permission" || entity == "policy" { target.push("/${frame.component(frame.text(row, "type"))}") }
+    target.push("/${frame.component(frame.text(row, if entity == "resource" { "_id" } else { "id" }))}")
+    let warning = match entity { "resource" => "deleteResourceConfirm", "scope" => "deleteScopeConfirm", "policy" => "deletePolicyConfirm", _ => "" }
+    let subject = frame.text(row, "name")
+    if !warning.is_empty() { subject.push(". ${m.say(warning)}") }
+    m.page.confirm = .Some(Change { title: m.say("delete"), subject, method: "DELETE", path: target })
+}
+
+priv fn rights_file(mut m: frame.Model<Page>, name: str) {
+    let command = std.json.Writer.new()
+    command.object { mut out =>
+        if name == "download" {
+            out.field_str("method", "GET")
+            out.field_str("path", "${resource_server(m)}/settings")
+            out.field_str("filename", "authorization.json")
+        } else if name == "import" {
+            out.field_str("method", "select")
+            out.field_str("action", "settings")
+            out.field_str("path", "${resource_server(m)}/import")
+            out.field_object("body") { mut body =>
+                for key in ["file", "cancel"] { body.field_str(key, m.say(key)) }
+                body.field_str("save", m.say("import"))
+                body.field_str("label", m.say("importResources"))
+            }
+        } else {
+            out.field_str("method", "edit")
+            out.field_str("action", "document")
+            out.field_object("body") { mut body =>
+                body.field_str("label", m.say(if trial(m) { "authData" } else { "export" }))
+                body.field_str("save", m.say("copy"))
+                body.field_str("copied", m.say("copied"))
+                body.field_str("error", m.say("somethingWentWrong"))
+                body.field_str("cancel", m.say("close"))
+                if trial(m) { body.field("value", m.page.rights.result.get("rpt") ?? .Null) }
+                else { body.field("value", m.page.rights.data) }
+            }
+        }
+    }
+    m.page.pending = .RightsFile
+    m.waiting = true
+    m.request = command.finish()
+}
+
+priv fn pick_schema(mut m: frame.Model<Page>, kind: str) {
+    if kind == m.page.rights.kind { return }
+    m.page.rights.kind = kind.clone()
+    while m.fields.len() > 2 { let _ = m.fields.remove(2) ?? return; let _ = m.page.specs.remove(2) ?? return }
+    let specs: Vec<frame.Setting> = []
+    typed_fields(m, kind, mut specs)
+    for spec in move specs {
+        m.fields.push(frame.property(m, .Null, spec, false))
+        m.page.specs.push(move spec)
+    }
+}
+
+fn rights_message(mut m: frame.Model<Page>, msg: frame.Msg) -> bool {
+    match msg {
+        .Save => submit_rights(mut m),
+        .Cancel => {
+            if m.page.switching || !m.page.departure.is_empty() || m.page.confirm.is_some() || m.choosing.is_some() { return false }
+            m.fields = []
+            m.page.rights.removed = false
+            navigate(mut m, "${rights_root(m)}/${m.page.rights.tab}")
+            return true
+        },
+        .Confirm => {
+            let .Some(task) = m.page.confirm.take() else { return false }
+            if !rights_writer(m) { return true }
+            if task.method == "DELETE" {
+                m.page.rights.target = ""
+                change(mut m, .RightsWrite, "DELETE", task.path)
+            } else {
+                m.waiting = true
+                m.page.pending = .RightsWrite
+                m.request = "{\"method\":\"POST\",\"path\":${std.json.encode(task.path)},\"action\":\"import\",\"handle\":${std.json.encode(m.page.app.handle)}}"
+            }
+            return true
+        },
+        .Choose { index, slot } => {
+            let picker = m.page.specs[index].picker.clone()
+            if picker.is_empty() { return false }
+            m.choosing = .Some((index, slot))
+            m.page.picker = picker
+            m.page.rights.client = ""
+            m.page.rights.choosing_client = false
+            m.filters[0] = frame.Filter { size: LIMIT }
+            rights_page(mut m, false)
+            return true
+        },
+        .Details { id } => {
+            let .Some(pair) = m.choosing else { return false }
+            select_row(mut m, id)
+            if admin_rights(m) && trial(m) && m.fields[pair.0].name == "resourceType" { pick_schema(mut m, id) }
+            sync_qualifiers(mut m)
+        },
+        .Remove { index, slot } => {
+            let _ = m.fields[index].values.remove(slot) ?? return true
+            sync_qualifiers(mut m)
+        },
+        .Item { verb, index } => {
+            if verb == "select" { choose_right(mut m, index) }
+            else if verb == "rights:delete" { let row = m.page.rows.at(index) ?? return true; delete_right(mut m, row) }
+            else if verb == "rights:pair" {
+                for _ in 0..2 { let _ = m.fields.remove(index) ?? return true; let _ = m.page.specs.remove(index) ?? return true }
+                m.page.rights.removed = true
+            }
+        },
+        .Action { name } => {
+            if !name.starts_with("rights:") { return false }
+            match name[7..] {
+                "new" => m.page.rights.adding = !m.page.rights.adding,
+                "advanced" => m.page.rights.advanced = !m.page.rights.advanced,
+                "clear" => { m.filters[0] = frame.Filter { size: LIMIT }; rights_filters(mut m); rights_page(mut m, false) },
+                "delete" => { let row = m.page.rights.data.clone(); delete_right(mut m, row) },
+                "pair" => rights_pair(mut m, "", ""),
+                "roles" => {
+                    m.page.rights.choosing_client = !m.page.rights.choosing_client && m.page.rights.client.is_empty()
+                    m.page.rights.client = ""
+                    m.filters[0] = frame.Filter { size: LIMIT }
+                    rights_page(mut m, false)
+                },
+                "back" => { m.page.rights.result = .Null; m.filters[0] = frame.Filter { size: LIMIT } },
+                "document" | "download" | "import" => rights_file(mut m, name[7..].clone()),
+                _ => return false,
+            }
+        },
+        _ => return false,
+    }
+    if !m.waiting { show(mut m) }
+    true
+}

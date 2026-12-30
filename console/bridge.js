@@ -68,7 +68,7 @@ function edit({ path, action, body }) {
     return input
   }
   const secret = action === 'password'
-  const input = field(action === 'private' ? 'textarea' : ['protected', 'reveal', 'seal'].includes(action) ? 'password' : action, body.label)
+  const input = field(['private', 'document'].includes(action) ? 'textarea' : ['protected', 'reveal', 'seal'].includes(action) ? 'password' : action, body.label)
   dialog.setAttribute('aria-label', body.label)
   let confirm, temporary
   if (secret) {
@@ -81,8 +81,9 @@ function edit({ path, action, body }) {
     }
     temporary = field('checkbox', body.temporary)
     temporary.checked = true
-  } else if (action === 'reveal') {
-    input.type = 'text'
+  } else if (action === 'reveal' || action === 'document') {
+    if (action === 'reveal') input.type = 'text'
+    else input.rows = 15
     input.readOnly = true
     input.value = body.value
     input.autocomplete = 'off'
@@ -106,7 +107,7 @@ function edit({ path, action, body }) {
     let result
     form.onsubmit = event => {
       event.preventDefault()
-      if (action === 'reveal') {
+      if (action === 'reveal' || action === 'document') {
         navigator.clipboard.writeText(input.value).then(() => { save.textContent = body.copied }, () => {
           input.select()
           save.textContent = body.error
@@ -196,7 +197,10 @@ function download(blob, filename) {
 }
 
 async function request({ method, path, body, action, plain, handle, filename, sealed }) {
-  if (method === 'edit') return edit({ path, action, body })
+  if (method === 'edit') {
+    if (action === 'document') body.value = JSON.stringify(body.value, null, 2)
+    return edit({ path, action, body })
+  }
   if (method === 'reveal') return edit({ action: 'reveal', body: { ...body, value: consume(handle, 'secret').value } })
   if (method === 'endpoint' || method === 'bundle') {
     const url = new URL(base.href.replace(/\/admin$/, '') + path)
@@ -210,6 +214,12 @@ async function request({ method, path, body, action, plain, handle, filename, se
     if (!file) return new Response(null, { status: 204 })
     let value
     try { value = JSON.parse(await file.get('file').text()) } catch { return Response.json({ error: 'invalidRealm' }, { status: 400 }) }
+    if (action === 'settings') {
+      if (!value || Array.isArray(value) || typeof value !== 'object') return Response.json({ error: 'invalidRealm' }, { status: 400 })
+      transfer = { kind: 'import', handle: random(), path, value }
+      return Response.json({ handle: transfer.handle, policyEnforcementMode: value.policyEnforcementMode,
+        decisionStrategy: value.decisionStrategy, allowRemoteResourceManagement: value.allowRemoteResourceManagement })
+    }
     const keys = ['users', 'groups', 'clients', 'identityProviders'].filter(key => value?.[key]?.length)
     if (value?.roles?.realm?.length) keys.push('realmRoles')
     if (Object.keys(value?.roles?.client ?? {}).length) keys.push('clientRoles')
