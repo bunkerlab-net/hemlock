@@ -24,6 +24,8 @@ priv const NS: i64 = 1_000_000_000
 @derive(Copy, Eq, Show)
 enum CertificateSeal {
     Rsa(tls.HashAlg),
+    /// RSASSA-PSS with a salt as long as the hash.
+    RsaPss(tls.HashAlg),
     Ecdsa(tls.HashAlg),
     Ed25519,
     Ed448,
@@ -60,14 +62,54 @@ priv fn seal_from_oid(oid: [u8]) -> CertificateSeal {
     else { .Other }
 }
 
+priv const OID_RSA_PSS: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a]
+/// SHA-256, SHA-384 and SHA-512 follow it with 1, 2 and 3.
+priv const OID_SHA2: [u8; 8] = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02]
+
+priv fn hash_from_oid(oid: [u8]) -> Option<tls.HashAlg> {
+    if oid.len != 9 || !std.bytes.eq(oid[..8], OID_SHA2) { return .None }
+    match oid[8] { 1 => .Some(.Sha256), 2 => .Some(.Sha384), 3 => .Some(.Sha512), _ => .None }
+}
+
+/// The parameters of RSASSA-PSS (RFC 4055, section 3.1). Without them it means SHA-1.
+priv fn read_pss(der: [u8], mut r: tls.DerReader) -> CertificateSeal fails { tls.BadDer } {
+    if r.done() { return .Other }
+    let fields = der_enter(mut r, der)?
+    let hashes: Vec<tls.HashAlg> = []
+    let salt: u64 = 20
+    while !fields.done() {
+        let field = fields.next(der)?
+        let inner = fields.enter(field)?
+        if field.tag == 0xa2 { salt = tls.der_u64(der, inner.expect(der, DER_INTEGER)?)?; continue }
+        if field.tag != 0xa0 && field.tag != 0xa1 { return .Other }
+        let named = der_enter(mut inner, der)?
+        let oid = der_body(mut named, der, DER_OID)?
+        // The mask names its function first, and then the hash.
+        if field.tag == 0xa1 {
+            let of = der_enter(mut named, der)?
+            oid = der_body(mut of, der, DER_OID)?
+        }
+        let .Some(hash) = hash_from_oid(span_of(der, oid)) else { return .Other }
+        hashes.push(hash)
+    }
+    if hashes.len() != 2 || hashes[0] != hashes[1] || salt != hashes[0].len() { .Other } else { .RsaPss(hashes[0]) }
+}
+
+/// The algorithm in an AlgorithmIdentifier.
+fn read_seal(der: [u8], mut r: tls.DerReader) -> CertificateSeal fails { tls.BadDer } {
+    let named = der_enter(mut r, der)?
+    let oid = der_body(mut named, der, DER_OID)?
+    if std.bytes.eq(span_of(der, oid), OID_RSA_PSS) { read_pss(der, mut named)? } else { seal_from_oid(span_of(der, oid)) }
+}
+
 /// Reads a certificate of any version. Keycloak itself creates version 1 certificates for realms.
 pub fn Certificate.from_der(der: [u8]) -> Certificate fails { Error } {
     try {
         let top = der_open(der)?
         let tbs = top.expect(der, DER_SEQUENCE)?
+        let copy = top
         let algorithm = top.expect(der, DER_SEQUENCE)?
-        let named = top.enter(algorithm)?
-        let seal = seal_from_oid(span_of(der, der_body(mut named, der, DER_OID)?))
+        let seal = read_seal(der, mut copy)?
         let signature = der_whole_bits(mut top, der)?
         top.finish()?
 
@@ -169,11 +211,18 @@ pub fn Certificate.common_name(c: Certificate) -> Option<str> {
 }
 
 /// Whether the issuer's key made this certificate's signature. It does not compare names or dates.
-pub fn Certificate.is_signed_by(c: Certificate, issuer: Platelet) -> bool {
-    let tbs = span_of(c.der, c.tbs)
-    let signature = span_of(c.der, c.signature)
+pub fn Certificate.is_signed_by(c: Certificate, issuer: Platelet) -> bool { c.seal.holds(issuer, span_of(c.der, c.tbs), span_of(c.der, c.signature)) }
+
+/// Whether the key made the signature of `tbs`.
+fn CertificateSeal.holds(s: CertificateSeal, issuer: Platelet, tbs: [u8], signature: [u8]) -> bool {
     let digest: [u8; 64] = [0; 64]
-    match c.seal {
+    match s {
+        .RsaPss(hash) => {
+            let .Rsa(key) = issuer.body else { return false }
+            let n = hash.len()
+            tls.hash_into(hash, tbs, mut digest[0..n])
+            key.verify_pss(hash, digest[0..n], signature)
+        }
         .Rsa(hash) => {
             let .Rsa(key) = issuer.body else { return false }
             let n = hash.len()

@@ -1,0 +1,109 @@
+/// Certificates in the headers of each kind of proxy, and what somebody could send who is not the proxy.
+namespace antigen.passport
+
+priv struct Wallet { people: std.json.Value, now: i64 }
+
+priv fn wallet() -> Wallet needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let all = std.json.Value.parse(std.sys.Fs.read_text("packages/clot/testdata/people.json")?)?
+    Wallet { people: all.get("people") ?? .Null, now: ((all.get("made_at") ?? .Null).as_i64() ?? 0) * 1_000 }
+}
+
+priv fn Wallet.bare(w: Wallet, name: str) -> str { (w.people.get(name) ?? .Null).as_str() ?? "" }
+
+priv fn Wallet.pem(w: Wallet, name: str) -> str { "-----BEGIN CERTIFICATE-----\n${w.bare(name)}\n-----END CERTIFICATE-----\n" }
+
+/// A certificate as text in one line.
+priv fn Wallet.line(w: Wallet, name: str) -> str { w.pem(name).replace("\n", " ") }
+
+priv fn Wallet.encoded(w: Wallet, name: str) -> str { let out = ""; std.url.encode_component(mut out, w.pem(name)); out }
+
+priv fn Wallet.all(w: Wallet, names: str) -> Vec<clot.Certificate> fails { clot.Error } {
+    let out: Vec<clot.Certificate> = []
+    for name in names.split(" ") { if !name.is_empty() { out.push(clot.Certificate.from_pem(w.bare(name))?) } }
+    out
+}
+
+/// The names of the certificates that a request has, or `refused`. Each header is `NAME: VALUE`.
+priv fn Wallet.seen(w: Wallet, c: Checkpoint, headers: Vec<str>, trusted: str, is_proxied: bool = true) -> str fails { clot.Error } {
+    let lines: Vec<(str, str)> = []
+    for own in headers { let at = own.find(": ") ?? own.len(); lines.push((own[..at].clone(), own[std.num.min(at + 2, own.len())..].clone())) }
+    let found = certificates(c, lines, is_proxied, w.all(trusted)?, w.now) catch { _ => return "refused" }
+    let names: Vec<str> = []
+    for own in found {
+        for name in ["ann", "bob", "twin", "late", "deep", "issuing", "deeper", "root", "twin-issuing"] { if w.all(name)?[0].to_der() == own.to_der() { names.push(name.clone()) } }
+    }
+    std.text.join(names, " ")
+}
+
+/// What Envoy's header has.
+priv fn Wallet.envoy(w: Wallet, header: str) -> str fails { clot.Error } { w.seen(Checkpoint { proxy: .Some(.Envoy) }, ["x-forwarded-client-cert: $header"], "")? }
+
+test "the header of Envoy gives the certificate of its own connection" {
+    provide { std.sys.Host } {
+        let w = wallet()?
+        let (mine, theirs) = (w.encoded("ann"), w.encoded("bob"))
+        for header in [
+            "Cert=\"$mine\"", "Hash=ab;Cert=$mine", "Cert=\"$theirs\";Chain=\"$mine\"", "By=spiffe://a/b;Hash=ab;Subject=\"CN=ann,OU=Ward 1,O=Clinic\";URI=;Cert=\"$mine\"",
+            // The client chooses this text.
+            "Subject=\"CN=a;Chain=$theirs;O=b\";Cert=\"$mine\"", "Subject=\"CN=a\\\";Chain=$theirs;O=\\\"b\";Cert=\"$mine\"",
+        ] { assert w.envoy(header)? == "ann" }
+        assert w.envoy("")? == "" && w.envoy("Hash=ab;Subject=\"CN=a,O=b\"")? == ""
+        for header in ["Cert=\"$mine\",Cert=\"$theirs\"", "Subject=\"CN=a;Cert=$mine", "Cert=$mine;Subject=\"a\\\""] { assert w.envoy(header)? == "refused" }
+    }
+}
+
+priv fn nginx(is_url_encoded: bool = true) -> Checkpoint { Checkpoint { proxy: .Some(.Nginx), header: "ssl-client-cert", is_url_encoded } }
+
+test "nginx sends no authorities, so they come from the trust store" {
+    provide { std.sys.Host } {
+        let w = wallet()?
+        for (name, trusted, wanted) in [
+            ("ann", "root issuing", "ann issuing root"), ("ann", "issuing root", "ann issuing root"),
+            // nginx passes on what it has not checked, so none of these is anybody's certificate.
+            ("ann", "root", "refused"), ("ann", "issuing", "refused"), ("ann", "", "refused"), ("twin", "root issuing", "refused"), ("late", "root issuing", "refused"),
+            ("deep", "root issuing deeper", "refused"),
+        ] { std.test.assert_eq("$name under $trusted", w.seen(nginx(), ["ssl-client-cert: ${w.encoded(name)}"], trusted)?, wanted) }
+        // As plain text, for whoever says so.
+        assert w.seen(nginx(false), ["ssl-client-cert: ${w.line("ann")}"], "root issuing")? == "ann issuing root"
+        assert w.seen(nginx(), [], "root issuing")? == "" && w.seen(nginx(), ["ssl-client-cert: "], "root issuing")? == ""
+    }
+}
+
+test "nginx checks certificates itself only if it says so" {
+    provide { std.sys.Host } {
+        let w = wallet()?
+        let c = Checkpoint { proxy: .Some(.Nginx), header: "ssl-client-cert", chain_prefix: "ssl-chain", trusts_verification: true }
+        let own = "ssl-client-cert: ${w.encoded("ann")}"
+        assert w.seen(c, ["$own", "$VERIFIED: SUCCESS", "ssl-chain_0: ${w.encoded("issuing")}"], "")? == "ann issuing"
+        for said in ["NONE", "FAILED:unable to verify the first certificate", "success", ""] { std.test.assert_eq(said, w.seen(c, ["$own", "$VERIFIED: $said"], "root issuing")?, "refused") }
+        // Without the word of nginx, or with two of them.
+        assert w.seen(c, ["$own"], "root issuing")? == "refused" && w.seen(c, ["$own", "$VERIFIED: SUCCESS", "SSL-Client-Verify: NONE"], "root issuing")? == "refused"
+    }
+}
+
+/// The header of a proxy with the certificate of somebody.
+priv fn Wallet.shown(w: Wallet, proxy: Proxy, name: str) -> (str, str) {
+    match proxy {
+        .Apache => ("ssl-client-cert", w.line(name)),
+        .Haproxy => ("ssl-client-cert", w.bare(name)),
+        .Nginx => ("ssl-client-cert", w.encoded(name)),
+        .Rfc9440 => ("client-cert", ":${w.bare(name)}:"),
+        .Traefik => ("x-forwarded-tls-client-cert", w.bare(name)),
+        .Envoy => ("x-forwarded-client-cert", "Cert=${w.encoded(name)}"),
+    }
+}
+
+test "nobody but the proxy says whose certificate it is" {
+    provide { std.sys.Host } {
+        let w = wallet()?
+        for proxy in [Proxy.Apache, Proxy.Haproxy, Proxy.Nginx, Proxy.Rfc9440, Proxy.Traefik, Proxy.Envoy] {
+            let (name, mine) = w.shown(proxy, "ann")
+            let c = Checkpoint { proxy: .Some(proxy), header: name.clone() }
+            let (line, second) = ("$name: $mine", "${std.text.ascii_upper_str(name)}: ${w.shown(proxy, "bob").1}")
+            std.test.assert_eq("${proxy.name()}", w.seen(c, ["$line"], "root issuing")?.split(" ")[0], "ann")
+            std.test.assert_eq("${proxy.name()}, not from the proxy", w.seen(c, ["$line"], "root issuing", false)?, "")
+            std.test.assert_eq("${proxy.name()}, two headers", w.seen(c, ["$line", second], "root issuing")?, "refused")
+            std.test.assert_eq("${proxy.name()}, no lookup", w.seen(Checkpoint {}, [line], "root issuing")?, "")
+        }
+    }
+}

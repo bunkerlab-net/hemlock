@@ -8,10 +8,10 @@ pub const OID_ORGANIZATION: [u8; 3] = [0x55, 0x04, 0x0a]
 pub const OID_UNIT: [u8; 3] = [0x55, 0x04, 0x0b]
 pub const OID_NAME: [u8; 3] = [0x55, 0x04, 0x03]
 pub const OID_SUBJECT_ALT_NAME: [u8; 3] = [0x55, 0x1d, 0x11]
-priv const OID_USAGE: [u8; 3] = [0x55, 0x1d, 0x0f]
+pub const OID_USAGE: [u8; 3] = [0x55, 0x1d, 0x0f]
 priv const OID_CONSTRAINTS: [u8; 3] = [0x55, 0x1d, 0x13]
 priv const OID_NAME_CONSTRAINTS: [u8; 3] = [0x55, 0x1d, 0x1e]
-priv const OID_PURPOSES: [u8; 3] = [0x55, 0x1d, 0x25]
+pub const OID_PURPOSES: [u8; 3] = [0x55, 0x1d, 0x25]
 priv const OID_POLICIES: [u8; 3] = [0x55, 0x1d, 0x20]
 
 priv const DER_BOOLEAN: u8 = 0x01
@@ -20,6 +20,8 @@ priv const DER_IA5: u8 = 0x16
 
 /// More certificates than any real chain has.
 priv const MAX_CHAIN: u64 = 8
+/// How many bits the key usage has.
+const KEY_USAGES: u64 = 9
 
 /// One extension. `value` is the DER inside its OCTET STRING.
 pub struct Extension { pub oid: Vec<u8>, pub is_critical: bool, pub value: Vec<u8> }
@@ -35,6 +37,8 @@ pub struct Pedigree {
     pub path_length: Option<u64>,
     /// The key usage bits allow signing certificates, or there are none.
     pub signs_certificates: bool,
+    /// The bits of the key usage, bit 0 of RFC 5280 first, or `.None` if the certificate has none.
+    pub usage: Option<Vec<bool>>,
     /// The object identifiers of the extended key usage.
     pub purposes: Vec<Vec<u8>>,
 }
@@ -50,7 +54,7 @@ priv fn broken_extension() -> Error { Error.BadKey { why: "an extension of the c
 pub fn Certificate.pedigree(c: Certificate) -> Pedigree fails { Error } {
     try {
         let der: [u8] = c.der
-        let out = Pedigree { version: 1, extensions: [], is_authority: false, path_length: .None, signs_certificates: true, purposes: [] }
+        let out = Pedigree { version: 1, extensions: [], is_authority: false, path_length: .None, signs_certificates: true, usage: .None, purposes: [] }
         let top = der_open(der)?
         let r = der_enter(mut top, der)?
         while !r.done() {
@@ -85,6 +89,7 @@ priv fn Pedigree.read_known(mut p: Pedigree) fails { tls.BadDer } {
     let is_authority = false
     let path_length: Option<u64> = .None
     let signs_certificates = true
+    let usage: Option<Vec<bool>> = .None
     let purposes: Vec<Vec<u8>> = []
     if p.extension(OID_CONSTRAINTS) is .Some(own) {
         let r = der_open(own.value)?
@@ -99,6 +104,7 @@ priv fn Pedigree.read_known(mut p: Pedigree) fails { tls.BadDer } {
         let bytes = span_of(own.value, bits.bytes)
         // keyCertSign is bit 5.
         signs_certificates = bytes.len > 0 && bytes[0] & 0x04 != 0
+        usage = .Some([bit / 8 < bytes.len && bytes[bit / 8] & (0x80u8 >> (bit % 8).to_u8()) != 0 for bit in 0..KEY_USAGES])
     }
     if p.extension(OID_PURPOSES) is .Some(own) {
         let r = der_open(own.value)?
@@ -110,6 +116,7 @@ priv fn Pedigree.read_known(mut p: Pedigree) fails { tls.BadDer } {
     p.is_authority = is_authority
     p.path_length = path_length
     p.signs_certificates = signs_certificates
+    p.usage = move usage
     p.purposes = move purposes
 }
 
@@ -184,6 +191,95 @@ pub fn check_client_chain(chain: [Certificate], roots: [Certificate], authority:
     for own in chain { if now_s < own.not_before || now_s > own.not_after { fail untrusted("a certificate of the chain is not valid today") } }
     let named = [root.clone() for root in roots if is_name(root.subject_der(), authority)]
     check_attestation_chain(chain, named, now_s)?
+}
+
+/// How many certificates one search for a chain looks at. Whoever sends a chain chooses the names in it, and names that
+/// repeat would keep a search busy for long.
+priv const MAX_LOOKS: u64 = 64
+
+/// What a search for a chain has seen so far. `why` is Keycloak's text for the last thing in the way.
+priv struct Quest { path: Vec<Certificate>, looks: u64, why: str }
+
+/// The chain from `chain[0]` up to a certificate in `trusted` that signed itself, which comes last.
+///
+/// This is for people who log in with a certificate. The authorities between the two can be in `trusted` or in the
+/// rest of `chain`, in any order. An authority in `trusted` that another one signed only helps to find the way, as in
+/// Keycloak. The rules for each step are those of [[check_attestation_chain]].
+pub fn find_lineage(chain: [Certificate], trusted: [Certificate], now_s: i64) -> Vec<Certificate> fails { Error } {
+    if chain.len == 0 { fail untrusted("the chain has no certificate") }
+    if chain.len > MAX_CHAIN { fail untrusted("the chain of certificates is too long") }
+    let quest = Quest { path: [], looks: 0, why: "Unable to find certificate chain." }
+    if quest.climb(chain[0], chain, trusted, now_s) is .Some(root) {
+        quest.path.push(root.clone())
+        return quest.path.clone()
+    }
+    fail untrusted(quest.why)
+}
+
+/// Goes on from `own`, and returns the root at the end of the way. Then the path has every certificate below it.
+priv fn Quest.climb(mut q: Quest, own: Certificate, chain: [Certificate], trusted: [Certificate], now_s: i64) -> Option<Certificate> {
+    q.looks += 1
+    if q.looks > MAX_LOOKS || q.path.len() >= MAX_CHAIN || q.path.any({ seen => std.bytes.eq(seen.der, own.der) }) { return .None }
+    q.path.push(own.clone())
+    let is_below_root = false
+    for root in trusted {
+        if !std.bytes.eq(own.issuer_der(), root.subject_der()) || !root.is_self_signed() || !own.is_signed_by(root.key) { continue }
+        if (try check_attestation_chain(q.path, [root.clone()], now_s)).is_ok() { return .Some(root.clone()) }
+        q.why = "Certification path could not be validated."
+        is_below_root = true
+    }
+    if !is_below_root {
+        let parents: Vec<Certificate> = []
+        for other in chain { if may_have_signed(other, own) { parents.push(other.clone()) } }
+        // A root ends the way, and does not go on.
+        for other in trusted { if may_have_signed(other, own) && !other.is_self_signed() { parents.push(other.clone()) } }
+        if parents.is_empty() { q.why = "No issuer certificate for certificate in certification path found." }
+        for parent in parents { if q.climb(parent, chain, trusted, now_s) is .Some(root) { return .Some(root.clone()) } }
+    }
+    let _ = q.path.pop() ?? own.clone()
+    .None
+}
+
+/// Whether the names say that `parent` signed `own`. Nothing checks the signature here.
+priv fn may_have_signed(parent: Certificate, own: Certificate) -> bool {
+    if !std.bytes.eq(parent.subject_der(), own.issuer_der()) { return false }
+    let .Some(wanted) = own.authority_key_id() else { return true }
+    parent.key_id() == .Some(wanted)
+}
+
+/// The name that a certificate gives its own key.
+fn Certificate.key_id(c: Certificate) -> Option<Vec<u8>> {
+    let pedigree = c.pedigree() catch { _ => return .None }
+    let .Some(own) = pedigree.extension(OID_KEY_ID) else { return .None }
+    try {
+        let r = tls.DerReader.new(own.value)
+        .Some(std.slice.to_vec(span_of(own.value, der_body(mut r, own.value, DER_OCTET_STRING)?)))
+    } catch { tls.BadDer { .. } => .None }
+}
+
+/// The name of the key that signed the certificate.
+priv fn Certificate.authority_key_id(c: Certificate) -> Option<Vec<u8>> {
+    let pedigree = c.pedigree() catch { _ => return .None }
+    let .Some(own) = pedigree.extension(OID_AUTHORITY_KEY_ID) else { return .None }
+    try {
+        let r = der_open(own.value)?
+        while !r.done() {
+            let field = r.next(own.value)?
+            if field.tag == 0x80 { return .Some(std.slice.to_vec(span_of(own.value, field.body))) }
+        }
+        .None
+    } catch { tls.BadDer { .. } => .None }
+}
+
+/// The certificate in `trusted` that signed this one, by name and key. A root comes before the others.
+pub fn issuer_among(own: Certificate, trusted: [Certificate]) -> Option<Certificate> {
+    let found: Option<Certificate> = .None
+    for other in trusted {
+        if !own.is_issued_by(other) { continue }
+        if other.is_self_signed() { return .Some(other.clone()) }
+        if found.is_none() { found = .Some(other.clone()) }
+    }
+    found
 }
 
 priv fn names_root(roots: [Certificate], own: Certificate) -> bool {

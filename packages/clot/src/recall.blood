@@ -1,0 +1,118 @@
+/// Lists of revoked certificates (RFC 5280, section 5).
+namespace clot
+
+priv const OID_LIST_SCOPE: [u8; 3] = [0x55, 0x1d, 0x1c]
+priv const OID_REASON: [u8; 3] = [0x55, 0x1d, 0x15]
+
+/// A list that an authority has signed, or says so. See [[Recall.is_signed_by]].
+pub struct Recall {
+    priv der: Vec<u8>,
+    priv tbs: std.bytes.Span,
+    priv issuer: std.bytes.Span,
+    priv seal: CertificateSeal,
+    priv signature: std.bytes.Span,
+    /// The entries, or `.None` if nothing is revoked.
+    priv entries: Option<std.bytes.Span>,
+    /// When the authority made it, and when it makes the next one at the latest, in Unix seconds.
+    pub made_at: i64,
+    pub next_at: Option<i64>,
+    /// If this is one part of a longer list, the URLs of the part. Certificates of this part name one of them.
+    pub places: Vec<str>,
+}
+
+priv fn broken_list() -> Error { Error.BadKey { why: "the list of revoked certificates is malformed" } }
+
+/// Reads a list in DER or PEM. One that says less than which certificates are revoked is refused: changes since
+/// another list, lists for authorities only, lists for some reasons only and lists of several authorities.
+pub fn Recall.read(bytes: [u8]) -> Recall fails { Error } {
+    if bytes.len > 0 && bytes[0] == DER_SEQUENCE { return Recall.from_der(bytes)? }
+    let text = std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => fail broken_list() }
+    let blocks = pem_blocks(text)?
+    if blocks.len() != 1 { fail broken_list() }
+    Recall.from_der(blocks[0].der)?
+}
+
+priv fn Recall.from_der(der: [u8]) -> Recall fails { Error } {
+    if der.len > 0x7fff_ffff { fail broken_list() }
+    try {
+        let r = tls.DerReader.new(der)
+        let top = der_enter(mut r, der)?
+        r.finish()?
+        let tbs = top.expect(der, DER_SEQUENCE)?
+        let copy = top
+        let algorithm = top.expect(der, DER_SEQUENCE)?
+        let seal = read_seal(der, mut copy)?
+        let signature = der_whole_bits(mut top, der)?
+        top.finish()?
+
+        let body = top.enter(tbs)?
+        if body.peek(der) is .Some(DER_INTEGER) { let _ = body.next(der)? }
+        if !std.bytes.eq(span_of(der, body.expect(der, DER_SEQUENCE)?.whole), span_of(der, algorithm.whole)) { fail broken_list() }
+        let issuer = body.expect(der, DER_SEQUENCE)?.whole
+        let made_at = tls.der_time(der, body.next(der)?)?
+        let next_at: Option<i64> = .None
+        if body.peek(der) is .Some(DER_UTC_TIME | DER_GENERALIZED_TIME) { next_at = .Some(tls.der_time(der, body.next(der)?)?) }
+        let entries: Option<std.bytes.Span> = .None
+        if body.peek(der) is .Some(DER_SEQUENCE) { entries = .Some(body.next(der)?.body) }
+        let places: Vec<str> = []
+        if !body.done() {
+            let wrapped = body.enter(body.expect(der, 0xa0)?)?
+            let list = der_enter(mut wrapped, der)?
+            while !list.done() {
+                let one = der_enter(mut list, der)?
+                let oid = der_body(mut one, der, DER_OID)?
+                let is_critical = false
+                if one.peek(der) is .Some(DER_BOOLEAN) { is_critical = tls.der_bool(der, one.next(der)?)? }
+                let value = der_body(mut one, der, DER_OCTET_STRING)?
+                if std.bytes.eq(span_of(der, oid), OID_LIST_SCOPE) { places = read_scope(span_of(der, value))? }
+                else if is_critical { fail Error.Unsupported { what: "this kind of list of revoked certificates" } }
+            }
+            body.finish()?
+        }
+        Recall { der: std.slice.to_vec(der), tbs: tbs.whole, issuer, seal, signature, entries, made_at, next_at, places }
+    } catch { tls.BadDer { .. } => fail broken_list(), e => fail e }
+}
+
+/// What the list is for. It must have all revoked certificates of people, at least of its own part.
+priv fn read_scope(der: [u8]) -> Vec<str> fails { tls.BadDer, Error } {
+    let out: Vec<str> = []
+    let r = der_open(der)?
+    while !r.done() {
+        let field = r.next(der)?
+        match field.tag {
+            0xa0 => { out = place_urls(der, r, field)? }
+            // Only certificates of people.
+            0x81 => {}
+            _ => fail Error.Unsupported { what: "a list of revoked certificates that is not for all of them" },
+        }
+    }
+    out
+}
+
+pub fn Recall.issuer_der(l: Recall) -> [u8] { span_of(l.der, l.issuer) }
+
+/// Whether this authority signed the list. It must be the one that the list names, and its key must be for lists.
+pub fn Recall.is_signed_by(l: Recall, authority: Certificate) -> bool {
+    if !std.bytes.eq(l.issuer_der(), authority.subject_der()) { return false }
+    let pedigree = authority.pedigree() catch { _ => return false }
+    // cRLSign is bit 6.
+    if pedigree.usage is .Some(bits) { if !bits[6] { return false } }
+    l.seal.holds(authority.key, span_of(l.der, l.tbs), span_of(l.der, l.signature))
+}
+
+/// Whether the list has this certificate. The caller has checked who signed the list.
+pub fn Recall.has(l: Recall, own: Certificate) -> bool fails { Error } {
+    let .Some(entries) = l.entries else { return false }
+    // The same number of another authority is another certificate.
+    if !std.bytes.eq(l.issuer_der(), own.issuer_der()) { return false }
+    let der: [u8] = l.der
+    try {
+        let r = tls.DerReader.new(der).over(entries)?
+        while !r.done() {
+            let one = der_enter(mut r, der)?
+            let serial = tls.der_int(der, one.expect(der, DER_INTEGER)?)?
+            if std.bytes.eq(span_of(der, serial), own.serial) { return true }
+        }
+        false
+    } catch { tls.BadDer { .. } => fail broken_list() }
+}

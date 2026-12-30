@@ -1,0 +1,197 @@
+/// Certificates of clients and people. A proxy ends TLS and passes the certificate on in a header, and each kind of
+/// proxy does it in its own way. Only a proxy that the server trusts may do so.
+namespace antigen.passport
+
+/// The proxies that Keycloak knows (`spi-x509cert-lookup--provider`).
+@derive(Copy, Eq, Show)
+pub enum Proxy { Apache, Envoy, Haproxy, Nginx, Rfc9440, Traefik }
+
+pub fn Proxy.name(p: Proxy) -> str {
+    match p { .Apache => "apache", .Envoy => "envoy", .Haproxy => "haproxy", .Nginx => "nginx", .Rfc9440 => "rfc9440", .Traefik => "traefik" }
+}
+
+pub fn Proxy.from_name(name: str) -> Option<Proxy> {
+    let all: [Proxy; 6] = [.Apache, .Envoy, .Haproxy, .Nginx, .Rfc9440, .Traefik]
+    for own in all { if own.name() == name { return .Some(own) } }
+    .None
+}
+
+/// Where the certificates are. The settings mean the same as those of Keycloak's providers.
+pub struct Checkpoint {
+    /// Without a proxy, no request has a certificate.
+    pub proxy: Option<Proxy> = .None,
+    /// `ssl-client-cert`. `rfc9440` has a default, `envoy` and `traefik` have a fixed name, and the others
+    /// need one.
+    pub header: str = "",
+    /// `ssl-cert-chain-prefix`: the authorities are in this header with `_0`, `_1` and so on.
+    pub chain_prefix: str = "",
+    /// `ssl-cert-chain`: one header for all authorities, of `haproxy` and `rfc9440`.
+    pub chain_header: str = "",
+    /// `certificate-chain-length`: how many authorities to read.
+    pub chain_length: u64 = 1,
+    /// `cert-is-url-encoded` of `nginx`.
+    pub is_url_encoded: bool = true,
+    /// `trust-proxy-verification` of `nginx`: the proxy checks certificates and says so in [[VERIFIED]]. Otherwise
+    /// the chain is made from the trusted authorities here.
+    pub trusts_verification: bool = false,
+}
+
+/// The header in which `nginx` says what it thinks of a certificate.
+pub const VERIFIED: str = "ssl-client-verify"
+
+/// How the steps that look at certificates of people work, for the whole server.
+pub struct Habits {
+    /// The folder with lists of revoked certificates (`HEMLOCK_CRL_DIR`), or empty.
+    pub lists: str = "",
+    /// `spi-crl-storage--infinispan--cache-time`: how long a list counts without asking again. A list says itself when
+    /// the next one comes, and never counts longer than that. 0 has no other limit.
+    pub keeps_ms: i64 = 0,
+    /// `spi-crl-storage--infinispan--min-time-between-requests`
+    pub rest_ms: i64 = 10_000,
+    /// `legacy-critical-behavior` of each of the two steps: a key usage that does not fit only counts if the
+    /// certificate calls it critical.
+    pub is_lenient_page: bool = false,
+    pub is_lenient_grant: bool = false,
+}
+
+priv fn unreadable(why: str) -> clot.Error { clot.Error.BadKey { why: why.clone() } }
+
+/// The value of a header, or `""`. A second line with the same name could come from the client itself, so
+/// then nobody can tell whose certificate it is.
+priv fn only(lines: Vec<(str, str)>, name: str) -> str fails { clot.Error } {
+    let found: Option<str> = .None
+    if name.is_empty() { return "" }
+    let wanted = std.text.ascii_lower_str(name)
+    for line in lines {
+        if std.text.ascii_lower_str(line.0) != wanted { continue }
+        if found.is_some() { fail unreadable("the request has two headers for one certificate") }
+        found = .Some(line.1.clone())
+    }
+    found ?? ""
+}
+
+priv fn unquoted(text: str) -> str { if text.len() > 1 && text.starts_with("\"") && text.ends_with("\"") { text[1..text.len() - 1].clone() } else { text.clone() } }
+
+priv fn decoded(text: str) -> str fails { clot.Error } {
+    let out = ""
+    std.url.decode_component(text, mut out) catch { std.Malformed { .. } => fail unreadable("the header is not URL-encoded") }
+    out
+}
+
+/// A byte sequence of RFC 8941: base64 between colons.
+priv fn sequence(text: str) -> clot.Certificate fails { clot.Error } {
+    let own = text.trim()
+    if own.len() < 2 || !own.starts_with(":") || !own.ends_with(":") { fail unreadable("the header is not a byte sequence") }
+    clot.Certificate.from_pem(own[1..own.len() - 1])?
+}
+
+/// The certificate that came with a request and then those of its authorities. Empty if there is none, or if the
+/// request did not come through a trusted proxy. `lines` are the headers, `trusted` the authorities of the server,
+/// and `now` is in milliseconds.
+pub fn certificates(c: Checkpoint, lines: Vec<(str, str)>, is_proxied: bool, trusted: [clot.Certificate], now: i64) -> Vec<clot.Certificate> fails { clot.Error } {
+    let .Some(proxy) = c.proxy else { return [] }
+    if !is_proxied { return [] }
+    match proxy {
+        .Envoy => forwarded(only(lines, "X-Forwarded-Client-Cert")?)?,
+        .Traefik => {
+            let chain: Vec<clot.Certificate> = []
+            for part in only(lines, "X-Forwarded-Tls-Client-Cert")?.split(",") {
+                if chain.len() > c.chain_length { break }
+                if !part.trim().is_empty() { chain.push(clot.Certificate.from_pem(part)?) }
+            }
+            chain
+        }
+        .Rfc9440 => {
+            let own = only(lines, if c.header.is_empty() { "Client-Cert" } else { c.header })?
+            if own.is_empty() { return [] }
+            let chain = [sequence(own)?]
+            for part in only(lines, if c.chain_header.is_empty() { "Client-Cert-Chain" } else { c.chain_header })?.split(",") {
+                if chain.len() > c.chain_length { break }
+                if !part.trim().is_empty() { chain.push(sequence(part)?) }
+            }
+            chain
+        }
+        .Nginx => {
+            let own = only(lines, c.header)?
+            if own.trim().is_empty() { return [] }
+            let certificate = c.read_plain(own)?
+            if c.trusts_verification {
+                if only(lines, VERIFIED)? != "SUCCESS" { fail unreadable("nginx could not verify the certificate") }
+                return c.with_prefixed([certificate], lines)?
+            }
+            // nginx can pass on what nobody has checked, so without a way to a trusted authority there is no certificate.
+            let path = clot.find_lineage([certificate], trusted, now / 1_000)?
+            // The way includes the certificate and the root.
+            if path.len() > c.chain_length.saturating_add(2) { fail unreadable("the chain of the certificate is too long") }
+            path
+        }
+        .Apache | .Haproxy => {
+            let own = only(lines, c.header)?
+            if unquoted(own).trim().is_empty() { return [] }
+            let chain: Vec<clot.Certificate> = [c.read_plain(own)?]
+            if proxy == .Haproxy && !c.chain_header.is_empty() {
+                let packed = only(lines, c.chain_header)?
+                if !packed.is_empty() {
+                    let der = std.enc.base64_decode_vec_with(packed, .Standard, .Lenient) catch { std.Malformed { .. } => fail unreadable("it is not valid base64") }
+                    for next in move clot.Certificate.chain_from_der(der, c.chain_length)? { chain.push(move next) }
+                }
+                return chain
+            }
+            c.with_prefixed(chain, lines)?
+        }
+    }
+}
+
+priv fn Checkpoint.read_plain(c: Checkpoint, value: str) -> clot.Certificate fails { clot.Error } {
+    let own = unquoted(value)
+    clot.Certificate.from_pem(if c.proxy == .Some(.Nginx) && c.is_url_encoded { decoded(own)? } else { own })?
+}
+
+/// Adds the authorities from the headers with numbers.
+priv fn Checkpoint.with_prefixed(c: Checkpoint, chain: Vec<clot.Certificate>, lines: Vec<(str, str)>) -> Vec<clot.Certificate> fails { clot.Error } {
+    let out = chain.clone()
+    if c.chain_prefix.is_empty() { return out }
+    for i in 0..c.chain_length {
+        let next = only(lines, "${c.chain_prefix}_$i")?
+        if !unquoted(next).trim().is_empty() { out.push(c.read_plain(next)?) }
+    }
+    out
+}
+
+/// The pairs of one entry in Envoy's header. The client chooses its own subject, which stands there in quotes and
+/// may have any of the signs in it.
+fn pairs(header: str) -> Vec<(str, str)> fails { clot.Error } {
+    let out: Vec<(str, str)> = []
+    let bytes: [u8] = header
+    let (start, is_quoted, is_escaped) = (0u64, false, false)
+    for i in 0..=bytes.len {
+        let is_end = i == bytes.len
+        if !is_end {
+            let b = bytes[i]
+            if is_escaped { is_escaped = false; continue }
+            if is_quoted && b == '\\' { is_escaped = true; continue }
+            if b == '"' { is_quoted = !is_quoted; continue }
+            if is_quoted { continue }
+            // Each proxy on the way adds an entry after a comma.
+            if b == ',' { fail unreadable("the header has the certificates of several connections") }
+            if b != ';' { continue }
+        }
+        let part = header[start..i]
+        start = i + 1
+        let at = part.find("=") ?? continue
+        out.push((part[..at].trim().clone(), part[at + 1..].trim().clone()))
+    }
+    if is_quoted { fail unreadable("the header has a quote without an end") }
+    out
+}
+
+/// Reads Envoy's `X-Forwarded-Client-Cert`. `Chain` has everything that `Cert` has.
+priv fn forwarded(header: str) -> Vec<clot.Certificate> fails { clot.Error } {
+    let found = ""
+    for own in pairs(header)? {
+        if own.0 == "Chain" { found = own.1.clone(); break }
+        if own.0 == "Cert" { found = own.1.clone() }
+    }
+    if found.is_empty() { return [] }
+    clot.Certificate.chain_from_pem(decoded(unquoted(found))?)?
+}

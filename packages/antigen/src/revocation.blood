@@ -1,0 +1,256 @@
+/// Whether an authority has taken a certificate back: by its lists, and by asking its responder.
+///
+/// A list that came over the network is in the database, for all replicas. Of all logins that need a new one, one fetches
+/// it, and nobody asks again for a while if that fails. Never use this in a transaction, because other servers may take
+/// seconds.
+namespace antigen.revocation
+
+pub struct Rules {
+    pub uses_lists: bool = false,
+    /// Whether the certificate says where its lists are. Otherwise [[Rules.paths]] does.
+    pub asks_certificate: bool = false,
+    pub paths: Vec<str> = [],
+    /// Whether a list whose successor is due counts no more.
+    pub needs_fresh: bool = false,
+    pub asks_responder: bool = false,
+    pub goes_on_without_answer: bool = false,
+    /// The address of the responder, or empty if the certificate has it.
+    pub responder: str = "",
+    /// Who may sign its answers, or empty.
+    pub responder_certificate: str = "",
+}
+
+/// The time for one call. It is less than others wait for it ([[marrow.turn.longest_ms]]).
+const CALL_LIMIT_MS: u64 = 5_000
+/// How long a list counts that does not say when the next one comes.
+priv const DAY: i64 = 86_400_000
+priv const YEAR: i64 = 365 * DAY
+/// The largest answer of a responder. It has a few certificates.
+priv const MAX_ANSWER: u64 = 65_536
+
+priv const UNLOADED: str = "Unable to load CRL"
+priv const UNANSWERED: str = "Unable to check certificate revocation status using OCSP"
+
+/// Java's names for the reasons, by their numbers. 7 is not used.
+priv const REASONS: [str; 11] = [
+    "UNSPECIFIED", "KEY_COMPROMISE", "CA_COMPROMISE", "AFFILIATION_CHANGED", "SUPERSEDED", "CESSATION_OF_OPERATION", "CERTIFICATE_HOLD", "UNUSED", "REMOVE_FROM_CRL",
+    "PRIVILEGE_WITHDRAWN", "AA_COMPROMISE",
+]
+
+/// Fails if the certificate counts no more, or if nobody can tell.
+fn check(realm_id: str, rules: Rules, papers: antigen.certificate.Papers, now: i64)
+    needs { sql.Db, antigen.Porter, std.Log, std.sys.Random } fails { sql.Error, antigen.Busy, antigen.certificate.Refused }
+{
+    if rules.uses_lists { check_lists(realm_id, rules, papers, now)? }
+    if rules.asks_responder { ask_responder(rules, papers, now)? }
+}
+
+/// Who chose an address in the certificate. An authority that an administrator trusts may name servers in a private
+/// network. Anybody else's certificate is the word of a stranger.
+priv fn source_of(papers: antigen.certificate.Papers) -> cannula.Source { if papers.path.is_ok() { .Administrator } else { .Stranger } }
+
+/// The certificates above this one whose signatures are right, the nearest first.
+priv fn ancestors(papers: antigen.certificate.Papers) -> Vec<clot.Certificate> {
+    if papers.path is .Ok(path) { return path[1..].to_vec() }
+    let out: Vec<clot.Certificate> = []
+    let last = papers.own.clone()
+    for _ in 0..papers.chain.len() {
+        let .Some(next) = clot.issuer_among(last, papers.chain) else { break }
+        if next.is_self_signed() && last.to_der() == next.to_der() { break }
+        out.push(next.clone())
+        last = next
+    }
+    if clot.issuer_among(last, papers.trusted) is .Some(root) { out.push(root) }
+    out
+}
+
+priv fn check_lists(realm_id: str, rules: Rules, papers: antigen.certificate.Papers, now: i64)
+    needs { sql.Db, antigen.Porter, std.Log, std.sys.Random } fails { sql.Error, antigen.Busy, antigen.certificate.Refused }
+{
+    let places = rules.paths.clone()
+    let own = papers.pedigree.list_places() catch { _ => [] }
+    if rules.asks_certificate {
+        if own.is_empty() {
+            fail antigen.certificate.refused("Could not find any CRL distribution points in the certificate, unable to check the certificate revocation status using CRL/DP.")
+        }
+        places = own.clone()
+    }
+    let known = ancestors(papers)
+    for other in papers.trusted { known.push(other.clone()) }
+    let is_covered = false
+    for place in places {
+        let list = list_at(realm_id, place, if rules.asks_certificate { source_of(papers) } else { .Administrator }, now)?
+        if list.next_at is .Some(next) {
+            if next * 1_000 < now {
+                std.Log.warn("the next list of revoked certificates is due", [.Str("hemlock.realm.id", realm_id), .Int("due", next)])
+                if rules.needs_fresh { fail antigen.certificate.refused("CRL is not refreshed") }
+            }
+        }
+        check_signature(list, known)?
+        // One part of a list says nothing about the certificates of the other parts.
+        if !list.places.is_empty() && !list.places.any({ part => own.contains(part) }) { fail antigen.certificate.refused("the list of revoked certificates is not for this certificate") }
+        is_covered = is_covered || std.bytes.eq(list.issuer_der(), papers.own.issuer_der())
+        let has = list.has(papers.own) catch { _ => fail antigen.certificate.refused(UNLOADED) }
+        if has { fail antigen.certificate.refused("Certificate has been revoked, certificate's subject: ${name_of(papers.own.subject_der())}") }
+    }
+    if !is_covered { std.Log.warn("no list of revoked certificates is from the authority of a certificate", [.Str("hemlock.realm.id", realm_id)]) }
+}
+
+priv fn name_of(name: [u8]) -> str { if (try clot.name_parts(name)) is .Ok(parts) { clot.name_text(parts) } else { "" } }
+
+/// Only an authority above the certificate, or one that the server trusts, may sign a list.
+priv fn check_signature(list: clot.Recall, known: Vec<clot.Certificate>) fails { antigen.certificate.Refused } {
+    let is_named = false
+    for own in known {
+        if list.is_signed_by(own) { return }
+        is_named = is_named || std.bytes.eq(list.issuer_der(), own.subject_der())
+    }
+    if is_named { fail antigen.certificate.refused("Signature does not match.") }
+    fail antigen.certificate.refused("Not available certificate for CRL issuer '${name_of(list.issuer_der())}' in the truststore, nor in the CA chain")
+}
+
+/// The list at a URL, or in a file of the folder for them.
+priv fn list_at(realm_id: str, place: str, source: cannula.Source, now: i64) -> clot.Recall
+    needs { sql.Db, antigen.Porter, std.Log, std.sys.Random } fails { sql.Error, antigen.Busy, antigen.certificate.Refused }
+{
+    let is_url = place.starts_with("http://") || place.starts_with("https://")
+    let bytes: Option<Vec<u8>> = if is_url { fetched(realm_id, place, source, now)? }
+        // What a certificate names is never a file here.
+        else if source is .Administrator && !place.contains("://") { antigen.Porter.list_file(place) } else { .None }
+    let .Some(own) = bytes else { fail antigen.certificate.refused(UNLOADED) }
+    clot.Recall.read(own) catch { _ => {
+        std.Log.warn("a list of revoked certificates is damaged or of a kind that does not count", [.Str("hemlock.realm.id", realm_id)])
+        fail antigen.certificate.refused(UNLOADED)
+    } }
+}
+
+/// All lists of a realm have the same age. A new one makes them all count no more: see [[forget]].
+priv const AGE: str = "crl-age"
+
+priv fn age_of(realm_id: str) -> str needs { sql.Db } fails { sql.Error } { if marrow.once.peek(realm_id, AGE)? is .Some(row) { row.notes.get_cloned("age") ?? "" } else { "" } }
+
+/// Makes every replica fetch the lists of the realm again.
+pub fn forget(realm_id: str, now: i64) needs { sql.Db, std.sys.Random } fails { sql.Error, clot.Error } {
+    let notes = std.BTreeMap.new<str, str>()
+    notes.insert("age", clot.random_token(16)?)
+    // It has to outlive every list from before.
+    if marrow.once.replace(realm_id, AGE, notes)? { return }
+    let _ = marrow.once.put(realm_id, plasma.SingleUseObject { key: AGE.clone(), notes, expires_at: now + 10 * YEAR })?
+}
+
+priv fn kept(realm_id: str, name: str) -> Option<Vec<u8>> needs { sql.Db } fails { sql.Error } {
+    let .Some(row) = marrow.once.peek(realm_id, name)? else { return .None }
+    let text: str = row.notes.get_cloned("list") ?? ""
+    (try std.enc.base64_decode_vec(text, .Standard)).ok()
+}
+
+/// A list from another server, or from the database if one is there that still counts.
+priv fn fetched(realm_id: str, url: str, source: cannula.Source, now: i64) -> Option<Vec<u8>> needs { sql.Db, antigen.Porter, std.Log } fails { sql.Error, antigen.Busy } {
+    let age = age_of(realm_id)?
+    // Whoever chose the address decides where it may lead, so a stranger's list is another one.
+    let name = "crl:$age:$source:$url"
+    if kept(realm_id, name)? is .Some(own) { return .Some(own) }
+    let habits = antigen.Porter.habits()
+    let turn = "crl-turn:$age:$source:$url"
+    if !marrow.turn.take(realm_id, turn, now + habits.rest_ms)? {
+        marrow.turn.wait(realm_id, turn)?
+        return kept(realm_id, name)?
+    }
+    let result = try fetch(url, source)
+    let out: Option<Vec<u8>> = .None
+    match move result {
+        .Ok(bytes) => {
+            let notes = std.BTreeMap.new<str, str>()
+            notes.insert("list", std.enc.base64_str(bytes, .Standard))
+            let _ = marrow.once.put(realm_id, plasma.SingleUseObject { key: name, notes, expires_at: now + lifespan(bytes, habits, now) })?
+            out = .Some(bytes)
+        }
+        .Err(.Busy) => {
+            marrow.turn.finish(realm_id, turn)?
+            fail antigen.Busy {}
+        }
+        .Err(.Lost { why }) => std.Log.warn("a list of revoked certificates could not be fetched", [.Str("error.message", why), .Str("hemlock.realm.id", realm_id)]),
+    }
+    marrow.turn.finish(realm_id, turn)?
+    out
+}
+
+/// Why a call brought nothing.
+priv enum Failed { Busy, Lost { why: str } }
+
+priv fn lost(why: str) -> Failed { .Lost { why: why.clone() } }
+
+priv fn fetch(url: str, source: cannula.Source) -> Vec<u8> needs { antigen.Porter } fails { Failed } {
+    let request = cannula.Request.get(url).with_header("Cache-Control", "no-cache, no-store") catch { _ => fail lost("bad_header") }
+    request.source = source
+    let bytes = call(move request)?
+    let _ = clot.Recall.read(bytes) catch { _ => fail lost("the answer is no list that counts") }
+    bytes
+}
+
+priv fn call(move request: cannula.Request) -> Vec<u8> needs { antigen.Porter } fails { Failed } {
+    let answer = antigen.Porter.call(request.within(CALL_LIMIT_MS)) catch { antigen.Busy {} => fail Failed.Busy, fault => fail lost("$fault") }
+    if answer.status != 200 { fail lost("the server answered with ${answer.status}") }
+    answer.body.clone()
+}
+
+/// How long a list stays: until the next one is due, or as long as the settings say if that is shorter.
+fn lifespan(bytes: [u8], habits: antigen.passport.Habits, now: i64) -> i64 {
+    let list = clot.Recall.read(bytes) catch { _ => return habits.rest_ms }
+    let left = if list.next_at is .Some(next) { next.saturating_mul(1_000).saturating_sub(now) } else { DAY }
+    // One that is old already may have a successor at any moment.
+    if left <= 0 { return habits.rest_ms }
+    std.num.min(if habits.keeps_ms > 0 { std.num.min(left, habits.keeps_ms) } else { left }, YEAR)
+}
+
+/// Asks the responder of the authority. `goes_on_without_answer` lets a certificate pass about which nobody says anything,
+/// and never one that is revoked.
+priv fn ask_responder(rules: Rules, papers: antigen.certificate.Papers, now: i64)
+    needs { antigen.Porter, std.Log, std.sys.Random } fails { antigen.Busy, antigen.certificate.Refused }
+{
+    let .Some(issuer) = ancestors(papers).get_cloned(0) else {
+        let name = (try clot.name_parts(papers.own.issuer_der())).ok() ?? []
+        fail antigen.certificate.refused("No trusted CA in certificate found: ${clot.spoken_name(name)}. Add it to truststore SPI if valid.")
+    }
+    let standing: Result<clot.Standing, str> = match move try question(rules, papers, issuer, now) {
+        .Ok(own) => .Ok(own),
+        .Err(.Busy) => fail antigen.Busy {},
+        .Err(.Lost { why }) => .Err(why),
+    }
+    match standing {
+        .Ok(.Good) => {}
+        .Ok(.Revoked { at, reason }) => {
+            let name = if reason < REASONS.len { REASONS[reason].clone() } else { "UNSPECIFIED" }
+            fail antigen.certificate.refused("Certificate's been revoked.\n$name\nRevoked on: ${antigen.certificate.java_date(at)}")
+        }
+        .Ok(.Unknown) => pass(rules, "Unable to determine certificate's revocation status.")?,
+        .Err(why) => pass(rules, why)?,
+    }
+}
+
+priv fn pass(rules: Rules, why: str) needs { std.Log } fails { antigen.certificate.Refused } {
+    if !rules.goes_on_without_answer { fail antigen.certificate.refused(why) }
+    std.Log.warn("nobody says whether a certificate is revoked, and the settings let it pass", [.Str("error.message", why)])
+}
+
+priv fn question(rules: Rules, papers: antigen.certificate.Papers, issuer: clot.Certificate, now: i64) -> clot.Standing needs { antigen.Porter, std.sys.Random } fails { Failed } {
+    let (url, source): (str, cannula.Source) = if plasma.java.is_blank(rules.responder) {
+        let own = papers.pedigree.responders() catch { _ => [] }
+        (own.get_cloned(0) ?? fail lost("No OCSP Responder URI in certificate"), source_of(papers))
+    } else { (rules.responder.clone(), .Administrator) }
+    if (try http.parse_url(url)).is_err() { fail lost("$UNANSWERED.") }
+    let inquiry = clot.Inquiry.about(papers.own, issuer) catch { _ => fail lost(UNANSWERED) }
+    let request = cannula.Request.post(url, "application/ocsp-request", inquiry.der.clone()) catch { _ => fail lost(UNANSWERED) }
+    request.source = source
+    let answer = call(request.at_most(MAX_ANSWER)) catch { Failed.Busy => fail Failed.Busy, _ => fail lost("OCSP check failed") }
+    // Only next to an address of the settings does a certificate from the settings count.
+    let responder: Option<clot.Certificate> = if plasma.java.is_blank(rules.responder) { .None } else { responder_of(rules, now) }
+    inquiry.settle(answer, issuer, responder, now / 1_000) catch { clot.Unanswered { why } => fail lost(why) }
+}
+
+/// The certificate of the responder in the settings, if it counts today.
+priv fn responder_of(rules: Rules, now: i64) -> Option<clot.Certificate> {
+    if plasma.java.is_blank(rules.responder_certificate) { return .None }
+    let own = clot.Certificate.from_pem(rules.responder_certificate) catch { _ => return .None }
+    if now / 1_000 < own.not_before || now / 1_000 > own.not_after { .None } else { .Some(own) }
+}

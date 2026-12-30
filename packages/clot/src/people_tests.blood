@@ -1,0 +1,188 @@
+/// People with certificates, their authorities, and what those say about them. `scripts/pki.sh` makes such certificates.
+/// The texts are those of Keycloak 26.8.4 for the same ones.
+namespace clot
+
+@derive(std.Json)
+priv struct People { people: Map<str, str>, lists: Map<str, str>, answers: Map<str, str>, made_at: i64 }
+
+priv fn people() -> People needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } { std.json.decode<People>(std.sys.Fs.read_text("packages/clot/testdata/people.json")?)? }
+
+priv fn People.of(p: People, name: str) -> Certificate fails { Error } { Certificate.from_pem(p.people.get(name) ?? "")? }
+
+priv fn People.chain(p: People, names: str) -> Vec<Certificate> fails { Error } {
+    let out: Vec<Certificate> = []
+    for name in names.split(" ") { out.push(p.of(name)?) }
+    out
+}
+
+priv fn decoded(all: Map<str, str>, name: str) -> Vec<u8> fails { std.Malformed } {
+    let text: str = all.get(name) ?? ""
+    std.enc.base64_decode_vec(text, .Standard)?
+}
+priv fn People.list(p: People, name: str) -> Vec<u8> fails { std.Malformed } { decoded(p.lists, name)? }
+priv fn People.answer(p: People, name: str) -> Vec<u8> fails { std.Malformed } { decoded(p.answers, name)? }
+
+priv const NO_ISSUER: str = "No issuer certificate for certificate in certification path found."
+priv const INVALID: str = "Certification path could not be validated."
+
+test "a name in both forms" {
+    provide { std.sys.Host } {
+        let p = people()?
+        for (name, plain, canonical) in [
+            ("ann", "C=DE,O=Clinic,OU=Ward 1,CN=ann,E=ann@clinic.test", "1.2.840.113549.1.9.1=#160f616e6e40636c696e69632e74657374,cn=ann,ou=ward 1,o=clinic,c=de"),
+            ("joint", r#"C=DE,O=Clinic \"West\" \+ East,OU=Jörg \\ Söhne,SERIALNUMBER=A7+CN=joint,DC=clinic"#, "dc=#1606636c696e6963,cn=joint+2.5.4.5=#13024137,ou=jo\u{308}rg \\\\ so\u{308}hne,o=clinic \\\"west\\\" \\+ east,c=de"),
+            ("sly", r"C=DE,CN=eve,O=x\, CN\=ann", r"o=x\, cn=ann,cn=eve,c=de"),
+        ] {
+            let own = p.of(name)?
+            let written = write_name(name_parts(own.subject_der())?)
+            let small = canonical_name(own.subject_der())?
+            assert written.text == plain
+            assert small.text == canonical
+            // The places are those of the values.
+            for form in [written, small] {
+                for (from, to) in form.values { assert form.text[..from].ends_with("=") && (to == form.text.len() || form.text[to..].starts_with(",") || form.text[to..].starts_with("+")) }
+            }
+        }
+        assert name_value(name_parts(p.of("ann")?.subject_der())?, "1.2.840.113549.1.9.1") == .Some("ann@clinic.test")
+        assert name_value(name_parts(p.of("bare")?.subject_der())?, "1.2.840.113549.1.9.1") == .None
+    }
+}
+
+test "what a certificate says about a person" {
+    provide { std.sys.Host } {
+        let p = people()?
+        let ann = p.of("ann")?
+        let own = ann.pedigree()?
+        assert own.addresses()? == ["ann@clinic.test"]
+        assert own.other_names()? == [("1.3.6.1.4.1.311.20.2.3", .Some("ann@upn.test"))]
+        assert own.policies()? == .Some(["1.2.3.4", "1.2.3.5"])
+        assert own.purpose_names() == ["1.3.6.1.5.5.7.3.2"]
+        assert own.usage == .Some([true, false, false, false, false, false, false, false, false])
+        assert own.list_places()? == ["http://lists.test/lists/issuing.crl"]
+        assert own.responders()? == ["http://lists.test/ocsp"]
+        assert ann.serial_text() == "4097"
+        let bare = p.of("bare")?.pedigree()?
+        assert bare.usage.is_none() && bare.policies()?.is_none() && bare.list_places()?.is_empty() && bare.responders()?.is_empty() && bare.addresses()?.is_empty()
+    }
+}
+
+test "serial numbers of any size, as Java writes them" {
+    provide { std.sys.Host } {
+        let own = people()?.of("ann")?
+        for (bytes, text) in [("00", "0"), ("7f", "127"), ("0080", "128"), ("80", "-128"), ("ff", "-1"), ("ff7f", "-129"), ("00ffffffffffffffffffffffffffffffffffffffff", "1461501637330902918203684832716283019655932542975")] {
+            own.serial = std.enc.hex_decode_vec(bytes)?
+            assert own.serial_text() == text
+        }
+    }
+}
+
+test "a chain leads to a root, or Keycloak's text says why not" {
+    provide { std.sys.Host } {
+        let p = people()?
+        for (sent, trusted, want) in [
+            ("ann issuing", "root", ""),
+            // The order of the authorities does not matter, and they can be in the trust store.
+            ("ann root issuing", "root", ""),
+            ("ann", "root issuing", ""),
+            ("ann", "root", NO_ISSUER),
+            ("ann", "issuing", NO_ISSUER),
+            ("ann issuing", "issuing", NO_ISSUER),
+            ("ann issuing", "twin-root", NO_ISSUER),
+            ("ann twin-issuing", "root", NO_ISSUER),
+            ("ann twin-issuing", "root issuing", ""),
+            ("twin issuing", "root", INVALID),
+            ("twin twin-issuing twin-root", "root", "Unable to find certificate chain."),
+            ("late issuing", "root", INVALID),
+            ("early issuing", "root", INVALID),
+            ("odd issuing", "root", INVALID),
+            ("deep deeper issuing", "root", INVALID),
+            ("forged ann issuing", "root", INVALID),
+            // SHA-1 signs nothing.
+            ("weak issuing", "root", INVALID),
+        ] {
+            let result = try find_lineage(p.chain(sent)?, p.chain(trusted)?, p.made_at)
+            let got = match move result { .Ok(path) => { assert path[0].to_der() == p.of(sent.split(" ")[0])?.to_der() && path[path.len() - 1].is_self_signed(); "" }, .Err(.BadKey { why }) => why, .Err(_) => "another error" }
+            std.test.assert_eq("$sent under $trusted", got, want)
+        }
+        // Nobody can keep the search busy.
+        assert (try find_lineage(p.chain("twin twin-issuing twin-issuing twin-issuing twin-issuing twin-issuing twin-issuing twin-issuing twin-root")?, p.chain("root")?, p.made_at)).is_err()
+        assert (try find_lineage([], p.chain("root")?, p.made_at)).is_err()
+    }
+}
+
+test "a list of revoked certificates" {
+    provide { std.sys.Host } {
+        let p = people()?
+        let list = Recall.read(p.list("issuing")?)?
+        let (issuing, twin_issuing) = (p.of("issuing")?, p.of("twin-issuing")?)
+        assert list.is_signed_by(issuing) && !list.is_signed_by(twin_issuing) && !list.is_signed_by(p.of("root")?)
+        assert list.has(p.of("bob")?)? && !list.has(p.of("ann")?)?
+        assert list.next_at.is_some() && list.places.is_empty()
+        // The same authority by name, with other certificates.
+        assert !Recall.read(p.list("twin")?)?.is_signed_by(issuing)
+        assert !Recall.read(p.list("empty")?)?.has(p.of("bob")?)?
+        // As text, and not at all.
+        let text = pem_text("X509 CRL", p.list("issuing")?)
+        assert Recall.read(std.bytes.of_str(text))?.has(p.of("bob")?)?
+        for other in ["", "nonsense", "<html>"] { assert (try Recall.read(std.bytes.of_str(other))).is_err() }
+    }
+}
+
+test "damage in a list never crashes and never goes unnoticed" {
+    provide { std.sys.Host } {
+        let p = people()?
+        let (issuing, bob, whole) = (p.of("issuing")?, p.of("bob")?, p.list("issuing")?)
+        for i in 0..whole.len() {
+            let own = whole.clone()
+            own[i] = own[i] ^ 0x41
+            let .Ok(list) = try Recall.read(own) else { continue }
+            if list.is_signed_by(issuing) { assert list.has(bob)? }
+        }
+    }
+}
+
+priv fn ask(p: People, person: str, issuer: str, answer: str, responder: str, later: i64) -> str needs { std.sys.Random } fails { Error, std.Malformed } {
+    let (own, above) = (p.of(person)?, p.of(issuer)?)
+    let named: Option<Certificate> = if responder.is_empty() { .None } else { .Some(p.of(responder)?) }
+    let answered = try Inquiry.about(own, above)?.settle(p.answer(answer)?, above, named, p.made_at + later)
+    match move answered {
+        .Ok(.Good) => "good",
+        .Ok(.Unknown) => "unknown",
+        .Ok(.Revoked { reason, .. }) => "revoked for $reason",
+        .Err(refused) => refused.why.clone(),
+    }
+}
+
+test "the answer of an authority counts only for its question" {
+    provide { std.sys.Host } {
+        let p = people()?
+        for (person, issuer, answer, responder, want) in [
+            ("ann", "issuing", "good", "", "good"),
+            ("ann", "issuing", "keyed", "", "good"),
+            ("bob", "issuing", "revoked", "", "revoked for 1"),
+            ("ann", "issuing", "delegated", "", "good"),
+            ("ann", "issuing", "person", "", "Responder's certificate not valid for signing OCSP responses"),
+            // An administrator can name anybody.
+            ("ann", "issuing", "person", "bob", "good"),
+            ("ann", "issuing", "nonced", "", "Nonces do not match."),
+            ("bob", "issuing", "good", "", "OCSP response does not include a response for a certificate supplied in the OCSP request"),
+            ("twin", "twin-issuing", "good", "", "OCSP response does not include a response for a certificate supplied in the OCSP request"),
+        ] { std.test.assert_eq("$answer for $person", ask(p, person, issuer, answer, responder, 0)?, want) }
+        assert ask(p, "ann", "issuing", "good", "", -3_600)?.contains("out-of-date")
+        assert ask(p, "ann", "issuing", "good", "", 3_000_000_000)?.contains("out-of-date")
+    }
+}
+
+test "damage in an answer never crashes and never goes unnoticed" {
+    provide { std.sys.Host } {
+        let p = people()?
+        let (issuing, bob, whole) = (p.of("issuing")?, p.of("bob")?, p.answer("revoked")?)
+        let question = Inquiry.about(bob, issuing)?
+        for i in 0..whole.len() {
+            let own = whole.clone()
+            if i % 3 != 0 { continue }
+            own[i] = own[i] ^ 0x41
+            if (try question.settle(own, issuing, .None, p.made_at)) is .Ok(standing) { assert standing is .Revoked { .. } }
+        }
+    }
+}

@@ -1,0 +1,238 @@
+/// Asking an authority whether a certificate still counts (OCSP, RFC 6960).
+namespace clot
+
+priv const OID_BASIC: [u8; 9] = [0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01, 0x01]
+priv const OID_NONCE: [u8; 9] = [0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01, 0x02]
+/// The purpose of a certificate that signs such answers for its authority.
+priv const OID_ANSWERS: [u8; 8] = [0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x09]
+
+/// How far the clocks may be apart, in seconds. It is Keycloak's number.
+priv const CLOCK_SKEW_S: i64 = 900
+
+/// A question about one certificate. Keep it until the answer comes.
+pub struct Inquiry {
+    /// What to send, as `application/ocsp-request`.
+    pub der: Vec<u8>,
+    priv nonce: Vec<u8>,
+    /// Who is asked about: the hashes of the name and the key of the authority, and the serial number.
+    priv id: Vec<u8>,
+}
+
+/// What the authority says.
+@derive(Eq, Show)
+pub enum Standing {
+    Good,
+    Unknown,
+    /// Since when, in Unix seconds, and the number of the reason (RFC 5280, section 5.3.1).
+    Revoked { at: i64, reason: u64 },
+}
+
+/// Why an answer does not count, in Keycloak's words.
+@derive(Eq, Show)
+pub struct Unanswered { pub why: str }
+
+priv fn unanswered(why: str) -> Unanswered { Unanswered { why: why.clone() } }
+
+/// The SHA-1 of the key, without its algorithm. SHA-1 only names a key here.
+priv fn key_hash(key: Platelet) -> Vec<u8> {
+    let spki = key.to_spki()
+    try {
+        let r = der_open(spki)?
+        let _ = r.next(spki)?
+        std.slice.to_vec(std.crypto.sha1(span_of(spki, der_whole_bits(mut r, spki)?)))
+    } catch { tls.BadDer { .. } => [] }
+}
+
+/// The CertID of a certificate without the algorithm, which can be written in two ways.
+priv fn id_of(own: Certificate, issuer: Certificate) -> Vec<u8> {
+    let out: Vec<u8> = []
+    der_push(mut out, DER_OCTET_STRING, std.crypto.sha1(issuer.subject_der()))
+    der_push(mut out, DER_OCTET_STRING, key_hash(issuer.key))
+    der_push(mut out, DER_INTEGER, own.serial)
+    out
+}
+
+/// A question about `own`, which `issuer` signed.
+pub fn Inquiry.about(own: Certificate, issuer: Certificate) -> Inquiry needs { std.sys.Random } fails { Error } {
+    let id = id_of(own, issuer)
+    let nonce = entropy(16)?
+    let algorithm: Vec<u8> = []
+    der_push(mut algorithm, DER_OID, OID_SHA1)
+    der_push(mut algorithm, DER_NULL, [])
+    let named: Vec<u8> = []
+    der_push(mut named, DER_SEQUENCE, algorithm)
+    named.push_bytes(id)
+    // CertID, Request, and the list of them.
+    let list = named
+    for _ in 0..3 { list = wrapped(DER_SEQUENCE, list) }
+    let more: Vec<u8> = []
+    der_push(mut more, DER_OID, OID_NONCE)
+    der_push(mut more, DER_OCTET_STRING, wrapped(DER_OCTET_STRING, nonce))
+    list.push_bytes(wrapped(0xa2, wrapped(DER_SEQUENCE, wrapped(DER_SEQUENCE, more))))
+    Inquiry { der: wrapped(DER_SEQUENCE, wrapped(DER_SEQUENCE, list)), nonce, id }
+}
+
+priv fn wrapped(tag: u8, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    der_push(mut out, tag, body)
+    out
+}
+
+/// The parts of a BasicOCSPResponse.
+priv struct Reply {
+    tbs: std.bytes.Span,
+    seal: CertificateSeal,
+    signature: std.bytes.Span,
+    /// The name or the hash of the key of who signed it.
+    signer: tls.DerItem,
+    /// The answers, one after the other.
+    answers: std.bytes.Span,
+    nonce: Option<std.bytes.Span>,
+    certificates: Vec<Certificate>,
+}
+
+/// One answer. Times are in Unix seconds.
+priv struct Entry { standing: Standing, made_at: i64, next_at: Option<i64> }
+
+/// Reads the answer to this question. Only `issuer` counts as signer, or `responder` if an administrator named one, or
+/// somebody with a certificate from `issuer` for that purpose.
+pub fn Inquiry.settle(q: Inquiry, answer: [u8], issuer: Certificate, responder: Option<Certificate>, now_s: i64) -> Standing fails { Unanswered } {
+    let basic = q.unpack(answer)?
+    let reply = read_reply(basic) catch { _ => fail unanswered("OCSP check failed") }
+    let found = q.find(basic, reply) catch { tls.BadDer { .. } => fail unanswered("OCSP check failed") }
+    let .Some(entry) = found else { fail unanswered("OCSP response does not include a response for a certificate supplied in the OCSP request") }
+    let signer = signer_of(basic, reply, issuer, responder)
+    let .Some(own) = signer else { fail unanswered("Unable to verify OCSP Response's signature") }
+    check_signer(own, issuer, responder, now_s)?
+    if !reply.seal.holds(own.key, span_of(basic, reply.tbs), span_of(basic, reply.signature)) { fail unanswered("Error verifying OCSP Response's signature") }
+    if reply.nonce is .Some(nonce) { if !std.bytes.eq(span_of(basic, nonce), wrapped(DER_OCTET_STRING, q.nonce)) { fail unanswered("Nonces do not match.") } }
+    if now_s + CLOCK_SKEW_S < entry.made_at || now_s - CLOCK_SKEW_S > (entry.next_at ?? entry.made_at) {
+        fail unanswered("Response is unreliable: its validity interval is out-of-date")
+    }
+    entry.standing.clone()
+}
+
+/// The BasicOCSPResponse in an answer.
+priv fn Inquiry.unpack(_q: Inquiry, answer: [u8]) -> Vec<u8> fails { Unanswered } {
+    try {
+        let top = der_open(answer)?
+        let status = top.next(answer)?
+        if status.tag != 0x0a || status.body.len != 1 { fail unanswered("OCSP check failed") }
+        let code = span_of(answer, status.body)[0]
+        match code {
+            0 => {}
+            2 | 3 => fail unanswered("Internal error/try later. OCSP response error: $code"),
+            5 => fail unanswered("Invalid or missing signature. OCSP response error: $code"),
+            6 => fail unanswered("Unauthorized request. OCSP response error: $code"),
+            _ => fail unanswered("OCSP request is malformed. OCSP response error: $code"),
+        }
+        let wrapper = top.enter(top.expect(answer, 0xa0)?)?
+        let bytes = der_enter(mut wrapper, answer)?
+        let kind = der_body(mut bytes, answer, DER_OID)?
+        if !std.bytes.eq(span_of(answer, kind), OID_BASIC) { fail unanswered("OCSP responder returned an invalid or unknown OCSP response.") }
+        std.slice.to_vec(span_of(answer, der_body(mut bytes, answer, DER_OCTET_STRING)?))
+    } catch { tls.BadDer { .. } => fail unanswered("OCSP check failed"), e => fail e }
+}
+
+priv fn read_reply(der: [u8]) -> Reply fails { tls.BadDer, Error } {
+    let top = der_open(der)?
+    let tbs = top.expect(der, DER_SEQUENCE)?
+    let seal = read_seal(der, mut top)?
+    let signature = der_whole_bits(mut top, der)?
+    let certificates: Vec<Certificate> = []
+    if !top.done() {
+        let wrapper = top.enter(top.expect(der, 0xa0)?)?
+        let list = der_enter(mut wrapper, der)?
+        while !list.done() && certificates.len() < MAX_CHAIN {
+            // One that is of no use here must not spoil the others.
+            let item = list.next(der)?
+            if (try Certificate.from_der(span_of(der, item.whole))) is .Ok(own) { certificates.push(own.clone()) }
+        }
+    }
+    let r = top.enter(tbs)?
+    if r.peek(der) is .Some(0xa0) { let _ = r.next(der)? }
+    let signer = r.enter(r.next(der)?)?
+    let named = signer.next(der)?
+    let _ = r.expect(der, DER_GENERALIZED_TIME)?
+    let answers = r.expect(der, DER_SEQUENCE)?.body
+    let nonce: Option<std.bytes.Span> = .None
+    if !r.done() {
+        let wrapper = r.enter(r.expect(der, 0xa1)?)?
+        let list = der_enter(mut wrapper, der)?
+        while !list.done() {
+            let one = der_enter(mut list, der)?
+            let oid = der_body(mut one, der, DER_OID)?
+            if one.peek(der) is .Some(DER_BOOLEAN) { let _ = one.next(der)? }
+            let value = der_body(mut one, der, DER_OCTET_STRING)?
+            if std.bytes.eq(span_of(der, oid), OID_NONCE) { nonce = .Some(value) }
+        }
+    }
+    Reply { tbs: tbs.whole, seal, signature, signer: named, answers, nonce, certificates }
+}
+
+/// The answer about the certificate of the question.
+priv fn Inquiry.find(q: Inquiry, der: [u8], reply: Reply) -> Option<Entry> fails { tls.BadDer } {
+    let list = tls.DerReader.new(der).over(reply.answers)?
+    while !list.done() {
+        let one = der_enter(mut list, der)?
+        let id = der_enter(mut one, der)?
+        let algorithm = der_enter(mut id, der)?
+        let is_own = std.bytes.eq(span_of(der, der_body(mut algorithm, der, DER_OID)?), OID_SHA1)
+        let named: Vec<u8> = []
+        while !id.done() { named.push_bytes(span_of(der, id.next(der)?.whole)) }
+        let state = one.next(der)?
+        let made_at = tls.der_time(der, one.expect(der, DER_GENERALIZED_TIME)?)?
+        let next_at: Option<i64> = .None
+        if one.peek(der) is .Some(0xa0) {
+            let inner = one.enter(one.next(der)?)?
+            next_at = .Some(tls.der_time(der, inner.next(der)?)?)
+        }
+        if !is_own || !std.bytes.eq(named, q.id) { continue }
+        let standing: Standing = match state.tag {
+            0x80 => .Good,
+            0xa1 => {
+                let inner = one.enter(state)?
+                let at = tls.der_time(der, inner.next(der)?)?
+                let reason: u64 = 0
+                if !inner.done() {
+                    let field = inner.enter(inner.expect(der, 0xa0)?)?
+                    let code = span_of(der, field.next(der)?.body)
+                    if code.len == 1 { reason = code[0].to_u64() }
+                }
+                .Revoked { at, reason }
+            }
+            _ => .Unknown,
+        }
+        return .Some(Entry { standing, made_at, next_at })
+    }
+    .None
+}
+
+/// Whom the answer names as its signer, among those whose certificates are known.
+priv fn signer_of(der: [u8], reply: Reply, issuer: Certificate, responder: Option<Certificate>) -> Option<Certificate> {
+    let known: Vec<Certificate> = [issuer.clone()]
+    if responder is .Some(own) { known.push(own.clone()) }
+    for own in reply.certificates { known.push(own.clone()) }
+    let body = span_of(der, reply.signer.body)
+    for own in known {
+        let is_named = if reply.signer.tag == DER_OCTET_STRING { std.bytes.eq(key_hash(own.key), body) } else { std.bytes.eq(own.subject_der(), span_of(der, reply.signer.whole)) }
+        // Several certificates can have one name.
+        if is_named && reply.seal.holds(own.key, span_of(der, reply.tbs), span_of(der, reply.signature)) { return .Some(own.clone()) }
+    }
+    for own in known {
+        if reply.signer.tag == DER_OCTET_STRING { if std.bytes.eq(key_hash(own.key), body) { return .Some(own.clone()) } }
+        else if std.bytes.eq(own.subject_der(), span_of(der, reply.signer.whole)) { return .Some(own.clone()) }
+    }
+    .None
+}
+
+/// Whether this certificate may answer for `issuer` (RFC 6960, section 4.2.2.2).
+priv fn check_signer(own: Certificate, issuer: Certificate, responder: Option<Certificate>, now_s: i64) fails { Unanswered } {
+    if std.bytes.eq(own.der, issuer.der) { return }
+    if responder is .Some(named) { if std.bytes.eq(own.der, named.der) { return } }
+    if !std.bytes.eq(own.issuer_der(), issuer.subject_der()) { fail unanswered("Responder's certificate is not authorized to sign OCSP responses") }
+    let pedigree = own.pedigree() catch { _ => fail unanswered("Responder's certificate not valid for signing OCSP responses") }
+    if !pedigree.purposes.any({ purpose => std.bytes.eq(purpose, OID_ANSWERS) }) { fail unanswered("Responder's certificate not valid for signing OCSP responses") }
+    if now_s < own.not_before || now_s > own.not_after { fail unanswered("Responder's certificate is not valid today") }
+    if !own.is_signed_by(issuer.key) { fail unanswered("Unable to verify OCSP Response's signature") }
+}
