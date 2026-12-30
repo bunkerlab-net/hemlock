@@ -101,12 +101,12 @@ Public clients send `client_id` only (`none`). `client_secret_basic_unencoded` a
 | OIDC-CLAIM-02 | `iss` | all | Issuer, `{frontend}/realms/{realm}` | `core/src/main/java/org/keycloak/representations/JsonWebToken.java` | default | vein | done |
 | OIDC-CLAIM-03 | `aud` | all | One string or an array; set by audience mappers and role scope | `core/src/main/java/org/keycloak/representations/JsonWebToken.java` | default | vein | done |
 | OIDC-CLAIM-04 | `sub` | all | User id, or the pairwise value | `core/src/main/java/org/keycloak/representations/JsonWebToken.java` | default | vein | done |
-| OIDC-CLAIM-05 | `typ` | all | `Bearer`, `DPoP`, `ID`, `Refresh`, `Offline`, `Logout` | `core/src/main/java/org/keycloak/util/TokenUtil.java` | default | vein | missing |
+| OIDC-CLAIM-05 | `typ` | all | `Bearer`, `DPoP`, `ID`, `Refresh`, `Offline`, `Logout` | `core/src/main/java/org/keycloak/util/TokenUtil.java` | default | vein | done |
 | OIDC-CLAIM-06 | `azp` | access, ID, refresh | Client id | `core/src/main/java/org/keycloak/representations/JsonWebToken.java` | default | vein | done |
 | OIDC-CLAIM-07 | `exp`, `iat` | all | Seconds since 1970; OIDC tokens have no `nbf`, but Keycloak checks it if it is there | `core/src/main/java/org/keycloak/representations/JsonWebToken.java` | default | vein | done |
 | OIDC-CLAIM-08 | `auth_time` | access, ID | Login time | `core/src/main/java/org/keycloak/representations/IDToken.java` | default | vein | done |
 | OIDC-CLAIM-09 | `nonce` | ID | Copied from the request; the compatibility mapper adds it to access and refresh tokens | `core/src/main/java/org/keycloak/representations/IDToken.java` | default | vein | done |
-| OIDC-CLAIM-10 | `sid` | access, ID, refresh, logout | Session id | `core/src/main/java/org/keycloak/representations/IDToken.java` | default | vein | missing |
+| OIDC-CLAIM-10 | `sid` | access, ID, refresh, logout | Session id | `core/src/main/java/org/keycloak/representations/IDToken.java` | default | vein | done |
 | OIDC-CLAIM-11 | `session_state` | access, ID | Session id; only with the session state mapper | `services/src/main/java/org/keycloak/protocol/oidc/mappers/SessionStateMapper.java` | default | vein | done |
 | OIDC-CLAIM-12 | `acr` | access, ID | Reached level, mapped through `acr.loa.map` | `core/src/main/java/org/keycloak/representations/IDToken.java` | default | vein | done |
 | OIDC-CLAIM-13 | `amr` | access, ID | Authentication methods; only with the AMR mapper | `services/src/main/java/org/keycloak/protocol/oidc/mappers/AmrProtocolMapper.java` | default | vein | done |
@@ -115,7 +115,7 @@ Public clients send `client_id` only (`none`). `client_secret_basic_unencoded` a
 | OIDC-CLAIM-16 | `realm_access.roles` | access | Realm roles | `core/src/main/java/org/keycloak/representations/AccessToken.java` | default | vein | done |
 | OIDC-CLAIM-17 | `resource_access.{client}.roles` | access | Client roles | `core/src/main/java/org/keycloak/representations/AccessToken.java` | default | vein | done |
 | OIDC-CLAIM-18 | `allowed-origins` | access | CORS origins of the client | `core/src/main/java/org/keycloak/representations/AccessToken.java` | default | vein | done |
-| OIDC-CLAIM-19 | `authorization.permissions` | access | Granted UMA permissions | `core/src/main/java/org/keycloak/representations/AccessToken.java` | default | lymph | missing |
+| OIDC-CLAIM-19 | `authorization.permissions` | access | Granted UMA permissions | `core/src/main/java/org/keycloak/representations/AccessToken.java` | default | lymph | done |
 | OIDC-CLAIM-20 | `cnf` | access, refresh | `x5t#S256` or `jkt` | `core/src/main/java/org/keycloak/representations/AccessToken.java` | default | vein | done |
 | OIDC-CLAIM-21 | `act`, `may_act` | access | Actor of a delegated token | `services/src/main/java/org/keycloak/protocol/oidc/tokenexchange/TokenExchangeDelegationProviderFactory.java` | preview | vein | missing |
 | OIDC-CLAIM-22 | `trusted-certs` | access | Optional field of the token class; the server never sets it | `core/src/main/java/org/keycloak/representations/AccessToken.java` | default | vein | n/a |
@@ -125,7 +125,7 @@ Public clients send `client_id` only (`none`). `client_secret_basic_unencoded` a
 | OIDC-CLAIM-26 | Phone claims | ID, access, UserInfo | `phone_number`, `phone_number_verified` | `core/src/main/java/org/keycloak/representations/IDToken.java` | default | vein | done |
 | OIDC-CLAIM-27 | Address claim | ID, access, UserInfo | `address` with `formatted`, `street_address`, `locality`, `region`, `postal_code`, `country` | `core/src/main/java/org/keycloak/representations/AddressClaimSet.java` | default | vein | done |
 | OIDC-CLAIM-28 | `organization` | ID, access, UserInfo | Organizations of the user, with optional id and attributes | `services/src/main/java/org/keycloak/organization/protocol/mappers/oidc/OrganizationMembershipMapper.java` | default | vein | done |
-| OIDC-CLAIM-29 | `events`, `logout_token` | logout token | Back-channel logout event, `sid`, `revoke_offline_access` | `core/src/main/java/org/keycloak/representations/LogoutToken.java` | default | vein | missing |
+| OIDC-CLAIM-29 | `events`, `logout_token` | logout token | Back-channel logout event, `sid`, `revoke_offline_access` | `core/src/main/java/org/keycloak/representations/LogoutToken.java` | default | vein | done |
 
 
 | ID | Feature | Does | Java source | Level | Package | Status |
@@ -418,10 +418,10 @@ Keys of `attributes` in the client JSON that change OIDC behaviour. The dates an
 | OIDC-ATTR-20 | `oidc.ciba.grant.enabled`, `ciba.backchannel.token.delivery.mode`, `ciba.backchannel.client.notification.endpoint`, `ciba.backchannel.auth.request.signing.alg` | CIBA | `server-spi/src/main/java/org/keycloak/models/CibaConfig.java` | default | vein | done |
 | OIDC-ATTR-21 | `external.token.enabled`, `external.token.idp` | Identity brokering API v2 | `server-spi-private/src/main/java/org/keycloak/protocol/oidc/OIDCConfigAttributes.java` | disabled | graft | missing |
 | OIDC-ATTR-22 | `logoUri`, `tosUri`, `policyUri`, `sectorIdentifierUri` | Client metadata | `server-spi-private/src/main/java/org/keycloak/protocol/oidc/OIDCConfigAttributes.java` | default | vein | done |
-| OIDC-ATTR-23 | `acr.loa.map`, `default.acr.values`, `minimum.acr.value`, `acr.uri.map` | Levels of authentication; `acr.uri.map` is for SAML | `server-spi-private/src/main/java/org/keycloak/models/Constants.java` | default | vein | missing |
+| OIDC-ATTR-23 | `acr.loa.map`, `default.acr.values`, `minimum.acr.value`, `acr.uri.map` | Levels of authentication; `acr.uri.map` is for SAML | `server-spi-private/src/main/java/org/keycloak/models/Constants.java` | default | vein | done |
 | OIDC-ATTR-24 | `client.secret.creation.time`, `client.secret.expiration.time`, `client.secret.rotated`, `client.secret.rotated.creation.time`, `client.secret.rotated.expiration.time` | Secret rotation | `server-spi-private/src/main/java/org/keycloak/models/ClientSecretConstants.java` | default | vein | done |
 | OIDC-ATTR-25 | `require.pushed.authorization.requests` | PAR is required | `server-spi/src/main/java/org/keycloak/models/ParConfig.java` | default | vein | done |
-| OIDC-ATTR-26 | `login_theme`, `display.on.consent.screen`, `consent.screen.text`, `realm_client` | Appearance and internal marks | `server-spi/src/main/java/org/keycloak/models/ClientModel.java` | default | vein | missing |
+| OIDC-ATTR-26 | `login_theme`, `display.on.consent.screen`, `consent.screen.text`, `realm_client` | Appearance and internal marks | `server-spi/src/main/java/org/keycloak/models/ClientModel.java` | default | vein | done |
 | OIDC-ATTR-27 | `allow.token.introspection.without.audience.check`, `allow.userinfo.with.lightweight.access.token`, `allow.oidc.params.in.redirect.uris` | Exceptions from newer checks | `server-spi-private/src/main/java/org/keycloak/protocol/oidc/OIDCConfigAttributes.java` | deprecated | vein | done |
 
 ## Error codes
@@ -431,10 +431,10 @@ Keys of `attributes` in the client JSON that change OIDC behaviour. The dates an
 |---|---|---|---|---|---|---|
 | OIDC-ERR-01 | `invalid_request`, `invalid_scope`, `unauthorized_client`, `access_denied`, `unsupported_response_type`, `server_error`, `temporarily_unavailable` | Authorization endpoint | `core/src/main/java/org/keycloak/OAuthErrorException.java` | default | vein | done |
 | OIDC-ERR-02 | `interaction_required`, `login_required`, `unmet_authentication_requirements` | `prompt=none` and `acr` | `core/src/main/java/org/keycloak/OAuthErrorException.java` | default | vein | done |
-| OIDC-ERR-03 | `invalid_request_uri`, `invalid_request_object`, `request_not_supported`, `request_uri_not_supported` | Request objects and PAR | `core/src/main/java/org/keycloak/OAuthErrorException.java` | default | vein | missing |
-| OIDC-ERR-04 | `invalid_client`, `invalid_grant`, `unsupported_grant_type`, `unsupported_token_type`, `invalid_target` | Token, revocation and exchange | `core/src/main/java/org/keycloak/OAuthErrorException.java` | default | vein | missing |
+| OIDC-ERR-03 | `invalid_request_uri`, `invalid_request_object`, `request_not_supported`, `request_uri_not_supported` | Request objects and PAR | `core/src/main/java/org/keycloak/OAuthErrorException.java` | default | vein | done |
+| OIDC-ERR-04 | `invalid_client`, `invalid_grant`, `unsupported_grant_type`, `unsupported_token_type`, `invalid_target` | Token, revocation and exchange | `core/src/main/java/org/keycloak/OAuthErrorException.java` | default | vein | done |
 | OIDC-ERR-05 | `invalid_token`, `insufficient_scope` | UserInfo and other bearer endpoints, in `WWW-Authenticate` | `core/src/main/java/org/keycloak/OAuthErrorException.java` | default | vein | done |
-| OIDC-ERR-06 | `invalid_dpop_proof`, `invalid_client_attestation` | DPoP and attestation | `core/src/main/java/org/keycloak/OAuthErrorException.java` | default | vein | missing |
+| OIDC-ERR-06 | `invalid_dpop_proof`, `invalid_client_attestation` | DPoP and attestation | `core/src/main/java/org/keycloak/OAuthErrorException.java` | default | vein | done |
 | OIDC-ERR-07 | `authorization_pending`, `slow_down`, `expired_token`, `invalid_binding_message` | Device flow and CIBA | `core/src/main/java/org/keycloak/OAuthErrorException.java` | default | vein | done |
 | OIDC-ERR-08 | `invalid_redirect_uri`, `invalid_client_metadata` | Client registration | `core/src/main/java/org/keycloak/OAuthErrorException.java` | default | vein | done |
 

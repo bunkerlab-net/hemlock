@@ -171,6 +171,7 @@ These rows of the ledger have the status `n/a`:
 |---|---|
 | PRV-SPI-01 to PRV-SPI-11, PRV-SRV-16, PRV-SRV-26, FED-STOR-05, SAML-MSG-11 | They are Java interfaces, and what loads classes for them. CONF-08: there are no Java extensions. |
 | PRV-SRV-18, PRV-CACHE-04 | Helpers inside the Java server. No client, administrator or operator can see them. |
+| PRV-STORE-16, PRV-STORE-17 | They keep the certificates of a Java cluster, the times of its cleaning tasks and a seed for the names of its files. Hemlock has leases in the database for its tasks, and its files have names made of their content. |
 | PRV-CACHE-08 | `AUTH_SESSION_ID` needs no route, because every replica finds the login in the database. |
 | FED-UST-03 | CONF-12: no SSSD. Use LDAP for the same directory. |
 | SAML-SIG-05 | Signatures with SHA-1 can be forged. Hemlock neither makes nor takes them in SAML. |

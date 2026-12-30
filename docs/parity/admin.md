@@ -14,7 +14,7 @@ Every field of `RealmRepresentation` is in one of these rows. The same JSON is t
 | ADM-REALM-04 | `accessCodeLifespan`, `accessCodeLifespanUserAction`, `accessCodeLifespanLogin`, `actionTokenGeneratedByAdminLifespan`, `actionTokenGeneratedByUserLifespan` | Code, login and action token limits | `core/src/main/java/org/keycloak/representations/idm/RealmRepresentation.java` | default | plasma | done |
 | ADM-REALM-05 | `oauth2DeviceCodeLifespan`, `oauth2DevicePollingInterval` | Device flow | `core/src/main/java/org/keycloak/representations/idm/RealmRepresentation.java` | default | vein | done |
 | ADM-REALM-06 | `revokeRefreshToken`, `refreshTokenMaxReuse`, `defaultSignatureAlgorithm` | Refresh token rotation and signature default | `core/src/main/java/org/keycloak/representations/idm/RealmRepresentation.java` | default | vein | done |
-| ADM-REALM-07 | `sslRequired` | `none`, `external` or `all` | `core/src/main/java/org/keycloak/representations/idm/RealmRepresentation.java` | default | heart | missing |
+| ADM-REALM-07 | `sslRequired` | `none`, `external` or `all` | `core/src/main/java/org/keycloak/representations/idm/RealmRepresentation.java` | default | heart | done |
 | ADM-REALM-08 | `registrationAllowed`, `registrationEmailAsUsername`, `rememberMe`, `verifyEmail`, `loginWithEmailAllowed`, `duplicateEmailsAllowed`, `resetPasswordAllowed`, `editUsernameAllowed` | Login page switches | `core/src/main/java/org/keycloak/representations/idm/RealmRepresentation.java` | default | antigen | done |
 | ADM-REALM-09 | `bruteForceProtected`, `permanentLockout`, `maxTemporaryLockouts`, `bruteForceStrategy`, `maxFailureWaitSeconds`, `minimumQuickLoginWaitSeconds`, `waitIncrementSeconds`, `quickLoginCheckMilliSeconds`, `maxDeltaTimeSeconds`, `failureFactor`, `maxSecondaryAuthFailures` | Brute force protection | `core/src/main/java/org/keycloak/representations/idm/RealmRepresentation.java` | default | antigen | done |
 | ADM-REALM-10 | `passwordPolicy`, `otpPolicyType`, `otpPolicyAlgorithm`, `otpPolicyInitialCounter`, `otpPolicyDigits`, `otpPolicyLookAheadWindow`, `otpPolicyPeriod`, `otpPolicyCodeReusable`, `otpSupportedApplications` | Password and OTP policy | `core/src/main/java/org/keycloak/representations/idm/RealmRepresentation.java` | default | antigen | done |
@@ -30,7 +30,7 @@ Every field of `RealmRepresentation` is in one of these rows. The same JSON is t
 | ADM-REALM-20 | `clients`, `clientScopes`, `defaultDefaultClientScopes`, `defaultOptionalClientScopes`, `protocolMappers`, `scopeMappings`, `clientScopeMappings` | Clients | `core/src/main/java/org/keycloak/representations/idm/RealmRepresentation.java` | default | plasma | done |
 | ADM-REALM-21 | `clientProfiles`, `clientPolicies` | Client policies | `core/src/main/java/org/keycloak/representations/idm/RealmRepresentation.java` | default | vein | done |
 | ADM-REALM-22 | `identityProviders`, `identityProviderMappers`, `userFederationProviders`, `userFederationMappers`, `components` | Brokers, federation, key providers | `core/src/main/java/org/keycloak/representations/idm/RealmRepresentation.java` | default | graft | done |
-| ADM-REALM-23 | `organizationsEnabled`, `verifiableCredentialsEnabled`, `scimApiEnabled`, `adminPermissionsEnabled`, `adminPermissionsClient`, `userManagedAccessAllowed` | Switches for optional parts | `core/src/main/java/org/keycloak/representations/idm/RealmRepresentation.java` | default | plasma | missing |
+| ADM-REALM-23 | `organizationsEnabled`, `verifiableCredentialsEnabled`, `scimApiEnabled`, `adminPermissionsEnabled`, `adminPermissionsClient`, `userManagedAccessAllowed` | Switches for optional parts | `core/src/main/java/org/keycloak/representations/idm/RealmRepresentation.java` | default | plasma | done |
 | ADM-REALM-24 | `userCacheEnabled`, `realmCacheEnabled` | Cache switches; accepted and ignored | `core/src/main/java/org/keycloak/representations/idm/RealmRepresentation.java` | deprecated | plasma | missing |
 | ADM-REALM-25 | `privateKey`, `publicKey`, `certificate`, `codeSecret`, `passwordCredentialGrantAllowed`, `requiredCredentials`, `defaultRoles`, `social`, `updateProfileOnInitialSocialLogin`, `socialProviders`, `applicationScopeMappings`, `applications`, `oauthClients`, `clientTemplates` | Fields of old exports that import still reads | `core/src/main/java/org/keycloak/representations/idm/RealmRepresentation.java` | deprecated | serum | missing |
 | ADM-REALM-26 | Attributes with a meaning | `frontendUrl`, `darkMode`, `acr.loa.map`, `acr.uri.map`, `shortVerificationUri`, `parRequestUriLifespan`, `cibaBackchannelTokenDeliveryMode`, `cibaExpiresIn`, `cibaInterval`, `cibaAuthRequestedUserHint`, `allowedProtocolMapperTypesForClientAdministrators`, `client-policies.profiles`, `client-policies.policies` | `server-spi-private/src/main/java/org/keycloak/models/Constants.java` | default | plasma | done |
@@ -152,7 +152,7 @@ A profile is a list of executors. A policy applies profiles to clients that meet
 | ADM-PROF-07 | `oauth-2-1-for-public-client` | OAuth 2.1 | `services/src/main/resources/keycloak-default-client-profiles.json` | default | vein | done |
 | ADM-PROF-08 | `fapi-2-dpop-security-profile` | FAPI 2 with DPoP | `services/src/main/resources/keycloak-default-client-profiles.json` | default | vein | done |
 | ADM-PROF-09 | `fapi-2-dpop-message-signing` | FAPI 2 message signing with DPoP | `services/src/main/resources/keycloak-default-client-profiles.json` | default | vein | done |
-| ADM-PROF-10 | `saml-security-profile` | SAML | `services/src/main/resources/keycloak-default-client-profiles.json` | default | artery | missing |
+| ADM-PROF-10 | `saml-security-profile` | SAML | `services/src/main/resources/keycloak-default-client-profiles.json` | default | artery | done |
 
 ## Authorization services
 
@@ -288,7 +288,7 @@ The six version 1 switches for users, clients and groups return `501` by default
 | ADM-IMP-06 | Partial import | Clients, roles, identity providers and their mappers, groups and users into a realm, with `FAIL`, `SKIP` or `OVERWRITE` | `services/src/main/java/org/keycloak/partialimport/PartialImportManager.java` | default | serum | done |
 | ADM-IMP-07 | Partial export | Realm settings with optional clients and groups; secrets are masked as `**********` | `services/src/main/java/org/keycloak/services/resources/admin/RealmAdminResource.java` | default | serum | done |
 | ADM-IMP-08 | Old exports | Import accepts files of older Keycloak versions and migrates them | `model/storage-private/src/main/java/org/keycloak/storage/datastore/DefaultExportImportManager.java` | default | serum | done |
-| ADM-IMP-09 | Realm data migration | Changes to existing realms at an upgrade, one class for each version | `services/src/main/java/org/keycloak/services/migration/DefaultMigrationProviderFactory.java` | default | marrow | missing |
+| ADM-IMP-09 | Realm data migration | Changes to existing realms at an upgrade, one class for each version | `services/src/main/java/org/keycloak/services/migration/DefaultMigrationProviderFactory.java` | default | marrow | done |
 
 ## Count
 

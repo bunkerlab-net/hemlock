@@ -7,16 +7,16 @@ Authenticators, form actions, required actions, flows, credentials and password 
 
 | ID | Feature | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
-| AUTH-ENG-01 | Flow types | `basic-flow` holds authenticators and subflows, `form-flow` holds form actions, `client-flow` holds client authenticators | `services/src/main/java/org/keycloak/authentication/AuthenticationProcessor.java` | default | antigen | missing |
+| AUTH-ENG-01 | Flow types | `basic-flow` holds authenticators and subflows, `form-flow` holds form actions, `client-flow` holds client authenticators | `services/src/main/java/org/keycloak/authentication/AuthenticationProcessor.java` | default | antigen | done |
 | AUTH-ENG-02 | Requirements | `REQUIRED`, `ALTERNATIVE`, `CONDITIONAL` (subflows only) and `DISABLED`; alternatives are ignored next to a required execution | `services/src/main/java/org/keycloak/authentication/DefaultAuthenticationFlow.java` | default | antigen | done |
 | AUTH-ENG-03 | Priorities | Executions run in ascending `priority`; the admin API raises and lowers them | `services/src/main/java/org/keycloak/authentication/DefaultAuthenticationFlow.java` | default | antigen | done |
 | AUTH-ENG-04 | Try another way | The user can choose among the alternative credentials that they have | `services/src/main/java/org/keycloak/authentication/AuthenticationSelectionResolver.java` | default | antigen | done |
-| AUTH-ENG-05 | Flow bindings | Realm bindings for browser, registration, direct grant, reset credentials, client authentication, docker and first broker login; clients can override browser and direct grant | `server-spi-private/src/main/java/org/keycloak/models/utils/AuthenticationFlowResolver.java` | default | antigen | missing |
+| AUTH-ENG-05 | Flow bindings | Realm bindings for browser, registration, direct grant, reset credentials, client authentication, docker and first broker login; clients can override browser and direct grant | `server-spi-private/src/main/java/org/keycloak/models/utils/AuthenticationFlowResolver.java` | default | antigen | done |
 | AUTH-ENG-06 | Restart and expiry | An expired login restarts from the `KC_RESTART` cookie; a stale page answers with "page has expired" | `services/src/main/java/org/keycloak/services/util/AuthenticationFlowURLHelper.java`, `services/src/main/java/org/keycloak/protocol/RestartLoginCookie.java` | default | antigen | done |
 | AUTH-ENG-07 | Several browser tabs | One root authentication session holds one session for each tab, found by `tab_id`; when one tab logs in, the others continue | `services/src/main/java/org/keycloak/services/managers/AuthenticationSessionManager.java` | default | antigen | done |
 | AUTH-ENG-08 | Level of authentication | `acr_values`, `claims` and the client default select the level; the reached level goes into `acr` | `services/src/main/java/org/keycloak/authentication/authenticators/util/AcrStore.java` | default | antigen | done |
 | AUTH-ENG-09 | Application-initiated actions | `kc_action` runs a required action for a logged-in user, and `kc_action_status` reports `success`, `cancelled` or `error` | `services/src/main/java/org/keycloak/services/managers/AuthenticationManager.java` | default | antigen | done |
-| AUTH-ENG-10 | Re-authentication | `prompt=login`, `max_age` and the action age limit force a new credential | `services/src/main/java/org/keycloak/services/managers/AuthenticationManager.java` | default | antigen | missing |
+| AUTH-ENG-10 | Re-authentication | `prompt=login`, `max_age` and the action age limit force a new credential | `services/src/main/java/org/keycloak/services/managers/AuthenticationManager.java` | default | antigen | done |
 | AUTH-ENG-11 | Remember me | A persistent identity cookie and longer session lifespans | `services/src/main/java/org/keycloak/services/managers/AuthenticationManager.java` | default | antigen | done |
 | AUTH-ENG-12 | Brute force protection | Temporary, permanent, or permanent after temporary lockouts, by user; `linear` or `multiple` wait strategy | `services/src/main/java/org/keycloak/services/managers/DefaultBruteForceProtector.java` | default | antigen | done |
 | AUTH-ENG-13 | Action tokens | Signed, single-use, expiring links in emails, bound to an authentication session where one exists | `services/src/main/java/org/keycloak/authentication/actiontoken/ActionTokenHandler.java` | default | antigen | done |
@@ -27,7 +27,7 @@ Authenticators, form actions, required actions, flows, credentials and password 
 | ID | Provider id | Does | Configuration | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|
 | AUTH-EXE-01 | `auth-cookie` | Accept the SSO cookie |  | `services/src/main/java/org/keycloak/authentication/authenticators/browser/CookieAuthenticatorFactory.java` | default | antigen | done |
-| AUTH-EXE-02 | `auth-username-password-form` | User name and password page; with passkeys on, also offers a passkey |  | `services/src/main/java/org/keycloak/authentication/authenticators/browser/UsernamePasswordFormFactory.java` | default | antigen | missing |
+| AUTH-EXE-02 | `auth-username-password-form` | User name and password page; with passkeys on, also offers a passkey |  | `services/src/main/java/org/keycloak/authentication/authenticators/browser/UsernamePasswordFormFactory.java` | default | antigen | done |
 | AUTH-EXE-03 | `auth-username-form` | User name page |  | `services/src/main/java/org/keycloak/authentication/authenticators/browser/UsernameFormFactory.java` | default | antigen | done |
 | AUTH-EXE-04 | `auth-password-form` | Password page |  | `services/src/main/java/org/keycloak/authentication/authenticators/browser/PasswordFormFactory.java` | default | antigen | done |
 | AUTH-EXE-05 | `auth-otp-form` | One-time code page for TOTP and HOTP |  | `services/src/main/java/org/keycloak/authentication/authenticators/browser/OTPFormAuthenticatorFactory.java` | default | antigen | done |
@@ -206,7 +206,7 @@ The realm field `passwordPolicy` holds them as `id(value) and id(value)`. Severa
 | AUTH-PWD-14 | `forceExpiredPasswordChange` | Days until the user must change the password | `365` | `server-spi-private/src/main/java/org/keycloak/policy/ForceExpiredPasswordPolicyProviderFactory.java` | default | antigen | done |
 | AUTH-PWD-15 | `hashAlgorithm` | Hash algorithm | `argon2` | `server-spi-private/src/main/java/org/keycloak/policy/HashAlgorithmPasswordPolicyProviderFactory.java` | default | antigen | done |
 | AUTH-PWD-16 | `hashIterations` | Hash iterations | `-1`, the algorithm's default | `server-spi-private/src/main/java/org/keycloak/policy/HashIterationsPasswordPolicyProviderFactory.java` | default | antigen | done |
-| AUTH-PWD-17 | `maxAuthAge` | Greatest age in seconds of the login for a password change | `300` | `server-spi-private/src/main/java/org/keycloak/policy/MaxAuthAgePasswordPolicyProviderFactory.java` | default | antigen | missing |
+| AUTH-PWD-17 | `maxAuthAge` | Greatest age in seconds of the login for a password change | `300` | `server-spi-private/src/main/java/org/keycloak/policy/MaxAuthAgePasswordPolicyProviderFactory.java` | default | antigen | done |
 | AUTH-PWD-18 | `recoveryCodesWarningThreshold` | Warn when this many recovery codes are left | `4` | `server-spi-private/src/main/java/org/keycloak/policy/RecoveryCodesWarningThresholdPasswordPolicyProviderFactory.java` | default | antigen | done |
 
 ## Count

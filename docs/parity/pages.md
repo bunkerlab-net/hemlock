@@ -49,12 +49,12 @@ Everything Keycloak shows to people. Templates are FreeMarker files in `themes/s
 | PAGE-LOGIN-41 | `saml-post-form.ftl` | Form that posts a SAML message | `themes/src/main/resources/theme/base/login/saml-post-form.ftl` | default | skin | done |
 | PAGE-LOGIN-42 | `login-oid4vp.ftl` | QR code or link to a wallet | `themes/src/main/resources/theme/keycloak.v2/login/login-oid4vp.ftl` | experimental | skin | missing |
 | PAGE-LOGIN-43 | `oid4vc-credential-offer.ftl` | QR code or link with a credential offer | `themes/src/main/resources/theme/keycloak.v2/login/oid4vc-credential-offer.ftl` | preview | skin | missing |
-| PAGE-LOGIN-44 | `qr-code.ftl` | Shared part: QR code | `themes/src/main/resources/theme/keycloak.v2/login/qr-code.ftl` | default | skin | missing |
+| PAGE-LOGIN-44 | `qr-code.ftl` | Shared part: QR code | `themes/src/main/resources/theme/keycloak.v2/login/qr-code.ftl` | default | skin | done |
 | PAGE-LOGIN-45 | `footer.ftl` | Shared part: footer | `themes/src/main/resources/theme/base/login/footer.ftl` | default | skin | n/a |
-| PAGE-LOGIN-46 | `buttons.ftl` | Shared part: buttons | `themes/src/main/resources/theme/keycloak.v2/login/buttons.ftl` | default | skin | missing |
-| PAGE-LOGIN-47 | `divider.ftl` | Shared part: divider | `themes/src/main/resources/theme/keycloak.v2/login/divider.ftl` | default | skin | missing |
-| PAGE-LOGIN-48 | `field.ftl` | Shared part: input fields | `themes/src/main/resources/theme/keycloak.v2/login/field.ftl` | default | skin | missing |
-| PAGE-LOGIN-49 | `social-providers.ftl` | Shared part: identity provider list | `themes/src/main/resources/theme/keycloak.v2/login/social-providers.ftl` | default | skin | missing |
+| PAGE-LOGIN-46 | `buttons.ftl` | Shared part: buttons | `themes/src/main/resources/theme/keycloak.v2/login/buttons.ftl` | default | skin | done |
+| PAGE-LOGIN-47 | `divider.ftl` | Shared part: divider | `themes/src/main/resources/theme/keycloak.v2/login/divider.ftl` | default | skin | done |
+| PAGE-LOGIN-48 | `field.ftl` | Shared part: input fields | `themes/src/main/resources/theme/keycloak.v2/login/field.ftl` | default | skin | done |
+| PAGE-LOGIN-49 | `social-providers.ftl` | Shared part: identity provider list | `themes/src/main/resources/theme/keycloak.v2/login/social-providers.ftl` | default | skin | done |
 | PAGE-LOGIN-50 | `password-commons.ftl` | Shared part: "sign out from other devices" | `themes/src/main/resources/theme/base/login/password-commons.ftl` | default | skin | done |
 | PAGE-LOGIN-51 | `password-validation.ftl` | Shared part: live check of the password policy | `themes/src/main/resources/theme/keycloak.v2/login/password-validation.ftl` | default | skin | n/a |
 | PAGE-LOGIN-52 | `register-commons.ftl` | Shared part: accept terms | `themes/src/main/resources/theme/base/login/register-commons.ftl` | default | skin | done |
@@ -64,11 +64,11 @@ Everything Keycloak shows to people. Templates are FreeMarker files in `themes/s
 
 | ID | Page | Shows | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
-| PAGE-OTHER-01 | Welcome page | `/`: create the first admin from localhost, or a link to the console | `themes/src/main/resources/theme/keycloak/welcome/index.ftl` | default | skin | missing |
+| PAGE-OTHER-01 | Welcome page | `/`: create the first admin from localhost, or a link to the console | `themes/src/main/resources/theme/keycloak/welcome/index.ftl` | default | skin | done |
 | PAGE-OTHER-02 | Status iframe | `login-status-iframe.html`, checks the session cookie | `services/src/main/resources/org/keycloak/protocol/oidc/endpoints/login-status-iframe.ftl` | default | skin | done |
 | PAGE-OTHER-03 | Third-party cookie check, step 1 | Asks for storage access and sets a test cookie | `services/src/main/resources/org/keycloak/protocol/oidc/endpoints/3p-cookies-step1.html` | default | skin | done |
 | PAGE-OTHER-04 | Third-party cookie check, step 2 | Reports the result with `postMessage` | `services/src/main/resources/org/keycloak/protocol/oidc/endpoints/3p-cookies-step2.html` | default | skin | done |
-| PAGE-OTHER-05 | `form_post` page | Form that posts the authorization response | `services/src/main/java/org/keycloak/protocol/oidc/utils/OIDCRedirectUriBuilder.java` | default | skin | missing |
+| PAGE-OTHER-05 | `form_post` page | Form that posts the authorization response | `services/src/main/java/org/keycloak/protocol/oidc/utils/OIDCRedirectUriBuilder.java` | default | skin | done |
 | PAGE-OTHER-06 | API reference | Scalar in place of Swagger UI, at `/openapi/ui` on the management port, if `openapi-ui-enabled` is on | `quarkus/config-api/src/main/java/org/keycloak/config/OpenApiOptions.java` | default | skin | missing |
 
 ## Scripts in the pages
