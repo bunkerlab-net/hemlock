@@ -31,6 +31,7 @@ if [ "${#packages[@]}" -eq 0 ]; then exit 0; fi
 # others may use the processor at the same time.
 left_out=slow,outside
 if [ -z "${HEMLOCK_TEST_PG_URL:-}" ]; then left_out+=,postgres; fi
+if [ ! -d "${HEMLOCK_KEYCLOAK_SRC:-.tmp/ref/keycloak}" ]; then left_out+=,keycloak; fi
 echo "Leaving out tests with a tag of: $left_out"
 mapfile -t parts < <(scripts/test-parts.sh "${!packages[@]}")
 for part in "${parts[@]}"; do
