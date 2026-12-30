@@ -41,6 +41,17 @@ The public port answers 404 for every management path.
 
 Probes never query the database themselves. A background task checks it and records the result, and the probes read that record, so a stalled database cannot block liveness and make Kubernetes restart healthy replicas.
 
+## Clients that take their time
+
+A client can send a request slowly, or not read its answer, and the server has to keep the bytes until it does. Blood limits each connection: 10 MB for a request, 60 seconds until it has arrived, and 2 minutes to read an answer. All public ports together have two limits of their own, in `packages/heart/src/congestion.blood`:
+
+- **64 MB** for requests that are not complete and answers that wait. Above it, the connection goes that kept the most for the longest time without moving on. If all of them have just begun, the one that came last goes. A client that moves on, however slowly, is the last to be chosen. An answer of more than 16 MB counts for 16 MB, because only an administrator can get one, so a large export can always leave.
+- **8,192 connections**. A new one takes the place of the one that did nothing for the longest time.
+
+A file that is the same for everybody belongs in a `File` of `packages/heart/src/drip.blood`. The server has it in memory once. If it is longer than 128 KB, it leaves in pieces of 16 KB, and a client that does not read holds up to 80 KB of it. Such an answer has no `Content-Length`, and the connection closes after it, because Blood sends answers in pieces only that way. It may take as long as it needs, if the client reads something every 2 minutes. A packaged file without gzip is unpacked once, when somebody first asks for it so.
+
+`hemlock_client_bytes` in the metrics is what the server keeps for its clients now, and `hemlock_connections_closed_total` counts the connections that had to go.
+
 ## Endpoints
 
 A package declares its endpoints as a table and answers them with one function. It depends on `aorta` and never on `heart`:

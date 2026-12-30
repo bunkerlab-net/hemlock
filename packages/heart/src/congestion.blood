@@ -1,0 +1,246 @@
+/// What clients make the server keep in memory: requests that have arrived in part, and answers that nobody reads.
+///
+/// Blood limits each connection by itself, and all public ports share one limit here, so that everything together fits
+/// into the memory. Above it, a connection has to go, and first the one that kept the most for the longest time
+/// without moving on. A slow client that does move on is hardly ever that one.
+namespace heart
+
+/// What all clients together may make the server keep. The Helm chart gives a pod 256 MB, and the server needs up to
+/// 100 MB of it for its own work.
+const MAX_CROWD: u64 = 67_108_864
+/// Nobody counts for more, because only an administrator can get a longer answer. So the export of a large realm can
+/// leave, whatever its size.
+priv const MAX_SHARE: u64 = 16_777_216
+/// It does not help to close somebody who keeps less.
+priv const SMALL: u64 = 8_192
+/// Who moves this many bytes counts as new.
+priv const PROGRESS: u64 = 16_384
+/// How long somebody stands still before others come first.
+priv const PATIENCE_NS: u64 = 1_000_000_000
+/// The open connections of all public ports. When there are more, the one that did nothing for the longest time goes.
+const MAX_GUESTS: u64 = 8_192
+
+@derive(Copy)
+priv struct Guest {
+    is_open: bool = false,
+    /// The connection is encrypted. Blood then queues bytes where the socket layer does not see them.
+    is_sealed: bool = false,
+    /// What arrived since the last answer.
+    received: u64 = 0,
+    /// What the socket did not take yet.
+    unsent: u64 = 0,
+    /// What was answered on an encrypted connection since the socket took everything.
+    queued: u64 = 0,
+    /// When the client last moved on, and how many bytes went either way since then.
+    since: u64 = 0,
+    moved: u64 = 0,
+    /// A worker has the request. Closing the connection would not free it.
+    is_served: bool = false,
+}
+
+priv fn Guest.weight(g: Guest) -> u64 {
+    if g.is_open { std.num.min(g.received + std.num.max(g.unsent, g.queued), MAX_SHARE) } else { 0 }
+}
+
+priv fn Guest.move_on(mut g: Guest, bytes: u64, now: u64) {
+    g.moved += bytes
+    if g.moved >= PROGRESS { g.moved = 0; g.since = now }
+}
+
+/// Everybody who is connected, by socket.
+struct Crowd {
+    guests: Vec<Guest> = [],
+    /// All together may weigh this much.
+    most: u64 = MAX_CROWD,
+    /// The weight of all together.
+    weight: u64 = 0,
+    count: u64 = 0,
+}
+
+priv fn Crowd.guest(c: Crowd, fd: i32) -> Guest { c.guests.get_cloned(fd.to_u64()) ?? Guest {} }
+
+priv fn Crowd.put(mut c: Crowd, fd: i32, next: Guest) {
+    let index = fd.to_u64()
+    if index >= c.guests.len() {
+        c.guests.reserve(index + 1 - c.guests.len())
+        while c.guests.len() <= index { c.guests.push(Guest {}) }
+    }
+    let last = c.guests[index]
+    c.weight = c.weight - last.weight() + next.weight()
+    if last.is_open { c.count -= 1 }
+    if next.is_open { c.count += 1 }
+    c.guests[index] = next
+}
+
+fn Crowd.enter(mut c: Crowd, fd: i32, is_sealed: bool, now: u64) { c.put(fd, Guest { is_open: true, is_sealed, since: now }) }
+
+fn Crowd.leave(mut c: Crowd, fd: i32) { c.put(fd, Guest {}) }
+
+fn Crowd.receive(mut c: Crowd, fd: i32, bytes: u64, now: u64) {
+    let own = c.guest(fd)
+    if !own.is_open { return }
+    if own.weight() == 0 { own.since = now; own.moved = 0 }
+    own.received += bytes
+    own.move_on(bytes, now)
+    c.put(fd, own)
+}
+
+/// The socket took `bytes`, and `left` have to wait.
+fn Crowd.send(mut c: Crowd, fd: i32, bytes: u64, left: u64, now: u64) {
+    let own = c.guest(fd)
+    if !own.is_open { return }
+    if own.unsent == 0 || left == 0 { own.since = now; own.moved = 0 }
+    own.unsent = left
+    if left == 0 { own.queued = 0 }
+    own.move_on(bytes, now)
+    c.put(fd, own)
+}
+
+/// Bytes of an answer wait for the socket. Without encryption, [[Crowd.send]] sees them itself.
+fn Crowd.queue(mut c: Crowd, fd: i32, bytes: u64) {
+    let own = c.guest(fd)
+    if !own.is_open || !own.is_sealed { return }
+    own.queued += bytes
+    c.put(fd, own)
+}
+
+/// A worker begins with the request of `fd`.
+fn Crowd.serve(mut c: Crowd, fd: i32) {
+    let own = c.guest(fd)
+    if own.is_open { c.put(fd, Guest { is_served: true, ..own }) }
+}
+
+/// The answer to `fd` begins, so nothing is left of its request.
+fn Crowd.answer(mut c: Crowd, fd: i32, now: u64) {
+    let own = c.guest(fd)
+    if own.is_open { c.put(fd, Guest { is_served: false, received: 0, since: now, moved: 0, ..own }) }
+}
+
+/// Who has kept the most for the longest time.
+priv fn Crowd.heaviest(c: Crowd, now: u64) -> Option<i32> {
+    let found: Option<i32> = .None
+    let most: f64 = 0.0
+    for i in 0..c.guests.len() {
+        let own = c.guests[i]
+        let waited = now.saturating_sub(own.since)
+        if own.is_served || own.weight() <= SMALL || waited < PATIENCE_NS { continue }
+        let burden = own.weight().to_f64() * waited.to_f64()
+        if burden > most { most = burden; found = .Some(i.to_i32()) }
+    }
+    found
+}
+
+/// Who has done nothing for the longest time.
+priv fn Crowd.quietest(c: Crowd) -> Option<i32> {
+    let found: Option<i32> = .None
+    let first = std.u64.MAX
+    for i in 0..c.guests.len() {
+        let own = c.guests[i]
+        if own.is_open && !own.is_served && own.since < first { first = own.since; found = .Some(i.to_i32()) }
+    }
+    found
+}
+
+/// Who has to go now, so that the rest has room. `fd` made the server keep more.
+fn Crowd.surplus(mut c: Crowd, fd: i32, now: u64) -> Vec<i32> {
+    let out: Vec<i32> = []
+    while c.count > MAX_GUESTS {
+        let .Some(quiet) = c.quietest() else { break }
+        out.push(quiet)
+        c.leave(quiet)
+    }
+    while c.weight > c.most {
+        let .Some(heavy) = c.heaviest(now) else { break }
+        out.push(heavy)
+        c.leave(heavy)
+    }
+    // Everybody else moves on, so whoever comes last has to go.
+    let own = c.guest(fd)
+    if c.weight > c.most && !own.is_served && own.weight() > SMALL { out.push(fd); c.leave(fd) }
+    out
+}
+
+/// The clients of all public ports.
+pub struct Congestion {
+    priv most: u64,
+    priv crowd: std.sync.Mutex<Crowd>,
+}
+
+/// `most` is what the server keeps for all of them together, in bytes.
+pub fn Congestion.new(most: u64) -> Congestion { Congestion { most, crowd: std.sync.Mutex.new(Crowd { most }) } }
+
+pub fn Congestion.close(move c: Congestion) {
+    let Congestion { crowd, .. } = move c
+    let _ = std.sync.Mutex.into_inner(move crowd)
+}
+
+fn Congestion.answer(c: Congestion, fd: i32, now: u64) { c.crowd.with { mut all => all.answer(fd, now) } }
+
+fn Congestion.serve(c: Congestion, fd: i32) { c.crowd.with { mut all => all.serve(fd) } }
+
+fn Congestion.queue(c: Congestion, fd: i32, bytes: u64) { c.crowd.with { mut all => all.queue(fd, bytes) } }
+
+/// Ends the connections of those who have to go, and returns whether `fd` can stay. The listener notices the end and
+/// frees what it kept. This happens under the lock, so no socket can have a new owner by then.
+priv fn Congestion.relieve(c: Congestion, fd: i32, now: u64) -> bool needs { std.os.Libc, pulse.Vitals } {
+    let (gone, stays) = c.crowd.with { mut all =>
+        let gone = all.surplus(fd, now)
+        for one in gone { let _ = (try std.os.Libc.shutdown(one, SHUT_BOTH)).ok() }
+        (gone.len(), !gone.contains(fd))
+    }
+    if gone > 0 { pulse.Vitals.turned_away(gone) }
+    stays
+}
+
+/// Whether `fd` can stay, now that all clients weigh `weight`.
+priv fn Congestion.allows(c: Congestion, fd: i32, weight: u64, now: u64) -> bool needs { std.os.Libc, pulse.Vitals } {
+    pulse.Vitals.clients_keep(weight)
+    weight <= c.most || c.relieve(fd, now)
+}
+
+/// `SHUT_RDWR`, which is the same everywhere.
+priv const SHUT_BOTH: i32 = 2
+
+/// Counts what each connection of a public listener keeps, and closes some when it is too much.
+pub layer Weir(congestion: Congestion, is_sealed: bool): std.sys.Net needs { std.sys.Net, std.sys.Clock, std.os.Libc, pulse.Vitals } {
+    fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        let fd = std.sys.Net.accept_nonblocking(listener)?
+        let raw = fd.borrow().raw_fd()
+        let now = std.sys.Clock.now()
+        congestion.crowd.with { mut all => all.enter(raw, is_sealed, now) }
+        let _ = congestion.relieve(raw, now)
+        move fd
+    }
+
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        let got = std.sys.Net.recv_upto(fd, mut into, max_bytes)?
+        if got == 0 { return 0 }
+        let raw = fd.borrow().raw_fd()
+        let now = std.sys.Clock.now()
+        let weight = congestion.crowd.with { mut all => all.receive(raw, got, now); all.weight }
+        if !congestion.allows(raw, weight, now) { fail too_much() }
+        got
+    }
+
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        let raw = fd.borrow().raw_fd()
+        let all_bytes = tx.len().saturating_sub(from)
+        let trouble: Option<std.sys.IoError> = .None
+        let sent = std.sys.Net.send_from(fd, tx, from) catch { problem => { trouble = .Some(problem); 0 } }
+        let now = std.sys.Clock.now()
+        let weight = congestion.crowd.with { mut all => all.send(raw, sent, all_bytes.saturating_sub(sent), now); all.weight }
+        if !congestion.allows(raw, weight, now) { fail too_much() }
+        if trouble is .Some(problem) { fail problem.clone() }
+        sent
+    }
+
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let raw = fd.borrow().raw_fd()
+        pulse.Vitals.clients_keep(congestion.crowd.with { mut all => all.leave(raw); all.weight })
+        std.sys.Net.close(move fd)?
+    }
+
+    ..
+}
+
+priv fn too_much() -> std.sys.IoError { std.sys.io(.Invalid, "the clients make the server keep too much") }

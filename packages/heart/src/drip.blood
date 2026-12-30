@@ -1,0 +1,107 @@
+/// Files that the server has in memory once, however many clients download them.
+///
+/// Blood keeps an answer until its client has read all of it, a copy for each client. So a larger file leaves in
+/// pieces: the next one is copied when the client has room for it. Blood sends such an answer without a length, and
+/// closes the connection after it.
+namespace heart
+
+/// A longer file leaves in pieces. A client that reads nothing makes the server keep about as much in either case.
+const LARGE: u64 = 131_072
+priv const PIECE: u64 = 16_384
+
+@derive(Eq, Show)
+struct File {
+    name: str,
+    body: Vec<u8>,
+    /// `body` is compressed with gzip.
+    is_packed: bool = false,
+    /// The length without compression.
+    length: u64,
+}
+
+fn File.of_text(name: str, text: str) -> File { File { name: name.clone(), body: std.bytes.of_str(text), length: text.len() } }
+
+/// Reads a file that is compressed and written in Base64.
+fn File.packed(name: str, length: u64, pieces: [str]) -> File fails { Arrest } {
+    let body: Vec<u8> = []
+    for part in pieces {
+        let bytes = std.enc.base64_decode_vec(part, .Standard) catch { _ => fail Arrest { message: "Invalid packed file: $name" } }
+        std.Vec.append_move(mut body, move bytes)
+    }
+    File { name: name.clone(), body: move body, is_packed: true, length }
+}
+
+fn File.unpack(file: File) -> Vec<u8> fails { std.compress.gzip.Error } {
+    let result = std.Vec.with_capacity<u8>(file.length)
+    let decoder = std.compress.gzip.Decoder.new()
+    let _ = decoder.push_bounded(file.body, file.length, mut result)?
+    let _ = decoder.finish(mut result)?
+    result
+}
+
+/// The answer with the file at `index` of all files. `gzip` says that the client can unpack it.
+fn File.reply(file: File, index: u64, gzip: bool) -> aorta.Reply fails { aorta.Fault } {
+    let is_packed = gzip && file.is_packed
+    let reply = aorta.Reply.empty(200)
+    let size = if is_packed { file.body.len() } else { file.length }
+    if size > LARGE {
+        reply.body = .SizedEmpty(size)
+        reply.flight = .Some(http.FlightId.new(index * 2 + if is_packed { 1 } else { 0 }))
+    } else {
+        reply.body = .Bytes(if is_packed || !file.is_packed { file.body.clone() } else { file.unpack() catch { _ => fail aorta.Fault.internal() } })
+    }
+    if file.is_packed { let _ = reply.headers.set("Vary", "Accept-Encoding") }
+    if is_packed { let _ = reply.headers.set("Content-Encoding", "gzip") }
+    reply
+}
+
+/// What leaves for a reply: the whole answer, or its head and then the pieces.
+fn outcome_of(move response: http.Response, flight: Option<http.FlightId>, method: http.Method) -> http.Outcome {
+    let .Some(id) = flight else { return .Reply(move response) }
+    if method is .Head { return .Reply(move response) }
+    let headers = http.ClientHeaders.new()
+    headers.set("Content-Type", response.content_type) ?? ()
+    for line in response.headers.split("\r\n") {
+        if (try std.text.split_once(line, ": ")) is .Ok(pair) { headers.append(pair.before, pair.after) ?? () }
+    }
+    .Pull { head: http.ResponseHead { status: response.status, headers: move headers }, flight: id }
+}
+
+/// The downloads of one listener.
+struct Drip {
+    /// How much of its file each request has got.
+    flights: Map<u64, u64> = Map.new(),
+    /// Files that somebody wanted without compression, by their place among all files.
+    unpacked: Map<u64, Vec<u8>> = Map.new(),
+}
+
+/// The next piece for `request`.
+fn Drip.next(mut d: Drip, files: Vec<File>, request: u64, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+    let index = flight.raw() / 2
+    let .Some(file) = files.get_view(index) else { return .Abort }
+    let is_stored = flight.raw() % 2 == 1 || !file.is_packed
+    if !is_stored && !d.unpacked.contains(index) {
+        let .Ok(body) = try file.unpack() else { return .Abort }
+        d.unpacked.insert(index, move body)
+    }
+    let from = d.flights.lookup(request) ?? 0
+    let end = if is_stored { pour(file.body, from, mut out) } else if d.unpacked.get_view(index) is .Some(body) { pour(body.view_of(), from, mut out) } else { return .Abort }
+    if end {
+        d.end(request)
+        return .Done
+    }
+    d.flights.insert(request, from + PIECE)
+    .More
+}
+
+/// Copies a piece of `body`, and returns whether it was the last one.
+priv fn pour(body: [u8], from: u64, mut out: std.bytes.Bytes) -> bool {
+    let to = std.num.min(from + PIECE, body.len())
+    if from < to { out.push_bytes(body[from..to]) }
+    to == body.len()
+}
+
+/// The request got its answer, or its client left.
+fn Drip.end(mut d: Drip, request: u64) { let _ = d.flights.remove(request) }
+
+fn stop_drip(move drip: std.sync.Mutex<Drip>) { let _ = std.sync.Mutex.into_inner(move drip) }

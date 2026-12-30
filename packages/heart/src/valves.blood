@@ -129,10 +129,13 @@ priv fn inspect(doorway: Doorway, journal: Option<Journal>, meta: http.RequestMe
     .Proceed
 }
 
-/// A public listener. Workers answer the routes of `taps`, and everything else ends here.
-pub layer PublicValves(doorway: Doorway, taps: Vec<Tap>, reflexes: Vec<aorta.Route>, journal: Option<Journal>): http.Exchange
+/// A public listener. Workers answer the routes of `taps`, and everything else ends here. `files` leave in pieces.
+pub layer PublicValves(doorway: Doorway, taps: Vec<Tap>, reflexes: Vec<aorta.Route>, journal: Option<Journal>, files: Vec<File>, congestion: Congestion): http.Exchange
     needs { pulse.Vitals, Antechamber, std.sys.Clock, std.Log }
 {
+    let drip: std.sync.Mutex<Drip> = std.sync.Mutex.new(Drip {})
+    defer stop_drip(move drip)
+
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         for i in 0..reflexes.len() { open_route(mut b, taps.len() + i, reflexes[i], http.BodyPlan.Discard)? }
         if doorway.site.root != "/" { b.push_prefix(doorway.site.root)? }
@@ -157,11 +160,22 @@ pub layer PublicValves(doorway: Doorway, taps: Vec<Tap>, reflexes: Vec<aorta.Rou
             else if long is .Some(whole) { unmatched(doorway.site.root, whole, meta.match_status) }
             else { unmatched(doorway.site.root, req, meta.match_status) }
         if journal is .Some(_) { Antechamber.measured(meta.conn_id.raw(), meta.request_id, answer.body.len(), .None) }
+        if Antechamber.socket_of(meta.conn_id.raw()) is .Some(fd) { congestion.queue(fd, answer.body.len()) }
         http.Outcome.Reply(move answer)
     }
 
+    fn pull(meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        let step = drip.with { mut d => d.next(files, meta.request_id, flight, mut out) }
+        if Antechamber.socket_of(meta.conn_id.raw()) is .Some(fd) { congestion.queue(fd, out.len()) }
+        step
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) { drip.with { mut d => d.end(meta.request_id) } }
+
     fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
-        let elapsed = std.sys.Clock.now().saturating_sub(meta.start_ns)
+        let now = std.sys.Clock.now()
+        if Antechamber.socket_of(meta.conn_id.raw()) is .Some(fd) { congestion.answer(fd, now) }
+        let elapsed = now.saturating_sub(meta.start_ns)
         if tap_of(taps, meta.route_id) is .Some(tap) {
             pulse.Vitals.request_finished(tap.route.method.name(), tap.route.pattern, head.status, elapsed)
         } else if reflex_of(taps, reflexes, meta.route_id) is .Some(route) {
@@ -217,7 +231,10 @@ priv fn wants_json(req: http.Request) -> bool {
 }
 
 /// The private management listener. It reads recorded state only, so it can always answer.
-pub layer ManagementValves(root: str, routes: Vec<aorta.Route>, leaflet: Leaflet): http.Exchange needs { pulse.Vitals, pulse.Tracer, std.Log } {
+pub layer ManagementValves(root: str, routes: Vec<aorta.Route>, leaflet: Leaflet): http.Exchange needs { pulse.Vitals, pulse.Tracer } {
+    let drip: std.sync.Mutex<Drip> = std.sync.Mutex.new(Drip {})
+    defer stop_drip(move drip)
+
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         if root != "/" { b.push_prefix(root)? }
         for i in 0..routes.len() { open_route(mut b, i, routes[i], http.BodyPlan.Discard)? }
@@ -233,15 +250,17 @@ pub layer ManagementValves(root: str, routes: Vec<aorta.Route>, leaflet: Leaflet
             LIVE => probe([]),
             METRICS => http.Response.text(200, "${pulse.Vitals.scrape()}${pulse.Tracer.scrape()}").with_content_type("text/plain; version=0.0.4; charset=utf-8"),
             OPENAPI | OPENAPI_FULL => {
-                let json = wants_json(req)
-                let text = if route.id == OPENAPI && leaflet.client_v2 is .Some(profile) {
-                    if json { profile.0.clone() } else { profile.1.clone() }
-                } else if json { leaflet.json.clone() } else { leaflet.yaml.clone() }
-                http.Response.text(200, move text).with_content_type(if json { "application/json;charset=UTF-8" } else { "application/yaml;charset=UTF-8" })
+                let ending = if wants_json(req) { "json" } else { "yaml" }
+                let name = if route.id == OPENAPI && leaflet.has("client.$ending") { "client.$ending" } else { "openapi.$ending" }
+                return leaflet.answer(name, "application/$ending;charset=UTF-8", req)
             },
             OPENAPI_UI => api_reference(std.text.from_utf8_lossy(req.path()).ends_with("/"), leaflet),
-            SCALAR => scalar_script(leaflet, gzip_allowed(req.header("Accept-Encoding") ?? "")),
+            SCALAR => return leaflet.answer("scalar.js", "text/javascript;charset=utf-8", req),
             _ => http.Response.status(404),
         })
     }
+
+    fn pull(meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep { drip.with { mut d => d.next(leaflet.files, meta.request_id, flight, mut out) } }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) { drip.with { mut d => d.end(meta.request_id) } }
 }

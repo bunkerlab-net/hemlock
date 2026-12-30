@@ -319,6 +319,8 @@ The operator's ServiceMonitor describes Hemlock's HTTP listener. For strict mutu
 
 Alert on `hemlock_restarts_total`. It counts how often the server stopped by a fault and was started again inside its container. Kubernetes doesn't count these restarts. The log has an error for each one, and every one is a mistake in Hemlock, so please report it.
 
+Look at `hemlock_connections_closed_total` too. It grows when clients together make a replica keep more than 64 MB of requests and answers that they send or read too slowly, or open more than 8,192 connections. The replica then closes those that stand still, and goes on. If it grows without an attack, add replicas.
+
 ### Count logins and other events
 
 Set `HEMLOCK_EVENT_METRICS_USER_ENABLED=true` to count user events in `keycloak_user_events_total`, as Keycloak does. `HEMLOCK_EVENT_METRICS_USER_TAGS` takes the labels `realm`, `idp` and `clientId`, and `HEMLOCK_EVENT_METRICS_USER_EVENTS` limits the events, for example `login,logout`. Each combination of labels is a series of its own, so add `clientId` only if you have few clients. A replica keeps at most 10,000 series. After that it counts events with a new combination only in `hemlock_user_events_uncounted_total`. If that number grows, take a label away.

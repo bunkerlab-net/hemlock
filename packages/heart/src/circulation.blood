@@ -110,9 +110,15 @@ pub struct Listener {
     scheme: aorta.Scheme,
 }
 
+/// How long a client may take to read an answer that keeps the connection open. With 100 kB each second, this is
+/// enough for a list with 40,000 users.
+priv const WRITE_LIMIT_MS: u64 = 120_000
+
 pub fn Listener.bind(addr: u32, port: u16, drain_ms: u64) -> Listener needs { std.sys.Net } fails { Arrest } {
-    let limits = http.Config { max_body: aorta.MAX_BODY }
-    let (server, handle) = http.BoundServer.bind(http.ServerConfig { addr, port, drain_ms, config: limits }) catch {
+    let limits = http.Config { max_body: aorta.MAX_BODY, write_ms: WRITE_LIMIT_MS }
+    // The weir closes a quiet connection when there are too many. Blood only refuses new ones.
+    let config = http.ServerConfig { addr, port, drain_ms, config: limits, max_conns: 2 * MAX_GUESTS }
+    let (server, handle) = http.BoundServer.bind(move config) catch {
         std.sys.IoError { kind, .. } => fail Arrest { message: "could not listen on port $port: $kind" },
     }
     let berth = std.sync.Channel.new<http.BoundServer>(1)
@@ -236,6 +242,8 @@ pub struct Plan {
     pub replica: str,
     pub workers: u64,
     pub max_queued: u64,
+    /// What the server keeps for all clients together, in bytes.
+    pub max_kept: u64 = MAX_CROWD,
     pub management_root: str,
     pub management_routes: Vec<aorta.Route>,
     pub leaflet: Leaflet,
@@ -248,7 +256,7 @@ pub struct Plan {
 }
 
 /// Serves one public listener with its own workers. Returns why it stopped, or `""`.
-priv fn serve_public(gate: Option<Listener>, pool: http.WorkerPool, plan: Plan) -> str
+priv fn serve_public(gate: Option<Listener>, pool: http.WorkerPool, plan: Plan, consoles: Consoles, congestion: Congestion) -> str
     needs {
         http.SseHub, Chamber, pulse.Vitals, std.Log, std.tasks.Tasks, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock,
         std.sys.Random, pulse.Tracer, tls.Tls,
@@ -258,10 +266,11 @@ priv fn serve_public(gate: Option<Listener>, pool: http.WorkerPool, plan: Plan) 
     let doorway = Doorway { site: plan.site.clone(), scheme: listener.scheme, stamp: "${plan.replica}-${listener.scheme.text()}", chart: plan.chart.clone() }
     provide { Antechamber.Live, http.WorkerLane.FromPool(pool) } {
         scope {
-            let working = fork { provide { Capillaries(doorway, plan.taps) } { pool.run() } }
+            let working = fork { provide { Capillaries(doorway, plan.taps, congestion) } { pool.run() } }
             // Switches and no other layers, because Blood compiles the whole server below them once for each combination.
             let fault = provide {
-                PublicValves(doorway, plan.taps, plan.reflexes, plan.access_log), Usher, Herald, Greeter(plan.proxy_protocol), Shunt(listener.scheme == .Http),
+                PublicValves(doorway, plan.taps, plan.reflexes, plan.access_log, consoles.files, congestion), Usher, Herald(congestion),
+                Weir(congestion, listener.scheme == .Https), Greeter(plan.proxy_protocol), Shunt(listener.scheme == .Http),
             } { listener.run() }
             pool.close()
             working.join_ok()
@@ -289,7 +298,7 @@ priv fn tell_clients() needs { vein.farewell.Herald, cannula.Cannula, pulse.Vita
 }
 
 /// Serves on bound listeners, then shuts down in the order `docs/architecture.md` describes.
-priv fn circulate_on(gates: Gates, plan: Plan)
+priv fn circulate_on(gates: Gates, plan: Plan, consoles: Consoles)
     needs {
         http.SseHub, Chamber, DatabaseProbe, StopRequest, pulse.Vitals, std.Log, std.tasks.Tasks, std.os.Libc,
         std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, pulse.Tracer, cannula.Cannula, vein.farewell.Herald, tls.Tls,
@@ -300,6 +309,8 @@ priv fn circulate_on(gates: Gates, plan: Plan)
     defer plain_pool.release()
     let sealed_pool = open_workers(plan)?
     defer sealed_pool.release()
+    let congestion = Congestion.new(plan.max_kept)
+    defer Congestion.close(move congestion)
     let halt = Halt.new()
     defer Halt.close(move halt)
     let doomed = Halt.new()
@@ -319,8 +330,8 @@ priv fn circulate_on(gates: Gates, plan: Plan)
         let finding = fork { find_hosts() }
         let sending = fork { if plan.collector is .Some(collector) { cannula.deliver(collector) } }
         let telling = fork { tell_clients() }
-        let plain = fork { serve_public(gates.plain, plain_pool, plan) }
-        let sealed = fork { serve_public(gates.sealed, sealed_pool, plan) }
+        let plain = fork { serve_public(gates.plain, plain_pool, plan, consoles, congestion) }
+        let sealed = fork { serve_public(gates.sealed, sealed_pool, plan, consoles, congestion) }
         std.Log.info("hemlock is serving", [
             .Uint("server.port", port_of(gates.plain)),
             .Uint("hemlock.https.port", port_of(gates.sealed)),
@@ -404,12 +415,13 @@ pub fn circulate(config: Config)
     let taps = open_taps(config.genotype, config.hostname_debug)
     let client_v2 = config.genotype.on.contains(.ClientAdminApiV2)
     let management_routes = management_routes(ManagementOffer { health: config.health_enabled, metrics: config.metrics_enabled, openapi: config.openapi_enabled, openapi_ui: config.openapi_ui_enabled, client_v2 })
-    let leaflet = if config.openapi_enabled { Leaflet.new() } else { Leaflet { yaml: "", json: "" } }
+    let leaflet = if config.openapi_enabled { Leaflet.new() } else { Leaflet {} }
     if config.openapi_enabled && client_v2 {
         let profile = serum.client_openapi() catch { std.json.Bad { .. } => fail Arrest { message: "Invalid Client Admin API description" } }
-        leaflet.client_v2 = .Some((profile.encode(), aorta.to_yaml(profile)))
+        leaflet.files.push(File.of_text("client.json", profile.encode()))
+        leaflet.files.push(File.of_text("client.yaml", aorta.to_yaml(profile)))
     }
-    if config.openapi_ui_enabled { leaflet.scalar = .Some(scalar_bundle()?) }
+    if config.openapi_ui_enabled { leaflet.files.push(scalar_bundle()?) }
     circulate_on(gates, Plan {
         site: config.site.clone(),
         schedule: config.schedule,
@@ -428,7 +440,7 @@ pub fn circulate(config: Config)
         shutdown_limit_ms: config.shutdown_delay_ms + config.shutdown_timeout_ms + SHUTDOWN_SLACK_MS,
         chart: config.scroll.chart.clone(),
         collector: if config.tracing is .Some(tracing) { .Some(tracing.collector.clone()) } else { .None },
-    })?
+    }, config.workings.consoles)?
 }
 
 priv fn open_gates(config: Config) -> Gates needs { std.sys.Fs, std.sys.Net, tls.Tls } fails { Arrest } {

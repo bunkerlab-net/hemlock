@@ -7,6 +7,8 @@ priv const SLOW: u32 = 3
 priv const CALL: u32 = 4
 /// Answers with more than Blood takes from a worker by default.
 priv const LONG: u32 = 5
+/// Answers with a file that leaves in pieces.
+priv const FILE: u32 = 6
 
 /// Endpoints of a package that exists only in these tests.
 priv fn probe_taps() -> Vec<Tap> {
@@ -17,6 +19,7 @@ priv fn probe_taps() -> Vec<Tap> {
         aorta.Route { id: SLOW, method: .Get, pattern: "/slow" },
         aorta.Route { id: CALL, method: .Get, pattern: "/call/{port}" },
         aorta.Route { id: LONG, method: .Get, pattern: "/long" },
+        aorta.Route { id: FILE, method: .Get, pattern: "/file" },
     ])
     all
 }
@@ -36,6 +39,7 @@ priv fn probe_answer(visit: aorta.Visit) -> aorta.Reply needs { sql.Db, cannula.
         }
         SLOW => { pause(600); aorta.Reply.text(200, "finished") }
         LONG => aorta.Reply.text(200, "a".repeat(17_000_000)),
+        FILE => long_file().reply(0, false)?,
         CALL => {
             let sum = sql"SELECT 40 + 2".scalar<i64>() ?? 0
             let request = cannula.Request.get("http://127.0.0.1:${visit.param(0) ?? ""}/health/live?code=hunter2").from_administrator()
@@ -194,7 +198,8 @@ fn open_site() -> aorta.Site fails { aorta.Refusal } {
 fn plan(site: aorta.Site) -> Plan {
     Plan {
         site: site.clone(), founding: Founding { bootstrap: stem.Bootstrap {}, features: stem.Features {} }, taps: probe_taps(), reflexes: reflexes(), access_log: .None, proxy_protocol: false, replica: "test", workers: 2, max_queued: 64,
-        management_root: site.root.clone(), management_routes: management_routes(ManagementOffer { health: true, metrics: true, openapi: true }), leaflet: Leaflet { yaml: "openapi: x\n", json: "{}" }, shutdown_delay_ms: 0, shutdown_limit_ms: 10_000,
+        management_root: site.root.clone(), management_routes: management_routes(ManagementOffer { health: true, metrics: true, openapi: true }),
+        leaflet: Leaflet { files: [File.of_text("openapi.yaml", "openapi: x\n"), File.of_text("openapi.json", "{}")] }, shutdown_delay_ms: 0, shutdown_limit_ms: 10_000,
     }
 }
 
@@ -219,6 +224,14 @@ priv fn serving_with<T>(plan: Plan, probe: str, visit: |u16, u16, std.sync.Share
     needs { std.sys.Host, std.os.Libc, std.tasks.Tasks, std.Log, Chamber, DatabaseProbe, pulse.Tracer, cannula.Cannula, tls.Tls }
     fails { metrics.Error, Arrest }
 {
+    serving_files(plan, Consoles {}, probe, visit)?
+}
+
+/// [[serving_with]] that also offers files.
+priv fn serving_files<T>(plan: Plan, consoles: Consoles, probe: str, visit: |u16, u16, std.sync.Shared<std.sync.Atomic<bool>>| -> T) -> T
+    needs { std.sys.Host, std.os.Libc, std.tasks.Tasks, std.Log, Chamber, DatabaseProbe, pulse.Tracer, cannula.Cannula, tls.Tls }
+    fails { metrics.Error, Arrest }
+{
     provide { http.SseHub.None, pulse.Vitals.Live([], pulse.EventMeter {}), vein.farewell.Herald.Live } {
         let stop = std.sync.Shared.new_atomic<bool>(false)
         defer std.sync.Shared.release_atomic(move stop)
@@ -233,7 +246,7 @@ priv fn serving_with<T>(plan: Plan, probe: str, visit: |u16, u16, std.sync.Share
                 visit(public_port, management_port, stop)
             }
             let outcome = provide { StopOnFlag(stop) } {
-                try { circulate_on(gates, plan)?; "" } catch {
+                try { circulate_on(gates, plan, consoles)?; "" } catch {
                     Arrest { message } => message,
                     http.WorkerLimitExceeded { .. } => "too many workers",
                 }
@@ -243,6 +256,59 @@ priv fn serving_with<T>(plan: Plan, probe: str, visit: |u16, u16, std.sync.Share
         if !outcome.is_empty() { fail Arrest { message: outcome } }
         seen
     }
+}
+
+/// Longer than what the system keeps for a connection.
+priv fn long_file() -> File { File.of_text("long.txt", "0123456789abcdef".repeat(524_288)) }
+
+/// Asks for `path` and reads nothing.
+priv fn only_ask(port: u16, path: str) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 10, nsec: 0 }))?
+    std.sys.Net.send(fd, std.bytes.of_str("GET $path HTTP/1.1\r\nHost: a.example\r\n\r\n")) ?? ()
+    move fd
+}
+
+/// The value of a metric without labels.
+priv fn metric(management: u16, name: str) -> u64 needs { std.sys.Net } {
+    for line in body_of(ask(management, "GET /metrics", "")).split("\n") { if line.starts_with("$name ") { return std.num.parse_u64(line[name.len() + 1..]) ?? 0 } }
+    0
+}
+
+test "clients that do not read a long file make the server keep pieces of it only" {
+    let seen = provide { std.sys.Host, tls.Unaudited, std.os.Libc, std.tasks.PoolTasks, std.Log.Null, ProbeDatabase(true), pulse.Tracer.Off, cannula.Cannula.Off } { provide { ProbeChamber } {
+        serving_files(plan(open_site()?), Consoles { files: [long_file()] }, "started", { public, management, _stop =>
+            let quiet: Vec<std.os.Fd> = Vec.new_linear()
+            for _ in 0..4u64 { if move (try only_ask(public, "/file")) is .Ok(fd) { quiet.push_linear(move fd) } }
+            pause(200)
+            let kept = metric(management, "hemlock_client_bytes")
+            let answered = status(public, "/probe/a")
+            let whole = send(public, "GET /file HTTP/1.0\r\nHost: a.example\r\n\r\n")
+            let head = ask(public, "HEAD /file", "")
+            Vec.drain_with(move quiet) { move fd => std.sys.Net.close(move fd) ?? () }
+            (kept, answered, std.bytes.of_str(body_of(whole)) == long_file().body, head.contains("Content-Length: 8388608\r\n"))
+        })?
+    } }
+    // Blood stops at 64 KB for each, and one piece may be on top.
+    assert seen.0 > 0 && seen.0 <= 4 * 100_000
+    assert (seen.1, seen.2, seen.3) == (200, true, true)
+}
+
+test "clients that make the server keep too much lose their connection, and the others get an answer" {
+    let small = plan(open_site()?)
+    // Each of these answers has 17 MB, and the system takes a few of them. So there is room for one.
+    small.max_kept = 20_000_000
+    let seen = provide { std.sys.Host, tls.Unaudited, std.os.Libc, std.tasks.PoolTasks, std.Log.Null } { serving(small, true, { public, management, _stop =>
+        let quiet: Vec<std.os.Fd> = Vec.new_linear()
+        for _ in 0..3u64 { if move (try only_ask(public, "/long")) is .Ok(fd) { quiet.push_linear(move fd) } }
+        for _ in 0..100u64 { if metric(management, "hemlock_connections_closed_total") >= 2 { break }; pause(50) }
+        let kept = metric(management, "hemlock_client_bytes")
+        let closed = metric(management, "hemlock_connections_closed_total")
+        let answered = status(public, "/probe/a")
+        Vec.drain_with(move quiet) { move fd => std.sys.Net.close(move fd) ?? () }
+        (kept, closed, answered)
+    })? }
+    assert seen.0 > 0 && seen.0 <= 20_000_000
+    assert (seen.1, seen.2) == (2, 200)
 }
 
 test "a long list arrives whole" {
@@ -440,7 +506,7 @@ test "the management API reference loads its script and document only from this 
     let seen = provide { std.sys.Host, tls.Unaudited, std.os.Libc, std.tasks.PoolTasks, std.Log.Null } {
         let own = plan(open_site()?)
         own.management_routes = management_routes(ManagementOffer { openapi: true, openapi_ui: true })
-        own.leaflet.scalar = .Some(scalar_bundle()?)
+        own.leaflet.files.push(scalar_bundle()?)
         serving(own, true, { _public, management, _stop => [
             ask(management, "GET /openapi/ui", ""),
             ask(management, "HEAD /openapi/scalar.js", "Accept-Encoding: gzip\r\n"),

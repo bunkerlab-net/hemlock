@@ -46,7 +46,16 @@ if get --tls-max 1.2 "https://localhost:$port/robots.txt" 2>/dev/null; then
     echo 'TLS 1.2 was accepted' >&2
     exit 1
 fi
+# A long file leaves in pieces, and arrives whole with and without compression.
+version=$(sed -nE 's/.*Consoles\.new\("([0-9a-f]+)"\).*/\1/p' packages/hemlock/src/consoles/index.blood)
+file=https://localhost:$port/resources/$version/account/hemlock/surface.wasm
+# The first one waits until the tables are there.
+fetch() { curl --noproxy '*' --max-time 20 --retry 10 --retry-delay 1 -fsS --cacert "$work/public" "$@"; }
+fetch -o "$work/plain" "$file"
+fetch -H 'Accept-Encoding: gzip' -o "$work/packed" "$file"
+gzip -dc < "$work/packed" | cmp - "$work/plain"
+[ "$(wc -c < "$work/plain")" -gt 500000 ]
 kill -TERM "$server"
 wait "$server"
 server=
-echo 'HTTPS: TLS 1.3 with the chosen suite, a bad certificate refused, clean stop'
+echo 'HTTPS: TLS 1.3 with the chosen suite, a bad certificate refused, a long file whole, clean stop'

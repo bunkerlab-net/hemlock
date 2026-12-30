@@ -30,7 +30,7 @@ gzip -n9c "$work/standalone.js" | base64 -w 8192 | split -l 48 -a 2 - "$work/par
         } >"packages/heart/src/$name.blood"
         echo "    $name(mut parts)"
     done
-    echo "    packed_file(\"Scalar\", $(wc -c <"$work/standalone.js"), parts)?"
+    echo "    File.packed(\"scalar.js\", $(wc -c <"$work/standalone.js"), parts)?"
     echo '}'
 } >"$work/table"
 cp "$work/table" packages/heart/src/scalar_bundle.blood
