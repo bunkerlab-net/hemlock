@@ -5,6 +5,8 @@
 # Usage: scripts/test-registry.sh. It needs Docker, curl and jq.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# shellcheck source=/dev/null
+. scripts/clean-settings.sh
 if [ "${1:-}" != --built ]; then
     mkdir -p target
     scripts/heavy.sh blood build hemlock.main -o target/hemlock
@@ -39,7 +41,7 @@ export HEMLOCK_DB_URL="sqlite:$work/hemlock.db" HEMLOCK_HOSTNAME_STRICT=false HE
 export HEMLOCK_BOOTSTRAP_ADMIN_USERNAME=admin HEMLOCK_BOOTSTRAP_ADMIN_PASSWORD=admin
 # The file has to be there before anybody reads it.
 : > "$work/log"
-env -u HEMLOCK_KEYCLOAK_SRC -u HEMLOCK_TEST_PG_URL timeout 230 target/hemlock start 2> "$work/log" &
+timeout 230 target/hemlock start 2> "$work/log" &
 server=$!
 for _ in $(seq 100); do
     port=$(sed -n 's/.*"server.port":\([0-9]*\).*/\1/p' "$work/log")
