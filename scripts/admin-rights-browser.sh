@@ -20,7 +20,7 @@ PASSWORD=$password SECRET=$secret jq -n '
      groups:[{name:"library"},{name:"garden"}],roles:{realm:[{name:"librarian"}]},
      clients:[{clientId:"books",protocol:"openid-connect",publicClient:false,enabled:true,secret:env.SECRET}],
      users:([{username:"wilson",clientRoles:{"realm-management":["realm-admin"]}},
-             {username:"viewer",clientRoles:{"realm-management":["view-clients","view-users","view-realm"]}},
+        {username:"viewer",clientRoles:{"realm-management":["view-clients","view-users","view-realm","view-authorization"]}},
              {username:"policymaker",clientRoles:{"realm-management":["view-clients","manage-authorization","view-realm"]}},
              {username:"clerk",clientRoles:{"realm-management":["query-users","query-groups"]}},
              {username:"ada",groups:["/library"]},{username:"ben",groups:["/garden"]}] |

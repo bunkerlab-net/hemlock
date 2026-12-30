@@ -26,7 +26,7 @@ PASSWORD="$password" jq -n --arg redirect "$callback" '
     {realm:"campus",enabled:true,sslRequired:"none",internationalizationEnabled:true,supportedLocales:["en","ar"],defaultLocale:"en",
      eventsEnabled:true,adminEventsEnabled:true,organizationsEnabled:true,
      clients:[{clientId:"walk",enabled:true,protocol:"openid-connect",publicClient:true,redirectUris:[$redirect]}],
-     users:([{username:"viewer",clientRoles:{"realm-management":["view-realm","view-identity-providers","view-events","view-users","view-clients"]}},
+     users:([{username:"viewer",clientRoles:{"realm-management":["view-realm","view-identity-providers","view-events","view-users","view-clients","view-authorization"]}},
              {username:"wilson",clientRoles:{"realm-management":["realm-admin"]}},{username:"ada"}] |
             map({enabled:true,email:(.username+"@example.org"),emailVerified:true,firstName:(.username|ascii_upcase),lastName:"Gardner",
                  credentials:[{type:"password",value:env.PASSWORD,temporary:false}]} + .))

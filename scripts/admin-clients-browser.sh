@@ -95,7 +95,7 @@ press cataloguing
 await_text '^heading.*cataloguing'
 readonly_page
 for tab in Mappers Scope; do press "$tab"; await_text "^heading.*$tab"; readonly_page; done
-open clients/new 'Access denied'
+open clients/add-client 'Access denied'
 call Network.clearBrowserCookies
 attach
 tall
@@ -249,6 +249,8 @@ if [[ ${AREA:-all} == all || ${AREA:-} == import ]]; then
 printf '%s\n' '{"clientId":"imported","protocol":"openid-connect","publicClient":true}' >"$run/client.json"
 clients
 press 'Import client'
+await_text '^button.*Import file'
+press 'Import file'
 choose_file "$run/client.json"
 submit_dialog
 await_text '^button.*Import$|^StaticText.*imported'
