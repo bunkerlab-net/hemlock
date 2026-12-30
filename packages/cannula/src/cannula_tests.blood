@@ -74,7 +74,7 @@ test "redirects are followed only if the settings say so" {
                 .Say(redirect(302, "/b")), .Say(OK), .Say(redirect(303, "/c")), .Say(OK), .Say(redirect(307, "/d")),
             ]], { port =>
                 let post = Request { method: .Post, body: [97], ..here(port) }
-                [outcome(here(port)), outcome(post.clone()), outcome(post)]
+                [outcome(here(port)), outcome(post), outcome(post)]
             })?
             assert seen == ["200 hi", "200 hi", "307 "]
             // Only a read is sent to another address, and a 303 makes everything a read.
@@ -133,7 +133,7 @@ test "a redirect to another server takes nothing along that could be a secret" {
             let script: Vec<Act> = [.Say(redirect(302, "/b")), .Say(redirect(302, "http://inside.example:PORT/c")), .Say(redirect(307, "http://inside.example:PORT/d"))]
             let (seen, heard) = staged([script, [.Say(OK)]], { port =>
                 let request = here_with(port, [("Authorization", "Bearer hunter2"), ("X-Api-Key", "hunter2"), ("Accept", "text/plain")])
-                [outcome(request.clone()), outcome(Request { body: std.bytes.of_str("hunter2"), ..request })]
+                [outcome(request), outcome(Request { body: std.bytes.of_str("hunter2"), ..request })]
             })?
             // Without its body the last call would be another one, so it ends there.
             assert seen == ["200 hi", "307 "] && connections(heard) == [0, 0, 1, 0]
@@ -189,7 +189,6 @@ test "a connection with bytes that belong to no answer is not used again" {
         for (first, method) in [("${head}hi", http.Method.Head), ("HTTP/1.1 204 No Content\r\n\r\nhi", http.Method.Get), ("HTTP/1.1 304 Not Modified\r\n\r\nhi", http.Method.Get), ("$OK$OK", http.Method.Get)] {
             let (seen, heard) = staged([[.Say(first.clone())], [.Say(OK)]], { port =>
                 let _ = outcome(Request { method, ..here(port) })
-                std.sys.Clock.sleep(std.time.millis(20))
                 outcome(here(port))
             })?
             assert seen == "200 hi" && connections(heard) == [0, 1]
@@ -238,10 +237,11 @@ test "no field of a request can add a line to it" {
 test "a broken connection is tried again as often as the settings say" {
     provide { std.sys.Host, tls.Unaudited, std.tasks.PoolTasks } {
         let once = provide { Cannula.Live(Settings {}, tls.TrustStore.new()) } {
-            staged([[.HangUp], [.Finish(OK)], [.Say(OK)]], { port =>
+            observed([[.HangUp], [.Finish(OK)], [.Say(OK)]], { stage =>
+                let port = stage.port
                 let seen: Vec<str> = [outcome(here(port)), outcome(here(port))]
                 // The server closes the resting connection, so the next call needs a new one.
-                std.sys.Clock.sleep(std.time.millis(50))
+                if !eventually({ => stage.finished.load(.Acquire) == 2 }) { return seen }
                 seen.push(outcome(here(port)))
                 seen
             })?
@@ -256,18 +256,28 @@ test "a broken connection is tried again as often as the settings say" {
 test "calls beyond the limit of a route wait for their turn, but not for long" {
     let settings = Settings { max_per_route: 1, queue_timeout_ms: 100, socket_timeout_ms: 600 }
     provide { std.sys.Host, tls.Unaudited, std.tasks.PoolTasks, Cannula.Live(settings, tls.TrustStore.new()) } {
-        let ((first, fault, waited), _) = staged([[.Ignore]], { port =>
+        let ((first, fault, waited, arrived), _) = observed([[.Ignore]], { stage =>
+            let port = stage.port
             scope {
                 let first = fork { outcome(here(port)) }
-                std.sys.Clock.sleep(std.time.millis(100))
+                let arrived = eventually({ => stage.log.with { mut log => !log.is_empty() } })
                 let began = lumen.now_ns()
                 let fault = try { let _ = Cannula.send(here(port))?; Fault.Off } catch { f => f }
                 let waited = elapsed_ms(began)
-                (first.join_ok(), fault, waited)
+                (first.join_ok(), fault, waited, arrived)
             }
         })?
-        assert first == "timeout" && fault == Fault.TimedOut { phase: .Queue } && waited < 450
+        assert arrived && first == "timeout" && fault == Fault.TimedOut { phase: .Queue } && waited < 450
     }
+}
+
+priv fn eventually(ready: || -> bool) -> bool needs { std.sys.Clock } {
+    let end = lumen.deadline_in(2_000)
+    while !ready() {
+        if lumen.now_ns() >= end { return false }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    true
 }
 
 /// A name server that takes its time.
@@ -280,17 +290,19 @@ priv layer Sleepy(pause_ms: i64): std.sys.Dns needs { std.sys.Clock } {
 
 test "a slow name server does not outlast the limit of a call" {
     provide { std.sys.Host, tls.Unaudited, std.tasks.PoolTasks } {
-        let (fault, ms, later) = provide { Sleepy(700), Cannula.Live(Settings {}, tls.TrustStore.new()) } {
+        let (fault, ms, later) = provide { Sleepy(700) } {
+            let lookups = Lookups.new()
+            defer lookups.close()
             scope {
-                let helping = fork { Cannula.attend() }
-                std.sys.Clock.sleep(std.time.millis(50))
+                let helping = fork { lookups.attend() }
+                assert eventually({ => lookups.administrators.helpers.load(.Acquire) == 1 })
                 let began = lumen.now_ns()
-                let fault = try { let _ = Cannula.find("slow.example", 200)?; Fault.Off } catch { f => f }
+                let fault = try { let _ = lookups.find("slow.example", .Administrator, lumen.deadline_in(200))?; Fault.Off } catch { f => f }
                 let ms = elapsed_ms(began)
                 // The answer still arrives, and the next caller has it at once.
-                std.sys.Clock.sleep(std.time.millis(800))
-                let later = Cannula.find("slow.example", 50) ?? []
-                Cannula.dismiss()
+                assert eventually({ => lookups.known.with { mut names => names.get_view("slow.example").is_some() } })
+                let later = lookups.find("slow.example", .Administrator, lumen.deadline_in(50)) ?? []
+                lookups.dismiss()
                 helping.join_ok()
                 (fault, ms, later)
             }
@@ -301,13 +313,15 @@ test "a slow name server does not outlast the limit of a call" {
 
 test "nobody looks up a name after its caller is gone" {
     provide { std.sys.Host, tls.Unaudited, std.tasks.PoolTasks } {
-        let found = provide { Sleepy(300), Cannula.Live(Settings {}, tls.TrustStore.new()) } {
+        let found = provide { Sleepy(300) } {
+            let lookups = Lookups.new()
+            defer lookups.close()
             scope {
-                let helping = fork { Cannula.attend() }
-                std.sys.Clock.sleep(std.time.millis(50))
-                for name in ["one.example", "two.example", "three.example"] { let _ = Cannula.find(name, 80) ?? [] }
-                let found = Cannula.find("four.example", 700) ?? []
-                Cannula.dismiss()
+                let helping = fork { lookups.attend() }
+                assert eventually({ => lookups.administrators.helpers.load(.Acquire) == 1 })
+                for name in ["one.example", "two.example", "three.example"] { let _ = lookups.find(name, .Administrator, lumen.deadline_in(80)) ?? [] }
+                let found = lookups.find("four.example", .Administrator, lumen.deadline_in(700)) ?? []
+                lookups.dismiss()
                 helping.join_ok()
                 found
             }
@@ -326,14 +340,16 @@ priv layer Uneven: std.sys.Dns needs { std.sys.Clock } {
 
 test "slow names of strangers do not hold up the lookups of an administrator" {
     provide { std.sys.Host, tls.Unaudited, std.tasks.PoolTasks } {
-        let found = provide { Uneven, Cannula.Live(Settings {}, tls.TrustStore.new()) } {
+        let found = provide { Uneven } {
+            let duct = Duct.open(tls.TrustStore.new())
+            defer duct.close()
             scope {
                 let helping: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
-                for _ in 0..2u64 { helping.push_linear(fork { Cannula.attend() }) }
-                std.sys.Clock.sleep(std.time.millis(50))
-                for name in ["a", "b", "c"] { let _ = outcome(Request.get("http://$name.slow.example/").within(20)) }
-                let found = Cannula.find("idp.example", 300) ?? []
-                Cannula.dismiss()
+                for _ in 0..2u64 { helping.push_linear(fork { duct.lookups.attend() }) }
+                assert eventually({ => duct.lookups.administrators.helpers.load(.Acquire) == 1 && duct.lookups.strangers.helpers.load(.Acquire) == 1 })
+                for name in ["a", "b", "c"] { assert (try duct.call(Settings {}, Request.get("http://$name.slow.example/").within(20))) is .Err(.TimedOut { phase: .Lookup }) }
+                let found = duct.lookups.find("idp.example", .Administrator, lumen.deadline_in(300)) ?? []
+                duct.lookups.dismiss()
                 Vec.drain_with(move helping) { move task => task.join_ok() }
                 found
             }

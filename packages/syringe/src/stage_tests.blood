@@ -38,6 +38,7 @@ struct Bench {
     port: u16,
     heard: std.sync.Mutex<Heard>,
     over: std.sync.Atomic<bool>,
+    setup_failed: std.sync.Atomic<bool>,
 }
 
 priv const CA_SCALAR: [u8; 32] = [1; 32]
@@ -53,9 +54,9 @@ priv fn authority() -> Vec<u8> {
 }
 
 /// Trust in the scripted server.
-fn stage_roots() -> tls.TrustStore {
+fn stage_roots() -> tls.TrustStore fails { tls.CertRejected } {
     let roots = tls.TrustStore.new()
-    roots.insert_der(authority().view_of()) catch { tls.CertRejected { .. } => {} }
+    roots.insert_der(authority().view_of())?
     roots
 }
 
@@ -63,7 +64,7 @@ fn Bench.open() -> Bench needs { std.sys.Net } fails { std.sys.IoError } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
     errdefer std.sys.Net.close_quiet(move listener)
     let port = std.sys.Net.local_port(listener)?
-    Bench { listener: move listener, port, heard: std.sync.Mutex.new(Heard { lines: [], mails: [] }), over: std.sync.Atomic.new(false) }
+    Bench { listener: move listener, port, heard: std.sync.Mutex.new(Heard { lines: [], mails: [] }), over: std.sync.Atomic.new(false), setup_failed: std.sync.Atomic.new(false) }
 }
 
 fn Bench.close(move s: Bench) -> Heard needs { std.sys.Net } {
@@ -168,12 +169,12 @@ priv fn Bench.hear(s: Bench, mut a: Actor, end: str) -> Option<str> needs { Prop
     }
 }
 
-priv fn stage_identity() -> Option<tls.Server> needs { tls.Tls } {
-    try {
-        let leaf = tls.cert_leaf_p256("localhost", validity(), authority().view_of(), CA_SCALAR, LEAF_SCALAR, [4; 16])?
-        let identity = tls.ServerIdentity { chain: [leaf], key: tls.ServerKey.p256(LEAF_SCALAR)?, names: [] }
-        .Some(tls.Tls.open_server(tls.ServerConfig { identities: [identity], fallback: .Some(0) })?)
-    } catch { _ => .None }
+enum StageError { Listen(std.sys.IoError), Identity, Handshake }
+
+priv fn stage_identity() -> tls.Server needs { tls.Tls } fails { StageError } {
+    let leaf = tls.cert_leaf_p256("localhost", validity(), authority().view_of(), CA_SCALAR, LEAF_SCALAR, [4; 16]) catch { _ => fail StageError.Identity }
+    let identity = tls.ServerIdentity { chain: [leaf], key: tls.ServerKey.p256(LEAF_SCALAR) catch { _ => fail StageError.Identity }, names: [] }
+    tls.Tls.open_server(tls.ServerConfig { identities: [identity], fallback: .Some(0) }) catch { _ => fail StageError.Identity }
 }
 
 priv fn Bench.seal(s: Bench, mut a: Actor) -> bool needs { Props } {
@@ -190,13 +191,18 @@ priv fn Bench.seal(s: Bench, mut a: Actor) -> bool needs { Props } {
 }
 
 priv fn Bench.shake_hands(s: Bench, move fd: std.os.Fd) -> Option<tls.io.Stream> needs { Props } {
-    let .Some(server) = stage_identity() else {
+    let .Ok(server) = move try stage_identity() else {
+        s.setup_failed.store(true, .Release)
         std.sys.Net.close_quiet(move fd)
         return .None
     }
     defer tls.Tls.close_server(move server)
     let since = std.sys.Clock.now()
-    loop (hs: tls.io.Handshake = tls.io.Handshake.server_manual(server, move fd, [5; 32]) catch { _ => return .None }) {
+    let .Ok(start) = move try tls.io.Handshake.server_manual(server, move fd, [5; 32]) else {
+        s.setup_failed.store(true, .Release)
+        return .None
+    }
+    loop (hs: tls.io.Handshake = move start) {
         match move try hs.advance() {
             .Err(_) => break .None,
             .Ok(.Open { stream }) => break .Some(move stream),
@@ -270,8 +276,8 @@ priv fn line_of(text: str) -> std.bytes.Bytes {
 
 /// Runs `body` with the port of a server that follows `scripts`. Returns its result and what the server
 /// heard.
-fn staged<T>(scripts: Vec<Vec<Act>>, body: |u16| -> T) -> (T, Heard) needs { Props, std.tasks.Tasks } fails { std.sys.IoError } {
-    let stage = Bench.open()?
+fn staged<T>(scripts: Vec<Vec<Act>>, body: |u16| -> T) -> (T, Heard) needs { Props, std.tasks.Tasks } fails { StageError } {
+    let stage = Bench.open() catch { problem => fail StageError.Listen(problem) }
     let result = scope {
         let playing = fork { stage.play(scripts) }
         let result = body(stage.port)
@@ -279,7 +285,10 @@ fn staged<T>(scripts: Vec<Vec<Act>>, body: |u16| -> T) -> (T, Heard) needs { Pro
         playing.join_ok()
         result
     }
-    (result, stage.close())
+    let failed = stage.setup_failed.load(.Acquire)
+    let heard = stage.close()
+    if failed { fail StageError.Handshake }
+    (result, heard)
 }
 
 /// Keeps what is logged.
