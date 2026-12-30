@@ -12,8 +12,9 @@ RUN set -eu; case "$TARGETARCH" in \
     echo "$sha  blood.tar.gz" | sha256sum -c -; \
     tar xzf blood.tar.gz; rm blood.tar.gz
 # Blood keeps a store for each checkout and starts a new one when the folder is not the same one as before, as in
-# every build here. `BLOOD_DB` names a store that stays.
-ENV PATH=/opt/blood:$PATH BLOOD_CPU=generic BLOOD_DB=/root/.cache/blood/store
+# every build here. `BLOOD_DB` names a store that stays. With its usual number of workers the compiler ran out of
+# memory on the machines of GitHub, which have 16 GB.
+ENV PATH=/opt/blood:$PATH BLOOD_CPU=generic BLOOD_DB=/root/.cache/blood/store BLOOD_JOBS=2
 WORKDIR /src
 COPY workspace.blood package.lock ./
 COPY packages/ packages/

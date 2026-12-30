@@ -20,8 +20,9 @@ work=$(mktemp -d)
 server=
 trap 'if [ -n "$server" ]; then kill -KILL "$server" 2>/dev/null || true; fi; rm -rf "$work"' EXIT
 
-# Without this the compiler uses every instruction of the machine that builds.
-BLOOD_CPU=generic blood build hemlock.main --release --target "$triple" -o "$work/hemlock"
+# Without the first setting the compiler uses every instruction of the machine that builds. With its usual number of
+# workers it ran out of memory on the machines of GitHub, which have 16 GB.
+BLOOD_CPU=generic BLOOD_JOBS=${BLOOD_JOBS:-2} blood build hemlock.main --release --target "$triple" -o "$work/hemlock"
 strip "$work/hemlock"
 readelf -l "$work/hemlock" > "$work/headers"
 if grep -q INTERP "$work/headers"; then
