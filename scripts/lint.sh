@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Fails when `blood lint` finds anything in the server or the consoles. Its own exit code is 0 while only advice is left.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+failed=0
+for workspace in . console; do
+    # The report of a run that could not finish has no `count`, which is not 0 either.
+    if (cd "$workspace" && blood lint --json || true) | jq -e '.count == 0' > /dev/null; then continue; fi
+    (cd "$workspace" && blood lint) || true
+    failed=1
+done
+if [ "$failed" -ne 0 ]; then echo "blood lint found something, see above. Fix the cause, and don't allow the rule." >&2; fi
+exit "$failed"
