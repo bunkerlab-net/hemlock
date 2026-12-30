@@ -182,9 +182,12 @@ A profile is a list of executors. A policy applies profiles to clients that meet
 | ADM-AUTHZ-07 | Policy evaluation tool | Explains the result for a chosen identity | `services/src/main/java/org/keycloak/authorization/admin/PolicyEvaluationService.java` | default | lymph | done |
 | ADM-AUTHZ-08 | Import and export | The whole resource server as JSON | `services/src/main/java/org/keycloak/authorization/admin/ResourceServerService.java` | default | lymph | done |
 
+`scripts/admin-rights-browser.sh` sets up authorization in the console, compares the evaluation with a granted and a refused UMA ticket, then exports and imports the settings.
+
 ## Fine-grained admin permissions
 
 Version 2 is on per realm with `adminPermissionsEnabled`. It uses the internal client `admin-permissions`. All role checks run first; a permission can only add rights.
+`scripts/admin-rights-browser.sh` checks that a grant on one group lets an administrator edit its members but not members of a second group, both in the console and through the API.
 A permission for one object takes precedence over permissions for its type on the same scope. A group can also give rights over its members, including members of child groups. The permission for a user takes precedence over one through a group.
 
 The six version 1 switches for users, clients and groups return `501` by default. Realm files keep policies on `realm-management` without treating them as version 2 grants.

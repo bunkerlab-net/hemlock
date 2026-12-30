@@ -20,7 +20,8 @@ PASSWORD=$password SECRET=$secret jq -n '
      groups:[{name:"library"},{name:"garden"}],roles:{realm:[{name:"librarian"}]},
      clients:[{clientId:"books",protocol:"openid-connect",publicClient:false,enabled:true,secret:env.SECRET}],
      users:([{username:"wilson",clientRoles:{"realm-management":["realm-admin"]}},
-             {username:"viewer",clientRoles:{"realm-management":["view-clients","view-users","view-authorization","view-realm"]}},
+             {username:"viewer",clientRoles:{"realm-management":["view-clients","view-users","view-realm"]}},
+             {username:"policymaker",clientRoles:{"realm-management":["view-clients","manage-authorization","view-realm"]}},
              {username:"clerk",clientRoles:{"realm-management":["query-users","query-groups"]}},
              {username:"ada",groups:["/library"]},{username:"ben",groups:["/garden"]}] |
             map({enabled:true,email:(.username+"@example.org"),emailVerified:true,firstName:(.username|ascii_upcase),lastName:"Gardner",
@@ -32,7 +33,7 @@ shots() {
     local name=admin-rights/$1 offset=${2:-1050}
     size 1440 900 1
     scroll_by -60000
-    if (( offset > 1200 )); then scroll_by $((offset/2)); fi
+    if (( offset > 1200 )); then scroll_by $((offset/3)); fi
     shot "$name-wide"
     size 720 450 2
     scroll_by -60000
@@ -86,7 +87,7 @@ policy() {
     fill Name "$2"
 }
 finish_policy() {
-    shots "$1-policy"
+    if [[ $1 == time ]]; then shots time-policy 1480; else shots "$1-policy" 940; fi
     save
     press "$2"
     await_text "$3"
@@ -119,7 +120,6 @@ attach
 tall
 sign_in "${page}#/campus/clients/$client/settings" wilson
 await_text '^textbox.*Client ID'
-if [[ ${AREA:-all} != admin ]]; then
 press Authorization
 scroll_by 1800
 save
@@ -173,7 +173,7 @@ open "$auth/resource/new" '^textbox.*Name'
 fill Name catalogue
 press Save
 await_text '^textbox.*Name.*already exists'
-shots refusal
+shots refusal 825
 node "#access input[aria-label^='Name']"
 focused_name
 original=$focused_id
@@ -224,6 +224,11 @@ finish_policy time Opening '^button.*Hour: 8'
 policy Aggregated Admission
 choose 'Apply policy *:' Reader
 finish_policy aggregate Admission '^button.*Apply policy.*Reader'
+open "$auth/policies" '^button.*Admission'
+shots policies 1070
+press Reader
+await_text Admission
+shots dependent 1310
 
 open "$auth/permissions" '^button.*Create permission'
 shots permissions
@@ -233,7 +238,7 @@ fill Name Stacks
 press 'Apply to resource type'
 fill 'Resource type' shelves
 choose 'Policies:' Reader
-shots resource-permission
+shots resource-permission 1320
 save
 press Stacks
 await_text '^textbox.*shelves'
@@ -250,7 +255,7 @@ fill Name Borrow
 choose 'Resources:' catalogue
 choose 'Authorization scopes *:' read
 choose 'Policies:' Reader
-shots scope-permission
+shots scope-permission 1370
 save
 press Borrow
 await_text '^button.*Policies.*Reader'
@@ -270,11 +275,12 @@ for who in ada ben; do
     press 'Add Attribute'
     fill Key floor
     fill Value ground
-    shots "evaluate-$who"
+    shots "evaluate-$who" 1340
     press Evaluate
-    if [[ $who == ada ]]; then await_text 'Result-Permit'; else await_text 'Result-Deny'; fi
+    if [[ $who == ada ]]; then await_text 'Granted scopes'; await_text 'Result-Permit'
+    else await_text 'Denied scopes'; await_text 'Result-Deny'; fi
     await_text Reader
-    shots "result-$who"
+    shots "result-$who" 1140
     press 'Show authorization data'
     node 'dialog textarea[readonly]'
     key Escape 27
@@ -341,7 +347,6 @@ confirm
 open "$auth/scopes" '^button.*zone-0'
 press 'Delete: zone-0'
 confirm
-fi
 
 open realm-settings/general '^switch.*Admin Permissions'
 press 'Admin Permissions'
@@ -354,6 +359,8 @@ press User
 fill Name Clerks
 choose 'Users *:' clerk
 shots admin-policy 650
+choose 'Logic *:' Negative
+choose 'Logic *:' Positive
 save
 press Clerks
 await_text '^button.*Users.*clerk'
@@ -370,6 +377,7 @@ press view-members
 press manage-members
 choose 'Policies *:' Clerks
 shots group-permission 700
+shots group-scopes 1210
 save
 press Librarians
 await_text '^button.*Groups.*library'
@@ -378,6 +386,11 @@ save
 open permissions '^button.*Librarians'
 press Librarians
 await_text '^textbox.*Library staff'
+open permissions '^button.*Librarians'
+shots grants 570
+press Policies
+await_text '^button.*Clerks'
+shots admin-policies 570
 for group in library garden; do
     open permissions '^button.*Librarians'
     press Evaluation
@@ -387,8 +400,10 @@ for group in library garden; do
     press manage-members
     shots "admin-evaluate-$group" 650
     press Evaluate
-    if [[ $group == library ]]; then await_text 'Result-Permit'; await_text Clerks; else await_text 'Result-Deny'; fi
-    shots "admin-result-$group" 620
+    if [[ $group == library ]]; then await_text 'Result-Permit'; await_text Clerks; await_text 'Granted scopes'
+    else await_text 'Result-Deny'; await_text 'Denied scopes'; fi
+    await_text "/$group"
+    shots "admin-result-$group" 740
 done
 
 attach
@@ -398,7 +413,6 @@ call Page.navigate "{\"url\":\"${page}?kc_locale=ar#/campus/permissions\"}"
 await_text Librarians
 scroll_by 350
 shot admin-rights/rtl-dark
-if [[ ${AREA:-all} != admin ]]; then
 login viewer "$auth/settings" 'Decision strategy'
 readonly_page
 shots viewer
@@ -407,12 +421,13 @@ press Reader
 await_text ada
 readonly_page
 open permissions '^button.*Librarians'
-else
-    login viewer permissions '^button.*Librarians'
-fi
 press Librarians
 await_text 'Library staff'
 readonly_page
+login policymaker permissions '^button.*Librarians'
+readonly_page
+open "$auth/policies" '^button.*Create client policy'
+await_text '^button.*Reader'
 
 ada=$(admin 'users?username=ada' | jq -er '.[0].id')
 ben=$(admin 'users?username=ben' | jq -er '.[0].id')

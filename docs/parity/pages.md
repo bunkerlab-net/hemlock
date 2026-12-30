@@ -158,7 +158,7 @@ A React application in Keycloak. It uses the admin REST API. One row for each `r
 | PAGE-ADMIN-02 | Realms | List and create | `js/apps/admin-ui/src/realm/routes.ts` | default | skin | missing |
 | PAGE-ADMIN-03 | Realm settings | All tabs of the realm, keys, user profile, localization, client policies, themes | `js/apps/admin-ui/src/realm-settings/routes.ts` | default | skin | done |
 | PAGE-ADMIN-04 | Clients | List, create, import, settings, keys, credentials, roles, scopes, evaluation, sessions, service accounts, advanced settings and installation files | `js/apps/admin-ui/src/clients/routes.ts` | default | skin | done |
-| PAGE-ADMIN-04A | Client authorization | Resources, scopes, policies, permissions and evaluation | `js/apps/admin-ui/src/clients/routes.ts` | default | skin | missing |
+| PAGE-ADMIN-04A | Client authorization | Settings, resources, scopes, policies, permissions, evaluation, export and import. `scripts/admin-rights-browser.sh` checks the decisions with UMA tickets. | `js/apps/admin-ui/src/clients/routes.ts` | default | skin | done |
 | PAGE-ADMIN-04B | Client registration | Initial access tokens and registration policies | `js/apps/admin-ui/src/clients/routes.ts` | default | skin | missing |
 | PAGE-ADMIN-05 | Client scopes | List, create, settings, mappers and role scope mappings | `js/apps/admin-ui/src/client-scopes/routes.ts` | default | skin | done |
 | PAGE-ADMIN-06 | Realm roles | List, create, details, attributes, composite roles, users in role and default roles | `js/apps/admin-ui/src/realm-roles/routes.ts` | default | skin | done |
@@ -172,7 +172,7 @@ A React application in Keycloak. It uses the admin REST API. One row for each `r
 | PAGE-ADMIN-12 | Identity providers | List, create for each type, mappers, order | `js/apps/admin-ui/src/identity-providers/routes.ts` | default | skin | done |
 | PAGE-ADMIN-13 | User federation | LDAP, Kerberos and custom providers | `js/apps/admin-ui/src/user-federation/routes.ts` | default | skin | done |
 | PAGE-ADMIN-14 | Organizations | Settings, members, invitations, providers, groups | `js/apps/admin-ui/src/organizations/routes.ts` | default | skin | missing |
-| PAGE-ADMIN-15 | Permissions | Fine-grained admin permissions | `js/apps/admin-ui/src/permissions-configuration/routes.ts` | default | skin | missing |
+| PAGE-ADMIN-15 | Permissions | Fine-grained admin permissions, policies and evaluation. `scripts/admin-rights-browser.sh` gives an administrator access to members of one group. | `js/apps/admin-ui/src/permissions-configuration/routes.ts` | default | skin | done |
 | PAGE-ADMIN-16 | Workflows | List and editor | `js/apps/admin-ui/src/workflows/routes.ts` | default | skin | missing |
 | PAGE-ADMIN-17 | Extension pages | Pages from Java extensions, feature `declarative-ui` | `js/apps/admin-ui/src/page/routes.tsx` | experimental | skin | missing |
 | PAGE-ADMIN-18 | All routes | The list of all pages; includes the access checks | `js/apps/admin-ui/src/routes.tsx` | default | skin | missing |

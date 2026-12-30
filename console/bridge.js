@@ -282,9 +282,11 @@ async function request({ method, path, body, action, plain, handle, filename, se
     const { messages, locales, actions, light, dark } = document.body.dataset
     const html = document.documentElement
     const payload = token.access_token.split('.')[1].replaceAll('-', '+').replaceAll('_', '/')
-    const access = JSON.parse(decode.decode(Uint8Array.from(atob(payload), c => c.charCodeAt(0)))).resource_access ?? {}
+    const claims = JSON.parse(decode.decode(Uint8Array.from(atob(payload), c => c.charCodeAt(0))))
+    const access = claims.resource_access ?? {}
     const roles = Object.fromEntries(Object.entries(access).map(([key, value]) => [key, value.roles]))
     return Response.json({ name: document.body.dataset.name, messages: JSON.parse(messages), locale: html.lang, rtl: html.dir === 'rtl',
+      realmRoles: claims.realm_access?.roles ?? [],
       locales: JSON.parse(locales), actions: JSON.parse(actions), roles, route: pagePath(), loginRealm: decodeURIComponent(issuer.pathname.split('/').at(-1)),
       server: base.href.replace(/\/admin$/, ''),
       palette: JSON.parse(matchMedia('(prefers-color-scheme: dark)').matches ? dark : light) })
