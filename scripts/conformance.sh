@@ -9,7 +9,8 @@
 #   URL       Judge a server that already runs. The tool deletes and creates its realm "assay".
 #
 # Options go to the tool, for example --only "device flow", --reference-only or --json FILE.
-# Use `--only AuthZEN` to turn on that experimental feature on both servers.
+# Use `--only AuthZEN` or `--only "Docker registry"` to turn on that feature on both servers. ASSAY_FEATURES names the
+# features for any other scenario.
 # ASSAY_ADMIN_USER and ASSAY_ADMIN_PASSWORD name the administrator on both servers, by default
 # admin and admin.
 set -euo pipefail
@@ -22,10 +23,16 @@ if [ $# -gt 0 ] && [ "${1#-}" = "$1" ]; then
     shift
 fi
 case " $* " in *" --reference-only "*) candidate=none ;; esac
-feature_flags=()
+features=${ASSAY_FEATURES:-}
 case " $* " in
-    *" --only AuthZEN "*) feature_flags=(--features=authzen); export HEMLOCK_FEATURES=authzen ;;
+    *" --only AuthZEN "*) features=authzen ;;
+    *" --only Docker registry "*) features=docker ;;
 esac
+feature_flags=()
+if [ -n "$features" ]; then
+    feature_flags=(--features="$features")
+    export HEMLOCK_FEATURES=$features
+fi
 only=
 previous=
 for option in "$@"; do
