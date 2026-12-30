@@ -220,12 +220,22 @@ async function request({ method, path, body, action, plain, handle, filename, se
       return Response.json({ handle: transfer.handle, policyEnforcementMode: value.policyEnforcementMode,
         decisionStrategy: value.decisionStrategy, allowRemoteResourceManagement: value.allowRemoteResourceManagement })
     }
+    if (action === 'realm') {
+      if (!value || Array.isArray(value) || typeof value !== 'object' || typeof value.realm !== 'string') return Response.json({ error: 'invalidRealm' }, { status: 400 })
+      transfer = { kind: 'realm', handle: random(), value, path }
+      return Response.json({ handle: transfer.handle, realm: value.realm, enabled: value.enabled ?? true })
+    }
     const keys = ['users', 'groups', 'clients', 'identityProviders'].filter(key => value?.[key]?.length)
     if (value?.roles?.realm?.length) keys.push('realmRoles')
     if (Object.keys(value?.roles?.client ?? {}).length) keys.push('clientRoles')
     if (!keys.length) return Response.json({ error: 'noResultsFound' }, { status: 400 })
     transfer = { kind: 'partial', handle: random(), value, path }
     return Response.json({ handle: transfer.handle, keys })
+  }
+  if (action === 'realm') {
+    if (method !== 'POST' || path !== '/realms' || !handle || transfer?.kind !== 'realm' || transfer.handle !== handle) throw Error('Invalid destination')
+    body = { ...transfer.value, realm: body.realm, enabled: body.enabled }
+    handle = undefined
   }
   if (action === 'partial') {
     const once = consume(handle, 'partial')
@@ -314,7 +324,7 @@ async function request({ method, path, body, action, plain, handle, filename, se
   if (typeof path !== 'string' || !/^(?:$|\?|\/(?![\/\\]))/.test(path)) throw Error('Invalid address')
   const url = new URL(base.href + path)
   if (url.origin !== location.origin || !(url.pathname === base.pathname || url.pathname.startsWith(`${base.pathname}/`))) throw Error('Invalid address')
-  transfer = undefined
+  if (action !== 'realm') transfer = undefined
   if (['convert', 'upload', 'generate-and-download', 'download', 'metadata', 'certificate'].includes(action) && !filename) {
     const data = await files(action === 'certificate' ? 'upload' : action, body)
     if (!data) return new Response(null, { status: 204 })
@@ -342,10 +352,16 @@ async function request({ method, path, body, action, plain, handle, filename, se
   if (leaving) return
   const headers = { Authorization: `Bearer ${token.access_token}`, Accept: 'application/json' }
   if (filename) headers.Accept = '*/*'
-  if (body !== undefined && !(body instanceof FormData)) headers['Content-Type'] = plain ? 'text/plain' : 'application/json'
+  if (action === 'invite') body = new URLSearchParams(body)
+  else if (action === 'yaml') {
+    if (method === 'GET') headers.Accept = 'application/yaml'
+    else { headers['Content-Type'] = 'application/yaml'; plain = true }
+  }
+  else if (body !== undefined && !(body instanceof FormData)) headers['Content-Type'] = plain ? 'text/plain' : 'application/json'
   const credentials = method === 'POST' && url.pathname.endsWith('/impersonation') ? 'same-origin' : 'omit'
-  const response = await fetch(url, { method, redirect: 'error', credentials, headers, body: plain || body instanceof FormData ? body : JSON.stringify(body) })
+  const response = await fetch(url, { method, redirect: 'error', credentials, headers, body: plain || body instanceof FormData || body instanceof URLSearchParams ? body : JSON.stringify(body) })
   if (!response.ok) return response
+  if (action === 'yaml' && method === 'GET') return Response.json({ value: await response.text() })
   // A test or a refused save must leave the secret available to the same form.
   if (sealed) {
     for (const key in sealed) {
@@ -353,6 +369,7 @@ async function request({ method, path, body, action, plain, handle, filename, se
       if (entry?.path === path && entry.handle === sealed[key]) sealedValues.delete(key)
     }
   }
+  if (action === 'realm') transfer = null
   if (method === 'GET' && /^\/realms\/[^/]+\/components(?:\?|$|\/[^/?]+$)/.test(path)) {
     const data = await response.json()
     for (const row of Array.isArray(data) ? data : [data]) {
@@ -365,7 +382,7 @@ async function request({ method, path, body, action, plain, handle, filename, se
   if (action === 'upload') return Response.json({})
   if (action === 'secret') {
     const data = await response.json()
-    transfer = { kind: 'secret', handle: random(), value: data.value ?? data.registrationAccessToken }
+    transfer = { kind: 'secret', handle: random(), value: data.value ?? data.registrationAccessToken ?? data.token }
     return Response.json({ handle: transfer.handle })
   }
   if (action === 'convert') {
@@ -377,7 +394,7 @@ async function request({ method, path, body, action, plain, handle, filename, se
     download(await response.blob(), filename)
     return Response.json({})
   }
-  if (response.status === 201 && (path.endsWith('/client-scopes') || /\/(?:authentication\/flows(?:\/[^/]+\/copy)?|components|mappers)$/.test(path))) {
+  if (response.status === 201 && /\/(?:client-scopes|authentication\/flows(?:\/[^/]+\/copy)?|components|mappers|organizations)$/.test(path)) {
     return Response.json({ id: decodeURIComponent(response.headers.get('Location')?.split('/').at(-1) ?? '') })
   }
   return response

@@ -142,8 +142,8 @@ A React application in Keycloak. It uses the account REST API, rows HTTP-ACCT.
 | PAGE-ACCT-04 | Linked accounts | Find, link and unlink identity providers | `js/apps/account-ui/src/routes.tsx` | default | skin | done |
 | PAGE-ACCT-05 | Applications | Clients, consents and offline access | `js/apps/account-ui/src/routes.tsx` | default | skin | done |
 | PAGE-ACCT-06 | Groups | Direct and inherited memberships | `js/apps/account-ui/src/routes.tsx` | default | skin | done |
-| PAGE-ACCT-07 | Organizations | Waiting for U52. Organization memberships | `js/apps/account-ui/src/routes.tsx` | default | skin | missing |
-| PAGE-ACCT-08 | Resources | Waiting for U49. Share UMA resources and approve requests | `js/apps/account-ui/src/routes.tsx` | default | skin | missing |
+| PAGE-ACCT-07 | Organizations | Search memberships by name or domain. `scripts/account-browser.sh` | `js/apps/account-ui/src/routes.tsx` | default | skin | done |
+| PAGE-ACCT-08 | Resources | Share UMA resources, review requests and remove shares. `scripts/account-browser.sh` | `js/apps/account-ui/src/routes.tsx` | default | skin | done |
 | PAGE-ACCT-09 | Verifiable credentials | Waiting for U59. Credentials that a wallet can fetch | `js/apps/account-ui/src/routes.tsx` | preview | skin | missing |
 | PAGE-ACCT-10 | Content | Extra modules in a customer theme's `content.json`. Hemlock has one theme. See CONF-10 in [decisions.md](decisions.md) | `js/apps/account-ui/src/root/Root.tsx` | default | skin | n/a |
 
@@ -154,12 +154,12 @@ A React application in Keycloak. It uses the admin REST API. One row for each `r
 | ID | Area | Pages | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | PAGE-ADMIN-00 | Frame | Sign in, navigation and realm selection | `js/apps/admin-ui/src` | default | skin | done |
-| PAGE-ADMIN-01 | Dashboard | Server info, provider list, realm overview | `js/apps/admin-ui/src/dashboard/routes.ts` | default | skin | missing |
-| PAGE-ADMIN-02 | Realms | List and create | `js/apps/admin-ui/src/realm/routes.ts` | default | skin | missing |
+| PAGE-ADMIN-01 | Dashboard | Server info, features and providers. `scripts/admin-orgs-browser.sh` | `js/apps/admin-ui/src/dashboard/routes.ts` | default | skin | done |
+| PAGE-ADMIN-02 | Realms | Search, create, import and delete. `scripts/admin-orgs-browser.sh` | `js/apps/admin-ui/src/realm/routes.ts` | default | skin | done |
 | PAGE-ADMIN-03 | Realm settings | All tabs of the realm, keys, user profile, localization, client policies, themes | `js/apps/admin-ui/src/realm-settings/routes.ts` | default | skin | done |
 | PAGE-ADMIN-04 | Clients | List, create, import, settings, keys, credentials, roles, scopes, evaluation, sessions, service accounts, advanced settings and installation files | `js/apps/admin-ui/src/clients/routes.ts` | default | skin | done |
 | PAGE-ADMIN-04A | Client authorization | Settings, resources, scopes, policies, permissions, evaluation, export and import. `scripts/admin-rights-browser.sh` checks the decisions with UMA tickets. | `js/apps/admin-ui/src/clients/routes.ts` | default | skin | done |
-| PAGE-ADMIN-04B | Client registration | Initial access tokens and registration policies | `js/apps/admin-ui/src/clients/routes.ts` | default | skin | missing |
+| PAGE-ADMIN-04B | Client registration | Initial access tokens and registration policies. `scripts/admin-orgs-browser.sh` | `js/apps/admin-ui/src/clients/routes.ts` | default | skin | done |
 | PAGE-ADMIN-05 | Client scopes | List, create, settings, mappers and role scope mappings | `js/apps/admin-ui/src/client-scopes/routes.ts` | default | skin | done |
 | PAGE-ADMIN-06 | Realm roles | List, create, details, attributes, composite roles, users in role and default roles | `js/apps/admin-ui/src/realm-roles/routes.ts` | default | skin | done |
 | PAGE-ADMIN-07 | Users | Search, create and delete | `js/apps/admin-ui/src/user/routes.ts` | default | skin | done |
@@ -171,11 +171,11 @@ A React application in Keycloak. It uses the admin REST API. One row for each `r
 | PAGE-ADMIN-11 | Authentication | Flow editor with diagram, required actions, policies | `js/apps/admin-ui/src/authentication/routes.ts` | default | skin | done |
 | PAGE-ADMIN-12 | Identity providers | List, create for each type, mappers, order | `js/apps/admin-ui/src/identity-providers/routes.ts` | default | skin | done |
 | PAGE-ADMIN-13 | User federation | LDAP, Kerberos and custom providers | `js/apps/admin-ui/src/user-federation/routes.ts` | default | skin | done |
-| PAGE-ADMIN-14 | Organizations | Settings, members, invitations, providers, groups | `js/apps/admin-ui/src/organizations/routes.ts` | default | skin | missing |
+| PAGE-ADMIN-14 | Organizations | Settings, domains, attributes, members, invitations, providers, groups and events. `scripts/admin-orgs-browser.sh` | `js/apps/admin-ui/src/organizations/routes.ts` | default | skin | done |
 | PAGE-ADMIN-15 | Permissions | Fine-grained admin permissions, policies and evaluation. `scripts/admin-rights-browser.sh` gives an administrator access to members of one group. | `js/apps/admin-ui/src/permissions-configuration/routes.ts` | default | skin | done |
-| PAGE-ADMIN-16 | Workflows | List and editor | `js/apps/admin-ui/src/workflows/routes.ts` | default | skin | missing |
+| PAGE-ADMIN-16 | Workflows | Search, create, edit, copy and delete workflows. `scripts/admin-orgs-browser.sh` | `js/apps/admin-ui/src/workflows/routes.ts` | default | skin | done |
 | PAGE-ADMIN-17 | Extension pages | Pages from Java extensions, feature `declarative-ui` | `js/apps/admin-ui/src/page/routes.tsx` | experimental | skin | missing |
-| PAGE-ADMIN-18 | All routes | The list of all pages; includes the access checks | `js/apps/admin-ui/src/routes.tsx` | default | skin | missing |
+| PAGE-ADMIN-18 | All routes | Page and action access checks. See `scripts/admin-orgs-browser.sh` and `console/office/src/directory_tests.blood` | `js/apps/admin-ui/src/routes.tsx` | default | skin | partial |
 
 ## Count
 
