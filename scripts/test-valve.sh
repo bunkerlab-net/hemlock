@@ -60,7 +60,7 @@ echo "Testing on MIT Kerberos, port $port"
 # Blood would otherwise repeat the verdict of a run without a server.
 export BLOOD_NO_VERDICT_CACHE=1 HEMLOCK_TEST_KRB5="$dir"
 # A signal ends `wait`, but not a program in the foreground.
-start timeout 300 blood test packages/valve "$@"
+start timeout 300 blood test packages/valve --skip-tag door "$@"
 wait "${running[1]}"
 
 HEMLOCK_TEST_KRB5_DOOR=$door start timeout 280 blood test packages/valve -k "real clients" > "$dir/door.log" 2>&1
