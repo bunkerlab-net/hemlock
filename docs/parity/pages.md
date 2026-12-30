@@ -156,7 +156,7 @@ A React application in Keycloak. It uses the admin REST API. One row for each `r
 | PAGE-ADMIN-00 | Frame | Sign in, navigation and realm selection | `js/apps/admin-ui/src` | default | skin | done |
 | PAGE-ADMIN-01 | Dashboard | Server info, provider list, realm overview | `js/apps/admin-ui/src/dashboard/routes.ts` | default | skin | missing |
 | PAGE-ADMIN-02 | Realms | List and create | `js/apps/admin-ui/src/realm/routes.ts` | default | skin | missing |
-| PAGE-ADMIN-03 | Realm settings | All tabs of the realm, keys, user profile, localization, client policies, themes | `js/apps/admin-ui/src/realm-settings/routes.ts` | default | skin | missing |
+| PAGE-ADMIN-03 | Realm settings | All tabs of the realm, keys, user profile, localization, client policies, themes | `js/apps/admin-ui/src/realm-settings/routes.ts` | default | skin | done |
 | PAGE-ADMIN-04 | Clients | List, create, import, settings, keys, credentials, roles, scopes, evaluation, sessions, service accounts, advanced settings and installation files | `js/apps/admin-ui/src/clients/routes.ts` | default | skin | done |
 | PAGE-ADMIN-04A | Client authorization | Resources, scopes, policies, permissions and evaluation | `js/apps/admin-ui/src/clients/routes.ts` | default | skin | missing |
 | PAGE-ADMIN-04B | Client registration | Initial access tokens and registration policies | `js/apps/admin-ui/src/clients/routes.ts` | default | skin | missing |
@@ -164,10 +164,10 @@ A React application in Keycloak. It uses the admin REST API. One row for each `r
 | PAGE-ADMIN-06 | Realm roles | List, create, details, attributes, composite roles, users in role and default roles | `js/apps/admin-ui/src/realm-roles/routes.ts` | default | skin | done |
 | PAGE-ADMIN-07 | Users | Search, create and delete | `js/apps/admin-ui/src/user/routes.ts` | default | skin | done |
 | PAGE-ADMIN-07A | User details | Profile, attributes, credentials, roles, groups, consents, sessions, linked accounts and impersonation | `js/apps/admin-ui/src/user/routes.ts` | default | skin | done |
-| PAGE-ADMIN-07B | User events | User and admin events for a user | `js/apps/admin-ui/src/user/routes.ts` | default | skin | missing |
+| PAGE-ADMIN-07B | User events | User and admin events for a user | `js/apps/admin-ui/src/user/routes.ts` | default | skin | done |
 | PAGE-ADMIN-08 | Groups | Group tree, create, rename, move, attributes, members, role mapping and default groups | `js/apps/admin-ui/src/groups/routes.ts` | default | skin | done |
-| PAGE-ADMIN-09 | Sessions | All sessions, revocation | `js/apps/admin-ui/src/sessions/routes.ts` | default | skin | missing |
-| PAGE-ADMIN-10 | Events | User and admin events | `js/apps/admin-ui/src/events/routes.ts` | default | skin | missing |
+| PAGE-ADMIN-09 | Sessions | All sessions, revocation | `js/apps/admin-ui/src/sessions/routes.ts` | default | skin | done |
+| PAGE-ADMIN-10 | Events | User and admin events | `js/apps/admin-ui/src/events/routes.ts` | default | skin | done |
 | PAGE-ADMIN-11 | Authentication | Flow editor with diagram, required actions, policies | `js/apps/admin-ui/src/authentication/routes.ts` | default | skin | missing |
 | PAGE-ADMIN-12 | Identity providers | List, create for each type, mappers, order | `js/apps/admin-ui/src/identity-providers/routes.ts` | default | skin | missing |
 | PAGE-ADMIN-13 | User federation | LDAP, Kerberos and custom providers | `js/apps/admin-ui/src/user-federation/routes.ts` | default | skin | missing |

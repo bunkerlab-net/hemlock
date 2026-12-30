@@ -25,16 +25,19 @@ shots() {
     local name=admin-realm/$1 offset=${2:-615}
     size 1440 900 1
     scroll_by -20000
+    if [[ $1 == validation ]]; then scroll_by 20000; fi
     shot "$name-wide"
     size 720 450 2
     scroll_by $((offset/3))
+    if [[ $1 == validation ]]; then scroll_by 20000; fi
     shot "$name-200"
     size 320 225 4
     scroll_by -20000
-    scroll_by "$offset"
+    if [[ $1 == validation ]]; then scroll_by 20000; else scroll_by "$offset"; fi
     shot "$name-400"
     size 390 844 1
     scroll_by -20000
+    if [[ $1 == validation ]]; then scroll_by 20000; fi
     scroll_by $((offset/2))
     shot "$name-phone"
     scroll_by -20000
@@ -61,17 +64,19 @@ save() {
 }
 edit_native() {
     node "dialog $1"
-    replace_text "$2"
+    replace_text "$(printf '%s' "$2" | jq -Rrs '@json | .[1:-1]')"
     node 'dialog button:first-of-type'
     key Enter 13
 }
 change() {
     settings "$1" "^textbox.*$2"
-    fill "$2" "$3"
+    node "#access input[aria-label='$2']"
+    replace_text "$3"
     save
-    settings "$1" "^textbox.*$2.*$3"
+    settings "$1" "^textbox[[:space:]]+$2[[:space:]]+$3"
     shots "$4"
 }
+if [[ ${AREA:-all} == all || ${AREA:-} == activity ]]; then
 attach
 tall
 sign_in "${page}#/campus/realm-settings/general" viewer
@@ -87,6 +92,7 @@ readonly_page
 open events/user-events '^button.*Admin events'
 readonly_page
 call Network.clearBrowserCookies
+fi
 attach
 tall
 sign_in "${page}#/campus/realm-settings/general" wilson
@@ -125,11 +131,13 @@ if [[ ${AREA:-all} == all || ${AREA:-} == settings ]]; then
     jq -e '.result.nodes[] | select(.name.value=="Remember me" and any(.properties[]?; .name=="checked" and .value.value=="true"))' <<<"$reply" >/dev/null
     shots login
     settings email '^textbox.*From'
-    fill From admin@example.org
+    fill 'From *' admin@example.org
     fill Host smtp.example.org
     fill Port 2525
     press 'Edit: Password'
     edit_native 'input[type=password]' "$password"
+    tree >"$run/tree"
+    if grep -Fq "$password" "$run/tree"; then exit 1; fi
     save
     settings email '^textbox.*Host.*smtp.example.org'
     if grep -Fq "$password" "$run/tree"; then exit 1; fi
@@ -147,7 +155,7 @@ if [[ ${AREA:-all} == all || ${AREA:-} == settings ]]; then
     fill 'Login timeout' 0
     press Save
     await_text '^textbox.*Login timeout.*cannot be 0'
-    shots validation
+    shots validation 1960
     fill 'Login timeout' 900
     save
     change sessions 'SSO Session Idle' 1801 sessions-settings
@@ -155,14 +163,41 @@ if [[ ${AREA:-all} == all || ${AREA:-} == settings ]]; then
     settings user-registration '^button.*Default groups'
     shots registration
     press 'Default groups'
-    await_text '^heading.*Default groups'
+    await_text '^button.*Add'
+    press Add
+    press 'Add: Readers'
+    press Confirm
+    await_text '^button.*Remove: Readers'
+    open groups/defaults '^button.*Remove: Readers'
+    shots registration-groups 200
+    press 'Remove: Readers'
+    press Confirm
+    await_text '^StaticText.*saved'
     settings user-registration '^button.*Default roles'
     press 'Default roles'
-    await_text 'Associated roles|default-roles-campus'
+    await_text '^button.*Add associated roles'
+    press 'Add associated roles'
+    press 'Assign role: reader'
+    await_text '^button.*Unassign: reader'
+    open roles/defaults '^button.*Unassign: reader'
+    shots registration-roles 200
+    press 'Unassign: reader'
+    press Confirm
+    await_text '^StaticText.*saved'
 fi
 if [[ ${AREA:-all} == all || ${AREA:-} == keys ]]; then
     settings keys/list '^button.*Passive keys'
     shots keys
+    press 'Public key'
+    await_text '^button.*Back'
+    shots public-key 600
+    press Back
+    await_text '^button.*Certificate'
+    press Certificate
+    await_text '^button.*Back'
+    shots certificate 600
+    press Back
+    await_text '^button.*Passive keys'
     press 'Passive keys'
     press 'Disabled keys'
     press 'Active keys'
@@ -172,6 +207,13 @@ if [[ ${AREA:-all} == all || ${AREA:-} == keys ]]; then
     press 'Add provider'
     await_text '^button.*aes-generated'
     shots provider-types
+    press rsa
+    press 'Edit: Private RSA Key'
+    edit_native textarea "$password"
+    tree >"$run/tree"
+    if grep -Fq "$password" "$run/tree"; then exit 1; fi
+    press Revert
+    press 'Add provider'
     press aes-generated
     await_text '^textbox.*Name'
     fill Name circulation
@@ -213,7 +255,9 @@ if [[ ${AREA:-all} == all || ${AREA:-} == language ]]; then
     first_button 'Theme *:'
     press Hemlock
     press Search
-    await_text 'Hello|greeting|Previous|Next'
+    await_text '^heading.*auth-'
+    fill 'Has words' greeting
+    await_text '^StaticText.*Hello'
     shots bundles
     settings localization/overrides Hello
     press Delete
@@ -257,8 +301,11 @@ if [[ ${AREA:-all} == all || ${AREA:-} == policies ]]; then
     press Revert
     press 'JSON editor'
     await_text '^button.*Edit: JSON editor'
-    shots policies-json
-    press Revert
+    shots policies-json 585
+    first_button 'Edit: JSON editor'
+    edit_native textarea '{"policies":[{"name":"readers","description":"Approved readers","conditions":[{"condition":"any-client","configuration":{}}],"profiles":["reader-profile"],"enabled":false}]}'
+    save
+    settings client-policies/policies 'Approved readers'
     press 'Delete: readers'
     press Confirm
     await_text '^StaticText.*Changes saved'
@@ -286,14 +333,27 @@ if [[ ${AREA:-all} == all || ${AREA:-} == profile ]]; then
     save
     settings user-profile/attributes '^button.*membershipCode'
     press membershipCode
+    await_text '^textbox.*membershipCode'
+    scroll_by 20000
+    await_text '^button.*Add validator'
     press 'Add validator'
+    scroll_by -20000
     await_text '^button.*length'
     shots validators
     press length
+    fill 'Minimum length' 1
+    fill 'Maximum length' 24
     shots validator
     save
     settings user-profile/json-editor '^button.*Edit: JSON editor'
-    shots profile-json
+    shots profile-json 585
+    first_button 'Edit: JSON editor'
+    node 'dialog textarea'
+    call Accessibility.getFullAXTree
+    jq -e '.result.nodes[] | select(.role.value=="textbox" and (.value.value // "" | contains("membershipCode") and contains("length") and contains("24")))' <<<"$reply" >/dev/null
+    node 'dialog button:first-of-type'
+    key Enter 13
+    save
     settings user-profile/attributes '^button.*membershipCode'
     press 'Delete: membershipCode'
     press Confirm
@@ -305,62 +365,88 @@ if [[ ${AREA:-all} == all || ${AREA:-} == profile ]]; then
 fi
 if [[ ${AREA:-all} == all || ${AREA:-} == activity ]]; then
     settings events/listeners '^button.*Event listeners:'
+    press 'Add: Event listeners'
+    first_button 'Event listeners 2:'
+    await_text '^button.*Email'
+    if grep -Fq 'workflow-event-listener' "$run/tree"; then exit 1; fi
+    press Email
+    save
+    settings events/listeners '^button.*Event listeners.*Email'
     shots listeners
+    press 'Remove Event listeners 2'
+    save
     change events/user Expiration 3600 user-event-settings
     settings events/admin '^switch.*Include representation'
     press 'Include representation'
     save
+    settings events/admin '^switch.*Include representation'
+    call Accessibility.getFullAXTree
+    jq -e '.result.nodes[] | select(.name.value=="Include representation" and any(.properties[]?; .name=="checked" and .value.value=="true"))' <<<"$reply" >/dev/null
     shots admin-event-settings
     open events/user-events '^button.*Details'
     first_button Details
-    shots user-events 170
+    shots user-events 440
     press Search
     await_text '^textbox.*User ID'
-    shots user-event-search 150
+    shots user-event-search 430
     fill 'IP address' 127.0.0.1
     press Search
     open events/admin-events '^button.*Details'
     first_button Details
-    shots admin-events 170
+    shots admin-events 440
     press Search
     await_text '^textbox.*Resource path'
-    shots admin-event-search 150
+    shots admin-event-search 430
     open users '^button.*wilson'
     press wilson
     press Events
     await_text '^button.*Admin events'
-    shots user-history 280
+    shots user-history 590
     press 'Admin events'
     await_text '^button.*User events'
+    shots user-admin-history 590
     open sessions 'Search session'
-    shots sessions 125
+    shots sessions 412
     fill 'Search session' viewer
+    start=$SECONDS
+    while tree >"$run/tree" && grep -Eq '^heading.*wilson' "$run/tree"; do
+        if (( SECONDS - start >= 12 )); then shot failure; exit 1; fi
+    done
     await_text '^heading.*viewer'
     press 'Offline'
     await_text 'No results'
     press 'Regular SSO'
     await_text '^heading.*viewer'
-    first_button 'Sign out'
+    press 'Sign out'
     press Confirm
     await_text '^StaticText.*Changes saved'
     press Revocation
     await_text '^button.*Set to now'
-    shots revocation 200
+    shots revocation 490
+    press Push
+    press Confirm
+    await_text '^StaticText.*Changes saved'
+    press Revocation
+    await_text '^button.*Set to now'
     press Clear
     press Confirm
     await_text '^StaticText.*Changes saved'
     for kind in user admin; do
-        settings "events/$kind" "^button.*Clear $kind events"
+        settings "events/$kind" '^switch.*Save events'
+        scroll_by 100000
+        await_text "^button.*Clear $kind events"
         press "Clear $kind events"
         press Confirm
         await_text '^StaticText.*Changes saved'
     done
 fi
 attach
+if [[ ${AREA:-all} == all ]]; then
 call Emulation.setEmulatedMedia '{"features":[{"name":"prefers-color-scheme","value":"dark"}]}'
 call Emulation.setDeviceMetricsOverride '{"width":390,"height":844,"deviceScaleFactor":2,"mobile":true}'
 call Page.navigate "{\"url\":\"${page}?kc_locale=ar#/campus/realm-settings/general\"}"
 await_text '^textbox.*campus'
 scroll_by 300
 shot admin-realm/rtl-dark
+fi
 printf 'Realm settings, sessions and events passed\n'
