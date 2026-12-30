@@ -11,7 +11,7 @@ scripts/cluster-up.sh
 KUBECONFIG="$PWD/.tmp/kind-hemlock.yaml" tilt up --context kind-hemlock
 ```
 
-The first command creates a single-node Kind cluster and installs Istio 1.32.2, network policy enforcement, and the metrics server. It doesn't change your current context. Tilt starts PostgreSQL 19 from the subchart and three replicas, rebuilds the image when Blood sources change, and selects `pretty` logs. `deploy/kind/values.yaml` has the settings. The database keeps its data until you delete the cluster.
+The first command creates a single-node Kind cluster with Istio 1.32.2, Gateway API and the metrics server. Kind's CNI enforces network policies. The command doesn't change your current context. Tilt starts PostgreSQL 19 from the subchart and three replicas, rebuilds the image when Blood sources change, and selects `pretty` logs. `deploy/kind/values.yaml` has the settings. The database keeps its data until you delete the cluster.
 
 All three replicas share the control-plane node, so you can test pod failures but not node failures. On larger clusters, the scheduler prefers to spread replicas across nodes.
 
@@ -24,13 +24,15 @@ KUBECONFIG="$PWD/.tmp/kind-hemlock.yaml" kubectl --context kind-hemlock \
 
 Tilt also starts [Mailpit](https://mailpit.axllent.org), a mail server that keeps every mail and delivers none. Read the mails at `http://localhost:8025`. In a realm's email settings, use the host `mailpit-smtp` and port `25`, without encryption or login. Mailpit is for local development and isn't part of the Hemlock chart. In production, use your own mail server or a service such as Amazon SES.
 
-To try the login, open the following address and sign in as `admin` with the password `admin`. This account exists only on the local cluster. Hemlock has no admin console yet, so a successful login ends at "Resource not found".
+To try the login, open the following address and sign in as `admin` with the password `admin`. This account exists only on the local cluster.
 
 ```text
 http://hemlock.localhost:8080/realms/master/protocol/openid-connect/auth?client_id=security-admin-console&redirect_uri=http://hemlock.localhost:8080/admin/master/console/&response_type=code&scope=openid&code_challenge=_MCqxv6x_t74HKKKFMYYgDLWXLgQXrG12ugAr-WbWgU&code_challenge_method=S256
 ```
 
-Stop Tilt and the port forward, then run `scripts/cluster-down.sh`. To test rollouts and database failure instead, run `scripts/cluster-e2e.sh` with no existing `hemlock` cluster. It creates and removes its own cluster.
+Stop Tilt and the port forward, then run `scripts/cluster-down.sh`.
+
+For the end-to-end tests, run `mise exec -- scripts/cluster-e2e.sh` instead, without an existing `hemlock` cluster. It creates and deletes its own cluster. Use OpenSSL 3.5 or later. The Kerberos test needs the MIT KDC and client tools, and curl with SPNEGO. To run just one part, add `login`, `certificate`, `kerberos`, `rollout`, `database`, `chart` or `operator`. To reuse a local development build, set `OPERATOR_BINARY` to its path for that command.
 
 ## Run one container with SQLite
 
@@ -51,6 +53,8 @@ The server runs as the user `hemlock`, number 65532, and never as root. `/home/h
 ## Install the chart
 
 Use Kubernetes 1.33 or later with native sidecars, Istio sidecar injection, the metrics API, and a CNI or controller that enforces `NetworkPolicy`. The chart uses Istio `Gateway`, `VirtualService` and `DestinationRule` with the existing `istio: ingressgateway` deployment. This avoids separate Gateway API CRDs and limits retries to reads.
+
+For [Kubernetes Gateway API](https://istio.io/latest/docs/tasks/traffic-management/ingress/gateway-api/), see [the local Gateway and HTTPRoute](../deploy/kind/gateway.yaml). They use the same ingress deployment with another hostname. Restrict routes to the namespace you trust, replace forwarded headers, and set `hostname` to the public URL. Keep the gateway service account and pod selector in the chart's policies in sync with that deployment.
 
 Local traffic uses HTTP on port 80. To terminate TLS at the gateway, create a TLS Secret in the ingress gateway namespace, set `gateway.tls.credentialName` to its name, and set `gateway.tls.enabled=true`. The gateway redirects HTTP to HTTPS on port 443 and requires TLS 1.2 or later.
 
@@ -112,7 +116,7 @@ spec:
 
 Scale through `spec.instances` or the scale subresource. Changed Secrets and ConfigMaps restart replicas. `RecreateOnImageChange` stops all replicas on an image change. `Explicit` does the same for a changed revision. `Auto` runs the two [compatibility commands](#find-out-if-an-update-can-roll) in a Job and rolls only if the check succeeds. Custom images need the Hemlock entrypoint and `/bin/sh` for Jobs. To suspend changes, set `operator.keycloak.org/pause` to `"true"` and wait for `operator.keycloak.org/paused`.
 
-For a local test, run `mise exec -- scripts/operator-e2e.sh`. It creates and removes `hemlock-operator` with a separate kubeconfig in `.tmp/kubeconfig`.
+Run `mise exec -- scripts/operator-e2e.sh` for the lifecycle without Istio, or `mise exec -- scripts/cluster-e2e.sh operator` for the mesh with Prometheus. With [strict mutual TLS](https://istio.io/latest/docs/tasks/security/authentication/mtls-migration/), enable injection in the server namespace. Import Jobs need the same access to PostgreSQL as the server. Use [native sidecars](https://istio.io/latest/blog/2023/native-sidecars/) so the Jobs can finish.
 
 ## Create the first administrator
 
@@ -221,7 +225,7 @@ Users can log in with the certificate of a smart card. Set up the proxy and its 
 
 1. Let the proxy ask for a certificate without insisting on one. Then everybody else still gets the page for the password.
    - **nginx.** Set [`ssl_verify_client optional_no_ca`](https://nginx.org/en/docs/http/ngx_http_ssl_module.html#ssl_verify_client), and pass on [`$ssl_client_escaped_cert`](https://nginx.org/en/docs/http/ngx_http_ssl_module.html#variables) with `proxy_set_header`. That also replaces a header from outside. nginx sends no authorities, so put those between the certificate and the root into `HEMLOCK_TRUSTSTORE_PATHS` too. It answers an expired certificate with an error page of its own. `scripts/test-certificates.sh` has a whole example.
-   - **Istio.** Set the mode [`OPTIONAL_MUTUAL`](https://istio.io/latest/docs/reference/config/networking/gateway/#ServerTLSSettings-TLSmode) in the `Gateway`, and `HEMLOCK_SPI_X509CERT_LOOKUP__PROVIDER=envoy`. The sidecar of Hemlock must not add its own certificate to the header, because Hemlock refuses a header with several. Set [`forwardedClientCert`](https://istio.io/latest/docs/reference/config/istio.mesh.v1alpha1/#ProxyConfig-ProxyHeaders-forwarded_client_cert) to `FORWARD_ONLY` for it.
+   - **Istio.** Configure the [gateway](https://istio.io/latest/docs/ops/configuration/traffic-management/network-topologies/#configuring-x-forwarded-client-cert-headers) with `gatewayTopology.forwardClientCertDetails: SANITIZE_SET` and `proxyHeaders.setCurrentClientCertDetails.cert: true`, as in [the local example](../deploy/kind/istio.yaml). Give it the [client CA](https://istio.io/latest/docs/tasks/traffic-management/ingress/secure-ingress/#configure-a-mutual-tls-ingress-gateway). Set `gateway.tls.clientCertificate=true` with TLS enabled in the chart. This selects `OPTIONAL_MUTUAL` and makes the server sidecar forward the header without appending its own certificate. Set `HEMLOCK_SPI_X509CERT_LOOKUP__PROVIDER=envoy` on Hemlock.
 2. Add the root of your certificates to `HEMLOCK_TRUSTSTORE_PATHS`, and write its name into **Certificate Authority subject DN** in the step, such as `CN=Clinic Root,O=Clinic,C=DE`. Without it, every certificate counts that the proxy lets through, and the log warns about that. An old root that signed itself with SHA-1 works too. Everything below it needs a newer signature.
 3. Choose what identifies a user. An address or a number that your authority gives out only once is safer than a pattern for the whole name.
 4. Turn on a check for revoked certificates:
@@ -309,6 +313,8 @@ Log lines then have `trace.id` and `span.id`. To add the realm, client and sessi
 Discover pods using `prometheus.io/*` annotations, or set `metrics.serviceMonitor.enabled=true` with Prometheus Operator. Use the `prometheus` service account in `monitoring` and label the scraper pod `app.kubernetes.io/name: prometheus`. To change the identity, set `metrics.namespace` and `metrics.serviceAccount`.
 
 Follow [Istio's STRICT mTLS scrape configuration](https://istio.io/v1.32/docs/ops/integrations/prometheus/#tls-settings). Scrape each pod IP directly over HTTPS on port 9000 at `/metrics` with Istio-issued client certificates. The `scrape` pod in `deploy/kind/probes.yaml` shows the certificate mounts. Metrics merging is off to prevent a second, plaintext scrape endpoint. Istio rewrites kubelet probes locally and stops its native sidecar after Hemlock exits.
+
+The operator's ServiceMonitor describes Hemlock's HTTP listener. For strict mutual TLS, configure Prometheus to use HTTPS on the wire. [The example scrape class](../deploy/kind/prometheus.yaml) applies only to monitors in Hemlock's namespace and uses certificates from the Prometheus sidecar.
 
 ### Count logins and other events
 
