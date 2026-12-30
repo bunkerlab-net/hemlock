@@ -1,0 +1,157 @@
+namespace scalpel
+
+/// Only the two client routes may receive a bearer token. A supplied document controls the
+/// available operations and data fields, never the host or the endpoint of a request.
+const V2_ROOT: str = "/admin/api/{realmName}/clients/v2"
+
+struct Parameter {
+    option: str,
+    key: str,
+    parent: str = "",
+    kind: str,
+    help: str,
+    choices: Vec<str> = [],
+}
+
+struct Operation {
+    method: str,
+    name: str,
+    about: str,
+    by_id: bool,
+    protocol: str = "",
+    options: Vec<Parameter> = [],
+}
+
+priv fn kebab(key: str) -> str fails { Slip } {
+    let out = ""
+    if key.is_empty() || key.len() > 128 { fail slip("Invalid OpenAPI property name") }
+    for c in key.chars() {
+        if c >= 'A' && c <= 'Z' { out.push("-") }
+        else if !(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9') { fail slip("Invalid OpenAPI property name: $key") }
+        std.text.push_scalar(mut out, c)
+    }
+    out.ascii_lower_str()
+}
+
+priv fn resolve(schemas: suture.Tissue, field: suture.Tissue) -> suture.Tissue {
+    if field.opt_str("$$ref") is .Some(path) { return schemas.part(last_part(path)) }
+    field.clone()
+}
+
+priv fn fields(mut op: Operation, schemas: suture.Tissue, props: suture.Tissue, parent: str) fails { Slip } {
+    for i in 0..props.keys.len() {
+        let key = props.keys[i]
+        if key == "protocol" || props.items[i].part("readOnly").text == "true" { continue }
+        let field = resolve(schemas, props.items[i])
+        let kind = field.str_of("type")
+        if kind == "object" {
+            if parent.is_empty() { fields(mut op, schemas, field.part("properties"), key)? }
+            continue
+        }
+        let child = if kind == "array" { resolve(schemas, field.part("items")) } else { field.clone() }
+        let option = if parent.is_empty() { "--${kebab(key)?}" } else { "--${kebab(parent)?}-${kebab(key)?}" }
+        if op.options.len() >= 128 || op.options.any({ p => p.option == option }) { fail slip("Invalid or duplicate OpenAPI option: $option") }
+        op.options.push(Parameter {
+            option, key: key.clone(), kind, parent: parent.clone(), help: props.items[i].str_of("description"),
+            choices: [choice.text.clone() for choice in child.part("enum").items],
+        })
+    }
+}
+
+fn descriptors(doc: suture.Tissue) -> Vec<Operation> fails { Slip } {
+    let paths = doc.part("paths")
+    let collection = paths.part(V2_ROOT)
+    let item = paths.part("$V2_ROOT/{id}")
+    let schemas = doc.part("components").part("schemas")
+    let base = schemas.part("BaseClientRepresentation")
+    let mapping = base.part("discriminator").part("mapping")
+    let out: Vec<Operation> = []
+    for (method, command, by_id) in [("get", "list", false), ("get", "get", true), ("post", "create", false), ("put", "apply", true), ("patch", "patch", true), ("delete", "delete", true)] {
+        let route = if by_id { item.part(method) } else { collection.part(method) }
+        if route.kind != .Object { continue }
+        let op = Operation { name: command.clone(), method: method.ascii_upper_str(), by_id, about: route.str_of("summary") }
+        for parameter in route.part("parameters").items {
+            if parameter.str_of("in") != "query" { continue }
+            let name = parameter.str_of("name")
+            if op.options.len() >= 64 { fail slip("Too many query parameters") }
+            op.options.push(Parameter { option: "--${kebab(name)?}", key: name, kind: "query", help: parameter.str_of("description") })
+        }
+        out.push(op.clone())
+        if !route.has("requestBody") { continue }
+        for protocol in ["openid-connect", "saml"] {
+            let .Some(schema) = mapping.opt_str(protocol) else { continue }
+            let variant = op.clone()
+            variant.protocol = protocol.clone()
+            fields(mut variant, schemas, base.part("properties"), "")?
+            fields(mut variant, schemas, schemas.part(last_part(schema)).part("properties"), "")?
+            out.push(move variant)
+        }
+    }
+    if collection.has("get") && item.has("get") && item.has("put") { out.push(Operation { method: "PUT", name: "edit", about: "Edit a client", by_id: true }) }
+    if out.is_empty() { fail slip("OpenAPI spec contains no resources") }
+    out
+}
+
+fn Operation.has_body(op: Operation) -> bool { op.method == "PUT" || op.method == "PATCH" || op.method == "POST" }
+
+priv fn Operation.cut(op: Operation) -> Cut {
+    let blades = [Blade { long: "--compressed", short: "-c", kind: .Flag, help: "Print compact JSON" }].to_vec()
+    if op.has_body() && op.name != "edit" { blades.push(Blade { long: "--file", short: "-f", help: "Read JSON from a file" }) }
+    for field in op.options {
+        blades.push(Blade { long: field.option.clone(), kind: if field.kind == "array" { .Many } else { .Text }, value: std.text.join(field.choices, "|"), help: field.help.clone() })
+    }
+    let name = match op.protocol { "" => op.name.clone(), "openid-connect" => "oidc", _ => op.protocol.clone() }
+    Cut { name, about: op.about.clone(), blades, operands: if op.by_id || op.has_body() { .One } else { .None }, is_complete: true }
+}
+
+fn client_commands(ops: Vec<Operation>) -> Cut {
+    let clients = Cut { name: "client", about: "Manage clients" }
+    for op in ops {
+        if !op.protocol.is_empty() { continue }
+        let cut = op.cut()
+        for sub in ops { if sub.name == op.name && !sub.protocol.is_empty() { cut.parts.push(sub.cut()) } }
+        clients.parts.push(move cut)
+    }
+    move clients
+}
+
+priv fn Parameter.value(p: Parameter, tray: Tray) -> suture.Tissue fails { Slip } {
+    let raw = tray.text(p.option) ?? fail slip("Missing ${p.option}")
+    if p.kind == "array" {
+        let items: Vec<str> = []
+        for value in tray.all(p.option) { for item in value.split(",") { items.push(item.clone()) } }
+        return suture.Tissue.texts(items)
+    }
+    if raw == "null" { return suture.Tissue.null() }
+    if p.kind == "boolean" { return suture.Tissue.flag(raw.eq_ignore_ascii_case("true")) }
+    suture.Tissue.of(raw)
+}
+
+fn Operation.payload(op: Operation, tray: Tray) -> suture.Tissue needs { std.sys.Fs } fails { Slip } {
+    let id = tray.operand()
+    if tray.text("--file") is .Some(path) {
+        if id.is_some() { fail slip("The <id> argument and -f/--file are mutually exclusive") }
+        if op.options.any({ p => tray.has(p.option) }) { fail slip("Options -f/--file and field options are mutually exclusive") }
+        let raw = std.sys.Fs.read_text(path) catch { _ => fail slip("File not found: $path") }
+        if raw.trim().is_empty() { fail slip("Empty input") }
+        return parsed(raw) ?? fail slip("Invalid JSON")
+    }
+    if op.protocol.is_empty() { fail slip("No file specified. Use -f/--file to provide a request body.") }
+    let body = suture.Tissue.object()
+    put_text(mut body, "protocol", .Some(op.protocol.clone()))
+    for p in op.options {
+        if !tray.has(p.option) { continue }
+        if p.parent.is_empty() { body.put(p.key, p.value(tray)?) }
+        else {
+            let nested = if body.has(p.parent) { body.part(p.parent) } else { suture.Tissue.object() }
+            nested.put(p.key, p.value(tray)?)
+            body.put(p.parent, move nested)
+        }
+    }
+    if id is .Some(name) {
+        if body.opt_str("clientId") is .Some(other) && name != other { fail slip("Conflicting <id> values: positional '$name' vs --client-id '$other'") }
+        put_text(mut body, "clientId", .Some(name.clone()))
+    }
+    if !body.has("clientId") { fail slip("No <id> specified. Provide the identifier as an argument or use -f/--file.") }
+    move body
+}

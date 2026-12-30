@@ -1,0 +1,159 @@
+namespace scalpel
+
+priv const PROGRAM_V2: str = "hemlock admin --v2"
+
+priv fn command_tree(ops: Vec<Operation>) -> Cut {
+    let config = Cut { name: "config", about: "Configure access to the server", parts: [
+        Cut { name: "credentials", about: "Log in and fetch the OpenAPI description" },
+        Cut { name: "editor", about: "Set the command for editing resources", operands: .One },
+        Cut { name: "openapi", about: "Read the OpenAPI description from a URL or file", operands: .One },
+    ] }
+    let blades = login_blades(ADMIN)
+    blades.push(Blade { short: "-h", long: "--help", kind: .Flag, help: "Show this help" })
+    blades.push(Blade { short: "-x", kind: .Flag, help: "Show the server error" })
+    blades.push(Blade { long: "--status", kind: .Flag, help: "Report the current session" })
+    blades.push(Blade { long: "--token", help: "Use an existing access token" })
+    blades.push(Blade { long: "--target-realm", short: "-r", help: "Realm to administer" })
+    blades.push(Blade { long: "--openapi-url", help: "URL or path to an OpenAPI file" })
+    Cut { name: "admin", about: "Administer a realm", blades, parts: [config, client_commands(ops)] }
+}
+
+priv fn management_url(server: str) -> str fails { Slip } {
+    let url = http.parse_url(server) catch { _ => fail slip("Invalid server endpoint url: $server") }
+    let host = if url.host.contains(":") { "[${url.host}]" } else { url.host.clone() }
+    "${if server.starts_with("https:") { "https" } else { "http" }}://$host:9000/openapi"
+}
+
+priv fn fetch_document(source: str, server: str, mut cache: Chart, automatic: bool) needs { Hands } fails { Slip } {
+    let text = if source.starts_with("https://") || source.starts_with("http://") {
+        let answer = send(.Get, source, [("Accept", "application/json")], [], .None)?
+        check_word(answer)?
+        std.text.from_utf8_lossy(answer.body)
+    } else { read_input(source)? }
+    if text.len() > 2_097_152 { fail slip("OpenAPI document too large") }
+    let doc = parsed(text) ?? fail slip("Invalid OpenAPI document")
+    let _ = descriptors(doc)?
+    let version = doc.part("info").str_of("version")
+    cache.change(|mut root: suture.Tissue| -> () { root.put(server, doc.clone()) })?
+    let note = if automatic { "fetched from $source and " } else { "" }
+    tell("OpenAPI descriptor ${note}cached for $server (version $version)")
+}
+
+priv fn handle_config(tray: Tray, mut chart: Chart, mut cache: Chart) needs { Hands } fails { Slip } {
+    if tray.cut.name == "editor" {
+        let editor = tray.operand() ?? fail misuse("Missing required parameter: '<editor>'")
+        chart.change(|mut root: suture.Tissue| -> () { put_text(mut root, "editor", .Some(editor.clone())) })?
+        tell("Editor configured: $editor")
+        return
+    }
+    let login = tray.cut.name == "credentials"
+    if login { configure_checked(ADMIN, tray)?; if tray.has("--status") && !tray.has("--server") { return } }
+    let server = chart.load()?.opt_str("serverUrl") ?? fail slip("No server configured. Run 'config credentials' first.")
+    let source = tray.text("--openapi-url") ?? tray.operand() ?? management_url(server)?
+    fetch_document(source, server, mut cache, login) catch { problem => {
+        if login { tell("Failed to fetch OpenAPI descriptor from $source: ${problem.message}. CLI commands may not match your server version. You can use 'config openapi' to manually load the descriptor."); return }
+        fail slip("Failed to load OpenAPI from $source: ${problem.message}")
+    } }
+}
+
+priv fn exchange_v2(op: Operation, request: Grip, url: str, payload: str) -> str needs { Wire } fails { Slip } {
+    let method: http.Method = match op.method { "PUT" => .Put, "PATCH" => .Patch, "POST" => .Post, "DELETE" => .Delete, _ => .Get }
+    let headers: Vec<(str, str)> = [("Accept", "application/json")]
+    if request.authorization is .Some(auth) { headers.push(("Authorization", auth.clone())) }
+    if !payload.is_empty() { headers.push(("Content-Type", if method == .Patch { "application/merge-patch+json" } else { "application/json" })) }
+    let response = send(method, url, headers, std.bytes.of_str(payload), request.trust)?
+    let raw = std.text.from_utf8_lossy(response.body)
+    check_word(response) catch { problem => {
+        let details = (parsed(raw) ?? suture.Tissue.null()).part("violations")
+        if !details.items.is_empty() {
+            let lines = ["\t- ${item.text}" for item in details.items]
+            fail slip("${problem.message}:\n${std.text.join(lines, "\n")}")
+        }
+        fail problem
+    } }
+    raw
+}
+
+priv fn editor_command(config: suture.Tissue) -> str needs { std.sys.Env } {
+    if config.opt_str("editor") is .Some(value) && !value.trim().is_empty() { return value.clone() }
+    for var in ["KC_CLI_EDITOR", "VISUAL", "EDITOR"] { if std.sys.Env.var(var) is .Some(value) && !value.trim().is_empty() { return value.clone() } }
+    "vi"
+}
+
+/// The path and editor arguments never pass through a shell. Only this user can read the file.
+priv fn edited(config: suture.Tissue, move original: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Stdio } fails { Slip } {
+    let temp = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let uuid = std.enc.hex_str(std.sys.Random.bytes(16) catch { _ => fail slip("Cannot create temporary file") })
+    let dir = "$temp/hemlock-$uuid"
+    let path = "$dir/client.json"
+    std.sys.Fs.create_dir_mode(dir, 0o700) catch { _ => fail slip("Cannot create temporary directory") }
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    let before = parsed(original) ?? fail slip("Invalid server response")
+    std.sys.Fs.write(path, std.bytes.of_str(pretty(before))) catch { _ => fail slip("Cannot write $path") }
+    defer { let _ = try std.sys.Fs.remove(path) }
+    let words = [word.clone() for word in editor_command(config).split(" ") if !word.is_empty()]
+    let args = [words[i].clone() for i in 1..words.len()]
+    args.push(path.clone())
+    let command = std.sys.Command { program: words[0].clone(), args, cwd: "", stdout: .Inherit, stderr: .Inherit, timeout_ns: 0 }
+    let result = std.sys.Process.run_status(command) catch { _ => fail slip("Failed to start editor: ${words[0]}") }
+    if !(result.status is .Code { code: 0 }) { fail slip("Editor exited with an error") }
+    let modified = read_input(path)?
+    if modified.trim().is_empty() { return "" }
+    let after = parsed(modified) ?? fail slip("Modified content is not valid JSON")
+    if after.encode() == before.encode() { "" } else { modified }
+}
+
+priv fn execute_v2(op: Operation, tray: Tray, mut chart: Chart) needs { Hands, std.sys.Process } fails { Slip } {
+    if !tray.has("--server") && !chart.load()?.has("serverUrl") { fail slip("No server URL configured. Use --server or 'hemlock admin --v2 config credentials' first.") }
+    let req = hold(ADMIN, tray, mut chart, tray.text("--token"))?
+    let realm = tray.text("--target-realm") ?? req.realm.clone()
+    let url = "${with_slash(req.server)}admin/api/${segment(realm)}/clients/v2"
+    let payload = if op.has_body() && op.name != "edit" { op.payload(tray)? } else { suture.Tissue.null() }
+    if op.by_id {
+        let id = tray.operand() ?? payload.opt_str("clientId") ?? fail slip("No <id> specified. Provide the identifier as an argument or use -f/--file.")
+        if id == "." || id == ".." || id.is_empty() { fail slip("Invalid client identifier") }
+        url.push("/${segment(id)}")
+    }
+    let pairs: Vec<(str, str)> = []
+    for p in op.options { if p.kind == "query" && tray.text(p.option) is .Some(value) { pairs.push((p.key.clone(), value.clone())) } }
+    let body = if op.name == "edit" {
+        let read = Operation { method: "GET", name: "get", by_id: true, about: "" }
+        let changes = edited(chart.load()?, exchange_v2(read, req, url, "")?)?
+        if changes.is_empty() { tell("Edit cancelled, no changes made."); return }
+        tell("Updating client '${tray.operand() ?? ""}' ...")
+        changes
+    } else if !payload.is_null() { payload.encode() } else { "" }
+    let answer = exchange_v2(op, req, with_query(url, pairs), body)?
+    if answer.trim().is_empty() && op.name == "delete" { say("Client deleted")?; return }
+    if (try parsed(answer)) is .Ok(value) { say(if tray.is_on("--compressed") { compact(value) } else { pretty(value) })? }
+    else if !answer.trim().is_empty() { say(answer)? }
+
+}
+
+priv fn argument(args: Vec<str>, key: str) -> Option<str> {
+    for i in 0..args.len() {
+        if args[i] == key && i + 1 < args.len() { return .Some(args[i + 1].clone()) }
+        if (try args[i].strip_prefix("$key=")) is .Ok(value) { return .Some(value.clone()) }
+    }
+    .None
+}
+
+fn v2(args: Vec<str>) needs { Hands, std.sys.Process } fails { Slip } {
+    let file = argument(args, "--config") ?? "${std.sys.Env.var("HOME") ?? "."}/.keycloak/${ADMIN.file}"
+    let cache = Chart { path: .Some("$file.v2"), held: suture.Tissue.object() }
+    let chart = Chart { path: .Some(file), held: suture.Tissue.object() }
+    let stateless = args.contains("--no-config")
+    let server = argument(args, "--server") ?? if stateless { "" } else { chart.load()?.str_of("serverUrl") }
+    let saved = if stateless { suture.Tissue.null() } else { cache.load()?.part(server) }
+    let doc = if saved.is_null() { parsed(heart.client_document() catch { _ => fail slip("Invalid client OpenAPI description") }) ?? fail slip("Invalid OpenAPI document") } else { saved }
+    let ops = descriptors(doc)?
+    let root = command_tree(ops)
+    let tray = lay(PROGRAM_V2, root, args, true) catch { Misfit { lines, .. } => fail misuse(std.text.join(lines, "\n")) }
+    if tray.wants_help || tray.cut.name == "config" || tray.cut.name == "admin" || tray.cut.name == "client" { say(tray.cut.help(tray.path))?; return }
+    if tray.path.starts_with("$PROGRAM_V2 config ") { handle_config(tray, mut chart, mut cache)?; return }
+    for op in ops {
+        let variant = match op.protocol { "openid-connect" => " oidc", "saml" => " saml", _ => "" }
+        if tray.path == "$PROGRAM_V2 client ${op.name}$variant" { let active = open_chart(ADMIN, tray)?; execute_v2(op, tray, mut active)?; return }
+    }
+    fail misuse("Unknown command: ${tray.path}")
+}

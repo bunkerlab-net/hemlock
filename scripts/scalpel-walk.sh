@@ -41,6 +41,27 @@ r() { step "registration $*" $REGISTRATION "$@" --config "$register"; }
 R() { step "registration $*" $REGISTRATION "$@"; }
 }
 
+if [[ ${SCALPEL_V2:-} == 1 ]]; then
+    v2() { A --v2 --config "$config" client "$@"; }
+    a --v2 config credentials --server "$SERVER" --user "$USER_NAME" --password "$USER_PASSWORD" --realm master --openapi-url "$OPENAPI"
+    A --v2 --config "$config" config openapi "$OPENAPI"
+    A --v2 --config "$config" config editor true
+    v2 create oidc shopping --login-flows STANDARD --redirect-uris 'https://example.test/*' --enabled true --auth-method client-secret --auth-secret example-secret -c
+    v2 get shopping -c
+    v2 edit shopping
+    v2 patch oidc shopping --display-name Grocery -c
+    v2 apply saml taxes --client-signature-required false --sign-documents true -c
+    v2 list --fields clientId,enabled --sort 'clientId|desc' --q 'clientId eq "taxes" or clientId eq "shopping"' --offset 0 --limit 2 -c
+    INPUT='{"clientId":"shopping","protocol":"openid-connect"}' v2 apply -f - -c
+    printf '%s' '{"clientId":"shopping","protocol":"openid-connect"}' > shopping.json
+    v2 apply -f shopping.json -c
+    v2 create oidc invalid --login-flows STANDARD
+    v2 delete taxes
+    v2 delete shopping
+    v2 get shopping
+    exit 0
+fi
+
 login=(--server "$SERVER" --realm master)
 
 # Arguments, before there is any server.
