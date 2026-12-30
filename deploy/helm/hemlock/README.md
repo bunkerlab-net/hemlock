@@ -46,7 +46,7 @@ Empty passwords are generated once and stored in the Secret. Helm keeps this Sec
 | `postgresql.userDatabase.user.secretKey` | Key of the user name. | `USERDB_USER` |
 | `postgresql.userDatabase.password.secretKey` | Key of the user's password. | `USERDB_PASSWORD` |
 | `postgresql.image.repository` | Database image. | `postgres` |
-| `postgresql.image.tag` | Database version. | `19.0-alpine` |
+| `postgresql.image.tag` | Database version. | `19-alpine@sha256:6b82e2d3451fb17269ec8993e3aaad8e02f8d729c8c207a0a3cb83a3e938b6b8` |
 | `postgresql.podSecurityContext.fsGroup` | Group of the volume. 70 is `postgres` in the Alpine image. | `70` |
 | `postgresql.podSecurityContext.supplementalGroups` | Further groups of the database pod. | `[70]` |
 | `postgresql.securityContext.runAsUser` | Numeric user ID of `postgres`. | `70` |
@@ -152,6 +152,7 @@ Kubernetes allows the shutdown delay, the drain limit, 15 seconds for server cle
 | `gateway.serviceAccount` | Ingress gateway service account. | `istio-ingressgateway-service-account` |
 | `gateway.tls.enabled` | Terminate TLS at the gateway and redirect HTTP to HTTPS. | `false` |
 | `gateway.tls.credentialName` | TLS Secret in the ingress gateway namespace. | `""` |
+| `gateway.tls.clientCertificate` | Ask for a client certificate and pass the gateway's XFCC header to Hemlock. Configure [certificate forwarding](../../../docs/deployment.md#let-users-log-in-with-a-certificate) on the gateway first. | `false` |
 | `gateway.tls.ecdhCurves` | The only key exchanges that the gateway accepts, such as `X25519MLKEM768` and `P-384`. If empty, use the defaults of Istio. | `[]` |
 | `networkPolicy.enabled` | Enforce network ingress restrictions in addition to Istio policies. | `true` |
 | `networkPolicy.gatewayPodSelector` | Pod labels for the gateway and ingress policy. | `{istio: ingressgateway}` |
