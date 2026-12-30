@@ -1,0 +1,277 @@
+/// Secrets in JCEKS, a key store of Java.
+///
+/// It is a JKS file with one more kind of entry. That one is a Java object in Java's own format for objects, with
+/// another object inside that a password seals with MD5 and Triple DES. So this reads just enough of that format to
+/// find the few fields that count, and never makes an object of a class that the file names.
+namespace clot
+
+priv const JCEKS_MAGIC: [u8; 4] = [0xce, 0xce, 0xce, 0xce]
+priv const OBJECT_STREAM: [u8; 4] = [0xac, 0xed, 0x00, 0x05]
+/// What the numbers of earlier objects start with.
+priv const FIRST_HANDLE: u64 = 0x7e0000
+/// More than a sealed key needs.
+priv const MOST_OBJECTS: u64 = 64
+priv const MOST_FIELDS: u64 = 16
+priv const MOST_NESTED: u64 = 8
+
+priv const SEALING: str = "PBEWithMD5AndTripleDES"
+
+/// A value in an object stream.
+priv enum Relic {
+    Nothing,
+    Text(str),
+    Bytes(Vec<u8>),
+    Object { class: str, fields: Vec<(str, Relic)> },
+}
+
+priv struct Blueprint {
+    class: str,
+    flags: u64,
+    /// The type and the name of each field.
+    fields: Vec<(u8, str)>,
+    parent: Option<Box<Blueprint>>,
+}
+
+/// What a later place in the stream can point at.
+priv enum Memory {
+    /// It is not complete yet.
+    Open,
+    Class(Blueprint),
+    Value(Relic),
+}
+
+/// A cursor over one object stream.
+priv struct Dig { reel: Reel, seen: Vec<Memory> }
+
+priv fn strange_object() -> Error { Error.BadKey { why: "the key store has a malformed Java object" } }
+
+priv fn Relic.field(r: Relic, name: str) -> Option<view Relic> {
+    let .Object { fields, .. } = r else { return .None }
+    for i in 0..fields.len() { if fields[i].0 == name { return .Some(fields[i].1) } }
+    .None
+}
+
+priv fn Relic.bytes_of(r: Relic, name: str) -> [u8] {
+    let .Object { fields, .. } = r else { return "" }
+    for i in 0..fields.len() { if fields[i].0 == name && fields[i].1 is .Bytes(own) { return own.view_of() } }
+    ""
+}
+
+priv fn Dig.text(mut d: Dig, src: [u8]) -> str fails { Error } {
+    let len = d.reel.number(src, 2)?
+    std.text.from_utf8_lossy(d.reel.take(src, len)?)
+}
+
+/// Keeps a place for something that has its number before its contents.
+priv fn Dig.reserve(mut d: Dig) -> u64 fails { Error } {
+    if d.seen.len() == MOST_OBJECTS { fail strange_object() }
+    d.seen.push(.Open)
+    d.seen.len() - 1
+}
+
+/// Something earlier, by its number.
+priv fn Dig.recall(mut d: Dig, src: [u8]) -> Memory fails { Error } {
+    let handle = d.reel.number(src, 4)?
+    if handle < FIRST_HANDLE { fail strange_object() }
+    d.seen.get_cloned(handle - FIRST_HANDLE) ?? fail strange_object()
+}
+
+/// Skips what a class wrote besides its fields.
+priv fn Dig.skip_notes(mut d: Dig, src: [u8], depth: u64) fails { Error } {
+    loop {
+        match d.reel.number(src, 1)? {
+            0x78 => return,
+            0x77 => { let len = d.reel.number(src, 1)?; let _ = d.reel.take(src, len)? }
+            tag => { let _ = d.value(src, tag, depth)? }
+        }
+    }
+}
+
+/// The class of what follows, or `None` where a chain of classes ends.
+priv fn Dig.blueprint(mut d: Dig, src: [u8], depth: u64) -> Option<Blueprint> fails { Error } {
+    if depth > MOST_NESTED { fail strange_object() }
+    match d.reel.number(src, 1)? {
+        0x70 => return .None,
+        0x71 => { let .Class(own) = d.recall(src)? else { fail strange_object() }; return .Some(own) }
+        0x72 => {}
+        _ => fail strange_object(),
+    }
+    let class = d.text(src)?
+    let _ = d.reel.take(src, 8)?
+    let at = d.reserve()?
+    let flags = d.reel.number(src, 1)?
+    let count = d.reel.number(src, 2)?
+    if count > MOST_FIELDS { fail strange_object() }
+    let fields: Vec<(u8, str)> = []
+    for _ in 0..count {
+        let kind = d.reel.number(src, 1)?.to_u8()
+        let name = d.text(src)?
+        // The name of the field's class, which nobody needs.
+        if kind == 'L' || kind == '[' { let _ = d.next(src, depth + 1)? }
+        fields.push((kind, name))
+    }
+    d.skip_notes(src, depth + 1)?
+    let parent: Option<Box<Blueprint>> = if d.blueprint(src, depth + 1)? is .Some(own) { .Some(Box.new(own.clone())) } else { .None }
+    let out = Blueprint { class, flags, fields, parent }
+    d.seen[at] = .Class(out.clone())
+    .Some(out)
+}
+
+/// The fields of an object, those of the oldest class first.
+priv fn Dig.fill(mut d: Dig, src: [u8], plan: Blueprint, mut out: Vec<(str, Relic)>, depth: u64) fails { Error } {
+    if plan.parent is .Some(older) { d.fill(src, older.get(), mut out, depth)? }
+    for (kind, name) in plan.fields {
+        let width: u64 = match kind {
+            'B' | 'Z' => 1,
+            'C' | 'S' => 2,
+            'I' | 'F' => 4,
+            'J' | 'D' => 8,
+            'L' | '[' => 0,
+            _ => fail strange_object(),
+        }
+        if width > 0 { let _ = d.reel.take(src, width)?; continue }
+        out.push((name.clone(), d.next(src, depth + 1)?))
+    }
+    // The class has written more by itself.
+    if (plan.flags & 1) == 1 { d.skip_notes(src, depth + 1)? }
+}
+
+priv fn Dig.next(mut d: Dig, src: [u8], depth: u64) -> Relic fails { Error } {
+    let tag = d.reel.number(src, 1)?
+    d.value(src, tag, depth)?
+}
+
+/// The value that `tag` begins.
+priv fn Dig.value(mut d: Dig, src: [u8], tag: u64, depth: u64) -> Relic fails { Error } {
+    if depth > MOST_NESTED { fail strange_object() }
+    match tag {
+        0x70 => return .Nothing,
+        0x71 => return match d.recall(src)? { .Value(own) => own, _ => fail strange_object() },
+        _ => {}
+    }
+    if tag == 0x74 {
+        let at = d.reserve()?
+        let own = d.text(src)?
+        d.seen[at] = .Value(.Text(own.clone()))
+        return .Text(own)
+    }
+    let .Some(plan) = d.blueprint(src, depth + 1)? else { fail strange_object() }
+    let at = d.reserve()?
+    let out: Relic = match tag {
+        0x73 => {
+            let fields: Vec<(str, Relic)> = []
+            d.fill(src, plan, mut fields, depth)?
+            .Object { class: plan.class.clone(), fields }
+        }
+        0x75 => {
+            if plan.class != "[B" { fail strange_object() }
+            let len = d.reel.number(src, 4)?
+            .Bytes(std.slice.to_vec(d.reel.take(src, len)?))
+        }
+        // The name of a constant.
+        0x7e => d.next(src, depth + 1)?,
+        _ => fail strange_object(),
+    }
+    d.seen[at] = .Value(out.clone())
+    out
+}
+
+/// The object at the cursor, which it leaves behind the object.
+priv fn read_object(mut reel: Reel, src: [u8]) -> Relic fails { Error } {
+    if !std.bytes.eq(reel.take(src, 4)?, OBJECT_STREAM) { fail strange_object() }
+    let dig = Dig { reel, seen: [] }
+    let out = dig.next(src, 0)?
+    reel = dig.reel
+    out
+}
+
+/// Java's own way from a password to a key for Triple DES, 24 bytes, and the start of the chain, 8 bytes.
+priv fn stretch_with_md5(password: str, salt: [u8], rounds: u64) -> Vec<u8> requires salt.len == 8 {
+    let halves = std.slice.to_vec(salt)
+    if std.bytes.eq(salt[0..4], salt[4..8]) {
+        // Java turns the first half around, so that the two hashes differ.
+        for i in 0..2 {
+            let kept = halves[i]
+            halves[i] = halves[3 - i]
+            halves[3 - i] = kept
+        }
+    }
+    let out: Vec<u8> = []
+    for half in 0..2 {
+        let input = std.slice.to_vec(halves[half * 4..half * 4 + 4])
+        input.push_bytes(password)
+        let hash = std.crypto.md5(input)
+        // From now on the input has one length, so it needs no other memory.
+        wipe_bytes(mut input)
+        input = std.slice.to_vec(hash)
+        input.push_bytes(password)
+        for _ in 1..rounds {
+            hash = std.crypto.md5(input)
+            for i in 0..16 { input[i] = hash[i] }
+        }
+        wipe_bytes(mut input)
+        out.push_bytes(hash)
+    }
+    out
+}
+
+/// The key in a sealed object, as text. Java keeps a password as the bytes of a key.
+priv fn unseal_object(sealed: Relic, password: str, mut left: u64) -> str fails { tls.BadDer, Error } {
+    if !(sealed.field("sealAlg") is .Some(.Text(own)) && own == SEALING) { fail Error.Unsupported { what: "this protection of a key store" } }
+    let settings = sealed.bytes_of("encodedParams")
+    let r = der_open(settings)?
+    let salt = span_of(settings, der_body(mut r, settings, DER_OCTET_STRING)?)
+    if salt.len != 8 { fail strange_object() }
+    let rounds = read_rounds(mut r, settings, mut left)?
+    let key = stretch_with_md5(password, salt, rounds)
+    defer wipe_bytes(mut key)
+    let clear = open_des3(key[0..24], key[24..32], sealed.bytes_of("encryptedContent")) ?? fail Error.Undecryptable
+    defer wipe_bytes(mut clear)
+    let start = Reel {}
+    let own = read_object(mut start, clear)?
+    let .Object { class, .. } = own else { fail strange_object() }
+    let secret = match class {
+        "java.security.KeyRep" => own.bytes_of("encoded"),
+        "javax.crypto.spec.SecretKeySpec" => own.bytes_of("key"),
+        _ => fail Error.Unsupported { what: "this kind of secret in a key store" },
+    }
+    std.text.from_utf8_slice(secret) catch { _ => fail Error.BadKey { why: "a vault secret is not text" } }
+}
+
+/// The secret under the first of `aliases` that a JCEKS file knows. Java also takes a JKS file for one, and that has no
+/// secrets.
+fn read_jceks(file: [u8], password: str, aliases: [str], mut left: u64) -> Option<str> fails { tls.BadDer, Error } {
+    if file.len > DER_MAX { fail Error.BadKey { why: "the key store is too large" } }
+    let is_plain = file.starts_with(JKS_MAGIC)
+    if file.len < 32 || !(is_plain || file.starts_with(JCEKS_MAGIC)) { fail Error.BadKey { why: "the key store is not a JCEKS file" } }
+    let src = file[0..file.len - 20]
+    if !std.crypto.ct_eq(jks_seal(src, password), file[file.len - 20..file.len]) { fail Error.BadSignature }
+    if is_plain { return .None }
+    let r = Reel { at: 4 }
+    let version = r.number(src, 4)?
+    if version != 1 && version != 2 { fail Error.Unsupported { what: "this version of a key store" } }
+    let found: Vec<(str, Relic)> = []
+    for _ in 0..r.number(src, 4)? {
+        let tag = r.number(src, 4)?
+        let size = r.number(src, 2)?
+        let alias = std.text.from_utf8_lossy(r.take(src, size)?)
+        let _ = r.take(src, 8)?
+        if tag == 3 { found.push((alias, read_object(mut r, src)?)); continue }
+        if tag != 1 && tag != 2 { fail Error.BadKey { why: "the key store is malformed" } }
+        let chain: u64 = 1
+        if tag == 1 {
+            let len = r.number(src, 4)?
+            let _ = r.take(src, len)?
+            chain = r.number(src, 4)?
+        }
+        for _ in 0..chain {
+            if version == 2 { let len = r.number(src, 2)?; let _ = r.take(src, len)? }
+            let len = r.number(src, 4)?
+            let _ = r.take(src, len)?
+        }
+    }
+    for alias in aliases {
+        for (name, sealed) in found { if std.text.eq_ignore_ascii_case(name, alias) { return .Some(unseal_object(sealed, password, mut left)?) } }
+    }
+    .None
+}
