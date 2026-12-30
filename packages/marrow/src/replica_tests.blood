@@ -141,7 +141,7 @@ priv fn refresh(pool: sql.pg.Pool, worker: u64) -> Option<bool>
 }
 
 /// Uses a client session over and over, or ends it and lets the client in again.
-priv fn use_or_end(pool: sql.pg.Pool, worker: u64) -> bool
+priv fn use_or_end(pool: sql.pg.Pool, worker: u64) -> Result<(), sql.Error>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
 {
     provide { sql.pg.Pooled(pool) } {
@@ -151,8 +151,7 @@ priv fn use_or_end(pool: sql.pg.Pool, worker: u64) -> bool
                 let _ = marrow.session.delete_client("r1", "s1", false, "shop")?
                 marrow.session.enter_client("r1", client_session("s1", "shop", 0))?
             }
-            true
-        } catch { _ => false }
+        }
     }
 }
 
@@ -169,7 +168,7 @@ test "a client session can be used and ended at the same moment" {
             seed_session("r1", "s1", "ann", 0)?
             marrow.session.enter_client("r1", client_session("s1", "shop", 0))?
         }
-        for done in std.tasks.run_workers(REPLICAS, |w: u64| -> bool { use_or_end(pool, w) }) { assert done }
+        for done in std.tasks.run_workers(REPLICAS, |w: u64| -> Result<(), sql.Error> { use_or_end(pool, w) }) { assert done == .Ok(()) }
     }
 }
 
@@ -179,14 +178,6 @@ priv fn sign_up(pool: sql.pg.Pool, worker: u64) -> Option<bool>
     provide { sql.pg.Pooled(pool) } {
         let user = plasma.User { username: .Some("ann"), email: .Some("ann@x") }
         match try marrow.user.create("r1", "user-$worker", user, 0) { .Ok(_) => .Some(true), .Err(.UniqueViolation) => .Some(false), .Err(_) => .None }
-    }
-}
-
-priv fn work_as_old_holder(pool: sql.pg.Pool, lease: marrow.lease.Lease, checked: std.sync.Latch) -> bool
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, crypto.Crypto, tls.Tls }
-{
-    provide { sql.pg.Pooled(pool) } {
-        try { work_through_a_pause(lease, checked)?; true } catch { _ => false }
     }
 }
 
@@ -260,13 +251,13 @@ test "a paused holder cannot act after another took over" {
             // Paused inside its protected transaction, the old holder finishes before anyone takes over.
             let checked = std.sync.Latch.new(1)
             let (worked, fence, version): (bool, i64, Option<i64>) = scope {
-                let working = fork { work_as_old_holder(pool, old, checked) }
+                let working = fork { provide { sql.pg.Pooled(pool) } { try { work_through_a_pause(old, checked)?; true } catch { marrow.lease.Lost {} => false, _ => ? } } }
                 checked.wait()
                 pause(400)
                 let next = (try marrow.lease.acquire("job", "new", 60_000)).ok() ?? .None
                 let fence: i64 = if next is .Some(lease) { lease.fence } else { 0 }
                 let seen = (try marrow.realm.version("r1")).ok() ?? .None
-                (std.tasks.Task.join_ok(move working), fence, seen)
+                (std.tasks.Task.join(move working) == .Ok(true), fence, seen)
             }
             assert worked && fence == 2 && version == .Some(100)
             // Paused outside it, the old holder is refused.
@@ -389,14 +380,14 @@ test "the sweep spares a session that is used at that moment" {
             let taken = marrow.lease.acquire("sweep", "a", 60_000)?
             let .Some(lease) = taken else { fail sql.Error.NotFound }
             let touched = std.sync.Latch.new(1)
-            let (touch_done, removed): (bool, i64) = scope {
+            let (touch_done, removed): (bool, Option<i64>) = scope {
                 // The request came just in time.
                 let touching = fork { provide { sql.pg.Pooled(pool) } { touch_slowly(touched, at(now - 1))? } }
                 touched.wait()
-                let gone = try { marrow.sweep.run(lease, 60_000, now, 100, { => true })?.removed } catch { _ => -1 }
-                (std.tasks.Task.join(move touching) is .Ok(_), gone)
+                let sweeping = fork { provide { sql.pg.Pooled(pool) } { try { marrow.sweep.run(lease, 60_000, now, 100, { => true })?.removed } catch { marrow.lease.Lost {} => -1, _ => ? } } }
+                (std.tasks.Task.join(move touching) is .Ok(_), std.tasks.Task.join(move sweeping).ok())
             }
-            assert touch_done && removed == 1 && session_ids(marrow.session.of_user("r1", "ann", false, at(now))?) == "s1"
+            assert touch_done && removed == .Some(1) && session_ids(marrow.session.of_user("r1", "ann", false, at(now))?) == "s1"
         }
     }
 }
@@ -630,7 +621,7 @@ test "a client can be deleted while a login at it finishes" {
 
 /// Logs in at the client `shop` again and again, each time in a new browser, until the client is gone. Returns
 /// whether every login was done or refused, and none waited for the deletion while that waited for it.
-priv fn log_in_until_gone(session: str) -> bool needs { sql.Db, std.sys.Stdio } fails { sql.Error } {
+priv fn log_in_until_gone(session: str) -> bool needs { sql.Db, std.sys.Stdio } {
     for turn in 0..500 {
         let root = "$session-$turn"
         let entered = try {
@@ -662,9 +653,9 @@ test "a client can be deleted while logins at it come and go" {
             prepare()?
             for id in ["s1", "s2", "s3"] { seed_session("r1", id, "ann", 0)? }
             let (deleted, first, second, third) = scope {
-                let one = fork { provide { sql.pg.Pooled(pool) } { log_in_until_gone("s1")? } }
-                let two = fork { provide { sql.pg.Pooled(pool) } { log_in_until_gone("s2")? } }
-                let three = fork { provide { sql.pg.Pooled(pool) } { log_in_until_gone("s3")? } }
+                let one = fork { provide { sql.pg.Pooled(pool) } { log_in_until_gone("s1") } }
+                let two = fork { provide { sql.pg.Pooled(pool) } { log_in_until_gone("s2") } }
+                let three = fork { provide { sql.pg.Pooled(pool) } { log_in_until_gone("s3") } }
                 pause(50)
                 let deleted = (try marrow.client.delete("r1", "shop")).ok()
                 (deleted, std.tasks.Task.join(move one), std.tasks.Task.join(move two), std.tasks.Task.join(move three))
