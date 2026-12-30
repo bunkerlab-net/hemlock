@@ -144,16 +144,14 @@ layer Ledger(lines: std.sync.Shared<std.sync.Mutex<Vec<str>>>): std.Log {
     fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = std.log.SpanOpen.into_parts(move open) }
 }
 
-/// Sends `request` and returns everything until the server closes, or `""` when it sends nothing.
+/// Sends `request` and returns everything until the server closes, or `""` when it sends nothing or nobody listens.
 priv fn send(port: u16, request: str) -> str needs { std.sys.Net } {
-    try {
-        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 10, nsec: 0 }))?
-        defer { std.sys.Net.close(move fd) ?? () }
-        std.sys.Net.send(fd, std.bytes.of_str(request)) ?? ()
-        let got = std.bytes.Bytes.new()
-        while (std.sys.Net.recv_upto(fd, mut got, 65_536) ?? 0) > 0 {}
-        std.text.from_utf8_lossy(got.view_of())
-    } catch { _ => "" }
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 10, nsec: 0 })) catch { std.sys.IoError { .. } => return "" }
+    defer { std.sys.Net.close(move fd) ?? () }
+    std.sys.Net.send(fd, std.bytes.of_str(request)) ?? ()
+    let got = std.bytes.Bytes.new()
+    while (std.sys.Net.recv_upto(fd, mut got, 65_536) ?? 0) > 0 {}
+    std.text.from_utf8_lossy(got.view_of())
 }
 
 priv fn head(line: str, headers: str) -> str { "$line HTTP/1.1\r\nHost: a.example\r\n${headers}Connection: close\r\n\r\n" }
@@ -196,7 +194,7 @@ fn open_site() -> aorta.Site fails { aorta.Refusal } {
 fn plan(site: aorta.Site) -> Plan {
     Plan {
         site: site.clone(), founding: Founding { bootstrap: stem.Bootstrap {}, features: stem.Features {} }, taps: probe_taps(), reflexes: reflexes(), access_log: .None, proxy_protocol: false, replica: "test", workers: 2, max_queued: 64,
-        management_root: site.root.clone(), management_routes: management_routes(true, true, true), leaflet: Leaflet { yaml: "openapi: x\n", json: "{}" }, shutdown_delay_ms: 0, shutdown_limit_ms: 10_000,
+        management_root: site.root.clone(), management_routes: management_routes(ManagementOffer { health: true, metrics: true, openapi: true }), leaflet: Leaflet { yaml: "openapi: x\n", json: "{}" }, shutdown_delay_ms: 0, shutdown_limit_ms: 10_000,
     }
 }
 
@@ -283,7 +281,7 @@ test "a replica gets no traffic before its migrations are done" {
 test "a database of another version stops the server with the reason" {
     let steps = plan(open_site()?)
     let reason = provide { std.sys.Host, tls.Unaudited, std.os.Libc, std.tasks.PoolTasks, std.Log.Null, ForeignDatabase } {
-        try { serving_from(steps, "live", { _public, _management, _stop => "" })? } catch { Arrest { message } => message, _ => "" }
+        try { serving_from(steps, "live", { _public, _management, _stop => "" })? } catch { Arrest { message } => message, _ => ? }
     }
     assert reason == "the database has another migration 2 than this version of Hemlock"
 }
@@ -441,7 +439,7 @@ test "the OpenAPI document is YAML unless the request asks for JSON" {
 test "the management API reference loads its script and document only from this server" {
     let seen = provide { std.sys.Host, tls.Unaudited, std.os.Libc, std.tasks.PoolTasks, std.Log.Null } {
         let own = plan(open_site()?)
-        own.management_routes = management_routes(false, false, true, true)
+        own.management_routes = management_routes(ManagementOffer { openapi: true, openapi_ui: true })
         own.leaflet.scalar = .Some(scalar_bundle()?)
         serving(own, true, { _public, management, _stop => [
             ask(management, "GET /openapi/ui", ""),
@@ -528,20 +526,21 @@ test "random and mutated requests never stop the server" {
     logged.access_log = .Some(Journal.new("combined", .None, [])?)
     let alive = provide { std.sys.Host, tls.Unaudited, std.os.Libc, std.tasks.PoolTasks, std.Log.Null } { serving(logged, true, { public, management, _stop =>
         let rng = std.rand.seeded(20_261_224)
-        for _ in 0..3_000u64 { cast(public, hostile(mut rng).view_of()) }
-        fact(ask(public, "GET /probe/a", ""), "sum") == "42" && status(management, "/health/live") == 200
+        let is_open = true
+        for _ in 0..3_000u64 { is_open = cast(public, hostile(mut rng).view_of()) && is_open }
+        is_open && fact(ask(public, "GET /probe/a", ""), "sum") == "42" && status(management, "/health/live") == 200
     })? }
     assert alive
 }
 
-/// Sends `bytes`, ends our side, and reads one answer.
-priv fn cast(port: u16, bytes: [u8]) needs { std.sys.Net } {
-    try {
-        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 2, nsec: 0 }))?
-        defer { std.sys.Net.close(move fd) ?? () }
-        std.sys.Net.send(fd, bytes)?
-        std.sys.Net.shutdown_write(fd)?
-        let got = std.bytes.Bytes.new()
-        let _ = std.sys.Net.recv_upto(fd, mut got, 65_536)?
-    } catch { _ => () }
+/// Sends `bytes`, ends our side, and reads one answer. Returns whether the server took the connection.
+priv fn cast(port: u16, bytes: [u8]) -> bool needs { std.sys.Net } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 2, nsec: 0 })) catch { std.sys.IoError { .. } => return false }
+    defer { std.sys.Net.close(move fd) ?? () }
+    // A server that has read enough of a bad request closes before all of it is there.
+    std.sys.Net.send(fd, bytes) ?? ()
+    std.sys.Net.shutdown_write(fd) ?? ()
+    let got = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv_upto(fd, mut got, 65_536) ?? 0
+    true
 }
