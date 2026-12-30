@@ -232,9 +232,9 @@ async function request({ method, path, body, action, plain, handle, filename, se
   }
   for (const [key, id] of Object.entries(sealed ?? {})) {
     const entry = sealedValues.get(key)
-    sealedValues.delete(key)
-    const test = method === 'POST' && path === entry?.path + '/testSMTPConnection'
-    if (!entry || entry.handle !== id || (!test && entry.path !== path)) throw Error('Invalid destination')
+    if (!entry || entry.handle !== id) throw Error('Invalid handle')
+    const test = method === 'POST' && path === entry.path + '/testSMTPConnection'
+    if (!test && entry.path !== path) throw Error('Invalid destination')
     if (path.includes('/components')) body.config[key] = [entry.value]
     else (test ? body : body.smtpServer)[key] = entry.value
   }
@@ -325,6 +325,13 @@ async function request({ method, path, body, action, plain, handle, filename, se
   const credentials = method === 'POST' && url.pathname.endsWith('/impersonation') ? 'same-origin' : 'omit'
   const response = await fetch(url, { method, redirect: 'error', credentials, headers, body: plain || body instanceof FormData ? body : JSON.stringify(body) })
   if (!response.ok) return response
+  // A test or a refused save must leave the secret available to the same form.
+  if (sealed) {
+    for (const key in sealed) {
+      const entry = sealedValues.get(key)
+      if (entry?.path === path && entry.handle === sealed[key]) sealedValues.delete(key)
+    }
+  }
   if (action === 'upload') return Response.json({})
   if (action === 'secret') {
     const data = await response.json()

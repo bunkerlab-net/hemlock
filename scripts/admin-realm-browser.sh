@@ -9,6 +9,41 @@ declare run url password reply page
 # shellcheck disable=SC1091
 . scripts/admin-browser-controls.sh
 mkdir -p .tmp/shots/admin-realm "$run/files"
+start_inbox() {
+    mail_password=$(openssl rand -hex 20)
+    mailpit=$(docker run --detach --rm --init --memory 256m --no-healthcheck \
+        -p 127.0.0.1::1025 -p 127.0.0.1::8025 -e "MP_SMTP_AUTH=mailer:$mail_password" \
+        --entrypoint timeout docker.io/axllent/mailpit:v1.35.1@sha256:1f1a10999bb1ff72519f4d2693b1e08d878dd90f3beeb6abb5ecf1889f960721 \
+        1200 /mailpit --smtp 0.0.0.0:1025 --listen 0.0.0.0:8025 --smtp-auth-allow-insecure --smtp-disable-rdns)
+    trap 'docker stop -t 1 "$mailpit" >/dev/null || true; cleanup' EXIT
+    smtp=$(docker port "$mailpit" 1025/tcp)
+    inbox="http://$(docker port "$mailpit" 8025/tcp)"
+    curl --retry 5 --retry-all-errors --retry-delay 1 -fs -o /dev/null "$inbox/readyz" || {
+        echo 'Mailpit did not start' >&2
+        exit 1
+    }
+}
+
+# Chromium's tree includes both the canvas controls and their text mirror.
+secret_absent() {
+    tree >"$run/tree"
+    if grep -Fq -- "$1" "$run/tree"; then
+        echo 'A secret escaped the native dialog' >&2
+        exit 1
+    fi
+}
+
+send_test_mail() {
+    scroll_by 20000
+    press 'Test connection'
+    scroll_by -20000
+    await_text '^StaticText.*SMTP connection successful'
+    curl -fsS "$inbox/api/v1/messages" | jq -e --argjson count "$1" '
+        .messages | length == $count and all(.[]; .To[0].Address == "wilson@example.org" and .From.Address == "admin@example.org")
+    ' >/dev/null
+    secret_absent "$mail_password"
+}
+
 PASSWORD="$password" jq -n '
     {realm:"campus",enabled:true,sslRequired:"none",internationalizationEnabled:true,supportedLocales:["en","ar"],defaultLocale:"en",
      eventsEnabled:true,adminEventsEnabled:true,eventsListeners:["jboss-logging"],
@@ -130,17 +165,28 @@ if [[ ${AREA:-all} == all || ${AREA:-} == settings ]]; then
     call Accessibility.getFullAXTree
     jq -e '.result.nodes[] | select(.name.value=="Remember me" and any(.properties[]?; .name=="checked" and .value.value=="true"))' <<<"$reply" >/dev/null
     shots login
+    start_inbox
     settings email '^textbox.*From'
     fill 'From *' admin@example.org
-    fill Host smtp.example.org
-    fill Port 2525
+    fill Host 127.0.0.1
+    fill Port "${smtp##*:}"
+    press Authentication
+    fill Username mailer
     press 'Edit: Password'
-    edit_native 'input[type=password]' "$password"
-    tree >"$run/tree"
-    if grep -Fq "$password" "$run/tree"; then exit 1; fi
+    edit_native 'input[type=password]' "$mail_password"
+    secret_absent "$mail_password"
+    send_test_mail 1
+    fill 'From *' not-an-address
+    scroll_by 20000
+    press Save
+    scroll_by -20000
+    await_text 'Invalid sender address'
+    secret_absent "$mail_password"
+    fill 'From *' admin@example.org
     save
-    settings email '^textbox.*Host.*smtp.example.org'
-    if grep -Fq "$password" "$run/tree"; then exit 1; fi
+    settings email '^textbox.*Host.*127.0.0.1'
+    secret_absent "$mail_password"
+    send_test_mail 2
     shots email
     settings themes '^button.*Login theme:'
     first_button 'Login theme:'
@@ -207,13 +253,38 @@ if [[ ${AREA:-all} == all || ${AREA:-} == keys ]]; then
     press 'Add provider'
     await_text '^button.*aes-generated'
     shots provider-types
+    openssl req -x509 -newkey rsa:2048 -noenc -days 1 -subj '/CN=campus-browser' \
+        -keyout "$run/private-material" -out "$run/public-certificate" 2>/dev/null
+    certificate=$(openssl x509 -in "$run/public-certificate" -outform DER | openssl base64 -A)
+    private_sample=$(sed -n '3p' "$run/private-material")
     press rsa
+    fill Name campus-browser
+    fill Priority 150
     press 'Edit: Private RSA Key'
-    edit_native textarea "$password"
-    tree >"$run/tree"
-    if grep -Fq "$password" "$run/tree"; then exit 1; fi
+    edit_native textarea "$(<"$run/private-material")"
+    secret_absent "$private_sample"
+    first_button 'Edit: X509 Certificate'
+    edit_native textarea invalid
+    press Save
+    await_text 'Failed to decode certificate'
+    secret_absent "$private_sample"
+    first_button 'Edit: X509 Certificate'
+    edit_native textarea "$(<"$run/public-certificate")"
+    save
+    settings keys/list '^button.*campus-browser'
+    secret_absent "$private_sample"
+    curl -fsS "$url/campus/protocol/openid-connect/certs" | jq -e --arg cert "$certificate" '
+        any(.keys[]; .kty == "RSA" and .use == "sig" and .x5c[0] == $cert and .d == null)
+    ' >/dev/null
+    shots imported-key
+    settings keys/providers '^button.*campus-browser'
+    press campus-browser
+    await_text '^textbox.*Priority.*150'
+    secret_absent "$private_sample"
+    shots imported-provider
     press Revert
     press 'Add provider'
+
     press aes-generated
     await_text '^textbox.*Name'
     fill Name circulation
@@ -407,16 +478,20 @@ if [[ ${AREA:-all} == all || ${AREA:-} == activity ]]; then
     shots user-admin-history 590
     open sessions 'Search session'
     shots sessions 412
+    press viewer
+    await_text '^heading.*viewer'
+    open sessions 'Search session'
     fill 'Search session' viewer
     start=$SECONDS
-    while tree >"$run/tree" && grep -Eq '^heading.*wilson' "$run/tree"; do
+    while tree >"$run/tree" && grep -Eq '^button.*wilson' "$run/tree"; do
         if (( SECONDS - start >= 12 )); then shot failure; exit 1; fi
     done
-    await_text '^heading.*viewer'
+    await_text '^button.*viewer'
+    if grep -Eq '^button[[:space:]]+User[[:space:]]' "$run/tree"; then exit 1; fi
     press 'Offline'
     await_text 'No results'
     press 'Regular SSO'
-    await_text '^heading.*viewer'
+    await_text '^button.*viewer'
     press 'Sign out'
     press Confirm
     await_text '^StaticText.*Changes saved'
