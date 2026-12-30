@@ -1,0 +1,176 @@
+namespace serum
+
+const CLIENT_V2_DOORS: [Door; 6] = [
+    Door { act: .ListClientsV2, method: .Get, path: "/api/{realmName}/clients/v2", need: .ListClients, deed: .Look, summary: "Get all clients", query: "fields limit offset q sort", gives: .Many("BaseClientRepresentation"), gene: .Some(.ClientAdminApiV2) },
+    Door { act: .CreateClientV2, method: .Post, path: "/api/{realmName}/clients/v2", need: .ManageClients, deed: .Change, summary: "Create a new client", takes: .One("BaseClientRepresentation"), gives: .Made("BaseClientRepresentation"), gene: .Some(.ClientAdminApiV2) },
+    Door { act: .GetClientV2, method: .Get, path: "/api/{realmName}/clients/v2/{id}", need: .Later, deed: .Look, summary: "Get a client", gives: .One("BaseClientRepresentation"), gene: .Some(.ClientAdminApiV2) },
+    Door { act: .PutClientV2, method: .Put, path: "/api/{realmName}/clients/v2/{id}", need: .Later, deed: .Change, summary: "Create or update a client", takes: .One("BaseClientRepresentation"), gives: .One("BaseClientRepresentation"), gene: .Some(.ClientAdminApiV2) },
+    Door { act: .PatchClientV2, method: .Patch, path: "/api/{realmName}/clients/v2/{id}", need: .Later, deed: .Change, summary: "Patch a client", takes: .One("BaseClientRepresentation"), gives: .One("BaseClientRepresentation"), gene: .Some(.ClientAdminApiV2) },
+    Door { act: .DeleteClientV2, method: .Delete, path: "/api/{realmName}/clients/v2/{id}", need: .Later, deed: .Change, summary: "Delete a client", gene: .Some(.ClientAdminApiV2) },
+]
+
+fn v2_parameter(name: str) -> aorta.Parameter {
+    let description = match name {
+        "fields" => "Set of fields to include in the response. Must be top-level fields. If omitted or empty, all fields will be populated.",
+        "limit" => "Maximum number of results to return. Defaults to 100.",
+        "offset" => "Index of the first result to return, counted from 0. Defaults to 0.",
+        "q" => "Filter expression using SCIM-like syntax, e.g. clientId eq \"my-app\" and enabled eq true",
+        "sort" => "Sort expression. Comma-separated fields with optional direction per field using | (e.g. displayName|desc,clientId). Default direction is asc. Allowed fields: clientId, displayName, description, protocol, enabled, appUrl, createdTimestamp, updatedTimestamp.",
+        _ => "",
+    }
+    let schema: aorta.Schema = match name { "limit" | "offset" => .Integer("int32"), "fields" => .List(Box.new(.Text)), _ => .Text }
+    aorta.Parameter { name: name.clone(), place: .Query, description, schema }
+}
+
+priv fn sort_clients(raw: str) -> Vec<marrow.scim.ClientOrder> fails { Refusal } {
+    let sort: Vec<marrow.scim.ClientOrder> = []
+    if raw.is_empty() { return sort }
+    if raw.len() > 1024 { fail thrown(400, "sort is too long") }
+    for segment in raw.split(",") {
+        if segment.trim().is_empty() { continue }
+        let parts = segment.split("|")
+        let name = parts[0].trim()
+        if name.is_empty() { fail thrown(400, "sort must specify at least one field") }
+        let direction = if parts.len() > 1 { parts[1].trim().ascii_lower_str() } else { "" }
+        if parts.len() > 2 || !is_one_of(["", "asc", "desc"], direction) { fail thrown(400, "sort direction must be asc or desc") }
+        if sort.len() == 16 { fail thrown(400, "Too many sort fields") }
+        sort.push(marrow.scim.ClientOrder { field: name.clone(), descending: direction == "desc" })
+    }
+    if sort.is_empty() { fail thrown(400, "sort must specify at least one field") }
+    sort
+}
+
+priv fn selection_v2(raw: str) -> Vec<str> fails { Refusal } {
+    if raw.is_empty() { return [] }
+    if raw.len() > 2048 { fail thrown(400, "fields is too long") }
+    let fields: Vec<str> = []
+    for name in raw.split(",") {
+        if fields.len() == 64 { fail thrown(400, "Too many fields") }
+        if !client_field(name) { fail thrown(400, "$name is an unknown field") }
+        fields.push(name.clone())
+    }
+    fields
+}
+
+priv fn project_client(model: BaseClientRepresentation, fields: Vec<str>) -> str fails { Refusal } {
+    let json = plasma.encode(model)
+    if fields.is_empty() { return json }
+    let value = std.json.Value.parse(json) catch { _ => fail broken() }
+    let out = std.json.object()
+    if value is .Object { keys, values } { for i in 0..keys.len() { if keys[i] == "protocol" || fields.contains(keys[i]) { out.push(keys[i], values[i]) } } }
+    out.finish().encode()
+}
+
+fn list_clients_v2(mut t: Turn) -> aorta.Reply needs { Tools } fails { Refusal, sql.Error, lymph.Undecided, lymph.Refused } {
+    let offset = t.number("offset")? ?? 0
+    let limit = t.number("limit")? ?? 100
+    if offset < 0 { fail thrown(400, "offset must be greater than or equal to 0") }
+    if limit < 1 { fail thrown(400, "limit must be greater than or equal to 1") }
+    if limit > 10000 { fail thrown(400, "limit must be less than or equal to 10000") }
+    let order = sort_clients(t.text("sort") ?? "")?
+    let fields = selection_v2(t.text("fields") ?? "")?
+    let q = t.text("q") ?? ""
+    let steps = if q.trim().is_empty() { [] } else { plasma.scim.parse(q) catch { plasma.scim.Invalid { detail } => fail thrown(400, detail) } }
+    if steps.len() > 128 { fail thrown(400, "Too many filter terms") }
+    for step in steps {
+        if step is .Within(_) || (step is .Compare(term) && !term.parent.is_empty()) { fail thrown(400, "Value path expressions are not supported") }
+        if step is .Compare(term) && !client_field(term.path) { fail thrown(400, "Unknown query field: ${term.path}") }
+    }
+    let page = marrow.Page { first: .Some(offset), max: .Some(limit) }
+    let clients = marrow.scim.clients(t.realm_id(), t.ward.clients_in_view()?, page, steps, order) catch { plasma.scim.Invalid { detail } => fail thrown(400, detail), problem => fail problem }
+    let ids = [c.id.clone() ?? "" for c in clients]
+    let rights = t.ward.clients(ids, true)?
+    let details = marrow.client.details(ids, marrow.client.Include {
+        times: fields.is_empty() || fields.contains("createdTimestamp") || fields.contains("updatedTimestamp"),
+        roles: fields.is_empty() || fields.contains("roles"), granted: (fields.is_empty() || fields.contains("serviceAccountRoles")) && clients.any({ c => c.service_accounts_enabled ?? false }),
+    })?
+    let out: Vec<str> = []
+    for i in 0..clients.len() {
+        if rights[i].view { out.push(project_client(client_model(clients[i], mut details, rights[i].manage), fields)?) }
+    }
+    show_json("[${std.text.join(out, ",")}]")
+}
+
+/// Look up by public id, not by the UUID used in v1. Check again after locking a write.
+priv fn target_v2(mut t: Turn) -> bool needs { sql.Db } fails { Refusal, sql.Error, lymph.Undecided } {
+    if t.door.method == .Post { return true }
+    t.client = marrow.client.find_by_client_id(t.realm_id(), t.slot("id"))?
+    let .Some(c) = t.client else {
+        let rights = t.ward.client(.None)?
+        if t.door.method == .Put { t.allow(rights.manage)?; return true }
+        if !rights.view { fail forbidden() }
+        fail not_found("Cannot find the specified client")
+    }
+    let rights = t.ward.client(c.id)?
+    t.allow(rights.view && (t.door.method == .Get || rights.manage))?
+    rights.manage
+}
+
+fn get_client_v2(mut t: Turn) -> aorta.Reply needs { Tools } fails { Refusal, sql.Error, lymph.Undecided } {
+    let manage = target_v2(mut t)?
+    let c = found(t.client)?
+    check_client(t, .View, c)?
+    show(read_model(c, manage)?)
+}
+
+fn prepare_v2(mut t: Turn) needs { Tools } fails { Refusal, sql.Error, lymph.Undecided, clot.Error } {
+    let _ = target_v2(mut t)?
+    if t.client.is_none() {
+        let model = read_client_payload(t, .None)?
+        prepare_client_input(mut t, unmasked(client_input(model, true)))?
+    }
+}
+
+priv fn sync_roles(mut t: Turn, id: str, model: BaseClientRepresentation) needs { Tools } fails { Refusal, sql.Error, lymph.Undecided, std.os.Errno } {
+    let realm = t.realm_id()
+    let roles = marrow.role.list(realm, .Some(id.clone()), "", marrow.Page.all())?
+    let desired = model.roles ?? []
+    for role in roles {
+        if desired.contains(role.name ?? "") { continue }
+        if !t.ward.may_delete_role(role)? || role.id == (t.realm().default_role ?? plasma.Role {}).id { fail forbidden() }
+        let _ = marrow.role.delete(realm, role.id ?? "")?
+    }
+    for name in desired {
+        if roles.any({ role => role.name == .Some(name.clone()) }) { continue }
+        marrow.role.create(realm, .Some(id.clone()), plasma.new_id()?, plasma.Role { name: .Some(name.clone()), description: .Some("") })?
+    }
+    if !(model.login_flows ?? []).contains("SERVICE_ACCOUNT") { return }
+    let account = found(marrow.user.find_service_account(realm, id)?)?.id ?? fail broken()
+    let old = marrow.role.of_user(realm, account)?
+    let names = model.service_account_roles ?? []
+    let drop = [role.clone() for role in old if !names.contains(role.name ?? "")]
+    let add: Vec<plasma.Role> = []
+    for name in names {
+        if old.any({ role => role.name == .Some(name.clone()) }) { continue }
+        let role = marrow.role.find_by_name(realm, .Some(id.clone()), name)? ?? marrow.role.find_by_name(realm, .None, name)? ?? fail thrown(400, "Cannot assign role to the service account (field 'serviceAccount.roles') as it does not exist")
+        add.push(role)
+    }
+    if !drop.is_empty() && !t.ward.may_assign(drop, .User { id: account.clone() })? { fail forbidden() }
+    if !add.is_empty() && !t.ward.may_assign(add, .User { id: account.clone() })? { fail forbidden() }
+    for role in drop { marrow.user.remove_role(realm, account, role.id ?? "")? }
+    for role in add { marrow.user.add_role(realm, account, role.id ?? "")? }
+}
+
+fn change_v2(mut t: Turn) -> aorta.Reply needs { Tools } fails { Refusal, sql.Error, lymph.Undecided, clot.Error, std.os.Errno } {
+    marrow.realm.touch(t.realm_id())?
+    let _ = target_v2(mut t)?
+    if t.door.method == .Delete { return delete_client(mut t)? }
+    let model = read_client_payload(t, t.client)?
+    let name = model.client_id.clone() ?? fail broken()
+    let creating = t.client.is_none()
+    if t.client is .Some(old) {
+        let sent = unmasked(client_input(model, false))
+        let rotate = t.door.method == .Patch && uses_secret(sent.client_authenticator_type ?? "") && sent.secret.is_none()
+        if rotate { sent.secret = .Some(new_secret()?) }
+        let _ = change_client(mut t, old.clone(), move sent, rotate)?
+    } else {
+        if !(t.prepared is .Client { .. }) { fail not_found("Cannot find the specified client") }
+        let _ = create_client(mut t)?
+    }
+    let saved = found(marrow.client.find_by_client_id(t.realm_id(), name)?)?
+    sync_roles(mut t, saved.id ?? "", model)?
+    let report = t.report(if creating { .Create } else { .Update }, .Client)
+    report.representation(move model)
+    t.record(move report)
+    json_of(if creating { 201 } else { 200 }, plasma.encode(read_model(saved, true)?))
+}

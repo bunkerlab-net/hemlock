@@ -130,7 +130,7 @@ fn get_client(mut t: Turn) -> aorta.Reply needs { Tools } fails { Refusal, sql.E
 priv const LETTERS: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
 
 /// A secret that is as hard to guess as a key for HS512.
-priv fn new_secret() -> str needs { std.sys.Random } fails { clot.Error } { clot.random_text(86, LETTERS)? }
+fn new_secret() -> str needs { std.sys.Random } fails { clot.Error } { clot.random_text(86, LETTERS)? }
 
 priv const SECRET_TIME: str = "client.secret.creation.time"
 
@@ -244,6 +244,10 @@ fn unmasked(move sent: plasma.Client) -> plasma.Client {
 /// transaction. Nobody keeps the key: the application makes its own, and sends its certificate.
 fn prepare_client(mut t: Turn) needs { Tools } fails { Refusal, clot.Error } {
     let sent = unmasked(t.body<plasma.Client>("ClientRepresentation")?)
+    prepare_client_input(mut t, move sent)?
+}
+
+fn prepare_client_input(mut t: Turn, move sent: plasma.Client) needs { Tools } fails { Refusal, clot.Error } {
     check_lengths([("client id", sent.client_id.clone()), ("name", sent.name.clone()), ("description", sent.description.clone())])?
     let attributes = sent.attributes
     let certificate = ""
@@ -294,6 +298,8 @@ fn create_client(mut t: Turn) -> aorta.Reply needs { Tools } fails { Refusal, sq
     let (realm_id, id) = (t.realm_id(), if is_blank(sent.id) { plasma.new_id()? } else { sent.id.clone() ?? "" })
     let client = filled_client(sent, id)?
     client.authorization_settings = .None
+    if t.door.gene == .Some(.ClientAdminApiV2) && sent.client_authenticator_type.is_none() { client.client_authenticator_type = .None }
+    if t.door.gene == .Some(.ClientAdminApiV2) && sent.protocol == .Some("openid-connect") && !uses_secret(sent.client_authenticator_type ?? "") && sent.secret.is_none() { client.secret = .None }
     if !certificate.is_empty() { client.attributes = .Some(with_text(client.attributes, "saml.signing.certificate", certificate)) }
     client.authentication_flow_binding_overrides = .Some(bindings(realm_id, .None, sent.authentication_flow_binding_overrides ?? std.BTreeMap.new())?)
     if sent.registered_nodes is .Some(nodes) { client.registered_nodes = .Some(bare_nodes(.None, nodes)) }
@@ -302,11 +308,12 @@ fn create_client(mut t: Turn) -> aorta.Reply needs { Tools } fails { Refusal, sq
     check_fitness(t, client)?
     marrow.client.create(realm_id, id, client.clone()) catch {
         marrow.client.Unsupported { .. } => fail broken(),
-        sql.Error.UniqueViolation => fail taken("Client $name already exists"),
+        sql.Error.UniqueViolation => fail if t.door.gene == .Some(.ClientAdminApiV2) { duplicate() } else { taken("Client $name already exists") },
         problem => fail problem,
     }
     if client.service_accounts_enabled ?? false { add_account(realm_id, id, name)? }
     if sent.authorization_services_enabled == .Some(true) { provision(mut t, id, sent.authorization_settings, false)? }
+    if t.door.gene == .Some(.ClientAdminApiV2) { return done() }
     let report = t.report_new(.Client, id)
     sent.id = .Some(id.clone())
     report.representation(sent)
@@ -382,7 +389,11 @@ fn locked_client(t: Turn) -> plasma.Client needs { sql.Db } fails { Refusal, sql
 fn update_client(mut t: Turn) -> aorta.Reply needs { Tools } fails { Refusal, sql.Error, lymph.Undecided, clot.Error, std.os.Errno } {
     let sent = unmasked(t.body<plasma.Client>("ClientRepresentation")?)
     check_lengths([("client id", sent.client_id.clone()), ("name", sent.name.clone()), ("description", sent.description.clone())])?
-    let (realm_id, client) = (t.realm_id(), locked_client(t)?)
+    change_client(mut t, locked_client(t)?, move sent, false)?
+}
+
+fn change_client(mut t: Turn, client: plasma.Client, move sent: plasma.Client, rotate: bool) -> aorta.Reply needs { Tools } fails { Refusal, sql.Error, lymph.Undecided, clot.Error, std.os.Errno } {
+    let realm_id = t.realm_id()
     if sent.client_id == .Some(lymph.schema.CLIENT) && !t.ward.is_realm_admin() { fail forbidden() }
     let id = client.id.clone() ?? ""
     if sent.attributes is .Some(_) {
@@ -391,7 +402,7 @@ fn update_client(mut t: Turn) -> aorta.Reply needs { Tools } fails { Refusal, sq
         sent.attributes = .Some(move settings)
     }
     let is_server = client.authorization_services_enabled ?? false
-    let outcome = apply_profiles(t, .Update, client, mut sent, proposed_types(client.protocol_mappers ?? [], sent.protocol_mappers ?? []))?
+    let outcome = apply_profiles(t, if rotate { .Rotate } else { .Update }, client, mut sent, proposed_types(client.protocol_mappers ?? [], sent.protocol_mappers ?? []))?
     check_nodes(t.realm(), client, sent.registered_nodes)?
     let closes = sent.authorization_services_enabled == .Some(false) || sent.public_client == .Some(true) || sent.bearer_only == .Some(true)
     if sent.authorization_services_enabled.is_some() || sent.authorization_settings.is_some() || (is_server && closes) {
@@ -435,7 +446,15 @@ fn update_client(mut t: Turn) -> aorta.Reply needs { Tools } fails { Refusal, sq
         else if (client.web_origins ?? []).is_empty() { patch.web_origins = .Some(origins_of(patch.redirect_uris ?? client.redirect_uris ?? [])) }
     if sent.authentication_flow_binding_overrides is .Some(own) { patch.authentication_flow_binding_overrides = .Some(bindings(realm_id, client.authentication_flow_binding_overrides, own)?) }
     if sent.registered_nodes is .Some(nodes) { patch.registered_nodes = .Some(bare_nodes(client.registered_nodes, nodes)) }
-    store_client(realm_id, id, move patch) catch { sql.Error.UniqueViolation => fail duplicate(), problem => fail problem }
+    let clear: Vec<str> = []
+    if t.door.gene == .Some(.ClientAdminApiV2) {
+        clear = ["name", "description", "baseUrl"]
+        if sent.protocol == .Some("openid-connect") && !uses_secret(sent.client_authenticator_type ?? "") && sent.secret.is_none() {
+            patch.secret = .None
+            clear.push("secret")
+        }
+    }
+    store_client(realm_id, id, move patch, clear) catch { sql.Error.UniqueViolation => fail duplicate(), problem => fail problem }
     if sent.protocol_mappers is .Some(mappers) { replace_mappers(realm_id, id, client.protocol_mappers ?? [], mappers)? }
     welcome_registry(realm_id, client, sent)?
     if sent.authorization_services_enabled == .Some(true) {
@@ -446,6 +465,7 @@ fn update_client(mut t: Turn) -> aorta.Reply needs { Tools } fails { Refusal, sq
     }
     check_fitness(t, found(marrow.client.find(realm_id, id)?)?)?
 
+    if t.door.gene == .Some(.ClientAdminApiV2) { return done() }
     let report = t.report(.Update, .Client)
     report.representation(sent)
     t.record(move report)

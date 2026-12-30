@@ -133,7 +133,18 @@ pub fn create_all(realm_id: str, move clients: Vec<plasma.Client>) needs { sql.D
 /// Changes the settings that `patch` sets. Attributes are merged, and a `null` or blank one is
 /// removed. Protocol mappers and scopes have functions of their own. As in [[create]], a client with
 /// `authorization_settings` is refused.
-pub fn update(realm_id: str, id: str, move patch: plasma.Client) needs { sql.Db } fails { sql.Error, Unsupported } {
+fn scalar_change(before: std.json.Value, after: std.json.Value, clear: [str]) -> bool {
+    // Collections have their own rows in Keycloak and do not change the client timestamp.
+    if after is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == "redirectUris" || keys[i] == "webOrigins" || keys[i] == "authenticationFlowBindingOverrides" || keys[i] == "registeredNodes" { continue }
+            if before.get_view(keys[i]) != .Some(values[i]) { return true }
+        }
+    }
+    clear.any({ name => before.get_view(name).is_some() && after.get_view(name).is_none() })
+}
+
+pub fn update(realm_id: str, id: str, move patch: plasma.Client, clear: [str] = []) needs { sql.Db } fails { sql.Error, Unsupported } {
     refuse_unsupported(id, patch)?
     let client_id = patch.client_id.clone()
     let client_id_lower = if patch.client_id is .Some(text) { Option.Some(plasma.java.lower(text)) } else { Option<str>.None }
@@ -144,11 +155,14 @@ pub fn update(realm_id: str, id: str, move patch: plasma.Client) needs { sql.Db 
         provide { sql.InTx(tx.id()) } {
             marrow.realm.touch(realm_id)?
             let stored = sql"SELECT settings FROM client WHERE id = $id AND realm_id = $realm_id".scalar<str>()?
-            let settings = marrow.overlay(stored, changes)?
+            let before = std.json.Value.parse(stored) catch { _ => fail sql.Error.Decode }
+            let after = std.json.Value.parse(changes) catch { _ => fail sql.Error.Decode }
+            let changed = scalar_change(before, after, clear)
+            let settings = marrow.merge_settings(before, after, clear)
             let _ = sql"""
                 UPDATE client SET client_id = COALESCE($client_id, client_id), client_id_lower = COALESCE($client_id_lower, client_id_lower),
                 modified_at = CASE WHEN client_id <> COALESCE($client_id, client_id) OR enabled <> COALESCE($enabled, enabled)
-                    OR settings <> $settings THEN ${marrow.clock()} ELSE modified_at END,
+                    OR $changed THEN ${marrow.clock()} ELSE modified_at END,
                 enabled = COALESCE($enabled, enabled), settings = $settings WHERE id = $id
             """.exec()?
             let _ = marrow.run_all(attribute_changes(id, attributes))?
@@ -306,11 +320,11 @@ pub fn count(realm_id: str, sight: marrow.Sight = marrow.Sight {}) -> i64 needs 
 
 /// The clients that `tail`, a `WHERE` clause, selects, each with its attributes, protocol mappers
 /// and scope names. The number of queries does not depend on the number of clients.
-fn query(tail: sql.Query) -> Vec<plasma.Client> needs { sql.Db } fails { sql.Error } {
+fn query(tail: sql.Query, include_links: bool = true) -> Vec<plasma.Client> needs { sql.Db } fails { sql.Error } {
     let rows = sql"SELECT id, client_id, enabled, settings FROM client $tail".query_as<ClientRow>()?
     let ids = [row.id.clone() for row in rows]
-    let mappers = marrow.mapper.of_clients(ids)?
-    let servers = marrow.authorization.servers_among(ids)?
+    let mappers = if include_links { marrow.mapper.of_clients(ids)? } else { std.BTreeMap.new() }
+    let servers = if include_links { marrow.authorization.servers_among(ids)? } else { std.BTreeSet.new() }
     let attributes = std.BTreeMap.new<str, Vec<AttributeRow>>()
     let scopes = std.BTreeMap.new<str, Vec<ScopeRow>>()
     if !ids.is_empty() {
@@ -319,12 +333,14 @@ fn query(tail: sql.Query) -> Vec<plasma.Client> needs { sql.Db } fails { sql.Err
             let owner = row.client_id.clone()
             marrow.gather(mut attributes, owner, move row)
         }
-        for row in move sql"""
-            SELECT l.client_id, s.name, l.is_default FROM $wanted CROSS JOIN client_client_scope l JOIN client_scope s ON s.id = l.scope_id
-            WHERE l.client_id = w.value ORDER BY s.name
-        """.query_as<ScopeRow>()? {
-            let owner = row.client_id.clone()
-            marrow.gather(mut scopes, owner, move row)
+        if include_links {
+            for row in move sql"""
+                SELECT l.client_id, s.name, l.is_default FROM $wanted CROSS JOIN client_client_scope l JOIN client_scope s ON s.id = l.scope_id
+                WHERE l.client_id = w.value ORDER BY s.name
+            """.query_as<ScopeRow>()? {
+                let owner = row.client_id.clone()
+                marrow.gather(mut scopes, owner, move row)
+            }
         }
     }
     let clients: Vec<plasma.Client> = Vec.with_capacity(rows.len())

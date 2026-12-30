@@ -29,6 +29,7 @@ case " $* " in *" --reference-only "*) candidate=none ;; esac
 features=${ASSAY_FEATURES:-}
 case " $* " in
     *" --only AuthZEN "*) features=authzen ;;
+    *" --only client admin v2 "*) features=client-admin-api:v2 ;;
     *" --only Docker registry "*) features=docker ;;
 esac
 feature_flags=()

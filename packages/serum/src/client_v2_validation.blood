@@ -1,0 +1,147 @@
+namespace serum
+
+const FLOWS_V2: [str; 7] = ["STANDARD", "IMPLICIT", "DIRECT_GRANT", "SERVICE_ACCOUNT", "TOKEN_EXCHANGE", "DEVICE", "CIBA"]
+const SIGNATURES_V2: [str; 6] = ["RSA_SHA1", "RSA_SHA256", "RSA_SHA256_MGF1", "RSA_SHA512", "RSA_SHA512_MGF1", "DSA_SHA1"]
+const NAME_FORMATS_V2: [str; 4] = ["username", "email", "persistent", "transient"]
+
+const MERGE_PATCH: str = "application/merge-patch+json"
+
+priv fn merge_fields(base: std.json.Value, patch: std.json.Value, auth: bool) -> std.json.Value {
+    let merged = std.json.object()
+    if base is .Object { keys, values } {
+        for i in 0..keys.len() { if patch.get_view(keys[i]).is_none() { merged.push(keys[i], values[i]) } }
+    }
+    if patch is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if !auth && keys[i] == "auth" && values[i] is .Object { .. } {
+                merged.push("auth", merge_fields(base.get("auth") ?? .Null, values[i], true))
+            } else { merged.push(keys[i], values[i]) }
+        }
+    }
+    merged.finish()
+}
+
+priv fn malformed_client(patch: bool, field: str) -> Refusal {
+    if !patch { return unreadable(if field == "nameIdFormat" || field == "signatureAlgorithm" { "HTTP 400 Bad Request" } else { "unknown_error" }) }
+    if field.is_empty() { return thrown(400, "Invalid patch") }
+    thrown(400, "Invalid value for $field")
+}
+
+fn read_client_payload(t: Turn, current: Option<plasma.Client>) -> BaseClientRepresentation needs { sql.Db } fails { Refusal, sql.Error } {
+    let patch = t.door.method == .Patch
+    if patch && !t.has_media(MERGE_PATCH) { fail thrown(415, "Unsupported media type") }
+    if !patch && !t.stay.visit.media().is_empty() && !t.has_media("application/json") { fail unsupported_media() }
+    let body = std.json.Value.parse(t.raw()?) catch { _ => fail unreadable("invalid_request") }
+    let .Object { keys, .. } = body else { fail if patch { thrown(400, "Cannot replace client resource with non-object") } else { unreadable("unknown_error") } }
+    let protocol = if patch { found(current)?.protocol ?? "" } else { (body.get("protocol") ?? .Null).as_str() ?? "" }
+    let unknown: Vec<str> = []
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if is_one_of(BASE_FIELDS, key) || (protocol == "openid-connect" && is_one_of(OIDC_FIELDS, key)) || (protocol == "saml" && is_one_of(SAML_FIELDS, key)) { continue }
+        unknown.push(key.clone())
+    }
+    if !unknown.is_empty() { fail thrown(400, "Payload contains unknown fields: [${std.text.join(unknown, ", ")}]") }
+    let payload = if patch {
+        let saved = read_model(found(current)?, true)?
+        let base = std.json.Value.parse(plasma.encode(saved)) catch { _ => fail broken() }
+        merge_fields(base, body, false).encode()
+    } else { body.encode() }
+    let r = plasma.decode<BaseClientRepresentation>(payload) catch { plasma.Rejected { path, .. } => fail malformed_client(patch, path) }
+    if t.door.method != .Post && r.client_id.is_some() && r.client_id != .Some(t.slot("id")) { fail thrown(400, "Field 'clientId' in payload does not match the provided 'clientId'") }
+    if is_blank(r.protocol) { fail thrown(400, "protocol is required") }
+    if r.protocol != .Some("openid-connect") && r.protocol != .Some("saml") { fail thrown(400, "Schema not found, unsupported client protocol: ${r.protocol ?? ""}") }
+    if current is .Some(old) && old.protocol != r.protocol { fail thrown(400, "protocol cannot be changed for an existing client") }
+    if r.name_id_format is .Some(name) {
+        let lower = name.ascii_lower_str()
+        if !is_one_of(NAME_FORMATS_V2, lower) { fail malformed_client(patch, "nameIdFormat") }
+        r.name_id_format = .Some(move lower)
+    }
+    if r.signature_algorithm is .Some(name) && !is_one_of(SIGNATURES_V2, name) { fail malformed_client(patch, "signatureAlgorithm") }
+    for flow in r.login_flows ?? [] {
+        if !is_one_of(FLOWS_V2, flow) { fail malformed_client(patch, "loginFlows.null") }
+    }
+    validate_model(t, current, r)?
+    move r
+}
+
+priv fn redirect_issue(uri: str, has_root: bool) -> str {
+    let v = uri.trim()
+    if v.is_empty() { return "Redirect URI cannot be empty" }
+    if is_one_of(["*", "+", "-"], v) { return "" }
+    if !has_root && !v.contains("://") { return "Redirect URI must be an absolute URI (include scheme like https://) when Root URL is not set" }
+    if !v.contains("*") { return "" }
+    if !v.ends_with("*") { return "Wildcard (*) must be at the end of the URI" }
+    if v[..v.len() - 1].contains("*") { return "Only one wildcard (*) is allowed at the end of the URI" }
+    if !v.ends_with("/*") { return "Wildcard (*) must be preceded by a slash (/)" }
+    if v.contains("?") { return "Wildcard URIs cannot contain query parameters" }
+    if v.contains("#") { return "Wildcard URIs cannot contain fragments" }
+    ""
+}
+
+priv fn valid_origin(v: str) -> bool {
+    if v == "*" || v == "+" { return true }
+    let uri = phenotype.uri.parse(v) catch { phenotype.uri.Bad { .. } => return false }
+    let .Some(scheme) = uri.scheme else { return false }
+    uri.host.is_some() && uri.user_info.is_none() && v == "$scheme://${uri.authority ?? ""}"
+}
+
+priv fn check_set(mut errors: Vec<str>, field: str, items: Option<Vec<str>>, max: u64) {
+    let .Some(values) = items else { return }
+    if values.len() > max { errors.push("$field: size must be between 0 and $max"); return }
+    for value in values {
+        if plasma.java.is_blank(value) { errors.push("$field[].<iterable element>: must not be blank") }
+        if plasma.java.length(value) > 255 { errors.push("$field[].<iterable element>: size must be between 0 and 255") }
+        if field == "webOrigins" && !valid_origin(value) { errors.push("webOrigins[].<iterable element>: must be a valid web origin (scheme://host[:port]), or '+' to derive from redirect URIs, or '*' to allow all") }
+    }
+}
+
+fn uses_secret(method: str) -> bool { method == "client-secret" || method == "client-secret-jwt" }
+
+priv fn validate_model(t: Turn, current: Option<plasma.Client>, r: BaseClientRepresentation) needs { sql.Db } fails { Refusal, sql.Error } {
+    let errors: Vec<str> = []
+    if r.uuid is .Some(id) && t.door.method != .Post {
+        if current.is_none() && marrow.client.find(t.realm_id(), id)?.is_some() { fail thrown(400, "uuid already exists, but with a different clientId") }
+        if current is .Some(old) && r.uuid != old.id { errors.push("uuid: uuid is server-managed and must not be user-specified") }
+    }
+    if is_blank(r.client_id) { errors.push("clientId: must not be blank") }
+    if r.client_id is .Some(id) && (id.is_empty() || plasma.java.length(id) > 255) { errors.push("clientId: size must be between 1 and 255") }
+    for (key, text) in [("displayName", r.display_name.clone() ?? ""), ("description", r.description.clone() ?? ""), ("appUrl", r.app_url.clone() ?? "")] {
+        if plasma.java.length(text) > 255 { errors.push("$key: size must be between 0 and 255") }
+    }
+    if r.app_url is .Some(url) && !url.is_empty() {
+        let parsed = (try phenotype.uri.parse(url)).ok()
+        if !(parsed is .Some(uri) && is_one_of(["http", "https", "ftp", "file", "jar", "mailto", "jrt"], uri.scheme ?? "")) { errors.push("appUrl: must be a valid URL") }
+    }
+    check_set(mut errors, "roles", r.roles, 300)
+    check_set(mut errors, "serviceAccountRoles", r.service_account_roles, 300)
+    check_set(mut errors, "redirectUris", r.redirect_uris, 100)
+    check_set(mut errors, "webOrigins", r.web_origins, 100)
+    let redirects = r.redirect_uris ?? []
+    if redirects.len() <= 100 {
+        for uri in redirects {
+            let issue = redirect_issue(uri, !is_blank(r.app_url))
+            if !issue.is_empty() { errors.push("redirectUris: $issue") }
+        }
+    }
+    let flows = r.login_flows ?? []
+    if redirects.is_empty() { for name in ["STANDARD", "IMPLICIT"] { if flows.contains(name) { errors.push("redirectUris: $name requires at least one redirect URI"); break } } }
+    if !(r.service_account_roles ?? []).is_empty() && !flows.contains("SERVICE_ACCOUNT") { errors.push("serviceAccountRoles: serviceAccountRoles can only be set when SERVICE_ACCOUNT flow is enabled") }
+    if r.auth is .Some(auth) {
+        let method = auth.method ?? ""
+        if is_blank(auth.method) { errors.push("auth.method: must not be blank") }
+        if auth.method.is_some() && !is_one_of(["client-secret", "client-secret-jwt", "client-jwt", "client-x509", "federated-jwt"], method) { errors.push("auth.method: valid client authenticator type is required") }
+        if t.door.method == .Put && uses_secret(method) && is_blank(auth.secret) { errors.push("auth.secret: must not be blank when authentication method requires a secret") }
+        if auth.secret is .Some(secret) && (plasma.java.length(secret) < 6 || plasma.java.length(secret) > 255) { errors.push("auth.secret: size must be between 6 and 255") }
+        if plasma.java.length(auth.certificate ?? "") > 65536 { errors.push("auth.certificate: size must be between 0 and 65536") }
+    } else {
+        for name in ["SERVICE_ACCOUNT", "TOKEN_EXCHANGE"] { if flows.contains(name) { errors.push("loginFlows: $name requires a confidential client (auth must be specified)"); break } }
+    }
+    if plasma.java.length(r.signing_certificate ?? "") > 65536 { errors.push("signingCertificate: size must be between 0 and 65536") }
+    if r.signature_canonicalization_method is .Some(value) && !is_one_of([
+        "http://www.w3.org/2001/10/xml-exc-c14n#", "http://www.w3.org/2001/10/xml-exc-c14n#WithComments", "http://www.w3.org/TR/2001/REC-xml-c14n-20010315",
+        "http://www.w3.org/TR/2001/REC-xml-c14n-20010315#WithComments", "http://www.w3.org/2006/12/xml-c14n11", "http://www.w3.org/2006/12/xml-c14n11#WithComments",
+    ], value) { errors.push("signatureCanonicalizationMethod: must be a valid XML canonicalization method URI (see javax.xml.crypto.dsig.CanonicalizationMethod constants)") }
+    if !errors.is_empty() {
+        fail .Told { status: 400, body: "{\"error\":\"Provided data is invalid\",\"violations\":${std.json.encode(errors)}}" }
+    }
+}

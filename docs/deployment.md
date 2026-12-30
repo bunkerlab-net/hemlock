@@ -190,6 +190,7 @@ Hemlock reads its settings from environment variables. `hemlock start --help` li
 - With `HEMLOCK_HTTP_ACCESS_LOG_ENABLED=true`, Hemlock logs each public request. The log never contains query strings, cookies, credentials or bodies.
 - `HEMLOCK_HOSTNAME_DEBUG=true` adds the page `/realms/<realm>/hostname-debug`, which shows how Hemlock sees its URLs. It shows request headers and settings to everyone, so turn it off again.
 - To read the API reference at `/openapi/ui` on the management port, add `openapi` to `HEMLOCK_FEATURES` and set `HEMLOCK_OPENAPI_ENABLED=true` and `HEMLOCK_OPENAPI_UI_ENABLED=true`. For just the document at `/openapi`, leave the second switch off.
+  With `client-admin-api:v2` enabled, `/openapi` serves the client API document for `kcadm.sh --v2` and `/openapi/full` serves the full document. The reference page offers both.
 
 In the cluster, put such variables in a ConfigMap and set `extraEnvVarsCM` to its name.
 
