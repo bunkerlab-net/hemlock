@@ -120,6 +120,7 @@ The tests take 31 recorded walks through a login of Keycloak 26.8.4, with its re
 |---|---|
 | A mistake of the caller that Keycloak answers with 500 | Answers 400 with the reason. |
 | An unknown id of a group | Answers 403 to an administrator who may not look for groups, as for a known one. This also holds where a user joins or leaves a group, and where a group moves. |
+| `ui-ext/available-roles` | An administrator who may not look for the object gets an empty list, or 403 with `adminPermissionsEnabled`. The answer is the same for an id that nobody has. |
 | A default group | Takes the right to give away the roles that the group and the groups above it bring along. |
 | A masked secret in a request about a client | Leaves the stored secret alone. A new client gets a secret of its own. |
 | The character U+0000 in a body | Answers 400, because PostgreSQL cannot store it. |

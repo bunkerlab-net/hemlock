@@ -3,6 +3,8 @@
 # in at, and what they do has to be the same: pages, users, roles, events, logouts and refusals.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# shellcheck source=/dev/null
+. scripts/clean-settings.sh
 if [ "${1:-}" != --built ]; then
     mkdir -p target
     scripts/heavy.sh blood build hemlock.main -o target/hemlock
@@ -24,7 +26,7 @@ free_port() { python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1
 theirs=http://localhost:$(free_port)
 export HEMLOCK_DB_URL="sqlite:$work/hemlock.db" HEMLOCK_HOSTNAME_STRICT=false HEMLOCK_HTTP_PORT=0 HEMLOCK_HTTP_MANAGEMENT_PORT=0
 export HEMLOCK_BOOTSTRAP_ADMIN_USERNAME=admin HEMLOCK_BOOTSTRAP_ADMIN_PASSWORD=admin
-env -u HEMLOCK_KEYCLOAK_SRC -u HEMLOCK_TEST_PG_URL timeout 400 target/hemlock start 2>"$work/log" &
+timeout 400 target/hemlock start 2>"$work/log" &
 server=$!
 container=$(docker run -d --rm --memory 1200m --network host -e KC_BOOTSTRAP_ADMIN_USERNAME=admin -e KC_BOOTSTRAP_ADMIN_PASSWORD=admin --entrypoint timeout "$image" \
     400 /opt/keycloak/bin/kc.sh start-dev "--http-port=${theirs##*:}" "--http-management-port=$(free_port)")

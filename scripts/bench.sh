@@ -9,6 +9,8 @@ set -euo pipefail
 paths=${1:-/robots.txt}
 seconds=${2:-10}
 cd "$(dirname "$0")/.."
+# shellcheck source=/dev/null
+. scripts/clean-settings.sh
 root=$PWD
 work=$(mktemp -d)
 server=
@@ -26,7 +28,6 @@ blood build hemlock.main --release -o target/hemlock
 blood build treadmill.main --release -o target/treadmill
 
 # The server refuses settings that it does not know, and these are for the tests.
-unset HEMLOCK_KEYCLOAK_SRC HEMLOCK_TEST_PG_URL
 # Port 0 asks the system for a free port, and the log names it. A fixed port could belong to another server.
 export HEMLOCK_HOSTNAME=http://127.0.0.1 HEMLOCK_HTTP_PORT=0 HEMLOCK_HTTP_MANAGEMENT_PORT=0 HEMLOCK_SHUTDOWN_DELAY_MS=0
 

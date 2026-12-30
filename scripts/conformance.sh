@@ -8,12 +8,15 @@
 #   keycloak  Judge a second Keycloak, which must show no difference. It checks the tool itself.
 #   URL       Judge a server that already runs. The tool deletes and creates its realm "assay".
 #
-# Options go to the tool, for example --only "device flow", --reference-only or --json FILE.
+# Options go to the tool, for example --only "device flow,admin realms", --reference-only or --json FILE.
 # Use `--only AuthZEN` or `--only "Docker registry"` to turn on that feature on both servers. ASSAY_FEATURES names the
 # features for any other scenario.
 # ASSAY_ADMIN_USER and ASSAY_ADMIN_PASSWORD name the administrator on both servers, by default
 # admin and admin.
 set -euo pipefail
+# Before the settings below, of which one turns on a feature.
+# shellcheck source=/dev/null
+. "$(dirname "$0")/clean-settings.sh"
 
 image=quay.io/keycloak/keycloak:26.8.4@sha256:d6fa62cdbf02f731d58ecc23d26dc90d3696a7bd839d6452189ad19b454bb165
 ldap_image=docker.io/vegardit/openldap:2.6.10@sha256:d078a8fce6a7eb9f5c99a09d0fe03688cee08acd1e9197943dcccc9982028820
@@ -41,9 +44,10 @@ for option in "$@"; do
     previous=$option
 done
 mail_ports=()
-if [[ 'organizations invitations' == *"$only"* ]]; then
-    mail_ports=(-p 127.0.0.1::1025 -p 127.0.0.1::8025)
-fi
+IFS=, read -ra texts <<< "$only"
+for text in "${texts[@]:-}"; do
+    if [[ 'organizations invitations' == *"$text"* ]]; then mail_ports=(-p 127.0.0.1::1025 -p 127.0.0.1::8025); fi
+done
 
 cd "$(dirname "$0")/.."
 export ASSAY_ADMIN_USER=${ASSAY_ADMIN_USER:-admin} ASSAY_ADMIN_PASSWORD=${ASSAY_ADMIN_PASSWORD:-admin}
@@ -116,7 +120,7 @@ start_hemlock() {
     HEMLOCK_SPI_X509CERT_LOOKUP__PROVIDER=rfc9440 HEMLOCK_PROXY_HEADERS=xforwarded HEMLOCK_PROXY_TRUSTED_ADDRESSES=127.0.0.1 \
         HEMLOCK_DB_URL="sqlite:$work/hemlock.db" HEMLOCK_HOSTNAME_STRICT=false HEMLOCK_HTTP_PORT=0 HEMLOCK_HTTP_MANAGEMENT_PORT=0 HEMLOCK_HOSTNAME_DEBUG=true \
         HEMLOCK_BOOTSTRAP_ADMIN_USERNAME=$ASSAY_ADMIN_USER HEMLOCK_BOOTSTRAP_ADMIN_PASSWORD=$ASSAY_ADMIN_PASSWORD \
-        env -u HEMLOCK_KEYCLOAK_SRC -u HEMLOCK_TEST_PG_URL target/hemlock start 2>"$work/hemlock.log" &
+        target/hemlock start 2>"$work/hemlock.log" &
     server=$!
     for _ in $(seq 100); do
         port=$(sed -n 's/.*"server.port":\([0-9]*\).*/\1/p' "$work/hemlock.log")

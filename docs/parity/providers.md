@@ -144,7 +144,7 @@ Each provider reads the certificate of the client from another place. See [confl
 | PRV-SRV-14 | Password policy | Joins the policies in AUTH-POLICY | `server-spi-private/src/main/java/org/keycloak/policy/DefaultPasswordPolicyManagerProviderFactory.java` | default | antigen | done |
 | PRV-SRV-15 | Client policy manager | Joins conditions and executors; global and realm policies | `services/src/main/java/org/keycloak/services/clientpolicy/DefaultClientPolicyManagerFactory.java` | default | vein | done |
 | PRV-SRV-16 | Supplied configurations | Authenticator configurations that a Java extension supplies | `services/src/main/java/org/keycloak/deployment/DefaultDeployedConfigurationsProviderFactory.java` | default | antigen | n/a |
-| PRV-SRV-17 | Realm manager | Realm creation for other providers | `services/src/main/java/org/keycloak/services/managers/RealmManagerProviderFactory.java` | default | plasma | missing |
+| PRV-SRV-17 | Realm manager | Realm creation for other providers | `services/src/main/java/org/keycloak/services/managers/RealmManagerProviderFactory.java` | default | plasma | done |
 | PRV-SRV-18 | Component factory | Keeps component instances | `services/src/main/java/org/keycloak/services/DefaultComponentFactoryProviderFactory.java` | default | plasma | n/a |
 | PRV-SRV-19 | Login pages | Templates, messages and theme choice; see PAGE rows | `services/src/main/java/org/keycloak/forms/login/freemarker/FreeMarkerLoginFormsProviderFactory.java`, `services/src/main/java/org/keycloak/theme/freemarker/DefaultFreeMarkerProviderFactory.java` | default | skin | missing |
 | PRV-SRV-20 | Email texts | See PAGE-MAIL | `services/src/main/java/org/keycloak/email/freemarker/FreeMarkerEmailTemplateProviderFactory.java` | default | skin | done |

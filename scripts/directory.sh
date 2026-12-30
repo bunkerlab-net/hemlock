@@ -7,6 +7,8 @@
 # COUNT is the number of people in the directory, 10000 by default. SQLite has no second replica.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# shellcheck source=/dev/null
+. scripts/clean-settings.sh
 
 database=${1:-postgres}
 count=${2:-10000}
@@ -67,7 +69,7 @@ fi
 start() {
     local log="$work/replica$1.log" port=
     HEMLOCK_DB_URL="$url" HEMLOCK_HOSTNAME_STRICT=false HEMLOCK_HTTP_PORT=0 HEMLOCK_HTTP_MANAGEMENT_PORT=0 HEMLOCK_BOOTSTRAP_ADMIN_USERNAME=admin HEMLOCK_BOOTSTRAP_ADMIN_PASSWORD=admin \
-        env -u HEMLOCK_KEYCLOAK_SRC -u HEMLOCK_TEST_PG_URL target/hemlock start 2> "$log" &
+        target/hemlock start 2> "$log" &
     servers+=($!)
     for _ in $(seq 300); do
         port=$(sed -n 's/.*"server.port":\([0-9]*\).*/\1/p' "$log")

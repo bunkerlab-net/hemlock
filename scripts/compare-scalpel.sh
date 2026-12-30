@@ -9,6 +9,8 @@
 # The results stay in FOLDER, by default .tmp/scalpel.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# shellcheck source=/dev/null
+. scripts/clean-settings.sh
 
 image=quay.io/keycloak/keycloak:26.8.4@sha256:d6fa62cdbf02f731d58ecc23d26dc90d3696a7bd839d6452189ad19b454bb165
 work=$PWD/${1:-.tmp/scalpel}
@@ -31,7 +33,7 @@ database=$work/walk.sqlite
 for own in "$database" "$database-wal" "$database-shm"; do if [ -e "$own" ]; then rm "$own"; fi; done
 HEMLOCK_DB_URL=sqlite:$database HEMLOCK_HOSTNAME_STRICT=false HEMLOCK_HTTP_PORT=0 HEMLOCK_HTTP_MANAGEMENT_PORT=0 \
     HEMLOCK_BOOTSTRAP_ADMIN_USERNAME=$USER_NAME HEMLOCK_BOOTSTRAP_ADMIN_PASSWORD=$USER_PASSWORD \
-    env -u HEMLOCK_KEYCLOAK_SRC -u HEMLOCK_TEST_PG_URL target/hemlock start 2> "$work/hemlock.log" &
+    target/hemlock start 2> "$work/hemlock.log" &
 server=$!
 for _ in $(seq 200); do
     port=$(sed -n 's/.*"server.port":\([0-9]*\).*/\1/p' "$work/hemlock.log" | sed -n 1p)

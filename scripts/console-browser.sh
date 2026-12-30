@@ -3,7 +3,8 @@
 export LC_ALL=C
 chrome=${CHROME:-chromium}
 server=${HEMLOCK_BINARY:-target/hemlock}
-unset HEMLOCK_BINARY
+# shellcheck source=/dev/null
+. scripts/clean-settings.sh
 port=${PORT:-18937}
 url=http://127.0.0.1:$port/realms
 mkdir -p .tmp/shots

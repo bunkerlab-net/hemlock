@@ -70,7 +70,7 @@ This file covers Keycloak as a SAML identity provider. Keycloak as a service pro
 | ID | Option | Values | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | SAML-CRYPT-01 | Canonicalization | Exclusive and inclusive C14N 1.0, each with or without comments; exclusive is the default | `services/src/main/java/org/keycloak/protocol/saml/SamlClient.java` | default | artery | done |
-| SAML-CRYPT-02 | Key name in `KeyInfo` | `KEY_ID`, `CERT_SUBJECT` or `NONE` | `saml-core/src/main/java/org/keycloak/saml/common/util/XmlKeyInfoKeyNameTransformer.java` | default | artery | missing |
+| SAML-CRYPT-02 | Key name in `KeyInfo` | `KEY_ID`, `CERT_SUBJECT` or `NONE` | `saml-core/src/main/java/org/keycloak/saml/common/util/XmlKeyInfoKeyNameTransformer.java` | default | artery | done |
 | SAML-CRYPT-03 | Key info extension | Key id in an `Extensions` element for redirect-binding signatures | `services/src/main/java/org/keycloak/protocol/saml/SamlProtocol.java` | default | artery | missing |
 | SAML-CRYPT-04 | Content encryption | AES-128, 192 and 256 in GCM or CBC; AES-256-GCM is the default | `saml-core/src/main/java/org/keycloak/saml/BaseSAML2BindingBuilder.java` | default | artery | done |
 | SAML-CRYPT-05 | Key transport | `RSA-OAEP-11`, `RSA-OAEP-MGF1P`, `RSA1_5` | `services/src/main/java/org/keycloak/protocol/saml/SAMLEncryptionAlgorithms.java` | default | artery | done |
