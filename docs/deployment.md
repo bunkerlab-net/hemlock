@@ -212,6 +212,22 @@ A client can use a TLS certificate in place of a secret, and its tokens can belo
 - **Whoever can send this header can be any client, and use its tokens.** So Hemlock starts with these settings only if `HEMLOCK_PROXY_HEADERS` is set and `HEMLOCK_PROXY_TRUSTED_ADDRESSES` names your proxies. Your proxy must remove the header from every request that comes in. Hemlock takes no certificate from a request with two of them.
 - A client that names an authority (`x509.casubjectdn`) needs a certificate below an authority from `HEMLOCK_TRUSTSTORE_PATHS`. The authorities of the system don't count here.
 
+### Let users log in with a certificate
+
+Users can log in with the certificate of a smart card. Set up the proxy and its header as [for clients](#let-clients-prove-who-they-are-with-a-certificate). Then add the step `X509/Validate Username Form` to a browser flow, or `X509/Validate Username` to a direct grant flow, with the settings that you know from Keycloak.
+
+1. Let the proxy ask for a certificate without insisting on one. Then everybody else still gets the page for the password.
+   - **nginx.** Set [`ssl_verify_client optional_no_ca`](https://nginx.org/en/docs/http/ngx_http_ssl_module.html#ssl_verify_client), and pass on [`$ssl_client_escaped_cert`](https://nginx.org/en/docs/http/ngx_http_ssl_module.html#variables) with `proxy_set_header`. That also replaces a header from outside. nginx sends no authorities, so put those between the certificate and the root into `HEMLOCK_TRUSTSTORE_PATHS` too. `scripts/test-certificates.sh` has a whole example.
+   - **Istio.** Set the mode [`OPTIONAL_MUTUAL`](https://istio.io/latest/docs/reference/config/networking/gateway/#ServerTLSSettings-TLSmode) in the `Gateway`, and `HEMLOCK_SPI_X509CERT_LOOKUP__PROVIDER=envoy`. The sidecar of Hemlock must not add its own certificate to the header, because Hemlock refuses a header with several. Set [`forwardedClientCert`](https://istio.io/latest/docs/reference/config/istio.mesh.v1alpha1/#ProxyConfig-ProxyHeaders-forwarded_client_cert) to `FORWARD_ONLY` for it.
+2. Add the root of your certificates to `HEMLOCK_TRUSTSTORE_PATHS`, and write its name into **Certificate Authority subject DN** in the step, such as `CN=Clinic Root,O=Clinic,C=DE`. Without it, every certificate counts that the proxy lets through, and the log warns about that.
+3. Choose what identifies a user. An address or a number that your authority gives out only once is safer than a pattern for the whole name.
+4. Turn on a check for revoked certificates:
+   - **Enable CRL Distribution Point** fetches the list that the certificate names. **CRL Checking Enabled** has to be on too. All replicas share the list until the next one is due. The admin API empties this cache with `POST /admin/realms/{realm}/clear-crl-cache`.
+   - **CRL Path** names a file below `HEMLOCK_CRL_DIR`. Mount that folder on every replica.
+   - **OCSP Checking Enabled** asks the responder of the authority at every login. If nobody answers, nobody gets in, unless **OCSP Fail-Open Behavior** allows it.
+
+Port 8443 of Hemlock asks for no certificates, so this needs a proxy ([CONF-13](parity/conflicts.md#conf-13-client-certificates)).
+
 ### Ask users on their phones
 
 A client with OpenID Connect CIBA names a user, and that user agrees on a phone. Hemlock doesn't reach phones itself. It calls a server of yours, the authentication channel. Set its address in `HEMLOCK_SPI_CIBA_AUTH_CHANNEL__CIBA_HTTP_AUTH_CHANNEL__HTTP_AUTHENTICATION_CHANNEL_URI`. It gets the same call as from Keycloak, answers with status 201, and reports what the user said to `/realms/{realm}/protocol/openid-connect/ext/ciba/auth/callback`. Use HTTPS, because each call has a token that can answer for the user.
