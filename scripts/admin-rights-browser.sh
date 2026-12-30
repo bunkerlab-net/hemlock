@@ -370,7 +370,12 @@ await_text 'Choose a resource type'
 shots types 600
 press Groups
 fill Name Librarians
-press 'Specific Groups'
+await_text '^radio.*All Groups'
+node "#access [role=radio][aria-label='All Groups'][aria-checked=true]"
+key ArrowDown 40
+await_text '^button.*Groups \*:'
+node "#access [role=radio][aria-label='Specific Groups'][aria-checked=true]"
+await_text $'^switch\tmanage\t'
 choose 'Groups *:' library
 press view
 press view-members

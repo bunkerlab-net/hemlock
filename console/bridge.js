@@ -401,6 +401,37 @@ function labelNavigation() {
 const access = document.getElementById('access')
 new MutationObserver(labelNavigation).observe(access, { childList: true })
 
+// ui.web projects radio controls as buttons. Keep its focus and activation
+// handlers and restore the group, name and state supplied by the frame.
+function radioControl(target) {
+  if (target.tagName !== 'BUTTON') return
+  const radio = /^radio:(\d+):(true|false):(true|false):([\s\S]*)$/.exec(target.getAttribute('aria-description') ?? '')
+  if (!radio) return
+  const [, group, checked, stop, label] = radio
+  target.role = 'radio'
+  target.ariaChecked = checked
+  target.dataset.radio = group
+  target.setAttribute('aria-description', label)
+  target.tabIndex = stop === 'true' ? 0 : -1
+}
+new MutationObserver(changes => {
+  for (const change of changes) {
+    if (change.type === 'attributes') radioControl(change.target)
+    else for (const target of change.addedNodes) radioControl(target)
+  }
+}).observe(access, { subtree: true, childList: true, attributeFilter: ['aria-description'] })
+access.addEventListener('keydown', event => {
+  if (event.target.role !== 'radio' || event.altKey || event.ctrlKey || event.metaKey) return
+  const rtl = document.documentElement.dir === 'rtl'
+  const step = { ArrowUp: -1, ArrowDown: 1, ArrowLeft: rtl ? 1 : -1, ArrowRight: rtl ? -1 : 1 }[event.key]
+  if (!step) return
+  event.preventDefault()
+  const buttons = [...access.querySelectorAll(`[role=radio][data-radio="${event.target.dataset.radio}"]`)]
+  const next = buttons[(buttons.indexOf(event.target) + step + buttons.length) % buttons.length]
+  next.focus()
+  next.click()
+}, true)
+
 // ui.web positions the editor in the visible intersection of its field
 // and the viewport. Keep the full line height even at the top edge.
 new MutationObserver(changes => {
