@@ -43,7 +43,8 @@ call() {
     while IFS= read -t 10 -r -d '' message <&6; do
         [[ $message == "{\"id\":$id,"* ]] || continue
         if [[ $message == *'"error":{'* ]]; then
-            if [[ $1 == DOM.querySelector && $message == *'Could not find node'* ]]; then return 1; fi
+            # Navigation or layout can detach a node between lookup and focus.
+            if [[ $message == *'Could not find node'* && ( $1 == DOM.querySelector || $1 == DOM.querySelectorAll || $1 == DOM.focus ) ]]; then return 1; fi
             printf '%s was rejected: %s\n' "$1" "$(jq -r '.error.message' <<<"$message")" >&2
             exit 1
         fi
@@ -96,13 +97,23 @@ await_text() {
     done
 }
 sign_in() {
-    local start=$SECONDS
+    local start=$SECONDS root
     call Page.navigate "{\"url\":\"$1\"}"
     until focus username; do
         if (( SECONDS - start >= 10 )); then shot failure; exit 1; fi
     done
     call Input.insertText "{\"text\":\"$2\"}"
-    focus password
+    # A realm with organizations may ask for the name on its own page.
+    call DOM.getDocument
+    root=$(field root.nodeId)
+    call DOM.querySelector "{\"nodeId\":$root,\"selector\":\"body[data-page-id=login-login-username]\"}"
+    if [[ $(field nodeId) != 0 ]]; then
+        echo 'Continue to password'
+        key Enter 13
+    fi
+    until focus password; do
+        if (( SECONDS - start >= 10 )); then shot failure; echo 'No password field' >&2; exit 1; fi
+    done
     call Input.insertText "{\"text\":\"$password\"}"
     entered=$EPOCHREALTIME
     key Enter 13

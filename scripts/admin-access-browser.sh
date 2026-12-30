@@ -69,7 +69,10 @@ reach() {
         root=$(field root.nodeId)
         call DOM.querySelector "$(jq -nc --argjson root "$root" --arg s "#access $selector" '{nodeId:$root,selector:$s}')" || continue
         n=$(field nodeId)
-        if [[ $n != 0 ]]; then call DOM.focus "{\"nodeId\":$n}"; return; fi
+        if [[ $n != 0 ]]; then
+            call DOM.focus "{\"nodeId\":$n}" || continue
+            return
+        fi
         if (( after == 0 )); then scroll_by -60000; else scroll_by 1100; fi
         tree >"$run/seen"
         if (( after > 1 )) && cmp -s "$run/seen" "$run/last"; then last=$((last+1)); else last=0; fi
@@ -88,10 +91,44 @@ no_secret() {
     tree >"$run/tree"
     if grep -Fq -- "$1" "$run/tree"; then echo 'Secret escaped the native dialog' >&2; exit 1; fi
 }
+# Frontend node IDs expire on DOM.getDocument. Backend IDs identify the element itself.
+focused() {
+    local root n
+    call DOM.getDocument
+    root=$(field root.nodeId)
+    call DOM.querySelector "{\"nodeId\":$root,\"selector\":\"$1:focus\"}"
+    n=$(field nodeId)
+    if [[ $n == 0 ]]; then
+        echo "Lost focus on $1 at ${3:-entry}" >&2
+        if [[ $1 != 'dialog input' ]]; then shot failure; fi
+        exit 1
+    fi
+    call DOM.describeNode "{\"nodeId\":$n}"
+    if [[ -n ${2:-} && $(field node.backendNodeId) != "$2" ]]; then echo "Replaced $1" >&2; exit 1; fi
+}
+resize_typing() {
+    local selector=$1 value=$2 original
+    focused "$selector"
+    original=$(field node.backendNodeId)
+    # Insert at the start after a resize. Replace the marker after zooming.
+    replace_text "!${value:2}"
+    key Home 36
+    focused "$selector" "$original" editing
+    size 390 460 1
+    focused "$selector" "$original" phone
+    call Input.insertText "{\"text\":\"${value:0:1}\"}"
+    call Input.dispatchKeyEvent '{"type":"rawKeyDown","key":"ArrowRight","code":"ArrowRight","windowsVirtualKeyCode":39,"modifiers":8}'
+    call Input.dispatchKeyEvent '{"type":"keyUp","key":"ArrowRight","code":"ArrowRight","windowsVirtualKeyCode":39}'
+    size 320 225 4
+    focused "$selector" "$original" zoom
+    call Input.insertText "{\"text\":\"${value:1:1}\"}"
+    tall
+    focused "$selector" "$original" tall
+}
 seal() {
     prefix "Edit: $1"
     node 'dialog input[type=password]'
-    replace_text "$2"
+    if [[ $1 == 'Client Secret' ]]; then resize_typing 'dialog input' "$2"; else replace_text "$2"; fi
     submit_dialog
     no_secret "$2"
 }
@@ -129,6 +166,7 @@ login_through() {
     session=",\"sessionId\":\"$(field sessionId)\""
     call Page.bringToFront
     auth="$url/campus/protocol/openid-connect/auth?client_id=walk&response_type=code&redirect_uri=$callback&scope=openid%20profile&state=returning"
+    printf 'Signing in: %s\n' "$who"
     sign_in "$auth$hint" "$who"
     while :; do
         call Target.getTargetInfo "{\"targetId\":\"$target\"}"
@@ -167,7 +205,9 @@ flow() { flows; click "$1"; await_text '^button.*Duplicate flow'; }
 add_execution() {
     click 'Add execution'
     await_text 'Search'
-    fill Search "$1"
+    node "#access input[aria-label^='Search']"
+    resize_typing '#access input' "$1"
+    await_text "^textbox.*Search.*$1"
     click "$1"
     saved
 }
@@ -197,11 +237,21 @@ if part flows; then
     confirm
     flows
     click 'Create flow'
+    await_text '^textbox.*Flow name'
+    node '#reading h1'
+    focused '#reading h1'
+    heading=$(field node.backendNodeId)
+    size 320 225 4
+    focused '#reading h1' "$heading"
+    tall
+    focused '#reading h1' "$heading"
     write_input 'Flow name' browser
     click Create
     await_text '^textbox.*Flow name.*already exists'
     shots flow-error
-    write_input 'Flow name' MainGate
+    reach "input[aria-label^='Flow name']"
+    resize_typing '#access input' MainGate
+    await_text '^textbox.*Flow name.*MainGate'
     write_input Description 'Password and cookie'
     shots create-flow
     click Create

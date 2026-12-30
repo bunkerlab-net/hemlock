@@ -8,7 +8,7 @@ node() {
         root=$(field root.nodeId)
         call DOM.querySelectorAll "$(jq -nc --argjson id "$root" --arg selector "$selector" '{nodeId:$id,selector:$selector}')" || continue
         n=$(field 'nodeIds[-1] // 0')
-        if [[ $n != 0 ]]; then call DOM.focus "{\"nodeId\":$n}"; return; fi
+        if [[ $n != 0 ]] && call DOM.focus "{\"nodeId\":$n}"; then return; fi
     done
     printf 'Cannot focus %s\n' "$selector" >&2
     shot failure
