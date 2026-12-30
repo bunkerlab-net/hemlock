@@ -12,6 +12,7 @@ for lang in en ar de; do
         ($codes[0].realm.users[0].credentials | map(select(.type != "password"))) as $codes |
         {
         realm:$lang, displayName:"Hemlock", enabled:true, sslRequired:"none", internationalizationEnabled:true,
+        userManagedAccessAllowed:($lang=="en"), organizationsEnabled:($lang=="en"),
         authenticatorConfig:($seed[0].authenticatorConfig | map(del(.id))),
         authenticationFlows:($seed[0].authenticationFlows | map(del(.id) |
           if .alias == "forms" then .authenticationExecutions |= map(select(.authenticator == "auth-username-password-form"))
@@ -33,11 +34,41 @@ for lang in en ar de; do
              groups:["/College/Mathematics","/College/Physics","/Library"],
              clientConsents:[{clientId:"catalogue", grantedClientScopes:["email","profile"]}],
              federatedIdentities:[{identityProvider:"research", userId:"a1", userName:"ada.research"}],
-             credentials:([{type:"password", value:env.PASSWORD, temporary:false}] + $keys + $codes)}
+             credentials:([{type:"password", value:env.PASSWORD, temporary:false}] + $keys + $codes)},
+            (["keeper","fay","ben","cal"][] as $user |
+              {username:$user,enabled:true,email:($user+"@example.org"),emailVerified:true,firstName:$user,lastName:"Test",
+               clientRoles:(if $user=="keeper" then {"realm-management":["realm-admin"]} else {account:["manage-account"]} end),
+               credentials:[{type:"password",value:env.PASSWORD,temporary:false}]})
         ]
     }' >"$run/import/$lang-realm.json"
 done
-launch en
+BROWSER_TIMEOUT=360 SERVER_TIMEOUT=480 launch en
+
+# The owner, two requests and an unshared user are independent of the browser sessions below.
+seed_resources() {
+    local token admin client secret settings pat person album name org owner
+    token=$url/en/protocol/openid-connect/token
+    admin=${url%/realms}/admin/realms/en
+    secret=$(openssl rand -hex 20)
+    local auth
+    auth=$(curl -fsS "$token" -d "grant_type=password&client_id=admin-cli&username=keeper&password=$password" | jq -er .access_token)
+    api() { curl -fsS -H "Authorization: Bearer $auth" -H 'Content-Type: application/json' "$@"; }
+    api "$admin/clients" -d "{\"clientId\":\"gallery\",\"secret\":\"$secret\",\"serviceAccountsEnabled\":true,\"authorizationServicesEnabled\":true}"
+    client=$(api "$admin/clients?clientId=gallery" | jq -er '.[0].id')
+    owner=$(api "$admin/users?username=ada" | jq -er '.[0].id')
+    settings=$admin/clients/$client/authz/resource-server
+    for name in read write; do api "$settings/scope" -d "{\"name\":\"$name\"}" -o /dev/null; done
+    album=$(api "$settings/resource" -d "{\"name\":\"Album\",\"ownerManagedAccess\":true,\"owner\":{\"id\":\"$owner\"},\"scopes\":[{\"name\":\"read\"},{\"name\":\"write\"}]}" | jq -er ._id)
+    pat=$(curl -fsS "$token" -d "grant_type=client_credentials&client_id=gallery&client_secret=$secret" | jq -er .access_token)
+    for person in ben cal; do
+        curl -fsS "$url/en/authz/protection/permission/ticket" -H "Authorization: Bearer $pat" -H 'Content-Type: application/json' \
+            -d "{\"resource\":\"$album\",\"scopeName\":\"write\",\"requesterName\":\"$person\",\"granted\":false}" -o /dev/null
+    done
+    api "$admin/organizations" -d '{"name":"Foundry","domains":[{"name":"foundry.example"}]}'
+    org=$(api "$admin/organizations" | jq -er '.[0].id')
+    api "$admin/organizations/$org/members" -d "\"$owner\""
+}
+seed_resources
 login() {
     local page="$url/$1/account/?kc_locale=$1"
     if [[ ${2:-} == account ]]; then
@@ -226,3 +257,71 @@ desktop
 login de
 await_text $'^heading\tPersönliche'
 zoom german
+
+# Exercise resource ownership, a recipient, and both decisions on real UMA tickets.
+desktop
+call Network.clearBrowserCookies
+login en
+navigate Organizations 'Foundry'
+screen_pair organizations
+navigate Resources 'Album'
+activate() { printf 'Choose %s\n' "$1"; tab_to "^button.*$1"; key Enter 13; await_text "$2"; }
+activate 'Album' 'Accept: ben'
+screen_pair resources
+activate 'Accept: ben' 'Edit: ben'
+activate 'Deny: cal' 'Resource successfully shared'
+for _ in {1..60}; do
+    tree >"$run/tree"
+    if ! grep -Eq '(Accept|Deny): (ben|cal)' "$run/tree" && grep -q 'Edit: ben' "$run/tree"; then break; fi
+done
+if grep -Eq '(Accept|Deny): (ben|cal)|Edit: cal' "$run/tree"; then shot failure; exit 1; fi
+activate 'Share: Album' 'Add users to share'
+tab_to '^textbox.*Add users to share'
+replace_text fay
+tab_to '^(button|switch|checkbox).*read'
+key Enter 13
+activate 'Done' 'Edit: fay'
+await_text 'Has access to: Album'
+screen_pair resources-granted
+for lang in de ar; do
+    if [[ $lang == de ]]; then back=Zurück; list='Meine Ressourcen'; else back=رجوع; list='الموارد الخاص بي'; fi
+    call Page.navigate "{\"url\":\"$url/en/account/resources?kc_locale=$lang\"}"
+    await_text "^heading.*$list"
+    activate Album "^button.*$back"
+    screen_pair "resources-$lang"
+    activate "$back" '^button.*Album'
+done
+call Network.clearBrowserCookies
+sign_in "$url/en/account/?kc_locale=en" fay
+await_text 'fay@example.org'
+navigate Resources 'Shared with Me'
+activate 'Shared with Me' 'Album'
+activate 'Album' 'read'
+screen_pair resources-received
+if grep -Eq '^button.*Share: Album|^StaticText.*write' "$run/tree"; then exit 1; fi
+call Network.clearBrowserCookies
+login en
+navigate Resources 'Album'
+activate 'Album' 'Edit: fay'
+activate 'Edit: fay' 'Done'
+tab_to '^(button|switch|checkbox).*write'
+key Enter 13
+activate 'Done' 'Resource successfully updated'
+await_text '^StaticText.*read, write'
+activate 'Unshare all' '^button.*Confirm'
+screen_pair resources-confirm
+activate Confirm 'Resource successfully un-shared'
+await_text '^button.*Share: Album'
+for _ in {1..60}; do
+    tree >"$run/tree"
+    if ! grep -Eq '^button.*(Unshare all|Edit: (fay|ben))' "$run/tree"; then break; fi
+done
+if grep -Eq '^button.*(Unshare all|Edit: (fay|ben))' "$run/tree"; then shot failure; exit 1; fi
+call Network.clearBrowserCookies
+sign_in "$url/en/account/?kc_locale=en" fay
+await_text 'fay@example.org'
+navigate Resources 'Shared with Me'
+activate 'Shared with Me' '^button.*My Resources'
+await_text '^StaticText.*Resources: 0'
+if grep -q 'Album' "$run/tree"; then shot failure; exit 1; fi
+screen_pair resources-revoked
