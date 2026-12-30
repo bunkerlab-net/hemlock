@@ -42,19 +42,21 @@ sign() {
     rm "$1.extensions" "$1.request" "$1.log"
 }
 
-# root NAME SUBJECT
+# root NAME SUBJECT [DIGEST] [KEY]
 root() {
-    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -utf8 -keyout "$1.key" -subj "$2" -days 26000 \
+    local key=(ec -pkeyopt ec_paramgen_curve:P-256)
+    if [ $# -gt 3 ]; then key=("$4"); fi
+    openssl req -x509 -newkey "${key[@]}" "-${3:-sha256}" -nodes -utf8 -keyout "$1.key" -subj "$2" -days 26000 \
         -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign' -out "$1.crt" 2> /dev/null
     openssl x509 -in "$1.crt" -outform DER | base64 -w 0 > "$1.der64"
     keep "$1"
 }
 
-# list NAME AUTHORITY [LAST] [NEXT]: what the authority has revoked so far.
+# list NAME AUTHORITY [LAST] [NEXT] [DIGEST]: what the authority has revoked so far.
 list() {
     local dates=(-crldays 20000)
     if [ $# -gt 2 ]; then dates=(-crl_lastupdate "$3" -crl_nextupdate "$4"); fi
-    openssl ca -batch -config "$2.d/settings" -gencrl "${dates[@]}" -out "lists/$1.txt" 2> /dev/null
+    openssl ca -batch -config "$2.d/settings" -md "${5:-sha256}" -gencrl "${dates[@]}" -out "lists/$1.txt" 2> /dev/null
     openssl crl -in "lists/$1.txt" -outform DER -out "lists/$1.crl"
 }
 
@@ -93,9 +95,20 @@ keep deeper
 sign deep '/C=DE/O=Clinic/CN=ann' deeper "$purpose"
 keep ann
 sign forged '/C=DE/O=Clinic/CN=bob' ann "$purpose"
+# An old root that signed itself with SHA-1, as many had it before 2015, and SHA-256 below it. Then an authority whose own
+# certificate has such a signature, and somebody else with the name of the root.
+root old-root '/C=DE/O=Clinic/CN=Clinic Old Root' sha1 rsa:2048
+root old-twin-root '/C=DE/O=Clinic/CN=Clinic Old Root' sha1 rsa:2048
+sign old-issuing '/C=DE/O=Clinic/CN=Clinic Old Issuing' old-root "$authority"
+keep old-issuing
+sign old-ann '/C=DE/O=Clinic/CN=ann' old-issuing "$purpose"$'\n'"$(names ann@clinic.test ann@upn.test)"
+sign soft-issuing '/C=DE/O=Clinic/CN=Clinic Soft Issuing' old-root "$authority" 20260101000000Z 20991231235959Z sha1
+keep soft-issuing
+sign soft-ann '/C=DE/O=Clinic/CN=ann' soft-issuing "$purpose"$'\n'"$(names ann@clinic.test ann@upn.test)"
 
 list empty issuing
 openssl ca -batch -config issuing.d/settings -revoke bob.crt -crl_reason keyCompromise 2> /dev/null
 list issuing issuing
 list old issuing 20250101000000Z 20250201000000Z
 list twin twin-issuing
+list soft old-issuing 20260101000000Z 20990101000000Z sha1
