@@ -86,7 +86,7 @@ Public clients send `client_id` only (`none`). `client_secret_basic_unencoded` a
 | OIDC-REQ-13 | `dpop_jkt` and the `DPoP` header | DPoP, RFC 9449: `htm`, `htu`, `iat`, `jti` replay check, `ath`, binding of access and refresh tokens | `services/src/main/java/org/keycloak/services/util/DPoPUtil.java` | default | vein | done |
 | OIDC-REQ-14 | Certificate-bound tokens | RFC 8705: `cnf` with `x5t#S256` | `services/src/main/java/org/keycloak/services/util/MtlsHoKTokenUtil.java` | default | vein | done |
 | OIDC-REQ-15 | `kc_idp_hint` | Go to this identity provider at once | `core/src/main/java/org/keycloak/constants/AdapterConstants.java` | default | graft | done |
-| OIDC-REQ-16 | `kc_action` | Start a required action | `services/src/main/java/org/keycloak/protocol/oidc/OIDCLoginProtocolFactory.java` | default | antigen | missing |
+| OIDC-REQ-16 | `kc_action` | Start a required action | `services/src/main/java/org/keycloak/protocol/oidc/OIDCLoginProtocolFactory.java` | default | antigen | done |
 | OIDC-REQ-17 | Extra parameters | Unknown parameters are kept as `client_request_param_*` notes for authenticators and for forwarding to brokers | `services/src/main/java/org/keycloak/protocol/oidc/endpoints/request/AuthzEndpointRequestParser.java` | default | vein | done |
 | OIDC-REQ-18 | Client id metadata document | `client_id` is a URL and the client metadata is read from it | `services/src/main/java/org/keycloak/protocol/oauth2/cimd/provider/ClientIdMetadataDocumentProviderFactory.java`, `services/src/main/java/org/keycloak/protocol/oauth2/cimd/provider/PersistentClientIdMetadataDocumentProviderFactory.java` | experimental | vein | missing |
 | OIDC-REQ-19 | OID4VCI request check | Refuses credential scopes that were not offered, if the client policy requires an offer | `services/src/main/java/org/keycloak/protocol/oid4vc/issuance/OID4VCAuthorizationCheckProviderFactory.java` | preview | capillary | missing |
@@ -244,11 +244,11 @@ A file named by the provider option `openid-configuration-override` can replace 
 | OIDC-LOGOUT-01 | RP-initiated logout | `id_token_hint` or `client_id`, `post_logout_redirect_uri`, `state`, `ui_locales`; a confirm page without a hint | `services/src/main/java/org/keycloak/protocol/oidc/endpoints/LogoutEndpoint.java` | default | vein | done |
 | OIDC-LOGOUT-02 | Legacy refresh token logout | POST with `client_id`, client credentials and `refresh_token`; answers 204 | `services/src/main/java/org/keycloak/protocol/oidc/endpoints/LogoutEndpoint.java` | default | vein | done |
 | OIDC-LOGOUT-03 | Back-channel logout, sent | Signed logout token to `backchannel.logout.url` of every client in the session, with optional `sid` and revoked offline tokens | `services/src/main/java/org/keycloak/services/managers/ResourceAdminManager.java` | default | vein | done |
-| OIDC-LOGOUT-04 | Back-channel logout, received | Logout token from an upstream provider ends the matching sessions | `services/src/main/java/org/keycloak/protocol/oidc/endpoints/LogoutEndpoint.java` | default | graft | missing |
+| OIDC-LOGOUT-04 | Back-channel logout, received | Logout token from an upstream provider ends the matching sessions | `services/src/main/java/org/keycloak/protocol/oidc/endpoints/LogoutEndpoint.java` | default | graft | done |
 | OIDC-LOGOUT-05 | Front-channel logout | One page with a hidden iframe for every client's `frontchannel.logout.url`, with `iss` and `sid` | `services/src/main/java/org/keycloak/protocol/oidc/FrontChannelLogoutHandler.java` | default | vein | done |
 | OIDC-LOGOUT-06 | Admin URL logout | Older Keycloak adapters: `POST {adminUrl}/k_logout`, `k_push_not_before`, `k_test_available` | `services/src/main/java/org/keycloak/services/managers/ResourceAdminManager.java` | deprecated | vein | missing |
 | OIDC-LOGOUT-07 | Session status iframe | OIDC Session Management; see [conflicts.md](conflicts.md) | `services/src/main/java/org/keycloak/protocol/oidc/endpoints/LoginStatusIframeEndpoint.java` | default | vein | done |
-| OIDC-LOGOUT-08 | Logout at the broker | After local logout, also log out at the upstream identity provider; `initiating_idp` can stop this | `services/src/main/java/org/keycloak/services/managers/AuthenticationManager.java` | default | graft | missing |
+| OIDC-LOGOUT-08 | Logout at the broker | After local logout, also log out at the upstream identity provider; `initiating_idp` is ignored, as in Keycloak by default | `services/src/main/java/org/keycloak/services/managers/AuthenticationManager.java` | default | graft | done |
 
 ## Device flow and CIBA
 
@@ -385,7 +385,7 @@ The mapper ids that start with `script-` come from JAR files and need the `scrip
 | OIDC-JWE-12 | `A192GCM` | Content encryption | `services/src/main/java/org/keycloak/crypto/Aes192GcmContentEncryptionProviderFactory.java` | default | clot | done |
 | OIDC-JWE-13 | `A256GCM` | Content encryption | `services/src/main/java/org/keycloak/crypto/Aes256GcmContentEncryptionProviderFactory.java` | default | clot | done |
 | OIDC-JWE-14 | `SHA-256` | Hash for `at_hash` and others | `services/src/main/java/org/keycloak/crypto/SHA256HashProviderFactory.java` | default | clot | done |
-| OIDC-JWE-15 | `SHA-384` | Hash | `services/src/main/java/org/keycloak/crypto/SHA384HashProviderFactory.java` | default | clot | missing |
+| OIDC-JWE-15 | `SHA-384` | Hash | `services/src/main/java/org/keycloak/crypto/SHA384HashProviderFactory.java` | default | clot | done |
 | OIDC-JWE-16 | `SHA-512` | Hash | `services/src/main/java/org/keycloak/crypto/SHA512HashProviderFactory.java` | default | clot | done |
 | OIDC-JWE-17 | `SHAKE256` | Hash for Ed448 | `services/src/main/java/org/keycloak/crypto/SHAKE256HashProviderFactory.java` | default | clot | done |
 
