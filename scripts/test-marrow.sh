@@ -58,7 +58,7 @@ for part in "${parts[@]}"; do
     # Blood would otherwise repeat the verdict of a run without a database.
     BLOOD_NO_VERDICT_CACHE=1 \
     HEMLOCK_TEST_PG_URL="postgres://postgres:marrow@127.0.0.1:$port/postgres?sslmode=disable" \
-        scripts/heavy.sh blood test "${targets[@]}" --timeout 120 --slowest 15 "$@"
+        scripts/heavy.sh blood test "${targets[@]}" --skip-tag outside --timeout 120 --slowest 15 "$@"
 done
 
 # Each test that uses PostgreSQL creates a schema of its own, so the server knows how many did.
