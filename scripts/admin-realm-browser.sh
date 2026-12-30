@@ -487,7 +487,7 @@ if [[ ${AREA:-all} == all || ${AREA:-} == activity ]]; then
         if (( SECONDS - start >= 12 )); then shot failure; exit 1; fi
     done
     await_text '^button.*viewer'
-    if grep -Eq '^button[[:space:]]+User[[:space:]]' "$run/tree"; then exit 1; fi
+    if grep -Pq '^button\tUser\t' "$run/tree"; then exit 1; fi
     press 'Offline'
     await_text 'No results'
     press 'Regular SSO'

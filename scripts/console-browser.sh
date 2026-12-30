@@ -45,6 +45,8 @@ call() {
         if [[ $message == *'"error":{'* ]]; then
             # Navigation or layout can detach a node between lookup and focus.
             if [[ $message == *'Could not find node'* && ( $1 == DOM.querySelector || $1 == DOM.querySelectorAll || $1 == DOM.focus ) ]]; then return 1; fi
+            # While one page replaces the other, there is none to take a picture of.
+            if [[ $message == *'Not attached to an active page'* && $1 == Page.captureScreenshot ]]; then return 1; fi
             printf '%s was rejected: %s\n' "$1" "$(jq -r '.error.message' <<<"$message")" >&2
             exit 1
         fi
@@ -80,9 +82,15 @@ tree() {
         .[0] | visit
     ' <<<"$reply"
 }
+picture() {
+    local start=$SECONDS
+    until call Page.captureScreenshot "$1"; do
+        if (( SECONDS - start >= 12 )); then printf 'No page to take a picture of\n' >&2; exit 1; fi
+    done
+}
 shot() {
     local output=.tmp/shots/$1
-    call Page.captureScreenshot '{"format":"png"}'
+    picture '{"format":"png"}'
     field data | base64 -d >"$output.png"
     tree >"$output.txt"
 }

@@ -33,10 +33,10 @@ size() {
     scale=$3
     call Emulation.setDeviceMetricsOverride "{\"width\":$1,\"height\":$2,\"deviceScaleFactor\":$3,\"mobile\":false}"
     # Wait for a compositor frame after resizing, not a timer.
-    call Page.captureScreenshot '{"format":"jpeg","quality":5}'
+    picture '{"format":"jpeg","quality":5}'
 }
 scroll_by() {
     local scale=${scale:-1}
     call Input.dispatchMouseEvent "{\"type\":\"mouseWheel\",\"x\":160,\"y\":105,\"deltaX\":0,\"deltaY\":$((scale * $1))}"
-    call Page.captureScreenshot '{"format":"jpeg","quality":5}'
+    picture '{"format":"jpeg","quality":5}'
 }
