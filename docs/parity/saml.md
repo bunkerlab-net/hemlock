@@ -28,7 +28,7 @@ This file covers Keycloak as a SAML identity provider. Keycloak as a service pro
 | SAML-MSG-07 | IdP-initiated SSO | `/protocol/saml/clients/{name}` with a default `RelayState` | `services/src/main/java/org/keycloak/protocol/saml/SamlService.java` | default | vein | done |
 | SAML-MSG-08 | IdP metadata | Entity descriptor with SSO, logout and artifact services for each binding, name id formats and signing keys; optionally signed | `services/src/main/java/org/keycloak/protocol/saml/IDPMetadataDescriptor.java` | default | vein | done |
 | SAML-MSG-09 | Client keys | From the uploaded certificate or from the client's metadata URL with a cache | `services/src/main/java/org/keycloak/protocol/saml/SamlMetadataKeyLocator.java`, `services/src/main/java/org/keycloak/protocol/saml/SamlMetadataPublicKeyLoader.java` | default | vein | done |
-| SAML-MSG-10 | SAML 1.1 | Off by default, see CFG-SPI in [configuration.md](configuration.md) | `services/src/main/java/org/keycloak/protocol/saml/SamlProtocolFactory.java` | default | artery | missing |
+| SAML-MSG-10 | SAML 1.1 | Keycloak has never supported it. `enable-saml11` turns on parsers only, and a message of version 1.1 gets the same refusal with and without them. See `vein/src/saml_tests.blood`, and CFG-SPI-06 in [configuration.md](configuration.md) | `services/src/main/java/org/keycloak/protocol/saml/SamlProtocolFactory.java` | disabled | vein | done |
 | SAML-MSG-11 | Preprocessor SPI | Java hook that can change requests; no built-in implementation, see [conflicts.md](conflicts.md) | `services/src/main/java/org/keycloak/protocol/saml/preprocessor/SamlAuthenticationPreprocessorSpi.java` | default | artery | n/a |
 
 ## Name id formats
