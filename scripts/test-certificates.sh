@@ -138,7 +138,7 @@ refused() {
     local words=$1
     shift
     "$@" "${grant[@]}" > "$work/refused.said"
-    if jq -e .access_token "$work/refused.said" > /dev/null; then echo "somebody got in and should not: $words" >&2; return 1; fi
+    if jq -e .access_token "$work/refused.said" > /dev/null 2>&1; then echo "somebody got in and should not: $words" >&2; return 1; fi
     grep -qF "$words" "$work/refused.said"
 }
 
@@ -157,9 +157,10 @@ echo 'ok: a revoked certificate is refused by the list and by the responder'
 
 missing='X509 client certificate is missing.'
 refused "$missing" as twin -d client_id=lists "$tokens"
-refused "$missing" as late -d client_id=lists "$tokens"
+# nginx refuses this one itself.
+refused 'The SSL certificate error' as late -d client_id=lists "$tokens"
 refused "$missing" as deep -d client_id=lists "$tokens"
-echo 'ok: another authority with the same names, an old certificate and a chain that is too long are refused'
+echo 'ok: another authority with the same names, an old certificate and one of an unknown authority are refused'
 
 # What nginx would send for ann, from somebody without her key.
 stolen="ssl-client-cert: $(jq -sRr @uri "$work/pki/ann.crt")"
