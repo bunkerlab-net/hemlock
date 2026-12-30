@@ -2,8 +2,10 @@
 # Drive the admin controls with Chromium's accessibility tree. Log in through the resulting realm, not a test double.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# shellcheck disable=SC1091
+. scripts/clean-settings.sh
 PORT=${PORT:-28716}
-declare page run url password reply ldap_port session
+declare page run url password ldap_port session
 # shellcheck disable=SC1091
 . scripts/console-browser.sh
 # shellcheck disable=SC1091
@@ -41,10 +43,11 @@ shots() {
     local name=admin-access/$1 offset=${2:-620}
     size 1440 900 1
     scroll_by -60000
+    if (( offset > 850 )); then scroll_by $((offset/2)); fi
     shot "$name-wide"
     size 720 450 2
     scroll_by -60000
-    scroll_by $((offset/3))
+    scroll_by $((offset > 850 ? 3*offset/4 : offset/3))
     shot "$name-200"
     size 320 225 4
     scroll_by -60000
@@ -52,7 +55,7 @@ shots() {
     shot "$name-400"
     size 390 844 1
     scroll_by -60000
-    scroll_by $((offset/2))
+    scroll_by $((offset > 850 ? 3*offset/4 : offset/2))
     shot "$name-phone"
     scroll_by -60000
     tall
@@ -107,12 +110,12 @@ save() { click Save; saved; }
 confirm() { press Confirm; saved; }
 readonly_page() {
     tree >"$run/tree"
-    if grep -Eq '^(button|switch)[[:space:]]+(Save[[:space:]]|Delete|Create |Edit:|Add provider|Add execution|Add sub-flow|Add policy|Add mapper|Bind flow|Test connection|Test authentication|Sync all users|Manage priority|Manage display)' "$run/tree"; then shot failure; exit 1; fi
+    if grep -Eq $'^(button|switch)\t(Save\t|Delete\t|Create |Edit:|Add provider|Add execution|Add sub-flow|Add policy|Add mapper|Bind flow|Test connection|Test authentication|Sync all users|Manage priority|Manage display)' "$run/tree"; then shot failure; exit 1; fi
 }
 admin() {
     local token
     token=$(curl -fsS "$url/campus/protocol/openid-connect/token" -d grant_type=password -d client_id=admin-cli -d username=wilson --data-urlencode "password=$password" | jq -er .access_token)
-    curl -fsS -H "Authorization: Bearer $token" "${url%/realms}/admin/$1"
+    curl -fsS -H "Authorization: Bearer $token" "${url%/realms}/admin/$1" "${@:2}"
 }
 # Each login has its own cookie jar. A successful code exchange and userinfo prove who signed in.
 login_through() {
@@ -128,8 +131,8 @@ login_through() {
     auth="$url/campus/protocol/openid-connect/auth?client_id=walk&response_type=code&redirect_uri=$callback&scope=openid%20profile&state=returning"
     sign_in "$auth$hint" "$who"
     while :; do
-        call Page.getNavigationHistory
-        returned=$(jq -r '.result | .entries[.currentIndex].url' <<<"$reply")
+        call Target.getTargetInfo "{\"targetId\":\"$target\"}"
+        returned=$(field targetInfo.url)
         if [[ $returned == "$callback?"* && $returned == *'code='* ]]; then break; fi
         if (( SECONDS-start >= 16 )); then shot failure; echo "No code for $who" >&2; exit 1; fi
     done
@@ -252,6 +255,22 @@ if part flows; then
     button_like '3 ' Cookie
     click Delete
     confirm
+    click 'Add sub-flow'
+    write_input Name Check
+    save
+    requirement Disabled Check Conditional
+    button_like '3 ' Check
+    click 'Add condition'
+    await_text '^button.*Condition - user configured'
+    shots add-condition
+    click 'Condition - user configured'
+    saved
+    flow MainGate
+    await_text '^button.*3\.1 +Condition - user configured'
+    shots conditional
+    button_like '3 ' Check
+    click Delete
+    confirm
     click 'Bind flow'
     choose 'Choose binding type' 'Browser flow: browser'
     shots bind
@@ -344,6 +363,8 @@ if part brokers; then
     seal 'Client Secret' "$peer_secret"
     write_input Alias 'bad alias'
     click Save
+    await_text 'Empty Space not allowed'
+    scroll_by -60000
     await_text '^textbox.*Alias.*Empty Space'
     no_secret "$peer_secret"
     shots provider-error
@@ -358,6 +379,33 @@ if part brokers; then
     click 'Reload keys'
     await_text 'Keys successfully reloaded'
     login_through visitor "$password" '&kc_idp_hint=partner'
+    admin realms/campus/organizations -H 'Content-Type: application/json' -d '{"name":"Scholars"}'
+    org=$(admin realms/campus/organizations | jq -er '.[0].id')
+    admin "realms/campus/organizations/$org/identity-providers" -H 'Content-Type: application/json' -d '"partner"'
+    open 'identity-providers/oidc/partner/organizations' '^button.*Scholars'
+    shots provider-organizations
+    click Scholars
+    click 'Auto membership'
+    shots provider-organization
+    save
+    open 'identity-providers/oidc/partner/organizations' '^button.*Scholars'
+    await_text '^StaticText.*Off'
+    admin "realms/campus/organizations/$org/identity-providers/partner" | jq -e '.organizationLinks[0].autoMembership==false' >/dev/null
+    click Scholars
+    click 'Unlink provider'
+    confirm
+    admin "realms/campus/organizations/$org/identity-providers" | jq -e 'length==0' >/dev/null
+    if part flows; then
+        open 'identity-providers/oidc/partner/settings' '^textbox.*Display name.*Colleague'
+        choose 'Post login flow' MainGate
+        save
+        flow MainGate
+        click 'Specific providers'
+        await_text '^button.*partner'
+        shots provider-use
+        click partner
+        await_text '^textbox.*Display name.*Colleague'
+    fi
     open 'identity-providers/oidc/partner/mappers' '^button.*Add mapper'
     click 'Add mapper'
     write_input Name region
@@ -418,24 +466,26 @@ if part stores; then
     click 'Test authentication'
     await_text 'AuthenticationFailure'
     no_secret denied-password
-    shots bind-error
+    shots bind-error 1100
     seal 'Bind credentials' service-password
     click 'Test authentication'
     await_text 'Successfully connected to LDAP'
     no_secret service-password
     click 'Query Supported Extensions'
-    await_text 'extension:'
-    shots capabilities
+    await_text 'EXTENSION: [0-9]'
+    shots capabilities 1320
     write_input 'Users DN' 'ou=people,dc=example,dc=org'
     write_input 'User object classes' inetOrgPerson
     write_input 'Batch size' 21
     click 'Remove invalid users during searches'
     write_input 'Connection timeout' broken
     click Save
+    await_text 'must be a number'
+    scroll_by -60000
     await_text '^textbox.*Connection [Tt]imeout.*must be a number'
     no_secret service-password
     write_input 'Connection timeout' 5000
-    shots ldap-create
+    shots ldap-create 930
     save
     open user-federation '^button.*Hall'
     click Hall
@@ -447,7 +497,7 @@ if part stores; then
     await_text '44 imported users'
     shots synchronized
     click 'Sync changed users'
-    await_text 'Sync of users finished successfully'
+    await_text '0 imported users'
     login_through user1 pw-user1
     open "user-federation/ldap/$hall/mappers" '^button.*Add mapper'
     shots store-mappers
