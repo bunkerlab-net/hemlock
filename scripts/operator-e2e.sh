@@ -3,84 +3,43 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p .tmp
-export KUBECONFIG="$PWD/.tmp/kubeconfig"
-cluster=hemlock-operator
-context=kind-$cluster
-node=$cluster-control-plane
-image=localhost/hemlock:operator-test
-upgrade=localhost/hemlock:operator-next
+# shellcheck source=/dev/null
+. scripts/kind-context.sh hemlock-operator
+# shellcheck source=/dev/null
+. scripts/operator-kind.sh
+declare context cluster first password dbpass image
+space=default
 scratch=$(mktemp -d .tmp/operator.XXXXXXXX)
 forward=
 
-local_cluster() {
-    [[ $(kubectl --kubeconfig .tmp/kubeconfig config current-context) == "$context" ]] &&
-        [[ $(kubectl --kubeconfig .tmp/kubeconfig config view --minify -o jsonpath='{.clusters[0].cluster.server}') == "https://$(docker port "$node" 6443/tcp)" ]] &&
-        [[ $(docker inspect -f '{{index .Config.Labels "io.x-k8s.kind.cluster"}}' "$node") == "$cluster" ]]
-}
-k() {
-    local_cluster || { echo 'Not the disposable operator cluster' >&2; exit 1; }
-    kubectl --kubeconfig .tmp/kubeconfig --context "$context" "$@"
-}
 cleanup() {
     if [[ -n $forward ]]; then kill "$forward" 2>/dev/null || true; fi
-    if local_cluster; then
-        kind delete cluster --name "$cluster" --kubeconfig .tmp/kubeconfig
-        rm -f .tmp/kubeconfig
-    fi
-    rm -f "$scratch/hemlock" "$scratch/forward" "$scratch/postgres.tar"
+    if [[ $created == yes ]]; then delete_cluster; fi
+    rm -f "$scratch/hemlock" "$scratch/forward"
     rm -f "$scratch/private" "$scratch/public" "$scratch/monitor.yaml"
     rmdir "$scratch"
 }
-if [[ -e .tmp/kubeconfig || -L .tmp/kubeconfig ]] || [[ -n $(docker ps -aq --filter "label=io.x-k8s.kind.cluster=$cluster") ]]; then
-    echo 'Refusing to reuse a cluster or kubeconfig' >&2
-    exit 1
-fi
-if [[ -n ${OPERATOR_BINARY:-} ]]; then cp "$OPERATOR_BINARY" "$scratch/hemlock"
-else scripts/heavy.sh blood build hemlock.main --dev -o "$scratch/hemlock"; fi
-docker build -t "$image" -t "$upgrade" -f deploy/operator/Dockerfile.kind "$scratch"
-docker run --rm "$image" operator --help >/dev/null
-postgres=$(yq '.spec.template.spec.containers[0].image | select(. != null)' deploy/operator/examples/database.yaml)
-docker image inspect "$postgres" >/dev/null 2>&1 || docker pull "$postgres"
-docker tag "$postgres" localhost/hemlock-operator-postgres:19
-kind create cluster --kubeconfig .tmp/kubeconfig --name "$cluster" --image "$(yq '.nodes[0].image' deploy/kind/cluster.yaml)" --wait 120s
+created=no
 trap cleanup EXIT
-local_cluster
-kind load docker-image --name "$cluster" "$image" "$upgrade"
-# The multi-architecture index also lists layers Docker didn't download.
-docker image save --platform "$(docker version --format '{{.Server.Os}}/{{.Server.Arch}}')" -o "$scratch/postgres.tar" localhost/hemlock-operator-postgres:19
-local_cluster
-kind load image-archive --name "$cluster" "$scratch/postgres.tar"
+build_image
+postgres=$(yq '.spec.template.spec.containers[0].image | select(. != null)' deploy/operator/examples/database.yaml)
+new_cluster
+created=yes
+load_image
 trap 'k get pod,job,sts; k logs -l app=hemlock-operator --tail=8' ERR
 curl -fsSL --max-time 60 https://raw.githubusercontent.com/prometheus-operator/prometheus-operator/v0.83.0/example/prometheus-operator-crd/monitoring.coreos.com_servicemonitors.yaml -o "$scratch/monitor.yaml"
 echo "015d587a7d248c36d4d18fca87b92d2a82b5811371e361c2e5574f0a7d917acb  $scratch/monitor.yaml" | sha256sum -c -
 k create -f "$scratch/monitor.yaml"
 k wait --for=condition=Established crd/servicemonitors.monitoring.coreos.com --timeout=60s
-k create -f deploy/operator/crds
-k wait --for=condition=Established crd/keycloaks.k8s.keycloak.org crd/keycloakrealmimports.k8s.keycloak.org --timeout=60s
-helm template operator deploy/operator --set-string "image=$image" | k create -f -
-k rollout status deploy/hemlock-operator --timeout=120s
-k wait --for=jsonpath='{.spec.holderIdentity}' lease/hemlock-operator --timeout=60s
-leader() { k get lease/hemlock-operator -o jsonpath='{.spec.holderIdentity}'; }
-first=$(leader)
-[[ -n $first ]]
-password=$(openssl rand -hex 24)
-dbpass=$(openssl rand -hex 24)
-printf '%s' "$password" | k create secret generic login --from-file=password=/dev/stdin
-printf '%s' "$dbpass" | k create secret generic database --from-literal=username=hemlock --from-file=password=/dev/stdin
-yq 'with(select(.kind == "Deployment"); .spec.template.spec.containers[0].image = "localhost/hemlock-operator-postgres:19")' deploy/operator/examples/database.yaml | k create -f -
-k rollout status deployment/database --timeout=120s
+install_operator
 k create -f deploy/operator/examples/server.yaml
-ready() {
-    k wait --for=condition=Ready kc/example --timeout=240s
-    k get kc/example -o json | jq -e '.status.observedGeneration == .metadata.generation and .status.instances == .spec.instances' >/dev/null
-}
-ready
+operator_ready
 k get service/example-service service/example-discovery ingress/example-ingress networkpolicy/example-network-policy secret/example-initial-admin -o name
 
 # Use BusyBox from the PostgreSQL image already on the node. Both clients start outside the server namespace.
 k create namespace clients
 for role in gateway outsider; do
-    k -n clients run "$role" --labels="role=$role" --image=localhost/hemlock-operator-postgres:19 --restart=Never --command -- /bin/busybox sleep 1200
+    k -n clients run "$role" --labels="role=$role" --image="$postgres" --restart=Never --command -- /bin/busybox sleep 1200
 done
 k -n clients wait --for=condition=Ready pods --all --timeout=60s
 request() {
@@ -102,9 +61,7 @@ request gateway 8080/robots.txt >/dev/null
 request outsider 9000/health/ready >/dev/null
 echo 'Default access and restricted HTTP peers passed'
 
-k create -f deploy/operator/examples/realm.yaml
-k wait --for=condition=Done keycloakrealmimport/shop --timeout=180s
-k wait --for=condition=Complete job/shop --timeout=30s
+import_shop
 signin() {
     local address scheme=${1:-http} port=8080
     local -a trust=()
@@ -113,7 +70,7 @@ signin() {
         trust=(--cacert "$scratch/public" --pinnedpubkey "sha256//$(openssl x509 -in "$scratch/public" -pubkey -noout | openssl pkey -pubin -outform DER | openssl dgst -sha256 -binary | openssl base64 -A)")
     fi
     local_cluster
-    kubectl --kubeconfig .tmp/kubeconfig --context "$context" port-forward --address 127.0.0.1 service/example-service ":$port" >"$scratch/forward" &
+    kubectl --kubeconfig "$KUBECONFIG" --context "$context" port-forward --address 127.0.0.1 service/example-service ":$port" >"$scratch/forward" &
     forward=$!
     for _ in {1..100}; do
         address=$(awk '/Forwarding from/{print $3; exit}' "$scratch/forward")
@@ -132,13 +89,8 @@ signin() {
 signin
 k scale kc/example --replicas=2
 k wait --for=jsonpath='{.status.instances}'=2 kc/example --timeout=180s
-ready
-k patch kc/example --type=merge -p "{\"spec\":{\"image\":\"$upgrade\"}}"
-k wait --for=jsonpath='{.spec.template.spec.containers[0].image}'="$upgrade" sts/example --timeout=180s
-k rollout status sts/example --timeout=240s
-k wait --for=condition=Complete job/example-update-job --timeout=30s
-ready
-k get kc/example -o json | jq -e '.status.conditions[] | select(.type=="RecreateUpdateUsed").status == "False"' >/dev/null
+operator_ready
+update_shop
 signin
 [[ $(leader) == "$first" ]]
 k delete pod "$first" --wait=true
@@ -150,7 +102,7 @@ done
 [[ -n $replacement && $replacement != "$first" ]]
 k scale kc/example --replicas=1
 k wait --for=jsonpath='{.status.instances}'=1 kc/example --timeout=180s
-ready
+operator_ready
 signin
 
 certificate() {
@@ -162,7 +114,7 @@ certificate
 k patch kc/example --type=merge -p '{"spec":{"http":{"httpEnabled":false,"tlsSecret":"endpoint"},"hostname":{"hostname":"https://localhost:8443"}}}'
 k wait --for=jsonpath='{.spec.template.spec.containers[0].ports[0].containerPort}'=8443 sts/example --timeout=180s
 k rollout status sts/example --timeout=240s
-ready
+operator_ready
 signin https
 k get pod example-0 -o json | jq -e '.spec.containers[0] | [.startupProbe,.readinessProbe,.livenessProbe] | all(.httpGet.scheme=="HTTP" and .httpGet.port=="management")' >/dev/null
 for path in started live ready; do request outsider "9000/health/$path" >/dev/null; done
@@ -174,7 +126,7 @@ old=$(k get pod example-0 -o jsonpath='{.metadata.uid}')
 certificate
 k wait --for=jsonpath='{.metadata.generation}'="$((generation + 1))" sts/example --timeout=120s
 k rollout status sts/example --timeout=240s
-ready
+operator_ready
 [[ $(k get pod example-0 -o jsonpath='{.metadata.uid}') != "$old" ]]
 signin https
 echo 'Replacement certificate served by a new pod'
@@ -188,7 +140,7 @@ k delete -f deploy/operator/examples/database.yaml
 k delete secret login database endpoint
 k delete namespace clients
 k delete -f "$scratch/monitor.yaml"
-helm template operator deploy/operator --set-string "image=$image" | k delete -f -
+helm template operator deploy/operator -n "$space" --set-string "image=$image" | k delete -f -
 k delete -f deploy/operator/crds
 k wait --for=delete pod -l app=hemlock-operator --timeout=90s
 trap - ERR
