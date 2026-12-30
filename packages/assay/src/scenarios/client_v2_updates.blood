@@ -1,0 +1,84 @@
+namespace assay
+
+priv const CLIENTS_V2: str = "/admin/api/assay/clients/v2"
+priv const MERGE_V2: str = "application/merge-patch+json"
+
+priv fn revise_v2(name: str, json: str) -> Ask { ask(.Patch, "$CLIENTS_V2/$name").as_admin().with_body(MERGE_V2, json) }
+
+pub fn client_events_v2(mut s: Sample) needs { http.Client, std.sys.Clock } {
+    watch(mut s)
+    let one = "$CLIENTS_V2/audit"
+    let doc = r#"{"clientId":"audit","protocol":"openid-connect","auth":{"method":"client-secret","secret":"audit-secret"},"enabled":true}"#
+    s.see("create", post(CLIENTS_V2).as_admin().with_json(doc))
+    s.see("read", get(one).as_admin())
+    s.see("list", get(CLIENTS_V2).as_admin().with_query("q", "clientId eq \"audit\""))
+    s.see("patch", revise_v2("audit", r#"{"description":"audit one"}"#))
+    s.see("replace", put(one).as_admin().with_json(doc))
+    s.see("delete", delete(one).as_admin())
+    let events = s.send("client events", read("/admin-events").with_query("resourceTypes", "CLIENT"))
+    s.note("secret in audit log", if events.json.encode().contains("audit-secret") { "exposed" } else { "absent" })
+}
+
+pub fn client_updates_v2(mut s: Sample) needs { http.Client, std.sys.Clock } {
+    let one = "$CLIENTS_V2/password"
+    let doc = r#"{"protocol":"openid-connect","clientId":"password","description":"first","displayName":"unchanged","auth":{"method":"client-secret","secret":"original-secret"}}"#
+    let made = s.send("create", post(CLIENTS_V2).as_admin().with_json(doc))
+    let id = made.member("uuid")
+    for media in [MERGE_V2, "application/merge-patch+json; charset=UTF-8", "application/json-patch+json", "application/json", "application/merge-patch", "text/plain"] {
+        s.see(media, ask(.Patch, one).as_admin().with_body(media, r#"{"description":"next"}"#))
+    }
+    for (name, change) in [
+        ("null", r#"{"description":null}"#), ("clientId", r#"{"clientId":"renamed"}"#), ("protocol", r#"{"protocol":"saml"}"#), ("uuid", r#"{"uuid":"unknown"}"#),
+        ("method", r#"{"auth":{"method":"client-jwt","secret":null}}"#), ("generate", r#"{"auth":{"method":"client-secret"}}"#), ("refresh", r#"{"auth":{"secret":null}}"#), ("remove auth", r#"{"auth":null}"#),
+    ] { s.see("patch $name", revise_v2("password", change)) }
+    s.see("replace defaults", put(one).as_admin().with_json(r#"{"clientId":"password","protocol":"openid-connect"}"#))
+    s.see("read defaults through v1", read("/clients/$id"))
+    s.see("restore", put(one).as_admin().with_json(doc))
+    for method in [http.Method.Patch, http.Method.Put] {
+        let sent = doc.replace("original-secret", "**********")
+        let req = if method == .Patch { revise_v2("password", sent) } else { put(one).as_admin().with_json(sent) }
+        let _ = s.exchange(req)
+        let answer = s.exchange(read("/clients/$id/client-secret"))
+        let state = match answer { .Ok(reply) => if reply.member("value") == "original-secret" { "retained" } else { "changed" }, .Err(why) => why }
+        s.note("masked ${method.name()}", state)
+    }
+}
+
+pub fn client_shared_v2(mut s: Sample) needs { http.Client, std.sys.Clock } {
+    let flow = s.send("read flows", read("/authentication/flows")).item("alias", "browser", "id")
+    for (name, protocol, extra, mapper) in [
+        ("application", "openid-connect", r#""serviceAccountsEnabled":true,"authorizationServicesEnabled":true,"publicClient":false,"secret":"hidden-secret","optionalClientScopes":["address"]"#, "oidc-usermodel-attribute-mapper"),
+        ("vendor", "saml", r#""defaultClientScopes":["role_list"]"#, "saml-user-attribute-mapper"),
+    ] {
+        let model = r#"{"clientId":"NAME","protocol":"PROTOCOL","attributes":{"custom":"kept","saml.client.signature":"false"},"rootUrl":"https://example.test","authenticationFlowBindingOverrides":{"browser":"FLOW"},"protocolMappers":[{"name":"explicit","protocol":"PROTOCOL","protocolMapper":"MAPPER","config":{"user.attribute":"organization"}}],EXTRA}"#
+            .replace("NAME", name).replace("PROTOCOL", protocol).replace("FLOW", flow).replace("MAPPER", mapper).replace("EXTRA", extra)
+        let id = s.send("v1 creates $name", create("/clients", model)).new_id()
+        let client = "$CLIENTS_V2/$name"
+        let original = s.send("v2 reads $name", get(client).as_admin())
+        let export = post("$ADMIN/partial-export").as_admin().with_query("exportClients", "true")
+        s.see("export $name before", export.clone())
+        s.see("patch $name", revise_v2(name, r#"{"displayName":"edited"}"#))
+        s.see("v1 reads $name patch", read("/clients/$id"))
+        s.see("export $name after patch", export.clone())
+        s.see("put $name", put(client).as_admin().with_json(original.json.encode()))
+        s.see("v1 reads $name replacement", read("/clients/$id"))
+        s.see("export $name after put", export)
+    }
+}
+
+pub fn client_roles_v2(mut s: Sample) needs { http.Client, std.sys.Clock } {
+    let doc = r#"{"clientId":"roles","protocol":"openid-connect","loginFlows":["SERVICE_ACCOUNT"],"auth":{"method":"client-secret","secret":"correct-secret"},"roles":["writer","local"],"serviceAccountRoles":["writer"]}"#
+    let id = s.send("new service account", post(CLIENTS_V2).as_admin().with_json(doc)).member("uuid")
+    let user = s.send("new service user", read("/clients/$id/service-account-user")).member("id")
+    let holder = s.send("find holder", read("/users").with_query("username", "ada")).item("username", "ada", "id")
+    let role = s.send("find local role", read("/clients/$id/roles/local"))
+    let mapped = "/users/$holder/role-mappings/clients/$id"
+    s.see("grant local role", create(mapped, role_list(role)))
+    s.see("ambiguous role", read("/users/$user/role-mappings"))
+    s.see("remove assigned role", revise_v2("roles", r#"{"roles":["writer"]}"#))
+    s.see("remaining grants", read(mapped))
+    s.see("missing service role", revise_v2("roles", r#"{"serviceAccountRoles":["does-not-exist"]}"#))
+    s.see("rollback", get("$CLIENTS_V2/roles").as_admin())
+    s.see("remove grants", revise_v2("roles", r#"{"serviceAccountRoles":[]}"#))
+    s.see("remove account", revise_v2("roles", r#"{"loginFlows":[]}"#))
+}
