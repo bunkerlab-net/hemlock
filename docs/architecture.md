@@ -206,7 +206,7 @@ let answer = cannula.Cannula.send(cannula.Request.get(url)) catch { fault => ...
 - **Compression.** The client asks for answers without it. A caller that sends `Accept-Encoding` unpacks the answer itself, and must limit the size.
 - **Limits.** Lookup, connection, silence, the whole call and the size of the answer each have a limit in the settings. `within` and `at_most` lower the last two for one call. A call holds a worker for that time.
 - **Errors** never hold a path, a query, a header or a body, so they can go to the log.
-- **Other protocols** take the certificates from `Cannula.roots()` and addresses from `Cannula.find()`.
+- **Other protocols** take the certificates from `Cannula.roots()` and addresses from `Cannula.find()`. The database is open before anybody can ask `Cannula` in a command, so it gets them from `Database.trusting`.
 
 A realm setting can hold `${vault.key}` in place of a secret. Use `spleen.Vault.reveal(realm.name, value)` where the secret is needed, and never store, show or log the result. Each use reads the file again, so a changed Secret counts at once.
 

@@ -1,0 +1,332 @@
+/// Trusted certificates and host names, from the setting to the socket: a real TLS server for each protocol that this
+/// server speaks to others.
+namespace heart
+
+/// What the test server needs from the machine.
+priv bundle Moat = { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+
+@derive(Copy, Eq, Show)
+priv enum Trade { Web, Mail, Directory, Database }
+
+priv const TRADES: [Trade; 4] = [.Web, .Mail, .Directory, .Database]
+
+priv const ROOT_KEY: [u8; 32] = [1; 32]
+priv const LEAF_KEY: [u8; 32] = [2; 32]
+
+/// From 2020 to 2050.
+priv fn long() -> tls.CertValidity { lasting(2_524_608_000) }
+
+/// From 2020 to a second of the Unix time.
+priv fn lasting(end: i64) -> tls.CertValidity {
+    tls.CertValidity { not_before: std.time.Timestamp { ns: 1_577_836_800i64 * 1_000_000_000 }, not_after: std.time.Timestamp { ns: end * 1_000_000_000 } }
+}
+
+/// A day in 2021.
+priv const PAST: i64 = 1_625_000_000
+
+priv fn root_of(validity: tls.CertValidity) -> Vec<u8> fails { tls.CertWriteError } {
+    tls.cert_ca_p256(tls.CertAuthority { common_name: "Hemlock test authority", key: ROOT_KEY, serial: [3; 16], validity })?
+}
+
+/// A server's certificate from the authority in `root`.
+priv fn leaf_of(root: Vec<u8>, host: str, validity: tls.CertValidity) -> Vec<u8> fails { tls.CertWriteError } {
+    tls.cert_leaf_p256(host, validity, root, ROOT_KEY, LEAF_KEY, [4; 16])?
+}
+
+priv fn wrapped(tag: u8, parts: [Vec<u8>]) -> Vec<u8> {
+    let len: u64 = 0
+    for part in parts { len += part.len() }
+    let out: Vec<u8> = [tag]
+    if len < 0x80 { out.push(len.to_u8()) } else { out.push(0x82); out.push((len >> 8).to_u8()); out.push((len & 0xff).to_u8()) }
+    for part in parts { out.push_bytes(part) }
+    out
+}
+
+/// A certificate for `*.` and `rest`. The library writes no wildcards, so this changes one letter and signs again.
+priv fn wild_leaf_of(root: Vec<u8>, rest: str) -> Vec<u8> fails { tls.CertWriteError, tls.BadDer } {
+    let plain = leaf_of(root, "x.$rest", long())?
+    let r = tls.DerReader.new(plain)
+    let inside = r.enter(r.expect(plain, 0x30)?)?
+    let (body, algorithm) = (inside.expect(plain, 0x30)?.whole, inside.expect(plain, 0x30)?.whole)
+    let from = body.off.to_u64()
+    let text = std.slice.to_vec(plain[from..from + body.len.to_u64()])
+    for i in 0..text.len() - rest.len() - 1 {
+        if text[i] == 'x' && text[i + 1] == '.' && std.bytes.eq(text[i + 2..i + 2 + rest.len()], std.bytes.of_str(rest)) { text[i] = '*'; break }
+    }
+    let start = algorithm.off.to_u64()
+    let seal: Vec<u8> = [0u8]
+    seal.push_bytes(tls.ecdsa_p256_sign(ROOT_KEY, std.crypto.sha256(text)))
+    wrapped(0x30, [text, std.slice.to_vec(plain[start..start + algorithm.len.to_u64()]), wrapped(0x03, [seal])])
+}
+
+/// What `keytool` makes of a certificate if nothing in the file is encrypted.
+priv fn as_trust_store(certificate: Vec<u8>) -> Vec<u8> {
+    let data: Vec<u8> = [0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01]
+    let certificate_bag: Vec<u8> = [0x06, 0x0b, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x0c, 0x0a, 0x01, 0x03]
+    let x509: Vec<u8> = [0x06, 0x0a, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x16, 0x01]
+    let trusted: Vec<u8> = [0x06, 0x0c, 0x60, 0x86, 0x48, 0x01, 0x86, 0xf9, 0x66, 0xad, 0xca, 0x7b, 0x01, 0x01]
+    let own = wrapped(0xa0, [wrapped(0x30, [x509, wrapped(0xa0, [wrapped(0x04, [certificate.clone()])])])])
+    let bag = wrapped(0x30, [certificate_bag, own, wrapped(0x31, [wrapped(0x30, [trusted, wrapped(0x31, [[0x06u8, 0x04, 0x55, 0x1d, 0x25, 0x00]])])])])
+    let part = wrapped(0x30, [data.clone(), wrapped(0xa0, [wrapped(0x04, [wrapped(0x30, [bag])])])])
+    let whole = wrapped(0x30, [data, wrapped(0xa0, [wrapped(0x04, [wrapped(0x30, [part])])])])
+    wrapped(0x30, [[0x02u8, 0x01, 0x03], whole])
+}
+
+/// A server with one certificate. It counts the clients that finish the handshake.
+priv struct Outpost {
+    listener: std.os.Fd,
+    port: u16,
+    over: std.sync.Atomic<bool>,
+    greeted: std.sync.Atomic<u64>,
+}
+
+priv fn Outpost.open() -> Outpost needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    errdefer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    Outpost { listener: move listener, port, over: std.sync.Atomic.new(false), greeted: std.sync.Atomic.new(0u64) }
+}
+
+/// Waits for a client, or for the end of the test.
+priv fn Outpost.accept(s: Outpost) -> Option<std.os.Fd> needs { Moat } {
+    let poller = std.sys.Poll.open() ?? return .None
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register_fd(mut poller, s.listener.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) ?? return .None
+    let events: Vec<std.sys.PollEvent> = []
+    while !s.over.load(.Acquire) {
+        if (std.sys.Poll.wait(mut poller, mut events, .Some(5_000_000)) ?? 0) > 0 {
+            return match move try std.sys.Net.accept(s.listener) { .Ok(fd) => .Some(move fd), .Err(_) => .None }
+        }
+    }
+    .None
+}
+
+/// Reads until `end` comes, on a socket without TLS.
+priv fn await_text(fd: std.os.Fd, end: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let heard = std.bytes.Bytes.new()
+    while !heard.view_of().ends_with(std.bytes.of_str(end)) { if std.sys.Net.recv_upto(fd, mut heard, 1_024)? == 0 { return } }
+}
+
+/// What comes before TLS.
+priv fn prelude(trade: Trade, fd: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    match trade {
+        .Web | .Directory => {}
+        .Mail => {
+            std.sys.Net.send(fd, std.bytes.of_str("220 post.example\r\n"))?
+            await_text(fd, "\r\n")?
+            std.sys.Net.send(fd, std.bytes.of_str("250-post.example\r\n250 STARTTLS\r\n"))?
+            await_text(fd, "\r\n")?
+            std.sys.Net.send(fd, std.bytes.of_str("220 go\r\n"))?
+        }
+        .Database => {
+            let request = std.bytes.Bytes.new()
+            while request.len() < 8 { if std.sys.Net.recv_upto(fd, mut request, 8)? == 0 { return } }
+            std.sys.Net.send(fd, std.bytes.of_str("S"))?
+        }
+    }
+}
+
+/// The answer to what came so far, or nothing while something is missing.
+priv fn answer_to(trade: Trade, heard: [u8], mut in_mail: bool) -> Vec<u8> {
+    let text = std.text.from_utf8_lossy(heard)
+    match trade {
+        .Web => if text.ends_with("\r\n\r\n") { std.slice.to_vec("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi") } else { [] },
+        .Mail => {
+            if in_mail {
+                if !text.ends_with("\r\n.\r\n") { return [] }
+                in_mail = false
+                return std.slice.to_vec("250 taken\r\n")
+            }
+            if !text.ends_with("\r\n") { return [] }
+            in_mail = text.starts_with("DATA")
+            std.slice.to_vec(if in_mail { "354 go\r\n" } else { "250 ok\r\n" })
+        }
+        // A result without an error, with the number of the request: for a bind, or else for a search.
+        .Directory => if heard.len < 6 || heard[5] == 0x42 { [] } else { [0x30, 0x0c, 0x02, 0x01, heard[4], if heard[5] == 0x60 { 0x61 } else { 0x65 }, 0x07, 0x0a, 0x01, 0x00, 0x04, 0x00, 0x04, 0x00] },
+        .Database => [],
+    }
+}
+
+/// Serves one client until it leaves.
+priv fn Outpost.attend(s: Outpost, trade: Trade, server: tls.Server, move fd: std.os.Fd) needs { Moat } fails { tls.Error } {
+    if (try prelude(trade, fd)) is .Err(_) { std.sys.Net.close_quiet(move fd); return }
+    std.sys.Net.set_nonblocking(fd, true) ?? ()
+    let opened: Option<tls.io.Stream> = loop (hs: tls.io.Handshake = tls.io.Handshake.server_manual(server, move fd, [5; 32])?) {
+        match move try hs.advance() {
+            .Err(_) => break .None,
+            .Ok(.Open { stream }) => break .Some(move stream),
+            .Ok(.Waiting { hs: next }) => {
+                if s.over.load(.Acquire) { next.close(); break .None }
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue(move next)
+            }
+        }
+    }
+    let .Some(stream) = move opened else { return }
+    let _ = s.greeted.fetch_add(1, .AcqRel)
+    let heard = std.bytes.Bytes.new()
+    let in_mail = false
+    // The test needs no more from the database.
+    if trade == .Database { stream.close(); return }
+    loop (stream: tls.io.Stream = move stream) {
+        let (next, flow) = stream.read(mut heard)
+        if s.over.load(.Acquire) || flow is .Ended | .Failed { .. } { next.close(); break }
+        let said = answer_to(trade, heard.view_of(), mut in_mail)
+        if said.is_empty() { std.sys.Clock.sleep(std.time.millis(1)); continue(move next) }
+        heard.clear()
+        let (after, _) = next.write(said)
+        continue(move after)
+    }
+}
+
+priv fn Outpost.serve(s: Outpost, trade: Trade, certificate: Vec<u8>) needs { Moat } fails { tls.Error, tls.ServerConfigError } {
+    let identity = tls.ServerIdentity { chain: [certificate.clone()], key: tls.ServerKey.p256(LEAF_KEY)?, names: [] }
+    let server = tls.Tls.open_server(tls.ServerConfig { identities: [identity], fallback: .Some(0) })?
+    defer tls.Tls.close_server(move server)
+    loop {
+        let .Some(fd) = move s.accept() else { return }
+        let _ = try s.attend(trade, server, move fd)
+    }
+}
+
+/// Every name of the test leads to this machine.
+priv layer Signposts: std.sys.Dns { fn resolve(_host: str) -> Vec<str> fails { std.sys.DnsError } { ["127.0.0.1"] } }
+
+/// How one connection of this server went: `accepted`, `refused` because of the certificate, or something else.
+priv fn meet(trade: Trade, host: str, port: u16, roots: cannula.Roots) -> str needs { trocar.Supply, std.sys.Fs, std.sys.TlsRoots, crypto.Crypto, std.Log } fails { trocar.Error } {
+    match trade {
+        .Web => provide { cannula.Cannula.Live(cannula.Settings {}, roots.store) } {
+            match try cannula.Cannula.send(cannula.Request.get("https://$host:$port/").from_administrator()) { .Ok(_) => "accepted", .Err(.Untrusted { .. }) => "refused", .Err(fault) => "$fault" }
+        }
+        .Mail => provide { cannula.Cannula.Live(cannula.Settings {}, roots.store), syringe.Syringe.Live(roots.store, 1), spleen.Vault.Empty } {
+            let server = std.BTreeMap.new<str, Option<str>>()
+            for (name, value) in [("host", host.clone()), ("port", "$port"), ("from", "noreply@ward.example"), ("starttls", "true")] { server.insert(name.clone(), .Some(value.clone())) }
+            let realm = plasma.Realm { realm: .Some("ward"), smtp_server: .Some(server) }
+            let user = plasma.User { username: .Some("ada"), email: .Some("ada@example.org") }
+            match try syringe.send(realm, user, skin.Mail.VerifyEmailWithCode { code: "123" }, syringe.Occasion {}) { .Ok(_) => "accepted", .Err(.Untrusted { .. }) => "refused", .Err(fault) => fault.reason() }
+        }
+        .Directory => {
+            let donor = trocar.Donor { endpoints: [trocar.Endpoint { host: host.clone(), port, sealed: true }], login: .Some(trocar.Credential.new("cn=service", "password")?) }
+            let bank = trocar.Bank.open(move donor, roots.store.clone())?
+            defer bank.close()
+            match try bank.probe() { .Ok(_) => "accepted", .Err(.Tls { .. }) => "refused", .Err(fault) => "$fault" }
+        }
+        // Nothing here speaks for PostgreSQL after the handshake, so whoever asks counts the handshakes.
+        .Database => {
+            let database = Database.Postgres(Postgres { url: "postgres://nobody@$host:$port/none?sslmode=verify-full", wait_ms: 300 }).trusting(roots.extra)
+            match move try database.open(1_000, 1, 1_000) { .Ok(source) => { source.release(); "open" }, .Err(_) => "refused" }
+        }
+    }
+}
+
+/// What the start of the server makes of `HEMLOCK_TRUSTSTORE_PATHS`, on a system without certificates.
+priv fn roots_from(paths: str, lines: std.sync.Shared<std.sync.Mutex<Vec<str>>>) -> cannula.Roots needs { std.sys.Fs, std.sys.Clock } fails { Arrest } {
+    let outbound = provide { std.sys.Env.Test } { configured([("HEMLOCK_TRUSTSTORE_PATHS", paths.clone())])?.outbound }
+    provide { std.sys.TlsRoots.Empty, Ledger(lines) } { load_roots(outbound)? }
+}
+
+/// [[meet]] with a server that has `certificate`, for a client that has these paths in its settings.
+priv fn dial(trade: Trade, host: str, certificate: Vec<u8>, paths: str) -> str needs { std.sys.Host, tls.Tls, std.tasks.Tasks } fails { std.sys.IoError, trocar.Error, Arrest } {
+    let lines = std.sync.Shared.new(std.sync.Mutex.new(Vec.new<str>()))
+    defer std.sync.Shared.release_mutex(move lines)
+    let roots = roots_from(paths, lines)?
+    let post = Outpost.open()?
+    let seen = scope {
+        let serving = fork { post.serve(trade, certificate) ?? () }
+        let seen = provide { Signposts, std.sys.TlsRoots.Empty, crypto.Unaudited, std.Log.Null } { try meet(trade, host, post.port, roots) }
+        post.over.store(true, .Release)
+        serving.join_ok()
+        seen
+    }
+    let greeted = post.greeted.load(.Acquire)
+    let Outpost { listener, .. } = move post
+    std.sys.Net.close_quiet(move listener)
+    let said = seen?
+    if trade == .Database && greeted > 0 { return "accepted" }
+    // Whoever refuses a certificate says so before the handshake ends.
+    if said == "refused" && greeted > 0 { "refused too late" } else { said }
+}
+
+test "every connection trusts the certificates that the setting names, by file and by folder" {
+    provide { std.sys.Host, tls.Unaudited, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.with_prefix("trust")?
+        defer folder.close_quiet()
+        let at = folder.path()
+        let root = root_of(long())?
+        std.sys.Fs.make_dir_all("$at/more/deep")?
+        std.sys.write_text("$at/root.pem", std.text.from_utf8_lossy(tls.cert_pem(root).view_of()))?
+        std.sys.Fs.write("$at/more/deep/root.p12", as_trust_store(root))?
+        std.sys.write_text("$at/more/notes.txt", "nothing")?
+        let own = leaf_of(root, "localhost", long())?
+        for trade in TRADES {
+            for (paths, wanted) in [("", "refused"), ("$at/root.pem", "accepted"), ("$at/more", "accepted")] {
+                let seen = dial(trade, "localhost", own, paths)?
+                assert "$trade $paths $seen" == "$trade $paths $wanted"
+            }
+        }
+    }
+}
+
+test "no connection accepts another host, a certificate that has expired or one of an expired authority" {
+    provide { std.sys.Host, tls.Unaudited, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.with_prefix("trust")?
+        defer folder.close_quiet()
+        let at = folder.path()
+        let (root, old) = (root_of(long())?, root_of(lasting(PAST))?)
+        for (name, der) in [("root", root.clone()), ("old", old.clone())] { std.sys.write_text("$at/$name.pem", std.text.from_utf8_lossy(tls.cert_pem(der).view_of()))? }
+        for trade in TRADES {
+            for (what, own, paths) in [
+                ("another host", leaf_of(root, "other.example", long())?, "$at/root.pem"),
+                ("expired", leaf_of(root, "localhost", lasting(PAST))?, "$at/root.pem"),
+                ("expired authority", leaf_of(old, "localhost", long())?, "$at/old.pem"),
+            ] {
+                let seen = dial(trade, "localhost", own, paths)?
+                assert "$trade $what $seen" == "$trade $what refused"
+            }
+        }
+    }
+}
+
+test "a wildcard stands for one label, and each value of the verifier says what it does" {
+    provide { std.sys.Host, tls.Unaudited, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.with_prefix("trust")?
+        defer folder.close_quiet()
+        let at = folder.path()
+        let root = root_of(long())?
+        std.sys.write_text("$at/root.pem", std.text.from_utf8_lossy(tls.cert_pem(root).view_of()))?
+        let own = wild_leaf_of(root, "wild.example")?
+        for trade in TRADES {
+            for (host, wanted) in [("a.wild.example", "accepted"), ("a.b.wild.example", "refused"), ("wild.example", "refused")] {
+                let seen = dial(trade, host, own, "$at/root.pem")?
+                assert "$trade $host $seen" == "$trade $host $wanted"
+            }
+        }
+    }
+    for (value, says) in [("DEFAULT", ""), ("STRICT", "STRICT is deprecated"), ("WILDCARD", "not for a.b.example.org")] {
+        provide { std.sys.Env.Test } {
+            let notes = [note.clone() for note in configured([("HEMLOCK_TLS_HOSTNAME_VERIFIER", value.clone())])?.notes if note.contains("HOSTNAME_VERIFIER")]
+            assert if says.is_empty() { notes.is_empty() } else { notes.len() == 1 && notes[0].contains(says) }
+        }
+    }
+    assert refusal([("HEMLOCK_TLS_HOSTNAME_VERIFIER", "ANY")]).contains("always checks the name")
+    assert refusal([("HEMLOCK_TLS_HOSTNAME_VERIFIER", "any")]).contains("must be DEFAULT")
+}
+
+test "the log names a file whose certificates do not count, and never what is in it" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("trust")?
+        defer folder.close_quiet()
+        let at = folder.path()
+        let pem = std.text.from_utf8_lossy(tls.cert_pem(root_of(lasting(PAST))?).view_of())
+        std.sys.write_text("$at/old.pem", pem)?
+        std.sys.write_text("$at/torn.pem", pem[..pem.len() / 2].clone())?
+        let lines = std.sync.Shared.new(std.sync.Mutex.new(Vec.new<str>()))
+        defer std.sync.Shared.release_mutex(move lines)
+        assert roots_from("$at/old.pem", lines)?.files == ["$at/old.pem"]
+        let said = std.sync.Shared.with_mutex(lines, { all => std.text.join(all, "\n") })
+        assert said.contains("has expired") && said.contains("file.path=$at/old.pem") && !said.contains("MII")
+        for path in ["$at/torn.pem", "$at/gone.pem"] {
+            assert (try roots_from(path, lines)) is .Err(why) && why.message.contains("HEMLOCK_TRUSTSTORE_PATHS") && why.message.contains(path) && !why.message.contains("MII")
+        }
+    }
+}

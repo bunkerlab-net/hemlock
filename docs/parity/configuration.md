@@ -349,9 +349,9 @@ Keycloak reads an option from the command line (`--db-url`), the environment (`K
 
 | ID | Option | Does | Default | Set at | Becomes in Hemlock | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|---|
-| CFG-TRUST-01 | `truststore-paths` | Extra trusted certificates: files or directories |  | start | `HEMLOCK_TRUSTSTORE_PATHS`. PEM works; PKCS12 needs a decoder and stops the start | `quarkus/config-api/src/main/java/org/keycloak/config/TruststoreOptions.java` | default | cannula | missing |
+| CFG-TRUST-01 | `truststore-paths` | Extra trusted certificates: files or directories |  | start | `HEMLOCK_TRUSTSTORE_PATHS`: PEM, DER, and PKCS12 without a password, for HTTP, mail, LDAP, traces and PostgreSQL. A named file that is missing or damaged stops the start, and the log names each file whose certificates do not count. No folder counts without the setting, and Blood refuses an authority that has expired. See `heart/src/trust_tests.blood` and `cannula/src/trust_tests.blood` | `quarkus/config-api/src/main/java/org/keycloak/config/TruststoreOptions.java` | default | cannula | done |
 | CFG-TRUST-02 | `truststore-kubernetes-enabled` | Trust the Kubernetes and OpenShift service CA | `true` | start | `HEMLOCK_TRUSTSTORE_KUBERNETES_ENABLED` | `quarkus/config-api/src/main/java/org/keycloak/config/TruststoreOptions.java` | default | cannula | done |
-| CFG-TRUST-03 | `tls-hostname-verifier` | `DEFAULT`, `STRICT`, `WILDCARD` or `ANY` for outgoing TLS | `DEFAULT` | start | `HEMLOCK_TLS_HOSTNAME_VERIFIER`. Blood's TLS always checks the name, so `WILDCARD` and `ANY` stop the start | `quarkus/config-api/src/main/java/org/keycloak/config/TruststoreOptions.java` | default | cannula | missing |
+| CFG-TRUST-03 | `tls-hostname-verifier` | `DEFAULT`, `STRICT`, `WILDCARD` or `ANY` for outgoing TLS | `DEFAULT` | start | `HEMLOCK_TLS_HOSTNAME_VERIFIER`. `DEFAULT` and the deprecated `STRICT` work, and `*.example.org` stands for one label. Blood's `tls.verify_server_chain` always checks the name and gives nobody the certificate, so `ANY` stops the start, and the deprecated `WILDCARD` works like `DEFAULT` and says so in the log. The name has to be in the subject alternative names, and there is no list of public suffixes. See `heart/src/trust_tests.blood` | `quarkus/config-api/src/main/java/org/keycloak/config/TruststoreOptions.java` | default | cannula | partial |
 
 ## Vault
 
@@ -361,7 +361,7 @@ Keycloak reads an option from the command line (`--db-url`), the environment (`K
 | CFG-VAULT-02 | `vault-dir` | Directory with one file for each secret |  | start | `HEMLOCK_VAULT_DIR` | `quarkus/config-api/src/main/java/org/keycloak/config/VaultOptions.java` | default | spleen | done |
 | CFG-VAULT-03 | `vault-pass` | Password of a vault key store |  | start | `HEMLOCK_VAULT_PASS` | `quarkus/config-api/src/main/java/org/keycloak/config/VaultOptions.java` | default | heart | done |
 | CFG-VAULT-04 | `vault-file` | Path of a vault key store |  | start | `HEMLOCK_VAULT_FILE` | `quarkus/config-api/src/main/java/org/keycloak/config/VaultOptions.java` | default | heart | done |
-| CFG-VAULT-05 | `vault-type` | Type of a vault key store | `PKCS12` | start | `HEMLOCK_VAULT_TYPE` (`PKCS12` only) | `quarkus/config-api/src/main/java/org/keycloak/config/VaultOptions.java` | default | heart | partial |
+| CFG-VAULT-05 | `vault-type` | Type of a vault key store | `PKCS12` | start | `HEMLOCK_VAULT_TYPE`: `PKCS12`, `JCEKS`, or `JKS`, which reads a PKCS12 file too. See `clot/src/keystore_tests.blood` and `heart/src/vault_tests.blood` | `quarkus/config-api/src/main/java/org/keycloak/config/VaultOptions.java` | default | heart | done |
 
 ## Server commands
 

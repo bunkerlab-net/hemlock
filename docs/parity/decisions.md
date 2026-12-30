@@ -189,7 +189,7 @@ These rows of the ledger have the status `n/a`:
 | CFG-SPI-15 | Hemlock applies SQL migrations. It has no Liquibase file generator for manual migration or migration export, no Hibernate index repair and no asynchronous commit service. |
 | CFG-SPI-29 | Hemlock handles workflow events in the transaction that triggered them. There is no separate event executor to block or time out. The periodic step runner has its own schedule. |
 | CFG-CACHE-24 | Only the realm cache holds these objects in memory. There are no embedded user, authorization, key, CRL or session caches to size. |
-| PRV-SRV-07, CFG-VAULT-05 | Use a PKCS12 store of secret keys. JKS holds private keys and certificates, not passwords. Hemlock refuses other store types. |
+| PRV-SRV-07, CFG-VAULT-05 | A vault is a PKCS12 or JCEKS file with secret keys. JKS holds private keys and certificates, not passwords, so a JKS file has no secret for anybody. Hemlock refuses the types of BouncyCastle, such as BCFKS, which takes no password from `keytool`. |
 
 ## Open
 

@@ -253,9 +253,10 @@ Whoever records encrypted traffic today can decrypt it once a large quantum comp
 
 ### Reach other servers
 
-Hemlock calls other servers for identity providers, logout, keys of clients and traces. It trusts the certificate authorities of its image and those of the cluster. The settings start with `HEMLOCK_SPI_CONNECTIONS_HTTP_CLIENT__DEFAULT__`, like the options of Keycloak:
+Hemlock calls other servers for identity providers, logout, keys of clients and traces. It trusts the certificate authorities of its image, those of the cluster and your own. The same ones count for mail servers and directories with TLS, and for PostgreSQL with `HEMLOCK_DB_TLS_MODE=verify-server`. The settings start with `HEMLOCK_SPI_CONNECTIONS_HTTP_CLIENT__DEFAULT__`, like the options of Keycloak:
 
-- **Your own certificate authority.** Mount its PEM files with `extraVolumes` and `extraVolumeMounts` of the chart, and set `HEMLOCK_TRUSTSTORE_PATHS` to the files or folders. Key stores such as PKCS12 don't work. Restart Hemlock when the files change, also those of the cluster.
+- **Your own certificate authority.** Mount its files with `extraVolumes` and `extraVolumeMounts` of the chart, and set `HEMLOCK_TRUSTSTORE_PATHS` to the files or folders. They can be PEM, or PKCS12 if the name ends with `.p12`, `.pfx` or `.pkcs12`. Nobody can give a password for PKCS12, so make the file with `keytool -importcert -storetype PKCS12 -J-Dkeystore.pkcs12.certProtectionAlgorithm=NONE`. The log names each file that counts, and each one with certificates that don't. Restart Hemlock when the files change, also those of the cluster. `HEMLOCK_DB_TLS_TRUST_STORE_FILE` replaces all of them for the database.
+- **Names on certificates.** A certificate must have the name of its server as a subject alternative name. `*.example.org` stands for `a.example.org` and not for `a.b.example.org`. Hemlock can't skip this check, so it doesn't start with `HEMLOCK_TLS_HOSTNAME_VERIFIER=ANY`.
 - **A proxy.** Set `https_proxy` and `no_proxy`, or give `PROXY_MAPPINGS` a list such as `.*\.example\.com;http://proxy:3128,.*;NO_PROXY`. For a URL that a user or client chose, the proxy gets a `CONNECT` with the address that Hemlock checked, in place of the name. It must allow that, also for port 80 if your clients use `http`.
 - **Private addresses.** Users and clients can make Hemlock call a URL of their choice. Such calls can't reach private networks. If your clients run there, set `ALLOWED_PRIVATE_ADDRESSES` to their addresses, for example `10.20.0.0/16`, and never to more than you need. URLs that an administrator sets, such as those of identity providers and the logout and key addresses of a client, have no such limit, but a redirect to another host does. A server that a client registers itself (`clients-managements/register-node`) may be in a private network, but not on the machine of Hemlock or at a link-local address, unless the setting allows that address. If your cluster uses public addresses for its own services, block them for Hemlock with a network policy.
 - **Limits.** Each call ends after 30 seconds (`TOTAL_TIMEOUT_MILLIS`) and takes at most 10 MB.
@@ -288,7 +289,7 @@ extraVolumeMounts:
 
 Then set `HEMLOCK_VAULT=file` and `HEMLOCK_VAULT_DIR=/vault`. Hemlock reads the file at each use, so a changed Secret counts without a restart. A line break at the end of a file is part of the secret. The name of a secret can't start with an underscore, and an empty file counts as a missing one.
 
-For a PKCS12 store of passwords, set `HEMLOCK_VAULT=keystore`, mount the file read-only at `HEMLOCK_VAULT_FILE` and supply `HEMLOCK_VAULT_PASS` from a Secret. Use a secret key entry, not a certificate or private key. Hemlock reads the store again at each use.
+For a key store of passwords, set `HEMLOCK_VAULT=keystore`, mount the file read-only at `HEMLOCK_VAULT_FILE` and supply `HEMLOCK_VAULT_PASS` from a Secret. The file is PKCS12, or JCEKS with `HEMLOCK_VAULT_TYPE=JCEKS`. Use a secret key entry, as `keytool -importpass` makes it, not a certificate or private key. Hemlock reads the store again at each use.
 
 ## Send traces
 

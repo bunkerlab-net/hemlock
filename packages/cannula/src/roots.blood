@@ -12,6 +12,9 @@ priv const MAX_ROOT_FILE: u64 = 16_777_216
 /// How deep folders may lie in one another.
 priv const MAX_DEPTH: u64 = 8
 
+/// Something in a file that does not count, for the log.
+pub struct Remark { pub file: str, pub why: str }
+
 /// The trusted authorities, and what there is to say about them in the log.
 pub struct Roots {
     pub store: tls.TrustStore,
@@ -19,59 +22,97 @@ pub struct Roots {
     pub files: Vec<str>,
     /// The certificates in them, as DER.
     pub extra: Vec<Vec<u8>>,
-    /// Certificates in them that the TLS code does not support.
-    pub skipped: u64,
+    pub remarks: Vec<Remark>,
     /// Whether the system has certificates of its own.
     pub has_system: bool,
 }
 
 priv struct Harvest {
-    /// The certificates as DER.
-    ders: Vec<Vec<u8>>,
-    files: Vec<str>,
+    /// The certificates as DER, each with its file.
+    found: Vec<(str, Vec<u8>)> = [],
+    files: Vec<str> = [],
+    remarks: Vec<Remark> = [],
 }
 
-/// The certificates in a PEM text, as DER, or `None` if one of them is damaged.
-priv fn certificates_in(pem: [u8]) -> Option<Vec<Vec<u8>>> {
+/// Whether these bytes have the parts of a certificate, whatever is in them.
+priv fn is_certificate(der: [u8]) -> bool {
+    try {
+        let r = tls.DerReader.new(der)
+        let whole = r.expect(der, 0x30)?
+        r.finish()?
+        let inside = r.enter(whole)?
+        for tag in [0x30u8, 0x30, 0x03] { let _ = inside.expect(der, tag)? }
+        inside.finish()?
+        true
+    } catch { tls.BadDer { .. } => false }
+}
+
+/// The certificates in a file, as DER, or `None` if one of them is damaged. Like Java, this reads PEM with any text
+/// around the certificates, and DER with one certificate after the other.
+priv fn certificates_in(file: [u8]) -> Option<Vec<Vec<u8>>> {
     let out: Vec<Vec<u8>> = []
-    let text = std.text.from_utf8_lossy(pem)
-    let begin = "-----BEGIN CERTIFICATE-----"
-    let end = "-----END CERTIFICATE-----"
-    let at: u64 = 0
-    loop {
-        let start = (text.find_from(begin, at) ?? break) + begin.len()
-        let stop = text.find_from(end, start) ?? return .None
-        let body = [b for b in std.bytes.of_str(text[start..stop]) if b != '\r' && b != '\n' && b != ' ' && b != '\t']
-        if body.is_empty() { return .None }
-        out.push(std.enc.base64_decode_vec(body, .Standard) ?? return .None)
-        at = stop + end.len()
+    if file.starts_with([0x30u8]) {
+        try {
+            let r = tls.DerReader.new(file)
+            while !r.done() {
+                let own = r.expect(file, 0x30)?.whole
+                let from = own.off.to_u64()
+                out.push(std.slice.to_vec(file[from..from + own.len.to_u64()]))
+            }
+        } catch { tls.BadDer { .. } => return .None }
+    } else {
+        let text = std.text.from_utf8_lossy(file)
+        let begin = "-----BEGIN CERTIFICATE-----"
+        let end = "-----END CERTIFICATE-----"
+        let at: u64 = 0
+        loop {
+            let start = (text.find_from(begin, at) ?? break) + begin.len()
+            let stop = text.find_from(end, start) ?? return .None
+            let body = [b for b in std.bytes.of_str(text[start..stop]) if b != '\r' && b != '\n' && b != ' ' && b != '\t']
+            out.push(std.enc.base64_decode_vec(body, .Standard) ?? return .None)
+            at = stop + end.len()
+        }
     }
-    .Some(out)
+    if out.all({ der => is_certificate(der) }) { .Some(out) } else { .None }
 }
 
-priv fn is_java_store(path: str) -> bool {
-    let name = std.text.ascii_lower_str(path)
-    [".p12", ".pfx", ".pkcs12", ".jks"].any({ end => name.ends_with(end) })
+/// The end of the name of a file after its last dot, in lower case.
+priv fn ending(path: str) -> str {
+    let dot = path.rfind(".") ?? return ""
+    std.text.ascii_lower_str(path[dot + 1..].clone())
 }
 
-priv fn read_file(path: str, required: bool, mut h: Harvest) needs { std.sys.Fs } fails { Misfit } {
-    if is_java_store(path) { fail Misfit { why: "$path is a key store. Give the certificates as PEM files" } }
+/// Reads one file. A folder can also have files of another kind, so only a file that somebody `named`, or whose name
+/// promises a certificate, has to be a good one.
+priv fn read_file(path: str, named: bool, mut h: Harvest) needs { std.sys.Fs } fails { Misfit } {
     let bytes = std.sys.Fs.read_regular_bounded(path, MAX_ROOT_FILE) catch { std.sys.IoError { kind, .. } => fail Misfit { why: "could not read $path: $kind" } }
-    let ders = certificates_in(bytes.view_of()) ?? fail Misfit { why: "$path has a damaged certificate" }
-    // A folder may also have files of another kind.
-    if ders.is_empty() {
-        if required { fail Misfit { why: "$path has no certificate in PEM" } }
-        return
+    let kind = ending(path)
+    let ders: Vec<Vec<u8>> = []
+    if ["p12", "pfx", "pkcs12"].any({ own => own == kind }) {
+        let own = clot.TrustedStore.read(bytes) catch { _ => fail Misfit { why: "$path is no PKCS12 file, or it is damaged" } }
+        if own.is_locked { h.remarks.push(Remark { file: path.clone(), why: "certificates in it are encrypted and do not count, because a trust store has no password" }) }
+        else if own.certificates.is_empty() { h.remarks.push(Remark { file: path.clone(), why: "it has no certificate that is marked as trusted, as keytool does it" }) }
+        ders = own.certificates.clone()
+    } else {
+        match certificates_in(bytes) {
+            .Some(found) => ders = found,
+            .None => {
+                if named || ["pem", "ca", "crt"].any({ own => own == kind }) { fail Misfit { why: "$path has a damaged certificate" } }
+                h.remarks.push(Remark { file: path.clone(), why: "it has a damaged certificate, so nothing in it counts" })
+            }
+        }
+        if named && ders.is_empty() { h.remarks.push(Remark { file: path.clone(), why: "it has no certificate in PEM or DER" }) }
     }
+    if ders.is_empty() { return }
     h.files.push(path.clone())
-    for der in ders { h.ders.push(der.clone()) }
+    for der in ders { h.found.push((path.clone(), der.clone())) }
 }
 
-priv fn read_path(path: str, required: bool, depth: u64, mut h: Harvest) needs { std.sys.Fs } fails { Misfit } {
+priv fn read_path(path: str, named: bool, depth: u64, mut h: Harvest) needs { std.sys.Fs } fails { Misfit } {
     let entries: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(path)?) } catch {
         std.sys.IoError { kind, .. } => if kind is .NotDir { .None } else { fail Misfit { why: "could not read $path: $kind" } }
     }
-    let .Some(found) = entries else { return read_file(path, required, mut h)? }
+    let .Some(found) = entries else { return read_file(path, named, mut h)? }
     if depth == MAX_DEPTH { fail Misfit { why: "the folders in $path lie too deep in one another" } }
     let names = [entry.name.clone() for entry in found]
     names.sort()
@@ -79,16 +120,23 @@ priv fn read_path(path: str, required: bool, depth: u64, mut h: Harvest) needs {
     for name in names { if !name.starts_with("..") { read_path("$path/$name", false, depth + 1, mut h)? } }
 }
 
-/// Loads the authorities of the system and those in `paths`, which are PEM files or folders of them.
-/// `optional` files may be missing or empty.
-pub fn Roots.load(paths: [str], optional: [str]) -> Roots needs { std.sys.Fs, std.sys.TlsRoots } fails { Misfit } {
-    let h = Harvest { ders: [], files: [] }
+/// Loads the authorities of the system and those in `paths`, which are files in PEM, DER or PKCS#12, or folders of
+/// them. `optional` files may be missing or empty.
+pub fn Roots.load(paths: [str], optional: [str]) -> Roots needs { std.sys.Fs, std.sys.Clock, std.sys.TlsRoots } fails { Misfit } {
+    let h = Harvest {}
     for path in paths { read_path(path, true, 0, mut h)? }
     for path in optional { if std.sys.Fs.exists(path) ?? false { read_file(path, false, mut h)? } }
     let system = try tls.TrustStore.system()
     let has_system = system is .Ok(_)
     let store = match move system { .Ok(found) => found, .Err(_) => tls.TrustStore.new() }
-    let skipped: u64 = 0
-    for der in h.ders { store.insert_der(der) catch { tls.CertRejected { .. } => skipped += 1 } }
-    Roots { store, files: h.files, extra: h.ders, skipped, has_system }
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let extra: Vec<Vec<u8>> = []
+    for (file, der) in h.found {
+        extra.push(der.clone())
+        store.insert_der(der) catch {
+            tls.CertRejected { fault, .. } => { h.remarks.push(Remark { file: file.clone(), why: "a certificate has a kind that is not supported: $fault" }); continue }
+        }
+        if (try tls.Cert.parse(der)) is .Ok(own) && own.not_after < now { h.remarks.push(Remark { file: file.clone(), why: "a certificate has expired, so no server gets trust from it" }) }
+    }
+    Roots { store, files: h.files, extra, remarks: h.remarks, has_system }
 }
