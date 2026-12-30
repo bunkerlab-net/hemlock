@@ -213,7 +213,7 @@ if part flows; then
     requirement Disabled Passwords Alternative
     add_execution Cookie
     requirement Disabled Cookie Alternative
-    button_like 'Previous:' Cookie
+    button_like '↑:' Cookie
     saved
     flow MainGate
     await_text '^button.*1 +Cookie'
@@ -295,9 +295,9 @@ if part policies; then
     await_text '^textbox.*420'
     click Clear
     confirm
-    button_like 'Next:' 'Update Password'
+    button_like '↓:' 'Update Password'
     saved
-    button_like 'Previous:' 'Update Password'
+    button_like '↑:' 'Update Password'
     saved
     button_like 'Set as default action:' 'Update Password'
     saved
@@ -426,6 +426,8 @@ if part brokers; then
     click Delete
     confirm
     open 'identity-providers/oidc/partner/events' '^button.*Refresh'
+    # An audit time is already in milliseconds. A second conversion puts it millennia ahead.
+    await_text "^StaticText.*\\b$(date +%Y)\\b"
     shots provider-events
     while IFS= read -r kind; do
         [[ $kind != oidc ]] || continue
@@ -441,7 +443,7 @@ if part brokers; then
     open identity-providers '^button.*repository'
     shots providers
     click 'Manage display order'
-    button_like 'Previous:' repository
+    button_like '↑:' repository
     shots broker-order
     save
     admin realms/campus/identity-provider/instances/repository | jq -e '.config.guiOrder=="0"' >/dev/null
@@ -528,7 +530,7 @@ if part stores; then
     open user-federation '^button.*Tickets'
     shots federation
     click 'Manage priority order'
-    button_like 'Previous:' Tickets
+    button_like '↑:' Tickets
     shots priority
     save
     click Tickets

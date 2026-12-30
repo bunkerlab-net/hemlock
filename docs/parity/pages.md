@@ -169,7 +169,7 @@ A React application in Keycloak. It uses the admin REST API. One row for each `r
 | PAGE-ADMIN-09 | Sessions | All sessions, revocation | `js/apps/admin-ui/src/sessions/routes.ts` | default | skin | done |
 | PAGE-ADMIN-10 | Events | User and admin events | `js/apps/admin-ui/src/events/routes.ts` | default | skin | done |
 | PAGE-ADMIN-11 | Authentication | Flow editor with diagram, required actions, policies | `js/apps/admin-ui/src/authentication/routes.ts` | default | skin | done |
-| PAGE-ADMIN-12 | Identity providers | List, create for each type, mappers, order | `js/apps/admin-ui/src/identity-providers/routes.ts` | default | skin | missing |
+| PAGE-ADMIN-12 | Identity providers | List, create for each type, mappers, order | `js/apps/admin-ui/src/identity-providers/routes.ts` | default | skin | done |
 | PAGE-ADMIN-13 | User federation | LDAP, Kerberos and custom providers | `js/apps/admin-ui/src/user-federation/routes.ts` | default | skin | done |
 | PAGE-ADMIN-14 | Organizations | Settings, members, invitations, providers, groups | `js/apps/admin-ui/src/organizations/routes.ts` | default | skin | missing |
 | PAGE-ADMIN-15 | Permissions | Fine-grained admin permissions | `js/apps/admin-ui/src/permissions-configuration/routes.ts` | default | skin | missing |
