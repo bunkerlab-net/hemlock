@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Prints what to give to `blood test`, one line for each run. Blood keeps its memory until a run ends, and all tests in
-# one run need more than the 16 GB of a GitHub runner. Each line here needs less than 11 GB.
+# one run need more than the 16 GB of a GitHub runner. Each line here needs less than 13 GB, with four processors and an empty store.
 #
 # Test files of `heart` and packages that nothing here names go into the last line of each, so no test is left out. When one of the lines gets too large, split it, and change the matrix in .github/workflows/check.yaml.
 #
@@ -9,7 +9,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 if [ "$#" -eq 0 ]; then set -- packages/*; fi
-providers=() entry=() errands=() walks=() server=() protocols=() others=()
+providers=() entry=() errands=() walks=() people=() grants=() server=() protocols=() admin=() others=()
 
 has_tests() { grep -qsE '^[[:space:]]*test "' "$@"; }
 
@@ -23,15 +23,18 @@ for package in "$@"; do
                     chamber | circulation | door | entrance | greeter | key | proof) entry+=("$file") ;;
                     courier | link | link_race | realm) errands+=("$file") ;;
                     siege | ticket | trial | walk) walks+=("$file") ;;
+                    account | account_guard | certificate | organization | organization_entry) people+=("$file") ;;
+                    authzen | directory | registry | scim | uma | uma_grant) grants+=("$file") ;;
                     *) server+=("$file") ;;
                 esac
             done
             ;;
-        packages/antigen | packages/serum | packages/vein) protocols+=("$package") ;;
+        packages/antigen | packages/vein) protocols+=("$package") ;;
+        packages/serum) admin+=("$package") ;;
         *) if has_tests "$package"/src/*_tests.blood; then others+=("$package"); fi ;;
     esac
 done
 
-for line in "${providers[*]}" "${entry[*]}" "${errands[*]}" "${walks[*]}" "${server[*]}" "${protocols[*]}" "${others[*]}"; do
+for line in "${providers[*]}" "${entry[*]}" "${errands[*]}" "${walks[*]}" "${people[*]}" "${grants[*]}" "${server[*]}" "${protocols[*]}" "${admin[*]}" "${others[*]}"; do
     if [ -n "$line" ]; then echo "$line"; fi
 done
