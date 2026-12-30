@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC1091
+. scripts/clean-settings.sh
 # Source after installing a trap that calls stop_directory. Supplies ldap and ldap_port.
 start_directory() {
     local count=$1 image=docker.io/vegardit/openldap:2.6.10@sha256:d078a8fce6a7eb9f5c99a09d0fe03688cee08acd1e9197943dcccc9982028820
