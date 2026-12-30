@@ -233,10 +233,15 @@ async function request({ method, path, body, action, plain, handle, filename, se
   for (const [key, id] of Object.entries(sealed ?? {})) {
     const entry = sealedValues.get(key)
     if (!entry || entry.handle !== id) throw Error('Invalid handle')
-    const test = method === 'POST' && path === entry.path + '/testSMTPConnection'
-    if (!test && entry.path !== path) throw Error('Invalid destination')
-    if (path.includes('/components')) body.config[key] = [entry.value]
-    else (test ? body : body.smtpServer)[key] = entry.value
+    const smtp = method === 'POST' && path === entry.path + '/testSMTPConnection'
+    const component = entry.path.match(/^(\/realms\/[^/]+)\/components(?:\/[^/]+)?$/)
+    const ldap = component && key === 'bindCredential' && method === 'POST' &&
+      (path === component[1] + '/testLDAPConnection' || path === component[1] + '/ldap-server-capabilities')
+    if (!smtp && !ldap && entry.path !== path) throw Error('Invalid destination')
+    if (smtp || ldap) body[key] = entry.value
+    else if (component) (body.config ??= {})[key] = [entry.value]
+    else if (/^\/realms\/[^/]+\/(identity-provider|authentication)\//.test(path)) (body.config ??= {})[key] = entry.value
+    else body.smtpServer[key] = entry.value
   }
   if (action === 'now') body.notBefore = Math.floor(Date.now() / 1000)
   if (action === 'import') {
@@ -271,6 +276,7 @@ async function request({ method, path, body, action, plain, handle, filename, se
     const roles = Object.fromEntries(Object.entries(access).map(([key, value]) => [key, value.roles]))
     return Response.json({ name: document.body.dataset.name, messages: JSON.parse(messages), locale: html.lang, rtl: html.dir === 'rtl',
       locales: JSON.parse(locales), actions: JSON.parse(actions), roles, route: pagePath(), loginRealm: decodeURIComponent(issuer.pathname.split('/').at(-1)),
+      server: base.href.replace(/\/admin$/, ''),
       palette: JSON.parse(matchMedia('(prefers-color-scheme: dark)').matches ? dark : light) })
   }
   if (method === 'language') {
@@ -297,16 +303,19 @@ async function request({ method, path, body, action, plain, handle, filename, se
   const url = new URL(base.href + path)
   if (url.origin !== location.origin || !(url.pathname === base.pathname || url.pathname.startsWith(`${base.pathname}/`))) throw Error('Invalid address')
   transfer = undefined
-  if (['convert', 'upload', 'generate-and-download', 'download'].includes(action) && !filename) {
-    const data = await files(action, body)
+  if (['convert', 'upload', 'generate-and-download', 'download', 'metadata', 'certificate'].includes(action) && !filename) {
+    const data = await files(action === 'certificate' ? 'upload' : action, body)
     if (!data) return new Response(null, { status: 204 })
     if (action === 'convert') {
       body = await data.get('file').text()
       plain = true
+    } else if (action === 'metadata') {
+      data.set('providerId', body.providerId)
+      body = data
     } else {
       const format = data.get('archiveFormat')
       data.delete('archiveFormat')
-      if (action === 'upload') {
+      if (action === 'upload' || action === 'certificate') {
         data.set('keystoreFormat', format)
         body = data
       } else {
@@ -332,6 +341,15 @@ async function request({ method, path, body, action, plain, handle, filename, se
       if (entry?.path === path && entry.handle === sealed[key]) sealedValues.delete(key)
     }
   }
+  if (method === 'GET' && /^\/realms\/[^/]+\/components(?:\?|$|\/[^/?]+$)/.test(path)) {
+    const data = await response.json()
+    for (const row of Array.isArray(data) ? data : [data]) {
+      if (row.providerType !== 'org.keycloak.storage.UserStorageProvider' || !row.config) continue
+      delete row.config.keyTab
+      if (row.config.bindCredential) row.config.bindCredential = ['**********']
+    }
+    return Response.json(data)
+  }
   if (action === 'upload') return Response.json({})
   if (action === 'secret') {
     const data = await response.json()
@@ -347,7 +365,7 @@ async function request({ method, path, body, action, plain, handle, filename, se
     download(await response.blob(), filename)
     return Response.json({})
   }
-  if (response.status === 201 && path.endsWith('/client-scopes')) {
+  if (response.status === 201 && (path.endsWith('/client-scopes') || /\/(?:authentication\/flows(?:\/[^/]+\/copy)?|components|mappers)$/.test(path))) {
     return Response.json({ id: decodeURIComponent(response.headers.get('Location')?.split('/').at(-1) ?? '') })
   }
   return response

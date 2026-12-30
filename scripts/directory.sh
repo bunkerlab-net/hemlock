@@ -12,17 +12,20 @@ cd "$(dirname "$0")/.."
 
 database=${1:-postgres}
 count=${2:-10000}
-ldap_image=docker.io/vegardit/openldap:2.6.10@sha256:d078a8fce6a7eb9f5c99a09d0fe03688cee08acd1e9197943dcccc9982028820
+# shellcheck disable=SC1091
+. scripts/directory-fixture.sh
+ldap=
+pg=
+declare ldap_port
 work=$(mktemp -d)
-containers=()
 servers=()
 
 # shellcheck disable=SC2329 # The trap below calls it.
 cleanup() {
     for own in "${servers[@]}"; do kill -KILL "$own" 2> /dev/null || true; done
-    for own in "${containers[@]}"; do docker unpause "$own" > /dev/null 2>&1 || true; done
-    if [ ${#containers[@]} -gt 0 ]; then docker rm -f "${containers[@]}" > /dev/null 2>&1 || true; fi
-    rm -rf "$work"
+    stop_directory
+    if [ -n "${pg:-}" ]; then docker stop --time 2 "$pg" > /dev/null 2>&1 || true; fi
+    rm -r "$work"
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
@@ -41,20 +44,11 @@ now_ms() { date +%s%3N; }
 mkdir -p target
 if [ -z "${SKIP_BUILD:-}" ]; then scripts/heavy.sh blood build hemlock.main -o target/hemlock >&2; fi
 
-ldap=$(docker run -d --rm --init --memory 1g -p 127.0.0.1::389 --entrypoint sleep "$ldap_image" 1800)
-containers+=("$ldap")
-docker cp --quiet scripts/openldap-people.sh "$ldap:/people.sh"
-docker exec -d "$ldap" sh -c "sh /people.sh $count > /people.log 2>&1"
-for _ in $(seq 240); do
-    if docker exec "$ldap" bash -c ': < /dev/tcp/127.0.0.1/389' 2> /dev/null; then break; fi
-    sleep 0.5
-done
-ldap_port=$(port_of "$ldap" 389)
+start_directory "$count"
 
 if [ "$database" = postgres ]; then
     word=$(head -c 12 /dev/urandom | base64 | tr -dc a-z0-9)
     pg=$(docker run -d --rm --memory 1g -e POSTGRES_PASSWORD="$word" -p 127.0.0.1::5432 postgres:19beta1)
-    containers+=("$pg")
     for _ in $(seq 60); do
         # The image starts a first server without TCP to set itself up.
         if docker exec "$pg" pg_isready -q -h 127.0.0.1 -U postgres; then break; fi

@@ -1,0 +1,92 @@
+namespace office
+
+priv fn access_model(area: str, rest: str, role: str) -> frame.Model<Page> {
+    let m = frame.Model<Page> { page: Page { login: "master", realm: "garden", roles: [role.clone()] }, waiting: false }
+    m.navigation = [("/garden/$area", area.clone())]
+    navigate(mut m, "/garden/$area/$rest")
+    m
+}
+
+priv fn answer(mut m: frame.Model<Page>, data: str) { receive(mut m, .Reply { status: 200, body: data.clone() }) }
+
+test "a built-in flow opens its requirement but not destructive actions, even through an old bookmark" {
+    let m = access_model("authentication", "a/notInUse", "manage-realm")
+    answer(mut m, r#"[{"id":"a","alias":"Log in","builtIn":true,"usedBy":{"type":"DEFAULT"}}]"#)
+    answer(mut m, r#"{"id":"a","alias":"Log in","builtIn":true}"#)
+    answer(mut m, r#"[{"id":"b","displayName":"Read cookie","level":0,"index":0,"requirement":"ALTERNATIVE","requirementChoices":["ALTERNATIVE","DISABLED"]}]"#)
+    assert m.content.any({ row => row.text == "duplicateFlow" })
+    assert !m.content.any({ row => row.text == "addExecution" || row.text == "delete" })
+    receive(mut m, .Item { verb: "requirement", index: 0 })
+    receive(mut m, .Choose { index: 0, slot: 0 })
+    receive(mut m, .Details { id: "DISABLED" })
+    receive(mut m, .Save)
+    let request = std.json.Value.parse(m.request)?
+    assert frame.text(request, "path") == "/realms/garden/authentication/flows/Log%20in/executions"
+    assert frame.text(request.get("body") ?? .Null, "requirement") == "DISABLED"
+}
+
+test "nesting retains settings and only deletes the old step after the new parent accepts it" {
+    let m = access_model("authentication", "a/notInUse", "manage-realm")
+    answer(mut m, r#"[{"id":"a","alias":"Sign-in"}]"#)
+    answer(mut m, r#"{"id":"a","alias":"Sign-in"}"#)
+    answer(mut m, r#"[{"id":"b","displayName":"Browser","authenticationFlow":true,"flowId":"inside","level":0,"index":0},{"id":"c","providerId":"cookie","alias":"Remember","displayName":"Read cookie","level":0,"index":1,"requirement":"REQUIRED"}]"#)
+    receive(mut m, .Item { verb: "step", index: 1 })
+    receive(mut m, .Action { name: "access:moveTo" })
+    receive(mut m, .Choose { index: 0, slot: 0 })
+    receive(mut m, .Details { id: "inside" })
+    receive(mut m, .Save)
+    let body = std.json.Value.parse(m.request)?.get("body") ?? .Null
+    assert frame.text(body, "authenticatorConfig") == "Remember" && frame.text(body, "parentFlow") == "inside"
+    receive(mut m, .Reply { status: 400, body: r#"{"errorMessage":"Not permitted"}"# })
+    assert m.request.contains("Not permitted") && !m.waiting
+    receive(mut m, .Save)
+    receive(mut m, .Reply { status: 201, body: "{}" })
+    assert m.request.contains("DELETE") && m.request.contains("/executions/c")
+}
+
+test "a new broker type uses its catalog choices and never shows a returned secret to a viewer" {
+    let m = access_model("identity-providers", "future/Cloud/settings", "view-identity-providers")
+    answer(mut m, r#"{"identityProviders":[{"id":"future","name":"Cloud"}],"componentTypes":{"org.keycloak.broker.provider.IdentityProvider":[{"id":"future","properties":[{"name":"preference","type":"List","options":["red","green"]},{"name":"credential","type":"Password"}]}]}}"#)
+    answer(mut m, r#"{"providerId":"future","alias":"Cloud","config":{"preference":"green","credential":"sensitive-value"}}"#)
+    assert m.request.contains("green") && !m.request.contains("sensitive-value")
+    assert !m.content.any({ row => row.text == "save" || row.text == "delete" })
+    assert m.fields[index_of(m, "preference")].readonly && m.fields[index_of(m, "preference")].choices[1].0 == "green"
+}
+
+test "a directory credential survives a test and a refused edit without writing a stale sync cursor" {
+    let m = access_model("user-federation", "ldap/dir/settings", "manage-realm")
+    answer(mut m, r#"{"componentTypes":{"org.keycloak.storage.UserStorageProvider":[{"id":"ldap","properties":[{"name":"bindCredential","type":"Password"},{"name":"authType","defaultValue":"simple"},{"name":"keyTab","type":"String"}]}]}}"#)
+    let store = r#"{"providerId":"ldap","id":"dir","name":"People","providerType":"org.keycloak.storage.UserStorageProvider","config":{"bindCredential":["secret-bind"],"keyTab":["secret-tab"],"lastSync_FULL":["42"]}}"#
+    answer(mut m, store)
+    assert !m.request.contains("secret-bind") && !m.request.contains("secret-tab")
+    let index = index_of(m, "bindCredential")
+    receive(mut m, .Choose { index, slot: 0 })
+    assert m.request.contains("/realms/garden/components/dir") && m.request.contains("seal")
+    answer(mut m, r#"{"handle":"native-token"}"#)
+    assert !m.request.contains("native-token")
+    receive(mut m, .Action { name: "access:testAuthentication" })
+    let request = std.json.Value.parse(m.request)?
+    assert frame.text(request, "path") == "/realms/garden/testLDAPConnection" && frame.text(request.get("sealed") ?? .Null, "bindCredential") == "native-token"
+    receive(mut m, .Reply { status: 204, body: "" })
+    receive(mut m, .Change { index: index_of(m, "batchSizeForSync"), slot: 0, value: "57" })
+    for status in [400u32, 204] {
+        receive(mut m, .Save)
+        answer(mut m, store)
+        let update = std.json.Value.parse(m.request)?
+        assert frame.text(update.get("sealed") ?? .Null, "bindCredential") == "native-token"
+        assert !m.request.contains("secret-tab") && !m.request.contains("lastSync")
+        assert source_config(update.get("body") ?? .Null, "batchSizeForSync") == "57"
+        receive(mut m, .Reply { status, body: "{}" })
+    }
+}
+
+test "a policy edit preserves unrelated realm attributes from a concurrent update" {
+    let m = access_model("authentication", "policies?tab=cibaPolicy", "manage-realm")
+    answer(mut m, r#"{"attributes":{"cibaInterval":"20"}}"#)
+    receive(mut m, .Change { index: index_of(m, "cibaInterval"), slot: 0, value: "10" })
+    receive(mut m, .Save)
+    answer(mut m, r#"{"attributes":{"another":"retained","cibaInterval":"20"}}"#)
+    let body = std.json.Value.parse(m.request)?.get("body") ?? .Null
+    let attrs = body.get("attributes") ?? .Null
+    assert frame.text(attrs, "cibaInterval") == "10" && frame.text(attrs, "another") == "retained"
+}
