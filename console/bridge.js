@@ -322,6 +322,8 @@ async function request({ method, path, body, action, plain, handle, filename, se
     return
   }
   if (typeof path !== 'string' || !/^(?:$|\?|\/(?![\/\\]))/.test(path)) throw Error('Invalid address')
+  // A URL drops such a segment together with the one before it, so a name of dots would lead to another address.
+  if (/[\/\\](?:\.|%2e){1,2}(?=[\/\\]|$)/i.test(path.split(/[?#]/)[0])) throw Error('Invalid address')
   const url = new URL(base.href + path)
   if (url.origin !== location.origin || !(url.pathname === base.pathname || url.pathname.startsWith(`${base.pathname}/`))) throw Error('Invalid address')
   if (action !== 'realm') transfer = undefined
