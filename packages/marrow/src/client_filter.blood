@@ -1,0 +1,83 @@
+/// Client Admin API v2 uses the SCIM grammar with a smaller set of fields and operators.
+namespace marrow.scim
+
+pub struct ClientOrder { pub field: str, pub descending: bool }
+
+priv fn client_column(name: str) -> sql.Query needs { sql.Db } fails { plasma.scim.Invalid } {
+    let pg = sql.Db.dialect() is .Postgres
+    match name {
+        "clientId" => sql"client_id",
+        "enabled" => sql"enabled",
+        "createdTimestamp" => sql"created_at",
+        "updatedTimestamp" => sql"modified_at",
+        "displayName" => if pg { sql"CAST(settings AS jsonb) ->> 'name'" } else { sql"json_extract(settings, '$$.name')" },
+        "description" => if pg { sql"CAST(settings AS jsonb) ->> 'description'" } else { sql"json_extract(settings, '$$.description')" },
+        "appUrl" => if pg { sql"CAST(settings AS jsonb) ->> 'baseUrl'" } else { sql"json_extract(settings, '$$.baseUrl')" },
+        "protocol" => if pg { sql"CAST(settings AS jsonb) ->> 'protocol'" } else { sql"json_extract(settings, '$$.protocol')" },
+        "roles" => sql"r.name",
+        "auth.method" => if pg {
+            sql"CASE WHEN CAST(settings AS jsonb) ->> 'publicClient' = 'false' AND CAST(settings AS jsonb) ->> 'protocol' = 'openid-connect' THEN CAST(settings AS jsonb) ->> 'clientAuthenticatorType' END"
+        } else {
+            sql"CASE WHEN json_extract(settings, '$$.publicClient') = 0 AND json_extract(settings, '$$.protocol') = 'openid-connect' THEN json_extract(settings, '$$.clientAuthenticatorType') END"
+        },
+        _ => fail plasma.scim.Invalid { detail: "Unsearchable query field: $name" },
+    }
+}
+
+priv fn client_test(term: plasma.scim.Term) -> Predicate needs { sql.Db } fails { plasma.scim.Invalid } {
+    let path = term.path
+    let op = term.op
+    let text = term.value ?? ""
+    let column = client_column(path)?
+    if op != "pr" && op != "eq" && op != "ne" && op != "co" && op != "sw" && op != "ew" {
+        fail plasma.scim.Invalid { detail: "Unsupported operator: $op. Supported operators: [sw, co, ne, ew, eq]" }
+    }
+    let value = if path == "enabled" {
+        if op != "pr" && op != "eq" && op != "ne" { fail plasma.scim.Invalid { detail: "Operator '$op' is not supported for boolean attribute: $path" } }
+        if term.value.is_some() && !text.eq_ignore_ascii_case("true") && !text.eq_ignore_ascii_case("false") { fail plasma.scim.Invalid { detail: "Invalid boolean value found in boolean expression: $text" } }
+        sql.bool(text.eq_ignore_ascii_case("true"))
+    } else if path == "createdTimestamp" || path == "updatedTimestamp" {
+        if op != "pr" && op != "eq" && op != "ne" { fail plasma.scim.Invalid { detail: "String operators (co, sw, ew) are not supported for timestamp attribute: $path" } }
+        sql.int(if term.value.is_none() { 0 } else { plasma.scim.instant(text) ?? fail plasma.scim.Invalid { detail: "Invalid date/time format: $text. Expected ISO 8601 format (e.g., 2011-05-13T04:42:34Z) or timestamp" } })
+    } else { sql.text(text) }
+    let check = if term.value.is_none() && op == "eq" { sql"$column IS NULL" } else if term.value.is_none() && op == "ne" { sql"$column IS NOT NULL" } else { compare(column, op, value, text, true) }
+    if path == "roles" { return Predicate { parts: [sql"EXISTS (SELECT 1 FROM role r WHERE r.client_id = client.id AND $check)"] } }
+    Predicate { parts: [move check] }
+}
+
+priv fn client_filter(steps: [plasma.scim.Step]) -> Predicate needs { sql.Db } fails { plasma.scim.Invalid, sql.Error } {
+    if steps.len == 0 { return all() }
+    let stack: Vec<Predicate> = []
+    for step in steps {
+        match step {
+            .Group => {},
+            .Within(_) => fail plasma.scim.Invalid { detail: "Value path expressions are not supported" },
+            .Compare(term) => stack.push(client_test(term)?),
+            .Not => stack.push(negate(stack.pop() ?? fail sql.Error.Usage)),
+            .And(_) | .Or => {
+                let right = stack.pop() ?? fail sql.Error.Usage
+                let left = stack.pop() ?? fail sql.Error.Usage
+                stack.push(combine(left, right, step is .And(_)))
+            }
+        }
+    }
+    stack.pop() ?? fail sql.Error.Usage
+}
+
+/// The started client id breaks ties. Explicit null placement matches PostgreSQL on SQLite too.
+pub fn clients(realm: str, sight: marrow.Sight, page: marrow.Page, steps: [plasma.scim.Step], sort: [ClientOrder]) -> Vec<plasma.Client> needs { sql.Db } fails { plasma.scim.Invalid, sql.Error } {
+    let order = sql.frag("")
+    let started = false
+    for key in sort {
+        let name = key.field
+        if name == "roles" || name == "auth.method" { fail plasma.scim.Invalid { detail: "$name is not a sortable field" } }
+        let column = client_column(name) catch { _ => fail plasma.scim.Invalid { detail: "$name is not a sortable field" } }
+        let direction = if key.descending { sql"DESC NULLS FIRST" } else { sql"ASC NULLS LAST" }
+        order = if started { sql"$order, $column $direction" } else { sql"$column $direction" }
+        started = true
+    }
+    if sort.len == 0 { order = sql"client_id" } else if !sort.any({ key => key.field == "clientId" }) { order = sql"$order, client_id" }
+    let filter = client_filter(steps)?
+    let conditions = sql.where_all([sql"realm_id = $realm", sight.clause("client.id"), filter.clause()])
+    marrow.client.query(sql"$conditions ORDER BY $order ${page.clause()}")?
+}
