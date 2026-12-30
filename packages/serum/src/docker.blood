@@ -1,0 +1,165 @@
+/// Clients that stand for a Docker registry, the protocol `docker-v2`. `capillary.registry` has the endpoint that
+/// their users log in at.
+namespace serum
+
+const DOCKER: str = "docker-v2"
+const ALLOW_ALL: str = "docker-v2-allow-all-mapper"
+const DOCKER_INSTALLERS: [str; 3] = ["docker-v2-variable-override", "docker-v2-registry-config-file", "docker-v2-compose-yaml"]
+
+/// Whether clients and client scopes can have this protocol now.
+fn has_protocol(name: str) -> bool needs { aorta.Genome } { is_one_of(PROTOCOLS, name) || name == DOCKER && aorta.Genome.is_on(.Docker) }
+
+fn allow_all() -> plasma.ProtocolMapper { plasma.ProtocolMapper { name: .Some(ALLOW_ALL), protocol: .Some(DOCKER), protocol_mapper: .Some(ALLOW_ALL) } }
+
+/// The mappers of a new client. If nobody has said which, it gets those that every client starts with, whatever its
+/// protocol is. An empty list is an answer too.
+fn usual_mappers(sent: Option<Vec<plasma.ProtocolMapper>>) -> Vec<plasma.ProtocolMapper> needs { aorta.Genome } {
+    if sent is .Some(own) { return own.clone() }
+    if aorta.Genome.is_on(.Docker) { [allow_all()] } else { [] }
+}
+
+/// A client that turns into a registry gets the mapper of a new one, unless the request has mappers.
+fn welcome_registry(realm_id: str, client: plasma.Client, sent: plasma.Client) needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    if sent.protocol != .Some(DOCKER) || client.protocol == .Some(DOCKER) || sent.protocol_mappers.is_some() { return }
+    let mapper = allow_all()
+    if (client.protocol_mappers ?? []).any({ own => is_same_mapper(own, mapper) }) { return }
+    mapper.id = .Some(plasma.new_id()?)
+    mapper.config = .Some(std.BTreeMap.new())
+    marrow.mapper.create(realm_id, .Client(client.id.clone() ?? ""), mapper)?
+}
+
+// Files for the registry
+
+/// The words that YAML takes for something else than text.
+priv const YAML_WORDS: [str; 9] = ["true", "false", "yes", "no", "on", "off", "null", "y", "n"]
+
+priv fn is_plain(text: str) -> bool {
+    let bytes: [u8] = text
+    if bytes.is_empty() || !std.text.is_ascii_alpha(bytes[0]) || text.ends_with(":") || is_one_of(YAML_WORDS, std.text.ascii_lower_str(text)) { return false }
+    bytes.all({ b => std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.' || b == '~' || b == '/' || b == ':' || b == '@' || b == '%' || b == '+' || b == '=' })
+}
+
+/// A value for a YAML file, in quotes if it needs some. The registry reads its variables in the same way.
+priv fn in_yaml(text: str) -> str { if is_plain(text) { text.clone() } else { quoted(text) } }
+
+priv fn in_shell(text: str) -> str { if is_plain(text) { text.clone() } else { "'${in_yaml(text).replace("'", "'\\''")}'" } }
+
+/// Compose fills in what comes after a dollar sign.
+priv fn in_compose(text: str) -> str { if is_plain(text) { text.clone() } else { quoted(in_yaml(text)).replace("$$", "$$$$") } }
+
+/// What a registry has to know about the realm.
+struct Registry { client: str, issuer: str }
+
+fn Registry.login(r: Registry) -> str { "${r.issuer}/protocol/$DOCKER/auth" }
+
+fn Registry.settings(r: Registry) -> str {
+    "auth:\n  token:\n    realm: ${in_yaml(r.login())}\n    service: ${in_yaml(r.client)}\n    issuer: ${in_yaml(r.issuer)}\n"
+}
+
+fn Registry.variables(r: Registry) -> str {
+    let out = ""
+    for (name, value) in [("REALM", r.login()), ("SERVICE", r.client.clone()), ("ISSUER", r.issuer.clone())] { out.push("-e REGISTRY_AUTH_TOKEN_$name=${in_shell(value)} \\\n") }
+    out
+}
+
+fn Registry.compose(r: Registry) -> str {
+    """
+    services:
+      registry:
+        image: docker.io/library/registry:2
+        ports:
+          - 127.0.0.1:5000:5000
+        environment:
+          REGISTRY_STORAGE_FILESYSTEM_ROOTDIRECTORY: /data
+          REGISTRY_HTTP_TLS_CERTIFICATE: /opt/certs/localhost.crt
+          REGISTRY_HTTP_TLS_KEY: /opt/certs/localhost.key
+          REGISTRY_AUTH_TOKEN_REALM: ${in_compose(r.login())}
+          REGISTRY_AUTH_TOKEN_SERVICE: ${in_compose(r.client)}
+          REGISTRY_AUTH_TOKEN_ISSUER: ${in_compose(r.issuer)}
+          REGISTRY_AUTH_TOKEN_ROOTCERTBUNDLE: /opt/certs/localhost_trust_chain.pem
+        volumes:
+          - ./data:/data:z
+          - ./certs:/opt/certs:z
+    """
+}
+
+priv const COMPOSE_README: str = """
+    # A Docker registry for development
+
+    *NOTE:* Use this for development only, never in production.
+
+    ## Before you start
+
+    - Download the archive again whenever you change the client or the key of the realm.
+    - Start the Hemlock server with the feature `docker`, for example with `HEMLOCK_FEATURES=docker`.
+
+    ## Run it
+
+    Start the registry:
+
+        docker compose up
+
+    Then log in, and use it as any other registry:
+
+        docker login -u $$username localhost:5000
+
+        docker pull docker.io/library/alpine
+        docker tag docker.io/library/alpine localhost:5000/alpine
+        docker push localhost:5000/alpine
+
+    The user has to be in the realm of the client.
+    """
+
+/// The archive for Docker Compose. `certificate` and `key` are for the registry itself, and `realm` is the
+/// certificate of the realm, with which the registry checks tokens. All three are base64.
+fn Registry.bundle(r: Registry, certificate: str, key: str, realm: str) -> zip.Archive fails { Refusal } {
+    let archive = zip.Archive.new()
+    for (name, content) in [
+        ("docker-compose.yaml", r.compose()), ("data/.gitignore", "*"), ("certs/localhost.crt", framed("CERTIFICATE", certificate)), ("certs/localhost.key", framed("PRIVATE KEY", key)),
+        ("certs/localhost_trust_chain.pem", framed("CERTIFICATE", realm)), ("README.md", COMPOSE_README.clone()),
+    ] { archive.put("keycloak-docker-compose-yaml/$name", std.bytes.of_str(content), .Deflated) catch { _ => fail broken() } }
+    archive
+}
+
+/// The certificate of the key that signs the tokens for registries.
+priv fn realm_certificate(stay: hilum.Stay) -> str needs { Tools } fails { Refusal, sql.Error, clot.Error, stem.Refused } {
+    let niche = hilum.Memory.niche()
+    defer niche.close()
+    let ring = niche.ring_for(stay.estate.id, .Sig, "RS256")?
+    let found: Option<str> = ring.with { keys =>
+        let .Some(key) = keys.active(.Sig, "RS256", stem.key.wall_ms()) else { return .None }
+        if key.certificate is .Some(own) { .Some(own.to_base64()) } else { .None }
+    }
+    ring.release()
+    found ?? fail broken()
+}
+
+/// A new key for the registry, which nobody keeps here.
+priv fn compose_archive(stay: hilum.Stay, registry: Registry) -> zip.Archive needs { Tools } fails { Refusal, sql.Error, clot.Error, stem.Refused } {
+    let realm = realm_certificate(stay)?
+    let pair = clot.Thrombin.generate_rsa(2048)?
+    defer pair.wipe()
+    let certificate = clot.Certificate.self_signed(pair, stay.estate.name)?.to_base64()
+    let der = pair.to_pkcs8()
+    let key = std.enc.base64_str(der.expose_bytes(), .Standard)
+    der.wipe()
+    registry.bundle(certificate, key, realm)?
+}
+
+fn docker_installation(stay: hilum.Stay, client: plasma.Client, kind: str) -> aorta.Reply needs { Tools } fails { Refusal, sql.Error } {
+    let registry = Registry { client: client.client_id.clone() ?? "", issuer: stay.issuer() }
+    if kind == "docker-v2-compose-yaml" {
+        let archive = compose_archive(stay, registry) catch {
+            stem.Refused { .. } | clot.Error.NoEntropy | clot.Error.Fault | clot.Error.BadKey { .. } | clot.Error.BadSignature | clot.Error.BadToken { .. } | clot.Error.Undecryptable
+                | clot.Error.Unsupported { .. } | clot.Error.BadCredential { .. } => fail broken(),
+            problem => fail problem,
+        }
+        let reply = aorta.Reply.empty(200)
+        reply.media = "application/zip"
+        reply.body = .Bytes(archive.to_bytes())
+        return reply
+    }
+    let reply = aorta.Reply.text(200, if kind == "docker-v2-registry-config-file" { registry.settings() } else { registry.variables() })
+    reply.media = "text/plain"
+    reply
+}

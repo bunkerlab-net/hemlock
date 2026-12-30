@@ -4,7 +4,7 @@
 # the difference. Needs Docker, curl and jq.
 #
 # It writes providers.blood, broker_rows.blood, kinds.blood and inventory.blood in packages/serum/src. KEYCLOAK_URL names a running Keycloak to ask, whose
-# administrator is ASSAY_ADMIN_USER with ASSAY_ADMIN_PASSWORD. Without it, the script starts one.
+# administrator is ASSAY_ADMIN_USER with ASSAY_ADMIN_PASSWORD. It needs the features below. Without it, the script starts one.
 set -euo pipefail
 
 image=quay.io/keycloak/keycloak:26.8.4@sha256:d6fa62cdbf02f731d58ecc23d26dc90d3696a7bd839d6452189ad19b454bb165
@@ -28,7 +28,7 @@ if [ -z "$url" ]; then
     # The container's own time limit removes it if this script is killed.
     docker run --detach --rm --name "$name" --memory 1g --publish 127.0.0.1::8080 \
         --env KC_BOOTSTRAP_ADMIN_USERNAME="$user" --env KC_BOOTSTRAP_ADMIN_PASSWORD="$password" \
-        --entrypoint timeout "$image" 600 /opt/keycloak/bin/kc.sh start --db=dev-file --http-enabled=true --hostname-strict=false --features=instagram-broker,spiffe > /dev/null
+        --entrypoint timeout "$image" 600 /opt/keycloak/bin/kc.sh start --db=dev-file --http-enabled=true --hostname-strict=false --features=instagram-broker,spiffe,docker > /dev/null
     url="http://$(docker port "$name" 8080)"
     tries=0
     until curl --fail --silent --max-time 2 --output /dev/null "$url/realms/master"; do
@@ -131,13 +131,12 @@ echo "wrote packages/serum/src/broker_rows.blood"
 curl --fail --silent --show-error "$url/admin/serverinfo" --header "Authorization: Bearer $token" > "$work/info.json"
 jq --raw-output '.componentTypes | keys_unsorted[] as $type | select($type | test("^org.keycloak.(authentication|broker)[.]|[.]ProtocolMapper$") | not) | .[$type][] |
     select(.id != "java-keystore") | {type: $type, id, helpText, properties, metadata, clientProperties} | del(..| nulls) | [tojson] | @json' "$work/info.json" > "$work/sheets"
-# The protocol of Docker comes with its feature.
 for part in protocolMapperTypes builtinProtocolMappers clientInstallations; do
-    jq --raw-output --arg part "$part" '.[$part] | keys_unsorted[] as $protocol | select($protocol != "docker-v2") | .[$protocol][] | del(..| nulls) | [$protocol, tojson] | @json' "$work/info.json" > "$work/$part"
+    jq --raw-output --arg part "$part" '.[$part] | keys_unsorted[] as $protocol | .[$protocol][] | del(..| nulls) | [$protocol, tojson] | @json' "$work/info.json" > "$work/$part"
 done
 # The parts that a setting can name. What stores, caches and starts Keycloak itself has no counterpart here.
 jq --raw-output '.providers | keys[] as $spi | select($spi | test("^(social|identity_provider)$") | not) | .[$spi] as $own |
-    [$own.providers | keys[] | select(test("^(infinispan|quarkus|java-keystore|RSA1_5|noop|docker-.*|oid4.*|jwt-pre-auth-code-handler)$") | not)] as $all |
+    [$own.providers | keys[] | select(test("^(infinispan|quarkus|java-keystore|RSA1_5|noop|oid4.*|jwt-pre-auth-code-handler)$") | not)] as $all |
     select($spi == "eventsStore" or ($all | any(test("^(jpa|default|basic|legacy|disabled|freemarker|gzip|file|folder|jar|authorization|client-scope|deviceRepresentation|flat-classpath)$") | not))) |
     [$spi, ($own.internal | tostring), ($all | map(. + ($own.providers[.].order | if . == 0 then "" else "=\(.)" end)) | join(" "))] | @json' "$work/info.json" > "$work/parts"
 {

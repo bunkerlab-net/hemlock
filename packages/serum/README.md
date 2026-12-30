@@ -177,7 +177,7 @@ Use `/workflows` below the realm URL. List definitions with `GET`, create one wi
 ## What is not there yet
 
 - Users: links to a user store.
-- Clients: Java key stores under `certificates`, example SAML responses and Docker installation files.
+- Clients: Java key stores under `certificates`, and example SAML responses.
 - `serverinfo` does not describe the settings of component types and mappers.
 - keycloak-config-cli and `hemlock apply` also ask for components that store users.
 - A sector identifier URI of a pairwise mapper is checked for its form. Nobody reads the document behind it.
