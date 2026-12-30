@@ -66,6 +66,7 @@ trap 'exit 130' INT TERM
 
 start_keycloak() {
     containers+=("$(docker run -d --rm --memory 1g -p 127.0.0.1::8080 "${mail_ports[@]}" \
+        -v "$work/people/root.crt:/opt/people.crt:ro" -v "$work/people/lists:/opt/keycloak/conf/lists:ro" -e KC_TRUSTSTORE_PATHS=/opt/people.crt \
         -e KC_SPI_X509CERT_LOOKUP__PROVIDER=rfc9440 -e KC_BOOTSTRAP_ADMIN_USERNAME="$ASSAY_ADMIN_USER" -e KC_BOOTSTRAP_ADMIN_PASSWORD="$ASSAY_ADMIN_PASSWORD" \
         "$image" start --db=dev-file --http-enabled=true --hostname-strict=false --hostname-debug=true "${feature_flags[@]}")")
 }
@@ -116,8 +117,9 @@ start_directory() {
 
 start_hemlock() {
     # The port is not known yet, so the server takes its URL from the request, as Keycloak does here.
-    # Both servers take the certificate of a client from the header Client-Cert.
-    HEMLOCK_SPI_X509CERT_LOOKUP__PROVIDER=rfc9440 HEMLOCK_PROXY_HEADERS=xforwarded HEMLOCK_PROXY_TRUSTED_ADDRESSES=127.0.0.1 \
+    # Both servers take certificates from the header Client-Cert, and trust the same root for those of people.
+    HEMLOCK_TRUSTSTORE_PATHS=$work/people/root.crt HEMLOCK_CRL_DIR=$work/people \
+        HEMLOCK_SPI_X509CERT_LOOKUP__PROVIDER=rfc9440 HEMLOCK_PROXY_HEADERS=xforwarded HEMLOCK_PROXY_TRUSTED_ADDRESSES=127.0.0.1 \
         HEMLOCK_DB_URL="sqlite:$work/hemlock.db" HEMLOCK_HOSTNAME_STRICT=false HEMLOCK_HTTP_PORT=0 HEMLOCK_HTTP_MANAGEMENT_PORT=0 HEMLOCK_HOSTNAME_DEBUG=true \
         HEMLOCK_BOOTSTRAP_ADMIN_USERNAME=$ASSAY_ADMIN_USER HEMLOCK_BOOTSTRAP_ADMIN_PASSWORD=$ASSAY_ADMIN_PASSWORD \
         target/hemlock start 2>"$work/hemlock.log" &
@@ -141,6 +143,17 @@ scripts/heavy.sh blood build assay.main -o target/assay >&2
 if [ "$candidate" = hemlock ]; then
     scripts/heavy.sh blood build hemlock.main -o target/hemlock >&2
 fi
+
+# The root and the lists of the people with certificates.
+people=packages/clot/testdata/people.json
+mkdir -p "$work/people/lists"
+{
+    echo '-----BEGIN CERTIFICATE-----'
+    jq -r .people.root "$people" | fold -w 64
+    echo '-----END CERTIFICATE-----'
+} > "$work/people/root.crt"
+for list in $(jq -r '.lists | keys[]' "$people"); do jq -r --arg name "$list" '.lists[$name]' "$people" | base64 -d > "$work/people/lists/$list.crl"; done
+chmod -R a+rX "$work/people"
 
 start_keycloak
 if [ "$candidate" = keycloak ]; then start_keycloak; fi
