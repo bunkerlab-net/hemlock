@@ -1,0 +1,350 @@
+/// The realm that takes the damaged requests, who sends them, and what counts as a finding.
+namespace assay.challenge
+
+/// Everything that a request needs besides its own services.
+pub bundle Props = { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
+
+priv const REALM: str = "challenge"
+priv const BASE: str = "/admin/realms/challenge"
+/// No answer may take longer.
+priv const SLOW_NS: u64 = 2_000_000_000
+priv const JSON: str = "application/json"
+priv const FORM: str = "application/x-www-form-urlencoded"
+priv const GUARD: str = "/admin/realms/challenge/clients/client-guard/authz/resource-server"
+
+@derive(Copy, Eq, Show)
+pub enum Who { Nobody, Ada, Limited, Root, Guard }
+
+/// Where and with what the run goes.
+pub struct Setting {
+    pub port: u16,
+    pub management: u16,
+    pub smtp: u16,
+    pub password: str,
+    pub seed: u64,
+    /// How many of 1000 damaged settings are saved. Requests that save nothing are cheaper, so more of them go out.
+    pub share: u64,
+    pub shard: u64,
+    pub shards: u64,
+    /// Prints each request before it goes out.
+    pub trace: bool,
+}
+
+pub struct Ward {
+    pub setting: Setting,
+    pub rng: std.rand.Rng,
+    realm: str,
+    root: str,
+    ada: str,
+    limited: str,
+    guard: str,
+    /// Objects that were made after the import, by the name of the path parameter that finds them.
+    ids: Map<str, str>,
+    /// The addresses of everything that takes `PUT` with what `GET` answers.
+    objects: Vec<str>,
+    pub sent: u64,
+    /// By the first digit of the status, and 0 for no answer.
+    pub statuses: Vec<u64>,
+    pub findings: Vec<str>,
+    seen: std.Set<str>,
+    /// What the current requests are about, for a finding.
+    pub topic: str,
+    /// The round of the random part.
+    pub round: Option<u64>,
+    /// Endpoints that refused even the request without damage.
+    pub refused: Vec<str>,
+    pub slowest_ns: u64,
+    pub slowest: str,
+}
+
+pub fn Ward.new(move setting: Setting, realm: str) -> Ward {
+    let seed = setting.seed + setting.shard
+    Ward {
+        setting: move setting, rng: std.rand.seeded(seed), realm: realm.clone(), root: "", ada: "", limited: "", guard: "", ids: Map.new(), objects: [], sent: 0,
+        statuses: [0, 0, 0, 0, 0, 0], findings: [], seen: std.Set.new(), topic: "", round: .None, refused: [], slowest_ns: 0, slowest: "",
+    }
+}
+
+fn Ward.token(w: Ward, who: Who) -> str {
+    match who { .Nobody => "", .Ada => w.ada.clone(), .Limited => w.limited.clone(), .Root => w.root.clone(), .Guard => w.guard.clone() }
+}
+
+priv fn cut_text(text: str, most: u64) -> str {
+    if text.len() <= most { return text.clone() }
+    "${text[..text.floor_char_boundary(most)]}... (${text.len()} bytes)"
+}
+
+priv fn printable(text: str) -> str { std.json.encode(cut_text(text, 400)) }
+
+/// Notes something wrong once for each kind of place.
+pub fn Ward.report(mut w: Ward, what: str, s: Shot, answer: str = "") needs { Props } {
+    let place = cut_text(std.text.from_utf8_lossy(s.target), 300)
+    if !w.seen.insert("$what ${s.method} ${w.topic}") { return }
+    let line = "$what: ${s.method} $place [${w.topic}] ${s.kind} ${printable(std.text.from_utf8_lossy(s.body))}"
+    if !answer.is_empty() { line.push(" answers ${printable(answer)}") }
+    for (name, value) in s.headers { if name != "Authorization" { line.push(" $name: ${printable(value)}") } }
+    if w.round is .Some(round) { line.push(" with --seed ${w.setting.seed} --round $round") }
+    std.sys.Stdio.eprintln("FOUND $line")
+    w.findings.push(line)
+}
+
+/// Failures of something behind the server, and those that Keycloak answers with 500 too: a part of the address, and
+/// what the answer says.
+priv const TOLD: [(str, str); 9] = [
+    ("/protocol/saml", "SOAP-ENV:Fault"), ("/testSMTPConnection", "errorMessage"), ("-email", "Failed to send"), ("/evaluate", "Error while evaluating permissions"),
+    ("/ui-ext/sessions", "unknown_error"), ("/admin/realms/", "Failed to update realm"), ("/evaluate", "unknown_error"), ("/ext/ciba/auth", "server_error"),
+    ("/protocol/", "The pairwise subject mapper is not set up"),
+]
+
+priv fn is_told(s: Shot, answer: Answer) -> bool {
+    let target = std.text.from_utf8_lossy(s.target)
+    TOLD.any({ own => target.contains(own.0) && answer.body.contains(own.1) })
+}
+
+/// Sends a request and judges the answer.
+pub fn Ward.fire(mut w: Ward, port: u16, s: Shot) -> Answer needs { Props } {
+    if w.setting.trace { std.sys.Stdio.eprintln("${s.method} ${cut_text(std.text.from_utf8_lossy(s.target), 200)} [${w.topic}] ${printable(std.text.from_utf8_lossy(s.body))}") }
+    let answer = send(port, s)
+    w.sent += 1
+    w.statuses[std.num.min(answer.status / 100, 5)] += 1
+    if answer.took_ns > w.slowest_ns {
+        w.slowest_ns = answer.took_ns
+        w.slowest = "${s.method} ${cut_text(std.text.from_utf8_lossy(s.target), 120)} [${w.topic}]"
+    }
+    if answer.took_ns > SLOW_NS { w.report("an answer took ${answer.took_ns / 1_000_000} ms", s) }
+    if answer.status >= 500 && answer.status != 501 && !is_told(s, answer) { w.report("status ${answer.status}", s, answer.body) }
+    if answer.status == 0 {
+        if listens(w.setting.port) {
+            w.report("no answer", s)
+        } else {
+            w.report("THE SERVER ENDED", s)
+            for _ in 0..200 {
+                std.sys.Clock.sleep(std.time.millis(100))
+                if listens(w.setting.port) { break }
+            }
+            w.log_in()
+        }
+    }
+    answer
+}
+
+pub fn Ward.ask(mut w: Ward, who: Who, move s: Shot) -> Answer needs { Props } {
+    let token = w.token(who)
+    w.fire(w.setting.port, (move s).with_bearer(token))
+}
+
+priv fn Ward.create(mut w: Ward, path: str, body: str) -> str needs { Props } {
+    let wish = shot("POST", path).with_text(JSON, body)
+    let answer = w.ask(.Root, wish.clone())
+    // Without the object nothing about it is tried.
+    if !answer.is_good() && answer.status != 409 { w.report("the realm lacks ${cut_text(body, 60)}", wish, answer.body) }
+    let place = answer.header("location")
+    if place.is_empty() { return "" }
+    let parts = place.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+fn member(v: std.json.Value, name: str) -> str { if v.get_view(name) is .Some(own) { own.as_str() ?? own.encode() } else { "" } }
+
+fn parsed(text: str) -> std.json.Value { std.json.Value.parse(text) ?? .Null }
+
+pub fn Ward.read(mut w: Ward, path: str) -> std.json.Value needs { Props } {
+    let answer = w.ask(.Root, shot("GET", path))
+    if answer.is_good() { parsed(answer.body) } else { .Null }
+}
+
+pub fn form_of(pairs: Vec<(str, str)>) -> str { std.text.join(["${escaped(name)}=${escaped(value)}" for (name, value) in pairs], "&") }
+
+priv fn Ward.token_for(mut w: Ward, realm: str, pairs: Vec<(str, str)>) -> str needs { Props } {
+    member(parsed(w.fire(w.setting.port, shot("POST", "/realms/$realm/protocol/openid-connect/token").with_text(FORM, form_of(pairs))).body), "access_token")
+}
+
+fn password_form(username: str) -> Vec<(str, str)> {
+    [("grant_type", "password"), ("client_id", "web"), ("client_secret", "web-secret"), ("username", username.clone()), ("password", username.clone()), ("scope", "openid pay phone address")]
+}
+
+pub fn Ward.log_in(mut w: Ward) needs { Props } {
+    let mine = w.topic.clone()
+    w.topic = "log in"
+    w.root = w.token_for("master", [("grant_type", "password"), ("client_id", "admin-cli"), ("username", "admin"), ("password", w.setting.password.clone())])
+    w.ada = w.token_for(REALM, password_form("ada"))
+    w.limited = w.token_for(REALM, password_form("lim"))
+    w.guard = w.token_for(REALM, [("grant_type", "client_credentials"), ("client_id", "guard"), ("client_secret", "guard-secret")])
+    w.topic = mine
+}
+
+/// A value for a setting that keeps its owner working.
+priv fn default_of(property: std.json.Value) -> str {
+    let name = member(property, "name")
+    match name {
+        "claim.name" => return "claim-a",
+        "claim.value" | "attribute.value" => return "a",
+        "user.attribute" | "userAttribute" | "attribute" => return "level",
+        "attribute.nameformat" => return "Basic",
+        "included.client.audience" => return "web",
+        "included.custom.audience" => return "all",
+        "role" | "skipOtpRole" | "external.role" => return "reader",
+        "forceOtpRole" => return "absent",
+        "new.role.name" => return "web.reading",
+        "group" => return "/staff",
+        "enabled" | "active" => return "false",
+        "sectorIdentifierUri" => return "",
+        "customUserSearchFilter" | "groups.ldap.filter" | "roles.ldap.filter" => return "(cn=*)",
+        "editMode" => return "WRITABLE",
+        "is.binary.attribute" | "always.read.value.from.ldap" => return "true",
+        "connectionTimeout" | "readTimeout" => return "100",
+        "startTls" => return "false",
+        "vendor" => return "other",
+        "connectionUrl" => return "ldap://127.0.0.1:1",
+        "pattern" => return "[a-z]*",
+        "x509-cert-auth.regular-expression" => return "CN=(.*?)(?:,|$$)",
+        "timeZone" => return "Europe/Rome",
+        _ => {}
+    }
+    if property.get_view("defaultValue") is .Some(own) {
+        if own.as_str() is .Some(text) { return text }
+        if own.is_bool() || own.is_number() { return own.encode() }
+        if own.at_view(0) is .Some(first) { return first.as_str() ?? "a" }
+    }
+    if property.get_view("options") is .Some(options) && options.at_view(0) is .Some(first) { return first.as_str() ?? "a" }
+    match member(property, "type") { "boolean" => "true", "Integer" | "Number" => "1", "Map" => "[]", _ => "a" }
+}
+
+/// The settings of a provider as JSON: `"name":"value"`, or `"name":["value"]` for a component.
+priv fn config_of(kind: std.json.Value, is_list: bool) -> str {
+    let out: Vec<str> = []
+    if kind.get_view("properties") is .Some(all) {
+        for i in 0..all.len() {
+            let .Some(property) = all.at_view(i) else { continue }
+            let value = quoted(default_of(property))
+            out.push("${quoted(member(property, "name"))}:${if is_list { "[$value]" } else { value }}")
+        }
+    }
+    "{${std.text.join(out, ",")}}"
+}
+
+/// The settings of a user store that is not in use.
+priv fn off(config: str) -> str { "{\"enabled\":[\"false\"],${config[1..]}" }
+
+priv fn each(v: std.json.Value, name: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v.get_view(name) is .Some(all) { for i in 0..all.len() { if all.at_view(i) is .Some(own) { out.push(own.to_owned()) } } }
+    out
+}
+
+priv fn Ward.list(mut w: Ward, path: str, prefix: str, id: str) needs { Props } {
+    let all = w.read(path)
+    for i in 0..all.len() { if all.at_view(i) is .Some(own) { w.objects.push("$prefix/${escaped(member(own, id))}") } }
+}
+
+/// Deletes the realm and makes it again with one object of every kind that the server names.
+pub fn Ward.furnish(mut w: Ward) needs { Props } {
+    let mine = w.topic.clone()
+    w.topic = "prepare"
+    w.log_in()
+    // A damaged request can have made a realm with the same objects.
+    let realms = w.read("/admin/realms?briefRepresentation=true")
+    for i in 0..realms.len() {
+        let name = if realms.at_view(i) is .Some(own) { member(own, "realm") } else { "master" }
+        if name != "master" { let _ = w.ask(.Root, shot("DELETE", "/admin/realms/${escaped(name)}")) }
+    }
+    let make = shot("POST", "/admin/realms").with_text(JSON, w.realm)
+    let made = w.ask(.Root, make.clone())
+    if !made.is_good() { w.report("the realm cannot be made", make, made.body) }
+    w.objects = [BASE.clone(), "$BASE/events/config", "$BASE/users/profile", "$BASE/client-policies/policies", "$BASE/client-policies/profiles", GUARD.clone(),
+        "$BASE/users/user-ada", "$BASE/users/user-new", "$BASE/clients/client-web", "$BASE/clients/client-saml", "$BASE/clients/client-docker", "$BASE/clients/client-jot", "$BASE/clients/client-guard",
+        "$BASE/client-scopes/scope-1", "$BASE/roles/writer", "$BASE/roles-by-id/${member(w.read("$BASE/roles/reader"), "id")}", "$BASE/clients/client-web/roles/chief"]
+    let info = w.read("/admin/serverinfo")
+    let kinds = info.get_view("componentTypes") ?? std.json.Value.Null
+    if info.get_view("protocolMapperTypes") is .Some(all) {
+        for (protocol, client) in [("openid-connect", "client-web"), ("saml", "client-saml")] {
+            for kind in each(all, protocol) {
+                let id = member(kind, "id")
+                let _ = w.create("$BASE/clients/$client/protocol-mappers/models", "{\"name\":\"own $id\",\"protocol\":\"$protocol\",\"protocolMapper\":\"$id\",\"config\":${config_of(kind, false)}}")
+            }
+            w.list("$BASE/clients/$client/protocol-mappers/models", "$BASE/clients/$client/protocol-mappers/models", "id")
+        }
+    }
+    for (type, ids) in [("org.keycloak.keys.KeyProvider", ["hmac-generated", "aes-generated", "ecdsa-generated", "eddsa-generated", "ecdh-generated"]), ("org.keycloak.storage.UserStorageProvider", ["ldap", "kerberos", "", "", ""])] {
+        for kind in each(kinds, type) {
+            let id = member(kind, "id")
+            if !ids.any({ own => own == id }) { continue }
+            let made = w.create("$BASE/components", "{\"name\":\"own $id\",\"providerType\":\"$type\",\"providerId\":\"$id\",\"parentId\":\"$REALM\",\"config\":${off(config_of(kind, true))}}")
+            if id == "ldap" { w.ids.insert("ldap", made) }
+        }
+    }
+    // Every name that nobody has would wait for a directory that is not there.
+    let store = w.ids.lookup("ldap") ?? ""
+    for kind in each(kinds, "org.keycloak.storage.ldap.mappers.LDAPStorageMapper") {
+        let id = member(kind, "id")
+        let made = w.create("$BASE/components", "{\"name\":\"own $id\",\"providerType\":\"org.keycloak.storage.ldap.mappers.LDAPStorageMapper\",\"providerId\":\"$id\",\"parentId\":\"$store\",\"config\":${config_of(kind, true)}}")
+        w.ids.insert("ldap-mapper", made)
+    }
+    w.ids.insert("scope-mapper-1", "scope-mapper-1")
+    w.list("$BASE/components", "$BASE/components", "id")
+    w.ids.insert("flow", w.create("$BASE/authentication/flows", r#"{"alias":"all steps","providerId":"basic-flow","topLevel":true,"builtIn":false}"#))
+    for kind in each(kinds, "org.keycloak.authentication.Authenticator") {
+        let made = w.create("$BASE/authentication/flows/all%20steps/executions/execution", "{\"provider\":${quoted(member(kind, "id"))}}")
+        w.ids.insert("step", made.clone())
+        if each(kind, "properties").is_empty() { continue }
+        let config = w.create("$BASE/authentication/executions/$made/config", "{\"alias\":${quoted(member(kind, "id"))},\"config\":${config_of(kind, false)}}")
+        w.ids.insert("step-config", config.clone())
+        w.objects.push("$BASE/authentication/config/$config")
+    }
+    w.objects.push("$BASE/authentication/flows/${w.ids.lookup("flow") ?? ""}")
+    for alias in ["VERIFY_EMAIL", "UPDATE_PASSWORD", "CONFIGURE_TOTP", "UPDATE_EMAIL"] {
+        w.objects.push("$BASE/authentication/required-actions/$alias")
+        w.objects.push("$BASE/authentication/required-actions/$alias/config")
+    }
+    for alias in ["other", "partner", "google", "github"] { w.objects.push("$BASE/identity-provider/instances/$alias") }
+    for kind in each(kinds, "org.keycloak.broker.provider.IdentityProviderMapper") {
+        let id = member(kind, "id")
+        let alias = if id.starts_with("saml") { "partner" } else if id.starts_with("google") { "google" } else if id.starts_with("github") { "github" } else { "other" }
+        let made = w.create("$BASE/identity-provider/instances/$alias/mappers", "{\"name\":\"own $id\",\"identityProviderAlias\":\"$alias\",\"identityProviderMapper\":\"$id\",\"config\":${config_of(kind, false)}}")
+        if made.is_empty() { continue }
+        if alias == "other" { w.ids.insert("broker-mapper", made.clone()) }
+        w.objects.push("$BASE/identity-provider/instances/$alias/mappers/$made")
+    }
+    w.list("$GUARD/resource", "$GUARD/resource", "_id")
+    w.list("$GUARD/scope", "$GUARD/scope", "id")
+    let policies = w.read("$GUARD/policy?max=100")
+    for i in 0..policies.len() {
+        if policies.at_view(i) is .Some(own) {
+            let kind = member(own, "type")
+            w.objects.push("$GUARD/${if kind == "resource" || kind == "scope" { "permission" } else { "policy" }}/$kind/${member(own, "id")}")
+        }
+    }
+    let company = w.create("$BASE/organizations", r#"{"name":"Company","alias":"company","enabled":true,"description":"All","redirectUrl":"http://web.test/a","domains":[{"name":"company.test","verified":true}],"attributes":{"size":["1"]}}"#)
+    w.ids.insert("organization", company.clone())
+    w.objects.push("$BASE/organizations/$company")
+    let _ = w.ask(.Root, shot("POST", "$BASE/organizations/$company/members").with_text(JSON, "user-ada"))
+    let _ = w.ask(.Root, shot("POST", "$BASE/organizations/$company/identity-providers").with_text(JSON, "google"))
+    w.ids.insert("organization-group", w.create("$BASE/organizations/$company/groups", r#"{"name":"board","attributes":{"a":["b"]}}"#))
+    let _ = w.ask(.Root, shot("POST", "$BASE/organizations/$company/members/invite-user").with_text(FORM, "email=guest@company.test&firstName=G&lastName=H"))
+    let invitations = w.read("$BASE/organizations/$company/invitations")
+    if invitations.at_view(0) is .Some(own) { w.ids.insert("invitation", member(own, "id")) }
+    let workflow = w.create("$BASE/workflows", r#"{"name":"Welcome","on":"user-created","if":"has-user-attribute(level:3)","concurrency":{"restart-in-progress":"true"},"schedule":{"after":"1d","batch-size":10},"steps":[
+        {"uses":"set-user-attribute","with":{"colour":["red","blue"]}},{"uses":"notify-user","after":"1s","with":{"subject":"Hello","message":"To {0}"}},{"uses":"join-group","with":{"group":"/staff"}},{"uses":"grant-role","with":{"role":"reader"}},{"uses":"add-required-action","after":"1d","with":{"action":"UPDATE_PASSWORD"}},{"uses":"disable-user","after":"30d"}]}"#)
+    w.ids.insert("workflow", workflow.clone())
+    w.objects.push("$BASE/workflows/$workflow")
+    let groups = w.read("$BASE/groups?briefRepresentation=false&search=staff")
+    if groups.at_view(0) is .Some(own) { w.ids.insert("group", member(own, "id")) }
+    w.objects.push("$BASE/groups/${w.ids.lookup("group") ?? ""}")
+    w.objects.push("$BASE/organizations/$company/groups/${w.ids.lookup("organization-group") ?? ""}")
+    w.ids.insert("role", member(w.read("$BASE/roles/reader"), "id"))
+    w.ids.insert("initial", member(parsed(w.ask(.Root, shot("POST", "$BASE/clients-initial-access").with_text(JSON, r#"{"count":5,"expiration":0}"#)).body), "id"))
+    let _ = w.ask(.Root, shot("POST", "$BASE/users/user-ada/federated-identity/other").with_text(JSON, r#"{"identityProvider":"other","userId":"a","userName":"a"}"#))
+    w.log_in()
+    w.topic = mine
+}
+
+/// Makes the realm again if one of its objects is not as it was.
+pub fn Ward.mend(mut w: Ward) needs { Props } {
+    let mine = w.topic.clone()
+    w.topic = "look after the realm"
+    let is_whole = w.read("/admin/realms/$REALM/users/user-ada").is_object()
+    for path in w.objects.clone() { if is_whole && !w.ask(.Root, shot("GET", path)).is_good() { is_whole = false } }
+    for who in [Who.Ada, .Limited] { if is_whole && !w.ask(who, shot("GET", "/realms/$REALM/protocol/openid-connect/userinfo")).is_good() { is_whole = false } }
+    w.topic = mine
+    if !is_whole { w.furnish() }
+}

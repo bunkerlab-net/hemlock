@@ -1,0 +1,185 @@
+/// Requests byte by byte, because an HTTP client refuses to send a damaged one.
+namespace assay.challenge
+
+/// The most of an answer that is read.
+priv const ANSWER_LIMIT: u64 = 64 * 1024 * 1024
+/// How long an answer may take before the connection counts as dead.
+priv const PATIENCE_NS: u64 = 30_000_000_000
+
+pub struct Shot {
+    pub method: str,
+    /// Everything between the method and the version, as it is sent.
+    pub target: Vec<u8>,
+    pub headers: Vec<(str, str)> = [],
+    pub kind: str = "",
+    pub body: Vec<u8> = [],
+}
+
+pub fn shot(method: str, target: str) -> Shot { Shot { method: method.clone(), target: std.bytes.of_str(target) } }
+
+pub fn Shot.with_header(move s: Shot, name: str, value: str) -> Shot {
+    s.headers.push((name.clone(), value.clone()))
+    s
+}
+
+pub fn Shot.with_bearer(move s: Shot, token: str) -> Shot { if token.is_empty() { s } else { s.with_header("Authorization", "Bearer $token") } }
+
+pub fn Shot.with_body(move s: Shot, kind: str, move body: Vec<u8>) -> Shot {
+    s.kind = kind.clone()
+    s.body = move body
+    s
+}
+
+pub fn Shot.with_text(move s: Shot, kind: str, body: str) -> Shot { s.with_body(kind, std.bytes.of_str(body)) }
+
+pub struct Answer {
+    /// 0 when no answer came.
+    pub status: u64,
+    pub head: str,
+    pub body: str,
+    pub took_ns: u64,
+}
+
+/// The first header of this name in lowercase.
+pub fn Answer.header(a: Answer, name: str) -> str {
+    for line in a.head.split("\r\n") {
+        let colon = line.find(":") ?? continue
+        if std.text.ascii_lower_str(line[..colon].clone()) == name { return line[colon + 1..].trim().clone() }
+    }
+    ""
+}
+
+pub fn Answer.is_good(a: Answer) -> bool { a.status >= 200 && a.status < 300 }
+
+/// What a browser keeps of the answers: names and values.
+pub fn Answer.cookies(a: Answer, mut jar: Vec<(str, str)>) {
+    for line in a.head.split("\r\n") {
+        let colon = line.find(":") ?? continue
+        if std.text.ascii_lower_str(line[..colon].clone()) != "set-cookie" { continue }
+        let pair = line[colon + 1..].trim()
+        let end = pair.find(";") ?? pair.len()
+        let equals = pair.find("=") ?? continue
+        if equals > end { continue }
+        let name = pair[..equals].clone()
+        jar.retain { own => own.0 != name }
+        if end > equals + 1 { jar.push((move name, pair[equals + 1..end].clone())) }
+    }
+}
+
+pub fn cookie_line(jar: Vec<(str, str)>) -> str { std.text.join(["$name=$value" for (name, value) in jar], "; ") }
+
+priv fn Shot.bytes(s: Shot) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(s.body.len() + 1024)
+    out.push_str("${s.method} ")
+    out.push_bytes(s.target)
+    out.push_str(" HTTP/1.1\r\nConnection: close\r\n")
+    let has_host = false
+    for (name, value) in s.headers {
+        if name == "Host" { has_host = true }
+        out.push_str("$name: $value\r\n")
+    }
+    if !has_host { out.push_str("Host: 127.0.0.1\r\n") }
+    if !s.kind.is_empty() { out.push_str("Content-Type: ${s.kind}\r\n") }
+    if !s.body.is_empty() || (s.method != "GET" && s.method != "DELETE") { out.push_str("Content-Length: ${s.body.len()}\r\n") }
+    out.push_str("\r\n")
+    out.push_bytes(s.body)
+    out
+}
+
+priv fn answer_of(rx: std.bytes.Bytes, took_ns: u64) -> Answer {
+    let bytes = rx.view_of()
+    let end = std.bytes.find(bytes, 0, bytes.len(), b"\r\n\r\n")
+    if end == bytes.len() || end < 12 { return Answer { status: 0, head: "", body: "", took_ns } }
+    let head = std.text.from_utf8_lossy(bytes[..end])
+    let status = std.num.parse_u64(std.text.from_utf8_lossy(bytes[9..12])) ?? 0
+    Answer { status, head: move head, body: std.text.from_utf8_lossy(bytes[end + 4..]), took_ns }
+}
+
+/// Sends one request on a connection of its own and reads until the server closes it.
+pub fn send(port: u16, s: Shot) -> Answer needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let none = Answer { status: 0, head: "", body: "", took_ns: 0 }
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.parse("127.0.0.1") ?? return none, port)
+    let start = std.sys.Clock.now()
+    let .Ok(fd) = try std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 5, nsec: 0 })) else { return none }
+    defer std.sys.Net.close_quiet(move fd)
+    let .Ok(poller) = try std.sys.Poll.open() else { return none }
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    if (try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))).is_err() { return none }
+    // A server that refuses a long body answers and closes before it has read everything.
+    let sent = try std.sys.Net.send(fd, s.bytes().view_of())
+    let rx = std.bytes.Bytes.with_capacity(16_384)
+    let events: Vec<std.sys.PollEvent> = []
+    while rx.len() < ANSWER_LIMIT {
+        if (std.sys.Poll.wait(mut poller, mut events, .Some(PATIENCE_NS)) ?? 0) == 0 { break }
+        let got = std.sys.Net.recv_upto(fd, mut rx, 65_536) ?? 0
+        if got == 0 { break }
+    }
+    if rx.is_empty() && sent.is_err() { return none }
+    answer_of(rx, std.sys.Clock.now().saturating_sub(start))
+}
+
+/// Whether anybody listens at the port.
+pub fn listens(port: u16) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } { send(port, shot("GET", "/lb-check")).status > 0 }
+
+/// Takes the mails of the server and forgets them.
+pub struct Sink {
+    listener: std.os.Fd,
+    pub port: u16,
+    over: std.sync.Atomic<bool>,
+}
+
+pub fn Sink.open() -> Sink needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    errdefer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    Sink { listener: move listener, port, over: std.sync.Atomic.new(false) }
+}
+
+pub fn Sink.close(move s: Sink) needs { std.sys.Net } {
+    let Sink { listener, .. } = move s
+    std.sys.Net.close_quiet(move listener)
+}
+
+pub fn Sink.stop(s: Sink) { s.over.store(true, .Release) }
+
+/// Waits a moment for something to read.
+priv fn is_ready(mut poller: std.sys.Poller, mut events: Vec<std.sys.PollEvent>) -> bool needs { std.sys.Poll } { (std.sys.Poll.wait(mut poller, mut events, .Some(50_000_000)) ?? 0) > 0 }
+
+/// One conversation after the other, until it is told to stop.
+pub fn Sink.serve(s: Sink) needs { std.sys.Net, std.sys.Poll } {
+    let .Ok(poller) = try std.sys.Poll.open() else { return }
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register_fd(mut poller, s.listener.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable)) ?? return
+    let events: Vec<std.sys.PollEvent> = []
+    while !s.over.load(.Acquire) {
+        if !is_ready(mut poller, mut events) { continue }
+        let .Ok(fd) = try std.sys.Net.accept(s.listener) else { continue }
+        defer std.sys.Net.close_quiet(move fd)
+        s.converse(fd)
+    }
+}
+
+priv fn Sink.converse(s: Sink, fd: std.os.Fd) needs { std.sys.Net, std.sys.Poll } {
+    let .Ok(poller) = try std.sys.Poll.open() else { return }
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable)) ?? return
+    let events: Vec<std.sys.PollEvent> = []
+    let rx = std.bytes.Bytes.new()
+    std.sys.Net.send(fd, "220 sink\r\n") ?? return
+    let is_letter = false
+    let quiet: u64 = 0
+    while quiet < 40 && !s.over.load(.Acquire) {
+        if !is_ready(mut poller, mut events) { quiet += 1; continue }
+        quiet = 0
+        if (std.sys.Net.recv_upto(fd, mut rx, 65_536) ?? 0) == 0 { return }
+        while true {
+            let end = std.bytes.find(rx.view_of(), 0, rx.len(), if is_letter { "\r\n.\r\n" } else { "\r\n" })
+            if end == rx.len() { break }
+            let line = std.text.from_utf8_lossy(rx.view_of()[..end])
+            rx.consume(end + if is_letter { 5 } else { 2 })
+            let answer = if is_letter { "250 taken\r\n" } else if line.starts_with("DATA") { "354 go on\r\n" } else { "250 fine\r\n" }
+            is_letter = !is_letter && line.starts_with("DATA")
+            std.sys.Net.send(fd, answer) ?? return
+        }
+    }
+}
