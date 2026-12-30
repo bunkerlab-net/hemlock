@@ -130,7 +130,20 @@ priv fn Bank.join(b: Bank, request: Request, controls: [Control], until: u64) ->
     for i in 0..count {
         let now = lumen.now_ns()
         match move try b.join_one(b.donor.endpoints[i], request, controls, now + until.saturating_sub(now) / (count - i)) {
-            .Ok(joined) => return move joined,
+            .Ok(joined) => {
+                let (shunt, reply) = move joined
+                let visited: Vec<str> = []
+                loop {
+                    if !b.donor.referrals { return (move shunt, move reply) }
+                    let .Bind(outcome) = reply.op else { return (move shunt, move reply) }
+                    if outcome.code != .Referral { return (move shunt, move reply) }
+                    shunt.close()
+                    let endpoint = b.donor.choose(outcome.referrals, mut visited)?.for_operation(request)?
+                    let (next, bound) = b.join_one(endpoint, request, controls, until)?
+                    shunt = move next
+                    reply = move bound
+                }
+            }
             .Err(fault) => {
                 let busy = fault.code() == .Some(.Busy) || fault.code() == .Some(.Unavailable)
                 if !busy && !fault.is_outage() { fail fault }
@@ -241,6 +254,32 @@ priv fn Bank.drop_expired(b: Bank) needs { Supply } {
 /// The controls of every operation.
 priv fn Bank.controls(b: Bank) -> Vec<Control> { if b.donor.referrals { [] } else { [Control.manage_dsa_it()] } }
 
+/// A referred connection is used for this operation only. Never put it back into the pool.
+priv fn Bank.referred(b: Bank, endpoint: Endpoint, until: u64) -> Shunt needs { Supply } fails { Error } {
+    let bind: Request = if b.donor.login is .Some(login) { .Bind { credential: login.clone() } } else { .BindAnonymously }
+    let (shunt, reply) = b.join_one(endpoint, bind, [], until) catch { fault => fail login_fault(fault) }
+    if (try reply.settle(bind)) is .Err(fault) { shunt.close(); fail login_fault(fault) }
+    move shunt
+}
+
+priv fn Bank.settle(b: Bank, request: Request, controls: [Control], move reply: Reply, until: u64) -> (Outcome, Reply) needs { Supply } fails { Error } {
+    let visited: Vec<str> = []
+    loop {
+        match try reply.settle(request) {
+            .Ok(outcome) => return (outcome, move reply),
+            .Err(.Refused { outcome }) if b.donor.referrals && outcome.code == .Referral => {
+                let endpoint = b.donor.choose(outcome.referrals, mut visited)?.for_operation(request)?
+                let shunt = b.referred(endpoint, until)?
+                let next = try shunt.ask(request, controls, until)
+                shunt.close()
+                reply = match move next { .Ok(answer) => move answer, .Err(fault) => fail fault }
+            }
+            .Err(fault) => fail fault,
+        }
+    }
+}
+
+
 /// Sends one request and checks its reply.
 ///
 /// A connection that was used before may turn out to be closed. The request is then sent once more on
@@ -254,7 +293,7 @@ priv fn Bank.ask(b: Bank, request: Request, controls: [Control]) -> (Outcome, Re
         let reused = loan.reused
         b.take_back(move loan)
         match move answer {
-            .Ok(reply) => return (reply.settle(request)?, move reply),
+            .Ok(reply) => return b.settle(request, controls, move reply, until)?,
             .Err(fault) => if !(harmless && reused && fault is .Dropped { .. }) { fail fault },
         }
         continue(true)
@@ -314,8 +353,8 @@ priv fn Bank.search_until(b: Bank, move search: Search, until: u64) -> Harvest n
         b.take_back(move loan)
         match move answer {
             .Ok(sheaf) => {
-                let Sheaf { harvest, .. } = move sheaf
-                return move harvest
+                let visited: Vec<str> = []
+                return b.collect(request, move sheaf, mut room, mut visited, until)?
             }
             .Err(fault) => if !(reused && fault is .Dropped { .. }) { fail fault },
         }
@@ -323,17 +362,38 @@ priv fn Bank.search_until(b: Bank, move search: Search, until: u64) -> Harvest n
     }
 }
 
+priv fn Bank.collect(b: Bank, request: Request, move sheaf: Sheaf, mut room: u64, mut visited: Vec<str>, until: u64) -> Harvest needs { Supply } fails { Error } {
+    let Sheaf { harvest, links, .. } = move sheaf
+    if links.is_empty() { return move harvest }
+    let .Search { search } = request else { fail refused_referral() }
+    for alternatives in links {
+        let link = b.donor.choose(alternatives, mut visited)?
+        let next = search.clone()
+        if link.base is .Some(dn) { next.base = dn.clone() }
+        if link.scope is .Some(scope) { next.scope = scope }
+        let next_request: Request = .Search { search: move next }
+        let shunt = b.referred(link.endpoint, until)?
+        let answer = try shunt.search(next_request, [], mut room, until)
+        shunt.close()
+        let part = match move answer { .Ok(value) => move value, .Err(fault) => fail fault }
+        let Harvest { entries, cut_short } = b.collect(next_request, move part, mut room, mut visited, until)?
+        harvest.entries.append_move(move entries)
+        harvest.cut_short = harvest.cut_short || cut_short
+    }
+    move harvest
+}
+
+
 /// Runs a search in pages of `page` entries and returns them all. Together they may have as many bytes as one
 /// answer.
 pub fn Bank.search_all(b: Bank, move search: Search, page: u32) -> Harvest needs { Supply } fails { Error } {
     let drip = b.start_drip(move search, page)?
-    let all = Harvest { entries: [], references: [], cut_short: false }
+    let all = Harvest { entries: [], cut_short: false }
     let result: Result<(), Error> = try {
         while b.turn_page(mut drip)? is .Some(more) {
-            let Harvest { entries, references, cut_short } = more
+            let Harvest { entries, cut_short } = more
             all.entries.append_move(move entries)
-            all.references.append_move(move references)
-            all.cut_short = cut_short
+            all.cut_short = all.cut_short || cut_short
         }
         .Ok(())
     } catch { fault => .Err(fault) }
@@ -377,7 +437,6 @@ priv fn Bank.turn_page(b: Bank, mut d: Drip) -> Option<Harvest> needs { Supply }
         d.loan.reused = false
         answer = try d.loan.shunt.search(d.request, controls, mut d.room, until)
     }
-    d.patience_ns = until.saturating_sub(lumen.now_ns())
     d.started = true
     match move answer {
         .Err(fault) => {
@@ -385,7 +444,10 @@ priv fn Bank.turn_page(b: Bank, mut d: Drip) -> Option<Harvest> needs { Supply }
             fail fault
         }
         .Ok(sheaf) => {
-            let Sheaf { harvest, cookie } = move sheaf
+            let cookie = sheaf.cookie.clone()
+            let visited: Vec<str> = []
+            let harvest = b.collect(d.request, move sheaf, mut d.room, mut visited, until)?
+            d.patience_ns = until.saturating_sub(lumen.now_ns())
             d.empty_pages = if harvest.entries.is_empty() { d.empty_pages + 1 } else { 0 }
             match move cookie {
                 .Some(next) if !harvest.cut_short => d.cookie = next,

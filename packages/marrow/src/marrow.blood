@@ -7,6 +7,18 @@ namespace marrow
 /// The advisory lock that a migrating replica holds: `hemlock` in ASCII.
 const MIGRATION_LOCK: i64 = 0x68_65_6d_6c_6f_63_6b
 
+@derive(Copy, Eq, Show)
+pub struct Setup {
+    pub ms: u64 = 1_800_000,
+    pub lock_ms: u64 = 1_800_000,
+    pub initialize: bool = true,
+    pub update: bool = true,
+}
+
+pub fn Setup.budget(s: Setup) -> Budget { Budget { ms: s.ms, reply_ms: s.ms } }
+
+pub fn Setup.migration(s: Setup) -> Budget { Budget { ms: s.ms, lock_ms: s.lock_ms } }
+
 /// Applies the pending migrations and returns how many there were.
 ///
 /// On PostgreSQL one replica does this at a time, and the others wait here. The lock and all
@@ -15,22 +27,45 @@ const MIGRATION_LOCK: i64 = 0x68_65_6d_6c_6f_63_6b
 /// Waiting for the lock or building an index can take longer than any sensible limit on a database
 /// reply, so do not call this under [[Tourniquet.Net]] or [[Tourniquet.Poll]]. Connections keep the
 /// limit they were opened with, so use a pool that no request shares.
-pub fn migrate() -> u64 needs { sql.Db } fails { sql.Error } { migrate_to(migrations())? }
+pub fn migrate(setup: Setup = Setup {}) -> u64 needs { sql.Db } fails { sql.Error } { migrate_to(migrations(), setup)? }
 
 /// [[migrate]] on a connection of its own that no socket limit applies to, as long as the caller
 /// provides no tourniquet. Use this at startup, before the pool that serves requests exists.
-pub fn migrate_postgres(url: str) -> u64
+pub fn migrate_postgres(url: str, setup: Setup = Setup {}) -> u64
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
     fails { sql.Error }
 {
     let pool = sql.pg.Pool.open_url(url)?
     defer pool.close()
-    provide { sql.pg.Pooled(pool) } { migrate()? }
+    provide { sql.pg.Pooled(pool) } { migrate_pg_steps(migrations(), setup)? }
 }
 
-fn migrate_to(steps: Vec<sql.Migration>) -> u64 needs { sql.Db } fails { sql.Error } {
+fn migrate_pg_steps(steps: Vec<sql.Migration>, setup: Setup) -> u64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let until = setup.budget().deadline()
+    migrate_to(steps, setup) catch { problem => { let _ = remaining(until)?; fail problem } }
+}
+
+fn migrate_to(steps: Vec<sql.Migration>, setup: Setup = Setup {}) -> u64 needs { sql.Db } fails { sql.Error } {
     sql.tx_write(|mut tx: sql.Tx| -> u64 {
-        if sql.Db.dialect() is .Postgres { let _ = tx.exec(sql"SELECT pg_advisory_xact_lock($MIGRATION_LOCK)")? }
+        if sql.Db.dialect() is .Postgres {
+            transaction_limit(tx.id(), setup.ms)?
+            let _ = sql.Db.run(.In(tx.id()), .Exec, "SET LOCAL lock_timeout = ${setup.lock_ms}", [], 0)?
+            let _ = tx.exec(sql"SELECT pg_advisory_xact_lock($MIGRATION_LOCK)") catch { _ => fail sql.Error.Timeout }
+            let _ = tx.exec(sql"SET LOCAL lock_timeout = DEFAULT")?
+        }
+        if !setup.update {
+            let present = if sql.Db.dialect() is .Postgres {
+                tx.scalar<i64>(sql"SELECT CASE WHEN to_regclass('schema_migrations') IS NULL THEN 0 ELSE 1 END")?
+            } else { tx.scalar<i64>(sql"SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'")? }
+            let applied = if present == 0 { 0i64 } else { tx.scalar<i64>(sql"SELECT COUNT(*) FROM schema_migrations")? }
+            if !(applied == 0 && setup.initialize) {
+                if present == 0 { fail sql.Error.Usage }
+                for step in steps {
+                    let seen = tx.scalar<i64>(sql"SELECT COUNT(*) FROM schema_migrations WHERE version = ${step.version}")?
+                    if seen == 0 { fail sql.Error.Usage }
+                }
+            }
+        }
         provide { sql.InTx(tx.id()) } { sql.migrate(steps)? }
     })?
 }

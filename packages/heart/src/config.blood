@@ -15,6 +15,7 @@ pub struct Config {
     /// The longest wait for one PostgreSQL reply. A slower query fails and its connection closes.
     pub db_read_timeout_ms: u64,
     pub genotype: aorta.Genotype,
+    pub security_name: str,
     pub site: aorta.Site,
     /// Where a proxy puts the certificates of clients.
     pub desk: vein.passport.Desk,
@@ -37,7 +38,10 @@ pub struct Config {
     pub management_root: str,
     pub health_enabled: bool,
     pub metrics_enabled: bool,
+    pub schedule: Schedule,
     pub openapi_enabled: bool,
+    pub realm_cache: u64,
+    pub openapi_ui_enabled: bool,
     /// The first administrator, for a database without a master realm.
     pub founding: Founding,
     pub event_meter: pulse.EventMeter,
@@ -102,9 +106,15 @@ pub fn settings() -> Vec<Setting> {
         Setting { name: "HEMLOCK_HTTP_MANAGEMENT_HOST", help: "IPv4 address of the management listener", fallback: .Some("HEMLOCK_HTTP_HOST") },
         Setting { name: "HEMLOCK_HTTP_MANAGEMENT_PORT", help: "Private port for health and metrics", fallback: .Some("9000") },
         Setting { name: "HEMLOCK_HTTP_MANAGEMENT_RELATIVE_PATH", help: "Path prefix on the management port", fallback: .Some("HEMLOCK_HTTP_RELATIVE_PATH") },
+        Setting { name: "HEMLOCK_SPI_WORKFLOW__DEFAULT__STEP_RUNNER_TASK_INTERVAL", help: "Time between the turns of workflow steps that wait, such as 12h. Without it and a start time, each runs when it is due" },
+        Setting { name: "HEMLOCK_SPI_WORKFLOW__DEFAULT__STEP_RUNNER_TASK_START_TIME", help: "Time of one turn in UTC, HH:mm or HH:mm:ss. The interval is 12h without a setting of its own" },
+        Setting { name: "HEMLOCK_SPI_GROUP__JPA__ESCAPE_SLASHES_IN_GROUP_PATH", help: "Escape slashes in group names when building group paths", fallback: .Some("false") },
         Setting { name: "HEMLOCK_HEALTH_ENABLED", help: "Serve the health probes on the management port", fallback: .Some("true") },
+        Setting { name: "HEMLOCK_SPI_SECURITY_PROFILE__DEFAULT__NAME", help: "Security profile in conf, without .json", fallback: .Some("none-security-profile") },
         Setting { name: "HEMLOCK_METRICS_ENABLED", help: "Serve /metrics on the management port", fallback: .Some("true") },
+        Setting { name: "HEMLOCK_CACHE_EMBEDDED_REALMS_MAX_COUNT", help: "Most realm configurations in memory on this replica. Zero disables the cache", fallback: .Some("4096") },
         Setting { name: "HEMLOCK_OPENAPI_ENABLED", help: "Serve the OpenAPI document on the management port. Needs the feature openapi", fallback: .Some("false") },
+        Setting { name: "HEMLOCK_OPENAPI_UI_ENABLED", help: "Show the API reference at /openapi/ui on the management port. Needs HEMLOCK_OPENAPI_ENABLED", fallback: .Some("false") },
         Setting { name: "HEMLOCK_PROXY_HEADERS", help: "Headers of a reverse proxy to believe: forwarded or xforwarded" },
         Setting { name: "HEMLOCK_PROXY_TRUSTED_ADDRESSES", help: "Addresses and CIDR blocks of the proxies to believe", fallback: .Some("all") },
         Setting { name: "HEMLOCK_PROXY_PROTOCOL_ENABLED", help: "Read the client address from the PROXY protocol", fallback: .Some("false") },
@@ -133,6 +143,9 @@ pub fn settings() -> Vec<Setting> {
         Setting { name: "HEMLOCK_SHUTDOWN_TIMEOUT_MS", help: "How long open requests may take to finish at shutdown", fallback: .Some("20000") },
     ]
     for s in database_settings() { all.push(s.clone()) }
+    for s in authentication_settings() { all.push(s.clone()) }
+    for s in transaction_settings() { all.push(s.clone()) }
+    for s in provider_settings() { all.push(s.clone()) }
     for s in telemetry_settings() { all.push(s.clone()) }
     for s in outbound_settings() { all.push(s.clone()) }
     for s in lookup_settings() { all.push(s.clone()) }
@@ -287,6 +300,7 @@ priv fn read_site() -> aorta.Site needs { std.sys.Env } fails { Arrest, aorta.Re
         }
     }
     aorta.Site {
+        providers: read_providers()?,
         hostname: aorta.Hostname.new(
             text("HEMLOCK_HOSTNAME"), text("HEMLOCK_HOSTNAME_ADMIN"), flag("HEMLOCK_HOSTNAME_STRICT", !is_for_development()?)?,
             flag("HEMLOCK_HOSTNAME_BACKCHANNEL_DYNAMIC", false)?,
@@ -400,24 +414,44 @@ priv fn read_config() -> Config needs { std.sys.Env } fails { Arrest, aorta.Refu
         fail Arrest { message: "HEMLOCK_PROXY_PROTOCOL_ENABLED cannot be true when HEMLOCK_PROXY_HEADERS is set" }
     }
     let genotype = read_genotype()?
+    genotype.escape_slashes = site.providers.escape_slashes
     let openapi_enabled = flag("HEMLOCK_OPENAPI_ENABLED", false)?
     if openapi_enabled && !genotype.on.contains(.Openapi) {
         fail Arrest { message: "HEMLOCK_OPENAPI_ENABLED needs the feature openapi in HEMLOCK_FEATURES" }
     }
+    let openapi_ui_enabled = flag("HEMLOCK_OPENAPI_UI_ENABLED", false)?
+    if openapi_ui_enabled && !openapi_enabled { fail Arrest { message: "HEMLOCK_OPENAPI_UI_ENABLED needs HEMLOCK_OPENAPI_ENABLED" } }
     let http_host = ipv4("HEMLOCK_HTTP_HOST", http.ANY_ADDR)?
     let notes: Vec<str> = []
     if is_for_development()? { notes.push("HEMLOCK_PROFILE is dev, which is for trying things and not for production") }
     let nursery: Option<Nursery> = if flag("HEMLOCK_IMPORT_REALM", false)? { .Some(read_nursery()) } else { .None }
-    let founding = Founding { bootstrap: read_bootstrap(mut notes)?, features: features_of(genotype), nursery }
+    let founding = Founding { bootstrap: read_bootstrap(mut notes)?, features: features_of(genotype), nursery, argon: hilum.argon_policy(site.providers.argon) }
     let event_meter = read_meter(genotype)?
+    let metrics = flag("HEMLOCK_METRICS_ENABLED", true)?
+    event_meter.failures = flag("HEMLOCK_SPI_USER_LOGIN_FAILURE__JPA__METRICS_ENABLED", metrics)?
+    if !metrics && event_meter.failures { fail Arrest { message: "HEMLOCK_SPI_USER_LOGIN_FAILURE__JPA__METRICS_ENABLED needs HEMLOCK_METRICS_ENABLED" } }
+    let tags = "HEMLOCK_SPI_CREDENTIAL__KEYCLOAK_PASSWORD__VALIDATIONS_COUNTER_TAGS"
+    if !metrics && text(tags).is_some() { fail Arrest { message: "$tags needs HEMLOCK_METRICS_ENABLED" } }
+    if metrics {
+        event_meter.password_tags = if text(tags).is_some() { list(tags) } else { ["realm", "algorithm", "hashing_strength", "outcome"] }
+        for tag in event_meter.password_tags {
+            if !["realm", "algorithm", "hashing_strength", "outcome"].any({ t => t == tag }) || [t.clone() for t in event_meter.password_tags if t == tag].len() != 1 {
+                fail Arrest { message: "$tags takes realm, algorithm, hashing_strength and outcome once each" }
+            }
+        }
+    }
     let workings = Workings { settings: hostname_settings(), warnings: hostname_warnings(site, https is .Some(_)), slow_statement_ms: read_slow_statement()? }
+    workings.transactions = read_transactions()?
+    workings.expiration_batch = positive("HEMLOCK_SPI_USER_SESSION_PERSISTER__JPA__EXPIRATION_BATCH", 512, 2_147_483_647)?.to_i64()
     for warning in workings.warnings { notes.push(warning.clone()) }
     let management_root = prefix("HEMLOCK_HTTP_MANAGEMENT_RELATIVE_PATH", site.root)?
     let desk = read_desk(site)?
     Config {
         database: move database,
+        schedule: workflow_schedule()?,
         db_read_timeout_ms: read_timeout()?,
         genotype: genotype.clone(),
+        security_name: text(SECURITY_PROFILE) ?? "none-security-profile",
         site: move site,
         desk,
         http_host,
@@ -432,8 +466,10 @@ priv fn read_config() -> Config needs { std.sys.Env } fails { Arrest, aorta.Refu
         management_port,
         management_root: move management_root,
         health_enabled: flag("HEMLOCK_HEALTH_ENABLED", true)?,
-        metrics_enabled: flag("HEMLOCK_METRICS_ENABLED", true)?,
+        metrics_enabled: metrics,
         openapi_enabled,
+        realm_cache: number("HEMLOCK_CACHE_EMBEDDED_REALMS_MAX_COUNT", 4096, 2_147_483_647)?,
+        openapi_ui_enabled,
         founding: move founding,
         event_meter,
         event_log: read_log_style()?,

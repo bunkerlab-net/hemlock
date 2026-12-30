@@ -1,0 +1,89 @@
+/// A request shares one deadline, including any attempt to restart its transaction.
+/// Setup jobs get a fresh budget for each migration, import or export transaction.
+namespace marrow
+
+@derive(Copy, Eq, Show)
+pub struct Budget {
+    pub ms: u64,
+    pub lock_ms: u64 = std.u64.MAX,
+    pub until: u64 = std.u64.MAX,
+    pub local_timeout: bool = false,
+    /// A single reply of the database may take at least this long.
+    pub reply_ms: u64 = 0,
+}
+
+pub fn Budget.request(ms: u64) -> Budget needs { std.sys.Clock } {
+    Budget { ms, until: std.sys.Clock.now().saturating_add(ms * 1_000_000) }
+}
+
+pub fn Budget.deadline(b: Budget) -> u64 needs { std.sys.Clock } {
+    if b.until != std.u64.MAX { b.until } else { std.sys.Clock.now().saturating_add(b.ms * 1_000_000) }
+}
+
+pub fn remaining(until: u64) -> u64 needs { std.sys.Clock } fails { sql.Error } {
+    let ns = until.saturating_sub(std.sys.Clock.now())
+    if ns == 0 { fail sql.Error.Timeout }
+    1 + (ns - 1) / 1_000_000
+}
+
+/// Call on the very connection about to acquire SQLite's write lock.
+pub fn sqlite_wait(until: u64, cap: u64, mut current: u64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let ms = std.num.min(remaining(until)?, cap)
+    if ms == current { return }
+    let _ = sql.Db.run(.Auto, .Query, "PRAGMA busy_timeout = $ms", [], 0)?
+    current = ms
+}
+
+/// PostgreSQL clears the setting at commit and rollback, even on a pooled connection.
+pub fn transaction_limit(id: u64, ms: u64) needs { sql.Db } fails { sql.Error } {
+    if sql.Db.dialect() is .Postgres {
+        // PostgreSQL 19 keeps the old timer running when one positive limit replaces another.
+        // Disable it first. Both local settings expire with the transaction.
+        let _ = sql.Db.run(.In(id), .Query, "SELECT set_config('transaction_timeout', '$ms', true) FROM set_config('transaction_timeout', '0', true)", [], 0)?
+    }
+}
+
+/// The budget for one call to PostgreSQL. The connections to an SQLite file watch theirs themselves.
+///
+/// It remembers nothing from one call to the next. A request has one deadline from the start, and inside of a transaction
+/// without one, PostgreSQL itself ends what takes too long.
+pub layer Stopwatch(budget: Budget): sql.Db needs { sql.Db, std.sys.Clock } {
+    fn dialect() -> sql.Dialect { sql.Db.dialect() }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } {
+        let until = budget.deadline()
+        let _ = remaining(until)?
+        let id = sql.Db.begin(mode) catch { fault => { let _ = remaining(until)?; fail fault } }
+        if budget.local_timeout {
+            try { transaction_limit(id, remaining(until)?)? }
+            catch { fault => { let _ = (try sql.Db.rollback(id)).ok(); fail fault } }
+        }
+        id
+    }
+    fn commit(id: u64) fails { sql.Error } {
+        let _ = remaining(budget.until)?
+        sql.Db.commit(id) catch { fault => { let _ = remaining(budget.until)?; fail fault } }
+    }
+    fn rollback(id: u64) fails { sql.Error } { sql.Db.rollback(id)? }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, text: str, params: [sql.Val], stmt: u64) -> sql.BatchOut fails { sql.Error } {
+        let until = if tx is .In(_) { budget.until } else { budget.deadline() }
+        let _ = remaining(until)?
+        let result = try sql.Db.run(tx, kind, text, params, stmt)
+        let _ = remaining(until)?
+        result?
+    }
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } {
+        let until = if tx is .In(_) { budget.until } else { budget.deadline() }
+        let _ = remaining(until)?
+        let result = try sql.Db.run_batch(tx, ops)
+        let _ = remaining(until)?
+        result?
+    }
+    fn exec_script(text: str) fails { sql.Error } {
+        let _ = remaining(budget.until)?
+        sql.Db.exec_script(text)?
+    }
+    fn run_savepoint(id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } {
+        let _ = remaining(budget.until)?
+        sql.Db.run_savepoint(id, op, seq)?
+    }
+}

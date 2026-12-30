@@ -5,6 +5,10 @@ namespace marrow.sweep
 /// How long a copy of somebody in a directory stays without being read, in milliseconds. See `marrow.kin`.
 const COPY_LIFE: i64 = 86_400_000
 
+pub struct Expiration { pub elapsed_ns: u64, pub removed: i64 }
+
+pub struct ResultCounts { pub removed: i64, pub failures: Vec<Expiration> }
+
 /// Removes everything that has expired at `now`, at most `batch` rows in each transaction, and
 /// returns how many rows went.
 ///
@@ -15,7 +19,7 @@ const COPY_LIFE: i64 = 86_400_000
 /// replica may have taken over. What it removed before that stays removed.
 ///
 /// Before each batch it asks `goes_on`, so that a server that stops does not have to wait for it.
-pub fn run(lease: marrow.lease.Lease, ttl: i64, now: i64, batch: i64, goes_on: () -> bool) -> i64 needs { sql.Db } fails { sql.Error, marrow.lease.Lost } {
+pub fn run(lease: marrow.lease.Lease, ttl: i64, now: i64, batch: i64, goes_on: () -> bool, session_batch: i64 = 512) -> ResultCounts needs { sql.Db, std.sys.Clock } fails { sql.Error, marrow.lease.Lost } {
     let now = std.num.min(now, marrow.database_time()?)
     let size = std.num.max(batch, 1)
     // Every search is in the order of an index. Without that, PostgreSQL may guess that expired rows
@@ -26,16 +30,17 @@ pub fn run(lease: marrow.lease.Lease, ttl: i64, now: i64, batch: i64, goes_on: (
     removed += drain(lease, ttl, size, goes_on, old_logins, sql"DELETE FROM root_authentication_session WHERE expires_at <= $now AND id IN ($old_logins)")?
     let copies = marrow.kin.old_copies(now - COPY_LIFE, size)
     removed += drain(lease, ttl, size, goes_on, copies, sql"DELETE FROM user_account WHERE is_copy = TRUE AND id IN ($copies)")?
+    let failures: Vec<Expiration> = []
     // One realm after the other, because all of them together may not fit in memory.
     for realm_id in sql.column<str>(sql"SELECT id FROM realm ORDER BY id")? {
-        if !goes_on() { return removed }
+        if !goes_on() { return ResultCounts { removed, failures } }
         let .Some(realm) = marrow.realm.settings(realm_id)? else { continue }
         let life = marrow.session.Lifetimes { limits: realm.session_limits(), now }
         for offline in [false, true] {
             for ending in marrow.session.endings(offline, life) {
                 // The condition is there twice: a session that was used in the meantime stays.
-                let old = ended(realm_id, offline, ending, size)
-                removed += drain(lease, ttl, size, goes_on, old, sql"DELETE FROM user_session WHERE offline = $offline AND ${ending.applies()} AND id IN ($old)")?
+                let old = ended(realm_id, offline, ending, session_batch)
+                removed += drain(lease, ttl, session_batch, goes_on, old, sql"DELETE FROM user_session WHERE offline = $offline AND ${ending.applies()} AND id IN ($old)")?
             }
         }
         let expiration = realm.events_expiration ?? 0
@@ -56,11 +61,14 @@ pub fn run(lease: marrow.lease.Lease, ttl: i64, now: i64, batch: i64, goes_on: (
         let old = sql"""
             SELECT user_id FROM login_failure WHERE realm_id = $realm_id AND last_failure_at < $oldest AND locked_until <= $now AND trying_until <= $now LIMIT $size
             """
-        removed += drain(lease, ttl, size, goes_on, old, sql"""
+        let started = std.sys.Clock.now()
+        let count = drain(lease, ttl, size, goes_on, old, sql"""
             DELETE FROM login_failure WHERE realm_id = $realm_id AND last_failure_at < $oldest AND locked_until <= $now AND trying_until <= $now AND user_id IN ($old)
             """)?
+        removed += count
+        failures.push(Expiration { elapsed_ns: std.sys.Clock.now().saturating_sub(started), removed: count })
     }
-    removed
+    ResultCounts { removed, failures }
 }
 
 /// The ids of the sessions that ended first in this way.

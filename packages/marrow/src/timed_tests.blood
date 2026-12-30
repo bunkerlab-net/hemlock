@@ -1,0 +1,78 @@
+namespace marrow
+
+priv fn interrupted(at_commit: bool) needs { sql.Db, std.sys.Clock.TestControl } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let _ = tx.exec(sql"INSERT INTO deadlines (id) VALUES (1)")?
+        let _ = tx.exec(sql"INSERT INTO deadlines (id) VALUES (2)")?
+        std.sys.Clock.TestControl.advance(std.time.seconds(2))
+        if !at_commit { let _ = tx.exec(sql"INSERT INTO deadlines (id) VALUES (3)")? }
+    })?
+}
+
+priv fn check_budget() needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let _ = sql"CREATE TABLE deadlines (id INTEGER PRIMARY KEY)".exec()?
+    for at_commit in [true, false] {
+        provide { std.sys.Clock.Test } {
+            let limit = Budget.request(1_000)
+            provide { Stopwatch(limit) } {
+                assert (try interrupted(at_commit)) == .Err(sql.Error.Timeout)
+                assert (try sql.Db.begin(.Immediate)) == .Err(sql.Error.Timeout)
+            }
+        }
+        assert sql"SELECT COUNT(*) FROM deadlines".scalar<i64>()? == 0
+    }
+    let _ = sql"INSERT INTO deadlines (id) VALUES (1)".exec()?
+    assert sql"SELECT COUNT(*) FROM deadlines".scalar<i64>()? == 1
+}
+
+priv fn check_strategy() needs { sql.Db } fails { sql.Error } {
+    let first = migrations()[0].clone()
+    let validate = Setup { update: false, initialize: false }
+    assert (try migrate_to([first.clone()], validate)) == .Err(sql.Error.Usage)
+    assert migrate_to([first.clone()], Setup { update: false })? == 1
+    assert migrate_to([first], validate)? == 0
+    assert (try migrate(validate)) == .Err(sql.Error.Usage)
+    assert sql"SELECT COUNT(*) FROM schema_migrations".scalar<i64>()? == 1
+    assert migrate()? == migrations().len() - 1
+}
+
+test "transaction deadlines roll back every statement, block retries and release the writer" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { sql.sqlite.Memory } { check_budget()?; check_strategy()? }
+        if postgres_url() is .Some(url) {
+            let pool = postgres_specimen(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { check_budget()?; check_strategy()? }
+        }
+    }
+}
+
+priv fn transaction_setting() -> (i64, str) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> (i64, str) {
+        (tx.scalar<i64>(sql"SELECT pg_backend_pid()")?, tx.scalar<str>(sql"SELECT current_setting('transaction_timeout')")?)
+    })?
+}
+
+priv fn slow_migration() -> u64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let steps = [sql.Migration { version: 1, name: "pending", up: "CREATE TABLE pending (id INTEGER); SELECT pg_sleep(2);" }]
+    migrate_pg_steps(steps.to_vec(), Setup { ms: 120 })?
+}
+
+test "transaction deadlines on PostgreSQL end a running migration without changing the next transaction" {
+    provide { std.sys.Host, std.Log.Null } {
+        let .Some(url) = postgres_url() else { return }
+        let pool = postgres_specimen(url)?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let before = transaction_setting()?
+            let during = provide { Stopwatch(Budget { ms: 45_000, local_timeout: true }) } { transaction_setting()? }
+            let after = transaction_setting()?
+            assert before == after && during.0 == before.0 && during.1 != before.1
+            let start = std.sys.Clock.now()
+            assert (try slow_migration()) == .Err(sql.Error.Timeout)
+            assert std.sys.Clock.now() - start < 1_000_000_000
+            let fixed = [sql.Migration { version: 1, name: "pending", up: "CREATE TABLE pending (id INTEGER);" }]
+            assert migrate_to(fixed.to_vec())? == 1
+        }
+    }
+}

@@ -134,7 +134,7 @@ Two ways to use users from elsewhere. An identity provider sends the user to ano
 
 | ID | Feature | Settings | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
-| FED-LDAP-01 | Connection | `connectionUrl`, `startTls`, `useTruststoreSpi`, `connectionTimeout`, `readTimeout`, `connectionPooling`, `referral`. Referrals are ignored, as they are by default in Keycloak, and `follow` is missing | `federation/ldap/src/main/java/org/keycloak/storage/ldap/LDAPStorageProviderFactory.java` | default | trocar | missing |
+| FED-LDAP-01 | Connection | `connectionUrl`, `startTls`, `useTruststoreSpi`, `connectionTimeout`, `readTimeout`, `connectionPooling`, `referral`. `follow` uses only listed endpoints, preserves TLS and stops after eight referrals. See `trocar/src/bank_tests.blood`. | `federation/ldap/src/main/java/org/keycloak/storage/ldap/LDAPStorageProviderFactory.java` | default | trocar | done |
 | FED-LDAP-02 | Bind | `authType` `simple` or `none`, `bindDn`, `bindCredential` with vault values | `federation/ldap/src/main/java/org/keycloak/storage/ldap/LDAPStorageProviderFactory.java` | default | trocar | done |
 | FED-LDAP-03 | Vendor defaults | `vendor`: `ad`, `rhds`, `tivoli`, `edirectory`, `other` | `server-spi-private/src/main/java/org/keycloak/models/LDAPConstants.java` | default | trocar | done |
 | FED-LDAP-04 | User search | `usersDn`, `relativeCreateDn`, `searchScope`, `userObjectClasses`, `customUserSearchFilter`, `usernameLDAPAttribute`, `rdnLDAPAttribute`, `uuidLDAPAttribute` | `federation/ldap/src/main/java/org/keycloak/storage/ldap/LDAPStorageProviderFactory.java` | default | graft | done |

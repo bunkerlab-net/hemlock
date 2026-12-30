@@ -17,10 +17,10 @@ priv const BORROW: std.time.Duration = std.time.Duration { ns: sql.sqlite.DEFAUL
 
 /// What a connection can do: the operations of `sql.Db`.
 priv enum Errand {
-    Run { tx: sql.TxScope, kind: sql.BatchKind, text: str, params: Vec<sql.Val>, stmt_id: u64 },
+    Run { tx: sql.TxScope, kind: sql.BatchKind, text: str, params: Vec<sql.Val>, stmt_id: u64, until: u64 },
     Batch { tx: sql.TxScope, ops: Vec<sql.BatchOp> },
     Script { text: str },
-    Begin { mode: sql.TxMode },
+    Begin { mode: sql.TxMode, until: u64 },
     Commit { id: u64 },
     Rollback { id: u64 },
 }
@@ -101,10 +101,11 @@ priv fn Line.serve(l: Line, path: str) needs { std.sys.Fs, std.sys.Clock } {
 }
 
 /// Uses one open file, until the server stops or the file fails. The next errand then opens it again.
-priv fn Line.work(l: Line, first: Errand) needs { sql.Db } {
+priv fn Line.work(l: Line, first: Errand) needs { sql.Db, std.sys.Clock } {
     let errand = first.clone()
+    let busy_ms = sql.sqlite.DEFAULT_BUSY_TIMEOUT_MS
     loop {
-        let finding = errand.perform()
+        let finding = errand.perform(mut busy_ms)
         let is_broken = finding is .Failed { problem } && problem is .Connection | .Internal | .Transaction
         l.answer(move finding)
         if is_broken { return }
@@ -113,13 +114,19 @@ priv fn Line.work(l: Line, first: Errand) needs { sql.Db } {
     }
 }
 
-priv fn Errand.perform(e: Errand) -> Finding needs { sql.Db } {
+priv fn Errand.perform(e: Errand, mut busy_ms: u64) -> Finding needs { sql.Db, std.sys.Clock } {
     try {
         match e {
-            .Run { tx, kind, text, params, stmt_id } => Finding.One { out: sql.Db.run(tx, kind, text, params, stmt_id)? },
+            .Run { tx, kind, text, params, stmt_id, until } => {
+                if tx is .Auto && !(kind is .Query) { marrow.sqlite_wait(until, sql.sqlite.DEFAULT_BUSY_TIMEOUT_MS, mut busy_ms)? }
+                Finding.One { out: sql.Db.run(tx, kind, text, params, stmt_id)? }
+            }
             .Batch { tx, ops } => .Many { outs: sql.Db.run_batch(tx, ops)? },
             .Script { text } => { sql.Db.exec_script(text)?; .Done }
-            .Begin { mode } => .Began { id: sql.Db.begin(mode)? },
+            .Begin { mode, until } => {
+                marrow.sqlite_wait(until, sql.sqlite.DEFAULT_BUSY_TIMEOUT_MS, mut busy_ms)?
+                .Began { id: sql.Db.begin(mode)? }
+            }
             .Commit { id } => { sql.Db.commit(id)?; .Done }
             .Rollback { id } => { sql.Db.rollback(id)?; .Done }
         }
@@ -128,23 +135,29 @@ priv fn Errand.perform(e: Errand) -> Finding needs { sql.Db } {
 
 /// The transaction of a request, the number of its line, and whether it has the pen.
 @derive(Copy)
-struct Hold { line: u64, id: u64, writes: bool }
+struct Hold { line: u64, id: u64, writes: bool, deadline: u64 }
 
 priv fn Errand.writes(e: Errand) -> bool {
     match e {
         .Run { kind, .. } => !(kind is .Query),
         .Batch { ops, .. } => ops.any({ op => !(op.kind is .Query) }),
-        .Begin { mode } => mode is .Immediate | .Exclusive,
+        .Begin { mode, .. } => mode is .Immediate | .Exclusive,
         .Script { .. } => true,
         .Commit { .. } | .Rollback { .. } => false,
     }
 }
 
-priv fn Ventricle.borrow(v: Ventricle, writes: bool) -> u64 fails { sql.Error } {
-    if writes && !std.sync.Shared.with(v.pen, { own => own.acquire_timeout(1, BORROW) }) { fail sql.Error.Busy }
-    if !std.sync.Shared.with(v.free, { own => own.acquire_timeout(1, BORROW) }) {
+priv fn borrow_wait(until: u64) -> std.time.Duration needs { std.sys.Clock } {
+    std.time.Duration { ns: std.num.min(BORROW.ns.to_u64(), until.saturating_sub(std.sys.Clock.now())).to_i64() }
+}
+
+priv fn Ventricle.borrow(v: Ventricle, writes: bool, until: u64) -> u64 needs { std.sys.Clock } fails { sql.Error } {
+    let first = borrow_wait(until)
+    if writes && !std.sync.Shared.with(v.pen, { own => own.acquire_timeout(1, first) }) { fail if std.sys.Clock.now() >= until { sql.Error.Timeout } else { sql.Error.Busy } }
+    let left = borrow_wait(until)
+    if !std.sync.Shared.with(v.free, { own => own.acquire_timeout(1, left) }) {
         if writes { std.sync.Shared.with(v.pen, { own => own.release(1) }) }
-        fail sql.Error.Busy
+        fail if std.sys.Clock.now() >= until { sql.Error.Timeout } else { sql.Error.Busy }
     }
     let last = std.sync.Shared.with_mutex(v.idle, |mut idle: Vec<u64>| -> Option<u64> { (try idle.pop()).ok() })
     let .Some(line) = last else { fail sql.Error.Internal }
@@ -163,12 +176,18 @@ priv fn Ventricle.ask(v: Ventricle, line: u64, move errand: Errand) -> Finding {
 }
 
 /// Asks the line of the transaction, or any line without one.
-priv fn Ventricle.send(v: Ventricle, held: std.sync.Mutex<Option<Hold>>, tx: sql.TxScope, move errand: Errand) -> Finding fails { sql.Error } {
+priv fn Ventricle.send(v: Ventricle, held: std.sync.Mutex<Option<Hold>>, tx: sql.TxScope, move errand: Errand, budget: marrow.Budget) -> Finding needs { std.sys.Clock } fails { sql.Error } {
     let finding = match tx {
-        .In(id) => v.ask(hold_of(held, id)?.line, move errand),
+        .In(id) => {
+            let hold = hold_of(held, id)?
+            let _ = marrow.remaining(hold.deadline)?
+            let found = v.ask(hold.line, move errand)
+            let _ = marrow.remaining(hold.deadline)?
+            found
+        }
         .Auto => {
             let writes = errand.writes()
-            let line = v.borrow(writes)?
+            let line = v.borrow(writes, budget.deadline())?
             let found = v.ask(line, move errand)
             v.give_back(line, writes)
             found
@@ -183,15 +202,17 @@ priv fn hold_of(held: std.sync.Mutex<Option<Hold>>, id: u64) -> Hold fails { sql
     if own is .Some(hold) && hold.id == id { hold } else { fail sql.Error.Transaction }
 }
 
-fn Ventricle.begin(v: Ventricle, held: std.sync.Mutex<Option<Hold>>, mode: sql.TxMode) -> u64 fails { sql.Error } {
+fn Ventricle.begin(v: Ventricle, held: std.sync.Mutex<Option<Hold>>, mode: sql.TxMode, budget: marrow.Budget) -> u64 needs { std.sys.Clock } fails { sql.Error } {
     // The second one would wait for the first, and the first for whoever asks.
     if held.with({ mut h => h.is_some() }) { fail sql.Error.Busy }
-    let errand: Errand = .Begin { mode }
+    let deadline = budget.deadline()
+    let until = std.num.min(deadline, std.sys.Clock.now().saturating_add(budget.lock_ms.saturating_mul(1_000_000)))
+    let errand: Errand = .Begin { mode, until }
     let writes = errand.writes()
-    let line = v.borrow(writes)?
+    let line = v.borrow(writes, until)?
     match v.ask(line, move errand) {
-        .Began { id } => { held.with { mut h => h = .Some(Hold { line, id, writes }) }; id }
-        .Failed { problem } => { v.give_back(line, writes); fail problem }
+        .Began { id } => { held.with { mut h => h = .Some(Hold { line, id, writes, deadline }) }; id }
+        .Failed { problem } => { v.give_back(line, writes); let _ = marrow.remaining(until)?; fail problem }
         _ => { v.give_back(line, writes); fail sql.Error.Internal }
     }
 }
@@ -202,8 +223,9 @@ priv fn Ventricle.end(v: Ventricle, held: std.sync.Mutex<Option<Hold>>, hold: Ho
     v.give_back(hold.line, hold.writes)
 }
 
-fn Ventricle.commit(v: Ventricle, held: std.sync.Mutex<Option<Hold>>, id: u64) fails { sql.Error } {
+fn Ventricle.commit(v: Ventricle, held: std.sync.Mutex<Option<Hold>>, id: u64) needs { std.sys.Clock } fails { sql.Error } {
     let hold = hold_of(held, id)?
+    let _ = marrow.remaining(hold.deadline)?
     // After a failure the caller still has to roll back.
     if v.ask(hold.line, .Commit { id }) is .Failed { problem } { fail problem }
     v.end(held, hold)
@@ -217,24 +239,36 @@ fn Ventricle.rollback(v: Ventricle, held: std.sync.Mutex<Option<Hold>>, id: u64)
 }
 /// Ends a transaction that its request left open.
 fn end_open(v: Ventricle, move held: std.sync.Mutex<Option<Hold>>) {
-    let .Some(Hold { line, id, writes }) = std.sync.Mutex.into_inner(move held) else { return }
+    let .Some(Hold { line, id, writes, .. }) = std.sync.Mutex.into_inner(move held) else { return }
     let _ = v.ask(line, .Rollback { id })
     v.give_back(line, writes)
 }
 
-fn Ventricle.run_one(v: Ventricle, held: std.sync.Mutex<Option<Hold>>, tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
-    match v.send(held, tx, .Run { tx, kind, text: s.clone(), params: params.to_vec(), stmt_id })? { .One { out } => out, _ => fail sql.Error.Internal }
+fn Ventricle.run_one(v: Ventricle, held: std.sync.Mutex<Option<Hold>>, tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64, budget: marrow.Budget) -> sql.BatchOut
+    needs { std.sys.Clock } fails { sql.Error }
+{
+    match v.send(held, tx, .Run { tx, kind, text: s.clone(), params: params.to_vec(), stmt_id, until: budget.until }, budget)? { .One { out } => out, _ => fail sql.Error.Internal }
 }
 
-fn Ventricle.run_many(v: Ventricle, held: std.sync.Mutex<Option<Hold>>, tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } {
-    match v.send(held, tx, .Batch { tx, ops: ops.to_vec() })? { .Many { outs } => outs, _ => fail sql.Error.Internal }
+/// Inside of a transaction each statement looks at the deadline, because nothing can interrupt SQLite.
+fn Ventricle.run_many(v: Ventricle, held: std.sync.Mutex<Option<Hold>>, tx: sql.TxScope, ops: [sql.BatchOp], budget: marrow.Budget) -> Vec<sql.BatchOut>
+    needs { std.sys.Clock } fails { sql.Error }
+{
+    if tx is .In(_) {
+        let outs = std.Vec.with_capacity<sql.BatchOut>(ops.len)
+        for op in ops { outs.push(v.run_one(held, tx, op.kind, op.sql, op.params, op.stmt_id, budget)?) }
+        return outs
+    }
+    match v.send(held, tx, .Batch { tx, ops: ops.to_vec() }, budget)? { .Many { outs } => outs, _ => fail sql.Error.Internal }
 }
 
-fn Ventricle.run_script(v: Ventricle, held: std.sync.Mutex<Option<Hold>>, s: str) fails { sql.Error } { let _ = v.send(held, .Auto, .Script { text: s.clone() })? }
+fn Ventricle.run_script(v: Ventricle, held: std.sync.Mutex<Option<Hold>>, s: str, budget: marrow.Budget) needs { std.sys.Clock } fails { sql.Error } {
+    let _ = v.send(held, .Auto, .Script { text: s.clone() }, budget)?
+}
 
 /// What `sql.Db` does by itself in a layer that says nothing about it.
-fn Ventricle.run_savepoint(v: Ventricle, held: std.sync.Mutex<Option<Hold>>, tx_id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } {
+fn Ventricle.run_savepoint(v: Ventricle, held: std.sync.Mutex<Option<Hold>>, tx_id: u64, op: sql.SavepointOp, seq: u64, budget: marrow.Budget) needs { std.sys.Clock } fails { sql.Error } {
     if seq == 0 { fail sql.Error.Usage }
     let words = match op { .Save => "SAVEPOINT", .Release => "RELEASE SAVEPOINT", .Rollback => "ROLLBACK TO SAVEPOINT" }
-    let _ = v.run_one(held, .In(tx_id), .Exec, "$words sp_$seq", [], 0)?
+    let _ = v.run_one(held, .In(tx_id), .Exec, "$words sp_$seq", [], 0, budget)?
 }

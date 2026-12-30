@@ -180,9 +180,12 @@ Hemlock reads its settings from environment variables. `hemlock start --help` li
 - Hemlock doesn't start if a `HEMLOCK_*` name is unknown, or if a setting has no effect without another one. This way a spelling mistake can't switch off a protection.
 - `HEMLOCK_HOSTNAME` is required, because links and the `iss` claim of tokens contain it. For tests, set `HEMLOCK_HOSTNAME_STRICT=false` instead, and Hemlock uses the host name of the request.
 - `HEMLOCK_PROFILE=dev` is for trying things: unless you set them, the database is `sqlite:hemlock.sqlite` and `HEMLOCK_HOSTNAME_STRICT` is false.
+- `HEMLOCK_TRANSACTION_DEFAULT_TIMEOUT` limits request transactions (default `5m`). Allow more time for migrations, imports and exports with `HEMLOCK_TRANSACTION_SETUP_TIMEOUT` (default `30m`). Both include waits for database locks. SQLite finishes a running statement before rolling back.
+- A PostgreSQL pooler must pass the startup parameter `options=-c transaction_timeout=...` to the server. Hemlock checks the effective limit at startup and refuses to start if the pooler drops it.
 - `HEMLOCK_FEATURES` and `HEMLOCK_FEATURES_DISABLED` take the feature names of Keycloak. `HEMLOCK_FEATURE_<NAME>` takes `enabled`, `disabled` or a version. The [feature list](parity/features.md) shows what works. Hemlock doesn't start if you turn on a feature that it doesn't have yet.
 - With `HEMLOCK_HTTP_ACCESS_LOG_ENABLED=true`, Hemlock logs each public request. The log never contains query strings, cookies, credentials or bodies.
 - `HEMLOCK_HOSTNAME_DEBUG=true` adds the page `/realms/<realm>/hostname-debug`, which shows how Hemlock sees its URLs. It shows request headers and settings to everyone, so turn it off again.
+- To read the API reference at `/openapi/ui` on the management port, add `openapi` to `HEMLOCK_FEATURES` and set `HEMLOCK_OPENAPI_ENABLED=true` and `HEMLOCK_OPENAPI_UI_ENABLED=true`. For just the document at `/openapi`, leave the second switch off.
 
 In the cluster, put such variables in a ConfigMap and set `extraEnvVarsCM` to its name.
 
@@ -284,6 +287,8 @@ extraVolumeMounts:
 ```
 
 Then set `HEMLOCK_VAULT=file` and `HEMLOCK_VAULT_DIR=/vault`. Hemlock reads the file at each use, so a changed Secret counts without a restart. A line break at the end of a file is part of the secret. The name of a secret can't start with an underscore, and an empty file counts as a missing one.
+
+For a PKCS12 store of passwords, set `HEMLOCK_VAULT=keystore`, mount the file read-only at `HEMLOCK_VAULT_FILE` and supply `HEMLOCK_VAULT_PASS` from a Secret. Use a secret key entry, not a certificate or private key. Hemlock reads the store again at each use.
 
 ## Send traces
 

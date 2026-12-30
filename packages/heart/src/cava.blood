@@ -18,15 +18,16 @@ pub enum Source {
 /// What the way to the database needs from outside.
 pub bundle Inflow = { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, marrow.SocketOptions, std.Log }
 
-/// Opens the pool, or prepares `connections` to the file, which each open when somebody needs them.
-fn Database.open(d: Database, limit_ms: u64, connections: u64) -> Source
+/// Opens the pool, or prepares `connections` to the file, which each open when somebody needs them. PostgreSQL ends a
+/// transaction after `transaction_ms` by itself.
+fn Database.open(d: Database, limit_ms: u64, connections: u64, transaction_ms: u64) -> Source
     needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Arrest }
 {
     match d {
         .Sqlite(path) => .Sqlite { path: path.clone(), ventricle: Ventricle.new(connections) },
         .Postgres(own) => {
             let authorities = own.read_authorities()?
-            let pool = provide { DatabaseRoots(authorities) } { own.open()? }
+            let pool = provide { DatabaseRoots(authorities) } { own.open(transaction_ms)? }
             .Postgres { url: own.url.clone(), pool: move pool, first: own.first, limit_ms, authorities }
         }
     }
@@ -46,9 +47,9 @@ pub fn Source.release(move s: Source) needs { std.sys.Net, std.sys.Poll, std.sys
 }
 
 /// Applies the pending migrations and returns how many there were.
-fn Source.migrate(s: Source) -> u64 needs { sql.Db, Inflow } fails { sql.Error } {
-    let .Postgres { url, authorities, .. } = s else { return marrow.migrate()? }
-    provide { DatabaseRoots(authorities) } { marrow.migrate_postgres(url)? }
+fn Source.migrate(s: Source, setup: marrow.Setup) -> u64 needs { sql.Db, Inflow } fails { sql.Error } {
+    let .Postgres { url, authorities, .. } = s else { return marrow.migrate(setup)? }
+    provide { DatabaseRoots(authorities) } { marrow.migrate_postgres(url, setup)? }
 }
 
 /// Opens the first connections of a server, once the tables are there.
@@ -70,17 +71,20 @@ priv fn leave(source: Source, move held: std.sync.Mutex<Option<Hold>>) {
 /// A connection serves one statement or one transaction. The pool of PostgreSQL knows by the number of a transaction
 /// which connection it has. For SQLite, `held` knows it. A statement that takes `slow_ms` or longer gets a line in the
 /// log, and 0 means none. Neither the line nor a span has the values of the statement.
-pub layer Cava(source: Source, slow_ms: u64): sql.Db needs { Inflow, pulse.Chart, pulse.Tracer } {
+///
+/// `budget` limits transactions. The connections to a file watch it themselves, and [[marrow.Stopwatch]] does for PostgreSQL.
+pub layer Cava(source: Source, slow_ms: u64, budget: marrow.Budget): sql.Db needs { Inflow, pulse.Chart, pulse.Tracer } {
     let held: std.sync.Mutex<Option<Hold>> = std.sync.Mutex.new<Option<Hold>>(.None)
     defer leave(source, move held)
+    let reply_ms: u64 = reply_limit(source, budget)
 
     fn dialect() -> sql.Dialect { source.dialect() }
 
     fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
         let watch = Watch.start(s, source.dialect(), slow_ms)
         let result = try { match source {
-            .Sqlite { ventricle, .. } => ventricle.run_one(held, tx, kind, s, params, stmt_id)?,
-            .Postgres { pool, limit_ms, authorities, .. } => provide { DatabaseRoots(authorities), marrow.Tourniquet.Net(limit_ms), marrow.Tourniquet.Poll(limit_ms), sql.pg.Pooled(pool) } {
+            .Sqlite { ventricle, .. } => ventricle.run_one(held, tx, kind, s, params, stmt_id, budget)?,
+            .Postgres { pool, authorities, .. } => provide { DatabaseRoots(authorities), marrow.Tourniquet.Net(reply_ms), marrow.Tourniquet.Poll(reply_ms), sql.pg.Pooled(pool), marrow.Stopwatch(budget) } {
                 sql.Db.run(tx, kind, s, params, stmt_id)?
             },
         } }
@@ -94,8 +98,8 @@ pub layer Cava(source: Source, slow_ms: u64): sql.Db needs { Inflow, pulse.Chart
         let watch = if ops.is_empty() { Watch {} } else { Watch.start(named, source.dialect(), slow_ms) }
         if watch.traced { pulse.Chart.describe_number("db.operation.batch.size", ops.len().to_i64()) }
         let result = try { match source {
-            .Sqlite { ventricle, .. } => ventricle.run_many(held, tx, ops)?,
-            .Postgres { pool, limit_ms, authorities, .. } => provide { DatabaseRoots(authorities), marrow.Tourniquet.Net(limit_ms), marrow.Tourniquet.Poll(limit_ms), sql.pg.Pooled(pool) } {
+            .Sqlite { ventricle, .. } => ventricle.run_many(held, tx, ops, budget)?,
+            .Postgres { pool, authorities, .. } => provide { DatabaseRoots(authorities), marrow.Tourniquet.Net(reply_ms), marrow.Tourniquet.Poll(reply_ms), sql.pg.Pooled(pool), marrow.Stopwatch(budget) } {
                 sql.Db.run_batch(tx, ops)?
             },
         } }
@@ -105,8 +109,8 @@ pub layer Cava(source: Source, slow_ms: u64): sql.Db needs { Inflow, pulse.Chart
 
     fn exec_script(s: str) fails { sql.Error } {
         match source {
-            .Sqlite { ventricle, .. } => ventricle.run_script(held, s)?,
-            .Postgres { pool, limit_ms, authorities, .. } => provide { DatabaseRoots(authorities), marrow.Tourniquet.Net(limit_ms), marrow.Tourniquet.Poll(limit_ms), sql.pg.Pooled(pool) } {
+            .Sqlite { ventricle, .. } => ventricle.run_script(held, s, budget)?,
+            .Postgres { pool, authorities, .. } => provide { DatabaseRoots(authorities), marrow.Tourniquet.Net(reply_ms), marrow.Tourniquet.Poll(reply_ms), sql.pg.Pooled(pool), marrow.Stopwatch(budget) } {
                 sql.Db.exec_script(s)?
             },
         }
@@ -115,8 +119,8 @@ pub layer Cava(source: Source, slow_ms: u64): sql.Db needs { Inflow, pulse.Chart
     fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } {
         let watch = Watch.start("BEGIN", source.dialect(), 0)
         let result = try { match source {
-            .Sqlite { ventricle, .. } => ventricle.begin(held, mode)?,
-            .Postgres { pool, limit_ms, authorities, .. } => provide { DatabaseRoots(authorities), marrow.Tourniquet.Net(limit_ms), marrow.Tourniquet.Poll(limit_ms), sql.pg.Pooled(pool) } {
+            .Sqlite { ventricle, .. } => ventricle.begin(held, mode, budget)?,
+            .Postgres { pool, authorities, .. } => provide { DatabaseRoots(authorities), marrow.Tourniquet.Net(reply_ms), marrow.Tourniquet.Poll(reply_ms), sql.pg.Pooled(pool), marrow.Stopwatch(budget) } {
                 sql.Db.begin(mode)?
             },
         } }
@@ -128,7 +132,7 @@ pub layer Cava(source: Source, slow_ms: u64): sql.Db needs { Inflow, pulse.Chart
         let watch = Watch.start("COMMIT", source.dialect(), 0)
         let result = try { match source {
             .Sqlite { ventricle, .. } => ventricle.commit(held, tx_id)?,
-            .Postgres { pool, limit_ms, authorities, .. } => provide { DatabaseRoots(authorities), marrow.Tourniquet.Net(limit_ms), marrow.Tourniquet.Poll(limit_ms), sql.pg.Pooled(pool) } {
+            .Postgres { pool, authorities, .. } => provide { DatabaseRoots(authorities), marrow.Tourniquet.Net(reply_ms), marrow.Tourniquet.Poll(reply_ms), sql.pg.Pooled(pool), marrow.Stopwatch(budget) } {
                 sql.Db.commit(tx_id)?
             },
         } }
@@ -140,7 +144,7 @@ pub layer Cava(source: Source, slow_ms: u64): sql.Db needs { Inflow, pulse.Chart
         let watch = Watch.start("ROLLBACK", source.dialect(), 0)
         let result = try { match source {
             .Sqlite { ventricle, .. } => ventricle.rollback(held, tx_id)?,
-            .Postgres { pool, limit_ms, authorities, .. } => provide { DatabaseRoots(authorities), marrow.Tourniquet.Net(limit_ms), marrow.Tourniquet.Poll(limit_ms), sql.pg.Pooled(pool) } {
+            .Postgres { pool, authorities, .. } => provide { DatabaseRoots(authorities), marrow.Tourniquet.Net(reply_ms), marrow.Tourniquet.Poll(reply_ms), sql.pg.Pooled(pool), marrow.Stopwatch(budget) } {
                 sql.Db.rollback(tx_id)?
             },
         } }
@@ -150,8 +154,8 @@ pub layer Cava(source: Source, slow_ms: u64): sql.Db needs { Inflow, pulse.Chart
 
     fn run_savepoint(tx_id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } {
         match source {
-            .Sqlite { ventricle, .. } => ventricle.run_savepoint(held, tx_id, op, seq)?,
-            .Postgres { pool, limit_ms, authorities, .. } => provide { DatabaseRoots(authorities), marrow.Tourniquet.Net(limit_ms), marrow.Tourniquet.Poll(limit_ms), sql.pg.Pooled(pool) } {
+            .Sqlite { ventricle, .. } => ventricle.run_savepoint(held, tx_id, op, seq, budget)?,
+            .Postgres { pool, authorities, .. } => provide { DatabaseRoots(authorities), marrow.Tourniquet.Net(reply_ms), marrow.Tourniquet.Poll(reply_ms), sql.pg.Pooled(pool), marrow.Stopwatch(budget) } {
                 sql.Db.run_savepoint(tx_id, op, seq)?
             },
         }
@@ -159,3 +163,6 @@ pub layer Cava(source: Source, slow_ms: u64): sql.Db needs { Inflow, pulse.Chart
 }
 
 priv fn Source.dialect(s: Source) -> sql.Dialect { match s { .Sqlite { .. } => .Sqlite, .Postgres { .. } => .Postgres } }
+
+/// How long a reply may take. An import runs statements that take longer than those of a request.
+priv fn reply_limit(source: Source, budget: marrow.Budget) -> u64 { match source { .Sqlite { .. } => 0, .Postgres { limit_ms, .. } => std.num.max(limit_ms, budget.reply_ms) } }

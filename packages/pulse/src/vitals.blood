@@ -35,6 +35,8 @@ pub shareable service Vitals {
     fn is_ready() -> bool
     /// Counts a user event, if the metric is on and wants this event.
     fn event_happened(event: EventBeat)
+    fn validated(realm: str, algorithm: str, strength: str, result: str)
+    fn expired_failures(elapsed_ns: u64, removed: i64, outcome: str)
     /// Counts events that could not be stored.
     fn events_lost(count: u64)
     /// Counts a notice about a logout that a client did not get.
@@ -73,6 +75,8 @@ pub struct EventMeter {
     pub by_client: bool = false,
     /// The names to count, as [[EventBeat.event]] has them. Empty counts all.
     pub events: Vec<str> = [],
+    pub password_tags: Vec<str> = [],
+    pub failures: bool = false,
 }
 
 /// The most series of the event metric, because every combination of labels takes memory for good.
@@ -108,6 +112,9 @@ priv struct Instruments {
     durations: metrics.HistogramVec,
     database_up: metrics.Gauge,
     events: metrics.CounterVec,
+    validations: metrics.CounterVec,
+    failure_time: metrics.HistogramVec,
+    failure_count: metrics.HistogramVec,
     uncounted_events: metrics.Counter,
     lost_events: metrics.Counter,
     lost_notices: metrics.Counter,
@@ -131,15 +138,25 @@ priv fn Instruments.open(buckets: Vec<f64>, meter: EventMeter) -> Instruments fa
     errdefer metrics.Counter.close(move uncounted_events)
     let lost_notices = registry.counter("hemlock_logout_notices_lost_total", "Notices about a logout that a client did not get")?
     errdefer metrics.Counter.close(move lost_notices)
+    let validations = registry.counter_vec("keycloak_credentials_password_hashing_total", "Password checks", meter.password_tags)?
+    errdefer metrics.CounterVec.close(move validations)
+    let failure_time = registry.histogram_vec("keycloak_expiration_seconds", "Expiration task duration", ["type", "outcome"], [0.01, 0.05, 0.5, 1.0, 5.0])?
+    errdefer metrics.HistogramVec.close(move failure_time)
+    let failure_count = registry.histogram_vec("keycloak_expiration_removals", "Entries removed by an expiration task", ["type", "outcome"], [1.0, 10.0, 100.0, 1000.0])?
+    errdefer metrics.HistogramVec.close(move failure_count)
     let events = registry.counter_vec("keycloak_user_events_total", "Keycloak user events", meter.labels())?
     Instruments {
         registry: move registry, durations: move durations, database_up: move database_up, events: move events,
+        validations: move validations, failure_time: move failure_time, failure_count: move failure_count,
         uncounted_events: move uncounted_events, lost_events: move lost_events, lost_notices: move lost_notices,
     }
 }
 
 priv fn Instruments.close(move i: Instruments) {
-    let Instruments { registry, durations, database_up, events, uncounted_events, lost_events, lost_notices } = move i
+    let Instruments { registry, durations, database_up, events, uncounted_events, lost_events, lost_notices, validations, failure_time, failure_count } = move i
+    metrics.HistogramVec.close(move failure_count)
+    metrics.HistogramVec.close(move failure_time)
+    metrics.CounterVec.close(move validations)
     metrics.Counter.close(move lost_notices)
     metrics.CounterVec.close(move events)
     metrics.Counter.close(move uncounted_events)
@@ -160,6 +177,7 @@ pub layer Vitals.Live(buckets: Vec<f64>, meter: EventMeter): Vitals needs { std.
     let last_ok_ns: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
     let stopping: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
     let seen: std.sync.Mutex<Map<Vec<str>, bool>> = std.sync.Mutex.new(Map.new())
+    let hashes: std.sync.Mutex<Map<Vec<str>, bool>> = std.sync.Mutex.new(Map.new())
 
     fn request_finished(method: str, route: str, status: u16, elapsed_ns: u64) {
         let seconds = elapsed_ns.to_f64() / 1_000_000_000.0
@@ -186,6 +204,24 @@ pub layer Vitals.Live(buckets: Vec<f64>, meter: EventMeter): Vitals needs { std.
         let series = meter.values(event)
         let has_room = seen.with { mut s => admit(mut s, series) }
         if has_room { instruments.events.inc(series) ?? () } else { instruments.uncounted_events.inc() }
+    }
+
+    fn validated(realm: str, algorithm: str, strength: str, result: str) {
+        if meter.password_tags.is_empty() { return }
+        let series: Vec<str> = []
+        for tag in meter.password_tags {
+            series.push(match tag {
+                "algorithm" => algorithm.clone(), "hashing_strength" => strength.clone(), "realm" => realm.clone(), _ => result.clone(),
+            })
+        }
+        if hashes.with({ mut s => admit(mut s, series) }) { instruments.validations.inc(series) ?? () }
+    }
+
+    fn expired_failures(elapsed_ns: u64, removed: i64, outcome: str) {
+        if !meter.failures { return }
+        let tags: Vec<str> = ["login-failure", outcome.clone()]
+        instruments.failure_time.observe(tags, elapsed_ns.to_f64() / 1_000_000_000.0) ?? ()
+        instruments.failure_count.observe(tags, removed.to_f64()) ?? ()
     }
 
     fn events_lost(count: u64) { instruments.lost_events.add(count) }

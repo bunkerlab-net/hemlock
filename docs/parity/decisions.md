@@ -181,6 +181,15 @@ These rows of the ledger have the status `n/a`:
 | PAGE-JS-01 to PAGE-JS-06, PAGE-JS-08, PAGE-JS-09, PAGE-JS-12, PAGE-JS-13, PAGE-LOGIN-51 | CONF-01: the sign-in pages use a script only where a browser offers no other way. Another tab that has logged in counts with the next request, a further value of an attribute comes with a button that sends the form, and the answer to the form says which rules a new password misses. |
 | PAGE-LOGIN-45 | The file is empty and only a place for customer themes. CONF-10: there is one theme. |
 | PAGE-THEME-08, HTTP-REALM-15 | CONF-10: the welcome page belongs to the one theme, and its files have the addresses of all others. |
+| CFG-SPI-39 | Hemlock parses a user agent once at sign-in and stores the description in the session. It has no cache of user agents. |
+| CFG-CACHE-21 | The histograms measure operations of embedded Infinispan caches. Hemlock has no Infinispan (CONF-21). |
+| CFG-TX-03, CFG-TX-04 | SQLite limits the wait for a write lock and checks the deadline before each statement and commit, but it cannot interrupt a statement already running. |
+| CFG-SPI-04 | There is no cache of parameter lengths. Hemlock reads the configured sizes directly. |
+| CFG-SPI-06 | Hemlock speaks SAML 2.0 only. There is no SAML 1.1 handler to enable. |
+| CFG-SPI-15 | Hemlock applies SQL migrations. It has no Liquibase file generator for manual migration or migration export, no Hibernate index repair and no asynchronous commit service. |
+| CFG-SPI-29 | Hemlock handles workflow events in the transaction that triggered them. There is no separate event executor to block or time out. The periodic step runner has its own schedule. |
+| CFG-CACHE-24 | Only the realm cache holds these objects in memory. There are no embedded user, authorization, key, CRL or session caches to size. |
+| PRV-SRV-07, CFG-VAULT-05 | Use a PKCS12 store of secret keys. JKS holds private keys and certificates, not passwords. Hemlock refuses other store types. |
 
 ## Open
 
