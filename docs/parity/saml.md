@@ -132,9 +132,9 @@ The admin API offers these at HTTP-CLI-05, for SAML, OIDC and Docker clients.
 | SAML-INST-06 | `keycloak-oidc-keycloak-json` | `keycloak.json` | `services/src/main/java/org/keycloak/protocol/oidc/installation/KeycloakOIDCClientInstallation.java` | default | serum | done |
 | SAML-INST-07 | `keycloak-oidc-jboss-subsystem` | WildFly OIDC subsystem XML | `services/src/main/java/org/keycloak/protocol/oidc/installation/KeycloakOIDCJbossSubsystemClientInstallation.java` | default | serum | done |
 | SAML-INST-08 | `keycloak-oidc-jboss-subsystem-cli` | WildFly OIDC CLI commands | `services/src/main/java/org/keycloak/protocol/oidc/installation/KeycloakOIDCJbossSubsystemClientCliInstallation.java` | default | serum | done |
-| SAML-INST-09 | `docker-v2-variable-override` | Docker registry environment variables | `services/src/main/java/org/keycloak/protocol/docker/installation/DockerVariableOverrideInstallationProvider.java` | disabled | capillary | missing |
-| SAML-INST-10 | `docker-v2-registry-config-file` | Docker registry configuration | `services/src/main/java/org/keycloak/protocol/docker/installation/DockerRegistryConfigFileInstallationProvider.java` | disabled | capillary | missing |
-| SAML-INST-11 | `docker-v2-compose-yaml` | ZIP with a Compose file and certificates | `services/src/main/java/org/keycloak/protocol/docker/installation/DockerComposeYamlInstallationProvider.java` | disabled | capillary | missing |
+| SAML-INST-09 | `docker-v2-variable-override` | Docker registry environment variables | `services/src/main/java/org/keycloak/protocol/docker/installation/DockerVariableOverrideInstallationProvider.java` | disabled | capillary | done |
+| SAML-INST-10 | `docker-v2-registry-config-file` | Docker registry configuration | `services/src/main/java/org/keycloak/protocol/docker/installation/DockerRegistryConfigFileInstallationProvider.java` | disabled | capillary | done |
+| SAML-INST-11 | `docker-v2-compose-yaml` | ZIP with a Compose file and certificates | `services/src/main/java/org/keycloak/protocol/docker/installation/DockerComposeYamlInstallationProvider.java` | disabled | capillary | done |
 
 ## Count
 

@@ -339,7 +339,7 @@ The mapper ids that start with `script-` come from JAR files and need the `scrip
 
 | ID | Mapper id of another protocol | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
-| OIDC-VCMAP-01 | `docker-v2-allow-all-mapper` | Docker: grant every requested access | `services/src/main/java/org/keycloak/protocol/docker/mapper/AllowAllDockerProtocolMapper.java` | disabled | capillary | missing |
+| OIDC-VCMAP-01 | `docker-v2-allow-all-mapper` | Docker: grant every requested access | `services/src/main/java/org/keycloak/protocol/docker/mapper/AllowAllDockerProtocolMapper.java` | disabled | capillary | done |
 | OIDC-VCMAP-02 | `oid4vc-subject-id-mapper` | OID4VC: subject id | `services/src/main/java/org/keycloak/protocol/oid4vc/issuance/mappers/OID4VCSubjectIdMapper.java` | preview | capillary | missing |
 | OIDC-VCMAP-03 | `oid4vc-static-claim-mapper` | OID4VC: fixed claim | `services/src/main/java/org/keycloak/protocol/oid4vc/issuance/mappers/OID4VCStaticClaimMapper.java` | preview | capillary | missing |
 | OIDC-VCMAP-04 | `oid4vc-target-role-mapper` | OID4VC: roles of a client | `services/src/main/java/org/keycloak/protocol/oid4vc/issuance/mappers/OID4VCTargetRoleMapper.java` | preview | capillary | missing |

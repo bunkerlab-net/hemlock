@@ -23,6 +23,7 @@ Hemlock is at an early stage and is not ready for production. There is no releas
 | Command line | `hemlock admin` and `hemlock registration` for scripts of `kcadm.sh` and `kcreg.sh`, `bootstrap-admin`, `show-config`, `update-compatibility` and [more](packages/scalpel/README.md) | `--v2` of `kcadm.sh` |
 | User directories | Users, groups and roles from LDAP directories, changes that go back to them, and syncs on request and on schedule. Kerberos tickets and passwords | LDAP referrals, SSSD |
 | [SCIM 2.0](packages/capillary/README.md) | Provision users, groups and memberships through the realm API. Search by profile attributes, request specific fields and apply PATCH operations | |
+| [Docker registry](packages/capillary/registry.md) | Tokens for `docker login`, push and pull, clients with the protocol `docker-v2` and their installation files. The feature is off by default | |
 | Organizations | Realm files, members, groups, roles, providers, invitations, identity-first login, account API and token scopes | Account console |
 | [Workflows](#workflows) | Admin API, realm files, events and scheduled steps for users and clients | Admin console pages |
 | Authorization services | Resources, scopes, policies, permissions, evaluation and settings through the [admin API](packages/serum/README.md#authorization-services) and realm files. [UMA 2.0](packages/vein/README.md#uma-20) tickets, grants and protection API. [AuthZEN](packages/vein/README.md#authzen) evaluation with `HEMLOCK_FEATURES=authzen` | |

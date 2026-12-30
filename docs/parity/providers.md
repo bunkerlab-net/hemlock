@@ -51,7 +51,7 @@ The endpoints are HTTP-SCIM and the resource types are HTTP-SCIMTYPE.
 | PRV-EXT-03 | Admin UI helpers. See `HTTP-UI` for each operation. | `/admin/realms/{realm}/ui-ext` | `rest/admin-ui-ext/src/main/java/org/keycloak/admin/ui/rest/AdminExtProvider.java` | default | serum | done |
 | PRV-EXT-04 | Cache clearing | Four endpoints: realm, user, key and CRL cache | `model/storage-services/src/main/java/org/keycloak/services/resources/admin/ClearRealmCacheRealmAdminProvider.java`, `model/storage-services/src/main/java/org/keycloak/services/resources/admin/ClearUserCacheRealmAdminProvider.java`, `model/storage-services/src/main/java/org/keycloak/services/resources/admin/ClearKeysCacheRealmAdminProvider.java`, `model/storage-services/src/main/java/org/keycloak/services/resources/admin/ClearCrlCacheRealmAdminProvider.java` | default | serum | done |
 | PRV-EXT-05 | Federation tools | Test the LDAP connection, read LDAP capabilities, synchronize | `federation/ldap/src/main/java/org/keycloak/services/resources/admin/TestLdapConnectionRealmAdminProvider.java`, `federation/ldap/src/main/java/org/keycloak/services/resources/admin/LdapServerCapabilitiesRealmAdminProvider.java`, `model/storage-services/src/main/java/org/keycloak/services/resources/admin/UserStorageProviderRealmAdminProvider.java` | default | serum | done |
-| PRV-EXT-06 | Docker protocol | Login protocol `docker-v2` | `services/src/main/java/org/keycloak/protocol/docker/DockerAuthV2ProtocolFactory.java` | disabled | capillary | missing |
+| PRV-EXT-06 | Docker protocol | Login protocol `docker-v2` | `services/src/main/java/org/keycloak/protocol/docker/DockerAuthV2ProtocolFactory.java` | disabled | capillary | done |
 
 ## Script providers
 

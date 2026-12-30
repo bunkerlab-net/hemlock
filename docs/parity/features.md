@@ -26,7 +26,7 @@ How Keycloak decides what is on:
 | FEAT-10 | `login:v2` | `LOGIN_V2` | New Login Theme. | DEFAULT | 2 | on |  | rolling, but not between versions | `common/src/main/java/org/keycloak/common/Profile.java` | default | skin | done |
 | FEAT-11 | `login:v1` | `LOGIN_V1` | Legacy Login Theme. | DEPRECATED | 1 | off |  | rolling, but not between versions | `common/src/main/java/org/keycloak/common/Profile.java` | deprecated | skin | missing |
 | FEAT-12 | `quick-theme:v1` | `QUICK_THEME` | WYSIWYG theme configuration tool. | EXPERIMENTAL | 1 | off |  | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | experimental | skin | missing |
-| FEAT-13 | `docker:v1` | `DOCKER` | Docker Registry protocol. | DISABLED_BY_DEFAULT | 1 | off |  | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | disabled | capillary | missing |
+| FEAT-13 | `docker:v1` | `DOCKER` | Docker Registry protocol. | DISABLED_BY_DEFAULT | 1 | off |  | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | disabled | capillary | done |
 | FEAT-14 | `impersonation:v1` | `IMPERSONATION` | Ability for admins to impersonate users. | DEFAULT | 1 | on |  | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | default | serum | done |
 | FEAT-15 | `scripts:v1` | `SCRIPTS` | Write custom authenticators using JavaScript. | PREVIEW | 1 | off; on with `features=preview` |  | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | preview | lymph | missing |
 | FEAT-16 | `parameterized-scopes:v1` | `PARAMETERIZED_SCOPES` | Parameterized OAuth 2.0 client scopes. | PREVIEW | 1 | off; on with `features=preview` |  | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | preview | vein | missing |

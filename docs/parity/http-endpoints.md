@@ -806,7 +806,7 @@ The API accepts the current version without a prefix or with `/v1alpha1`. Organi
 
 | ID | Method | Path | Does | Parameters | Permission | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|---|
-| HTTP-DOCK-01 | GET | `/realms/{realm}/protocol/docker-v2/auth` | Docker registry token endpoint (`account`, `service`, `scope` query parameters) |  | user credentials (Basic) | `services/src/main/java/org/keycloak/protocol/docker/DockerEndpoint.java` `build` | disabled | capillary | missing |
+| HTTP-DOCK-01 | GET | `/realms/{realm}/protocol/docker-v2/auth` | Docker registry token endpoint (`account`, `service`, `scope` query parameters) |  | user credentials (Basic) | `services/src/main/java/org/keycloak/protocol/docker/DockerEndpoint.java` `build` | disabled | capillary | done |
 
 ## SCIM resource types
 
