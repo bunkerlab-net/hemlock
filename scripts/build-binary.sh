@@ -22,7 +22,23 @@ trap 'if [ -n "$server" ]; then kill -KILL "$server" 2>/dev/null || true; fi; rm
 
 # Without the first setting the compiler uses every instruction of the machine that builds. With its usual number of
 # workers it ran out of memory on the machines of GitHub, which have 16 GB.
-BLOOD_CPU=generic BLOOD_JOBS=${BLOOD_JOBS:-2} blood build hemlock.main --release --target "$triple" -o "$work/hemlock"
+BLOOD_CPU=generic BLOOD_JOBS=${BLOOD_JOBS:-2} blood build hemlock.main --release --self-profile --target "$triple" -o "$work/hemlock" 2>&1 | tee "$work/build.log"
+
+# Blood compiles everything below a `provide` once for each combination of layers. A second layer for a service that
+# most code needs adds 10,000 functions or more at once, and ordinary new code a few hundred. The profile says
+# "(7/35900 units)": functions from the store, and new ones.
+most=45000
+units=$(sed -nE 's/^emit .*\(([0-9]+)\/([0-9]+) units\).*/\1 \2/p' "$work/build.log" | awk '{print $1 + $2}')
+if [ -z "$units" ]; then
+    echo "The compiler did not say how many functions it compiled, so their number was not checked" >&2
+elif [ "$units" -gt "$most" ]; then
+    echo "The program has $units compiled functions, and at most $most are expected. Probably a new layer in a \`provide\`" >&2
+    echo "compiles most of it twice: see \"Databases and availability\" in docs/architecture.md. If it is ordinary code that" >&2
+    echo "grew, raise the limit in scripts/build-binary.sh." >&2
+    exit 1
+else
+    echo "The program has $units compiled functions, of at most $most"
+fi
 strip "$work/hemlock"
 readelf -l "$work/hemlock" > "$work/headers"
 if grep -q INTERP "$work/headers"; then
