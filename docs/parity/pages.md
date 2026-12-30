@@ -156,26 +156,26 @@ A React application in Keycloak. It uses the admin REST API. One row for each `r
 | PAGE-ADMIN-00 | Frame | Sign in, navigation and realm selection | `js/apps/admin-ui/src` | default | skin | done |
 | PAGE-ADMIN-01 | Dashboard | Server info, features and providers. `scripts/admin-orgs-browser.sh` | `js/apps/admin-ui/src/dashboard/routes.ts` | default | skin | done |
 | PAGE-ADMIN-02 | Realms | Search, create, import and delete. `scripts/admin-orgs-browser.sh` | `js/apps/admin-ui/src/realm/routes.ts` | default | skin | done |
-| PAGE-ADMIN-03 | Realm settings | All tabs of the realm, keys, user profile, localization, client policies, themes | `js/apps/admin-ui/src/realm-settings/routes.ts` | default | skin | done |
-| PAGE-ADMIN-04 | Clients | List, create, import, settings, keys, credentials, roles, scopes, evaluation, sessions, service accounts, advanced settings and installation files | `js/apps/admin-ui/src/clients/routes.ts` | default | skin | done |
+| PAGE-ADMIN-03 | Realm settings | Keys, user profile, unmanaged attributes, localization, client policies and theme selection. Custom themes and Quick Theme are out of scope: Hemlock supplies its own appearance. | `js/apps/admin-ui/src/realm-settings/routes.ts` | default | skin | done |
+| PAGE-ADMIN-04 | Clients | List, create, import, settings, keys, credentials, roles, scopes, evaluation, sessions, service accounts, advanced settings, installation files and user and admin events | `js/apps/admin-ui/src/clients/routes.ts` | default | skin | done |
 | PAGE-ADMIN-04A | Client authorization | Settings, resources, scopes, policies, permissions, evaluation, export and import. `scripts/admin-rights-browser.sh` checks the decisions with UMA tickets. | `js/apps/admin-ui/src/clients/routes.ts` | default | skin | done |
 | PAGE-ADMIN-04B | Client registration | Initial access tokens and registration policies. `scripts/admin-orgs-browser.sh` | `js/apps/admin-ui/src/clients/routes.ts` | default | skin | done |
-| PAGE-ADMIN-05 | Client scopes | List, create, settings, mappers and role scope mappings | `js/apps/admin-ui/src/client-scopes/routes.ts` | default | skin | done |
-| PAGE-ADMIN-06 | Realm roles | List, create, details, attributes, composite roles, users in role and default roles | `js/apps/admin-ui/src/realm-roles/routes.ts` | default | skin | done |
+| PAGE-ADMIN-05 | Client scopes | List, create, settings, mappers, role scope mappings and admin events | `js/apps/admin-ui/src/client-scopes/routes.ts` | default | skin | done |
+| PAGE-ADMIN-06 | Realm roles | List, create, details, attributes, composite roles, users in role, default roles and admin events | `js/apps/admin-ui/src/realm-roles/routes.ts` | default | skin | done |
 | PAGE-ADMIN-07 | Users | Search, create and delete | `js/apps/admin-ui/src/user/routes.ts` | default | skin | done |
-| PAGE-ADMIN-07A | User details | Profile, attributes, credentials, roles, groups, consents, sessions, linked accounts and impersonation | `js/apps/admin-ui/src/user/routes.ts` | default | skin | done |
+| PAGE-ADMIN-07A | User details | Profile, attributes, credentials, roles, groups, consents, sessions, linked accounts, impersonation, organization membership and invitations, scheduled workflows and steps | `js/apps/admin-ui/src/user/routes.ts` | default | skin | done |
 | PAGE-ADMIN-07B | User events | User and admin events for a user | `js/apps/admin-ui/src/user/routes.ts` | default | skin | done |
-| PAGE-ADMIN-08 | Groups | Group tree, create, rename, move, attributes, members, role mapping and default groups | `js/apps/admin-ui/src/groups/routes.ts` | default | skin | done |
+| PAGE-ADMIN-08 | Groups | Group tree, create, rename, move, attributes, members, role mapping, default groups and admin, membership and child group events | `js/apps/admin-ui/src/groups/routes.ts` | default | skin | done |
 | PAGE-ADMIN-09 | Sessions | All sessions, revocation | `js/apps/admin-ui/src/sessions/routes.ts` | default | skin | done |
 | PAGE-ADMIN-10 | Events | User and admin events | `js/apps/admin-ui/src/events/routes.ts` | default | skin | done |
 | PAGE-ADMIN-11 | Authentication | Flow editor with diagram, required actions, policies | `js/apps/admin-ui/src/authentication/routes.ts` | default | skin | done |
-| PAGE-ADMIN-12 | Identity providers | List, create for each type, mappers, order | `js/apps/admin-ui/src/identity-providers/routes.ts` | default | skin | done |
-| PAGE-ADMIN-13 | User federation | LDAP, Kerberos and custom providers | `js/apps/admin-ui/src/user-federation/routes.ts` | default | skin | done |
-| PAGE-ADMIN-14 | Organizations | Settings, domains, attributes, members, invitations, providers, groups and events. `scripts/admin-orgs-browser.sh` | `js/apps/admin-ui/src/organizations/routes.ts` | default | skin | done |
+| PAGE-ADMIN-12 | Identity providers | List, create for enabled types, mappers, order | `js/apps/admin-ui/src/identity-providers/routes.ts` | default | skin | done |
+| PAGE-ADMIN-13 | User federation | LDAP and Kerberos. Hemlock does not load Java storage providers. | `js/apps/admin-ui/src/user-federation/routes.ts` | default | skin | done |
+| PAGE-ADMIN-14 | Organizations | Settings, domains, attributes, members, invitations, providers, groups, admin events, membership and child group events. `scripts/admin-orgs-browser.sh` | `js/apps/admin-ui/src/organizations/routes.ts` | default | skin | done |
 | PAGE-ADMIN-15 | Permissions | Fine-grained admin permissions, policies and evaluation. `scripts/admin-rights-browser.sh` gives an administrator access to members of one group. | `js/apps/admin-ui/src/permissions-configuration/routes.ts` | default | skin | done |
 | PAGE-ADMIN-16 | Workflows | Search, create, edit, copy and delete workflows. `scripts/admin-orgs-browser.sh` | `js/apps/admin-ui/src/workflows/routes.ts` | default | skin | done |
 | PAGE-ADMIN-17 | Extension pages | Pages from Java extensions, feature `declarative-ui` | `js/apps/admin-ui/src/page/routes.tsx` | experimental | skin | missing |
-| PAGE-ADMIN-18 | All routes | Page and action access checks. See `scripts/admin-orgs-browser.sh` and `console/office/src/directory_tests.blood` | `js/apps/admin-ui/src/routes.tsx` | default | skin | partial |
+| PAGE-ADMIN-18 | Console addresses | Admin and account bookmarks, role checks, sign-in return and browser history. `scripts/admin-routes-browser.sh` walks both native route tables. Excludes `page-section` and custom storage (Java extensions), SSF and OID4VC (unsupported protocols), `default-trust` and `oid4vp` (unavailable providers), Quick Theme and custom themes (Hemlock appearance), and version 1 permissions (off by default). | `js/apps/admin-ui/src/routes.tsx`, `js/apps/account-ui/src/routes.tsx` | default | skin | done |
 
 ## Count
 
