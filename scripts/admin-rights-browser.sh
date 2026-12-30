@@ -429,7 +429,7 @@ open permissions '^button.*Librarians'
 press Librarians
 await_text 'Library staff'
 readonly_page
-login policymaker permissions '^button.*Librarians'
+login policymaker permissions 'Access denied'
 readonly_page
 open "$auth/policies" '^button.*Create client policy'
 await_text '^button.*Reader'
