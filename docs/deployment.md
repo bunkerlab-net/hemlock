@@ -317,6 +317,8 @@ Follow [Istio's STRICT mTLS scrape configuration](https://istio.io/v1.32/docs/op
 
 The operator's ServiceMonitor describes Hemlock's HTTP listener. For strict mutual TLS, configure Prometheus to use HTTPS on the wire. [The example scrape class](../deploy/kind/prometheus.yaml) applies only to monitors in Hemlock's namespace and uses certificates from the Prometheus sidecar.
 
+Alert on `hemlock_restarts_total`. It counts how often the server stopped by a fault and was started again inside its container. Kubernetes doesn't count these restarts. The log has an error for each one, and every one is a mistake in Hemlock, so please report it.
+
 ### Count logins and other events
 
 Set `HEMLOCK_EVENT_METRICS_USER_ENABLED=true` to count user events in `keycloak_user_events_total`, as Keycloak does. `HEMLOCK_EVENT_METRICS_USER_TAGS` takes the labels `realm`, `idp` and `clientId`, and `HEMLOCK_EVENT_METRICS_USER_EVENTS` limits the events, for example `login,logout`. Each combination of labels is a series of its own, so add `clientId` only if you have few clients. A replica keeps at most 10,000 series. After that it counts events with a new combination only in `hemlock_user_events_uncounted_total`. If that number grows, take a label away.

@@ -172,6 +172,8 @@ Every endpoint below `/admin` is a line in a table of `serum`: its path, the rig
 
 No wait on a database socket lasts longer than `HEMLOCK_DB_READ_TIMEOUT_MS`, 10 seconds by default, so a frozen database cannot hold a worker or block these steps. If they still take 15 seconds longer than the shutdown delay and drain limit together, the process ends with status 70.
 
+`hemlock start` is a small parent process that runs the server as its child. If the server stops by a fault after it opened its ports, the parent starts it again: at once if it ran for 10 seconds or longer, and otherwise after a pause that grows from 100 ms to 2 seconds. Every other end passes through with its exit code, also a fault at the start, a kill, and running out of memory. Signals go to the child. The parent reads no settings and opens nothing. `heart.pacemaker` has the details, and `scripts/test-pacemaker.sh` checks them with real processes.
+
 ## Logs, metrics and traces
 
 Logs go to stderr. `HEMLOCK_LOG_FORMAT` chooses the format: `ecs` writes one Elastic Common Schema JSON object per line and is the default, and `pretty` writes plain text for people. The category of a line is the package that answers the request, such as `vein`, and administrators can set a level for each.

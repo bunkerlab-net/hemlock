@@ -73,4 +73,6 @@ for shard in $(seq 0 $((shards - 1))); do cp "$work/$shard.log" "target/challeng
 grep -h -A 3 'blood trap' target/challenge-*.log || true
 # The answer hides what went wrong in the database, and it must not happen.
 if grep -h 'a request failed in the database' target/challenge-*.log; then status=1; fi
+# The parent process starts a server again in a moment, so a request beside the fatal one may not notice.
+if grep -h 'the server stopped by a fault' target/challenge-*.log; then status=1; fi
 exit "$status"

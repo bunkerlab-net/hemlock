@@ -1,0 +1,173 @@
+/// The pacemaker: `hemlock start` is a small parent that runs the server as its child, and starts it again when it
+/// stopped by a fault of its own.
+///
+/// Blood ends the whole process at a trap, so one request would keep all others waiting until somebody starts the server
+/// again. Kubernetes waits longer from time to time, up to 5 minutes. The parent does nothing else: it reads no settings,
+/// opens nothing and keeps nothing.
+///
+/// Parent and child share two pipes. The parent first writes a line about the child before, and then holds the pipe open.
+/// When it closes, the parent is gone, and the child stops as if it had been told to. The child writes one byte once its
+/// ports are open. Without that byte the fault is in the start, and then the exit code goes to whoever started us.
+namespace heart
+
+/// The command that the parent runs. It is not for people.
+pub const BEAT: str = "beat"
+
+/// Always the program that runs now, also when an update has replaced its file.
+priv const PROGRAM: str = "/proc/self/exe"
+/// How often the parent looks for a signal. It hears of the end of its child at once.
+priv const LOOK_NS: u64 = 100_000_000
+/// A child that lived this long starts again without a pause.
+priv const STEADY_MS: u64 = 10_000
+priv const FIRST_PAUSE_MS: u64 = 100
+priv const LONGEST_PAUSE_MS: u64 = 2_000
+
+/// The exit code of a trap.
+priv const TRAP: u8 = 101
+/// SIGILL, SIGABRT, SIGBUS and SIGSEGV. A SIGKILL is not here: it comes from outside, for example at a memory limit.
+priv const CRASHES: [u8; 4] = [4, 6, 7, 11]
+
+/// Who started the server: [[pace]], or somebody who does without a parent.
+@derive(Copy, Eq, Show)
+pub enum Starter { Parent, Anybody }
+
+/// How the child before ended.
+@derive(Copy, Eq, Show)
+pub struct Relapse {
+    /// How many children have ended like this so far.
+    pub count: u64 = 0,
+    /// The exit code, or 0 after a signal.
+    pub code: u8 = 0,
+    pub signal: u8 = 0,
+    pub lived_ms: u64 = 0,
+}
+
+fn Relapse.line(r: Relapse) -> str { "${r.count} ${r.code} ${r.signal} ${r.lived_ms}\n" }
+
+fn read_relapse(line: str) -> Option<Relapse> {
+    let words = line.trim().split(" ")
+    if words.len() != 4 { return .None }
+    .Some(Relapse {
+        count: std.num.parse_u64(words[0]) ?? return .None, code: std.num.parse_u8(words[1]) ?? return .None,
+        signal: std.num.parse_u8(words[2]) ?? return .None, lived_ms: std.num.parse_u64(words[3]) ?? return .None,
+    })
+}
+
+/// The pause after a child that lived for `lived_ms`, when the one before was `last_ms`.
+fn pause_after(last_ms: u64, lived_ms: u64) -> u64 {
+    if lived_ms >= STEADY_MS { return 0 }
+    std.num.clamp(last_ms * 2, FIRST_PAUSE_MS, LONGEST_PAUSE_MS)
+}
+
+/// Whether the server ended by a fault of its own.
+fn is_fault(exit: std.sys.Exit) -> bool {
+    match exit {
+        .Code { code } => code == TRAP,
+        .Signal { number } => CRASHES.any({ own => own == number }),
+        .Unknown => false,
+    }
+}
+
+/// The exit code for whoever started us. A shell says the same about a signal.
+fn code_of(exit: std.sys.Exit) -> u8 {
+    match exit {
+        .Code { code } => code,
+        .Signal { number } => 128 + (number & 127),
+        .Unknown => 1,
+    }
+}
+
+/// How a child lived and ended.
+@derive(Copy)
+priv struct Life {
+    exit: std.sys.Exit,
+    lived_ms: u64,
+    /// Whether its ports were open.
+    opened: bool,
+    /// Whether somebody told it to stop.
+    told: bool,
+}
+
+/// Runs one child to its end, and passes signals on to it.
+priv fn live(options: Vec<str>, last: Relapse, signals: std.sys.SignalWatcher) -> Life
+    needs { std.sys.Process, std.sys.Signals, std.sys.Clock } fails { std.sys.IoError }
+{
+    let start = std.sys.Clock.now()
+    let args: Vec<str> = [BEAT.clone()]
+    for own in options { args.push(own.clone()) }
+    // A group of its own, so that Ctrl-C reaches the child only through us, and only once.
+    let child = std.sys.spawn_io(
+        std.sys.Command { args, stderr: .Inherit, ..std.sys.command(PROGRAM) },
+        std.sys.SpawnOptions { stderr: .Inherit, ..std.sys.SpawnOptions.piped() },
+    )?
+    let told = attend_child(mut child, last, signals) catch { problem => { child.abort(); fail problem } }
+    let said = std.bytes.Bytes.new()
+    let opened = (child.read_stdout_some(mut said) ?? 0) > 0
+    let exit = child.close_exit()?
+    Life { exit, lived_ms: std.sys.Clock.now().saturating_sub(start) / 1_000_000, opened, told }
+}
+
+/// Waits until the child ends. Returns whether somebody told us to stop.
+priv fn attend_child(mut child: std.sys.IoChild, last: Relapse, signals: std.sys.SignalWatcher) -> bool needs { std.sys.Process, std.sys.Signals } fails { std.sys.IoError } {
+    // A child that is gone already says so below.
+    child.write_all(std.bytes.of_str(last.line())) ?? ()
+    let told = false
+    loop {
+        let is_over = child.wait_within(LOOK_NS)?.is_some()
+        while std.sys.Signals.try_recv(signals)? is .Some(signal) {
+            told = true
+            if !is_over { std.sys.Process.kill(child.pid().to_u64(), if signal == .Int { 2 } else { 15 }) ?? () }
+        }
+        if is_over { return told }
+    }
+}
+
+priv fn keep_alive(options: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Signals, std.sys.Clock } fails { std.sys.IoError } {
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    let last = Relapse {}
+    let pause_ms: u64 = 0
+    loop {
+        let own = live(options, last, signals)?
+        if own.told || !own.opened || !is_fault(own.exit) { return code_of(own.exit) }
+        pause_ms = pause_after(pause_ms, own.lived_ms)
+        // Nothing runs any more, so there is nothing left to stop.
+        if std.sys.Signals.wait(signals, .Some(pause_ms * 1_000_000))? is .Some(_) { return 0 }
+        last = Relapse {
+            count: last.count + 1, lived_ms: own.lived_ms,
+            code: if own.exit is .Code { code } { code } else { 0 }, signal: if own.exit is .Signal { number } { number } else { 0 },
+        }
+    }
+}
+
+/// Runs the server until it is told to stop, and returns the exit code of the process. `options` go to the server.
+pub fn pace(options: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Stdio } {
+    keep_alive(options) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("hemlock: could not run the server: $kind")
+            1
+        }
+    }
+}
+
+// The child
+
+/// Reads what the parent says first.
+fn hear_parent() -> Relapse needs { std.sys.Stdio } fails { Arrest } {
+    let bytes = std.bytes.Bytes.new()
+    while bytes.len() < 64 {
+        if (std.sys.Stdio.read_in_max(mut bytes, 64) ?? 0) == 0 { break }
+        let text = std.text.from_utf8_lossy(bytes.view_of())
+        if text.ends_with("\n") && read_relapse(text) is .Some(own) { return own }
+    }
+    fail Arrest { message: "the command $BEAT is only for `hemlock start`" }
+}
+
+/// Tells the parent that the ports are open.
+fn tell_parent() needs { std.sys.Stdio } { std.sys.Stdio.write_out_no_sigpipe(b"!") ?? () }
+
+/// Whether the parent is gone. It never writes a second time, so whatever there is to read is the end.
+fn is_orphan() -> bool needs { std.os.Libc } {
+    let fds = std.os.poll_batch(0, std.os.POLLIN)
+    (std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), 0) ?? 0) > 0
+}
