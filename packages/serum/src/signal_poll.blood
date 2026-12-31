@@ -1,0 +1,60 @@
+namespace serum
+
+@derive(std.Json)
+struct PollRequest {
+    @std.Json(rename: "maxEvents") maximum: Option<i32> = .None,
+    @std.Json(rename: "returnImmediately") immediate: Option<bool> = .None,
+    ack: Option<Vec<str>> = .None,
+    @std.Json(rename: "setErrs") rejected: Option<std.json.Value> = .None,
+}
+
+@derive(std.Json)
+priv struct PollError { err: str, description: str }
+
+priv fn missing_stream() -> aorta.Reply { aorta.Reply.json(404, PollError { err: "stream_not_found", description: "Stream not found" }) }
+priv fn too_many(field: str) -> aorta.Reply { aorta.Reply.json(400, PollError { err: "invalid_request", description: "$field exceeds 1000 entries — split into multiple polls" }) }
+
+priv fn poll_input(visit: aorta.Visit) -> PollRequest fails { aorta.Fault } {
+    let text = std.bytes.to_str(visit.request.body_bytes()) ?? fail aorta.Fault.bad_request("Cannot parse the JSON")
+    if text.is_empty() || text.trim() == "null" { return PollRequest {} }
+    visit.json<PollRequest>("PollRequest")?
+}
+
+priv fn rejection(value: std.json.Value) -> str fails { aorta.Fault } {
+    if value.is_null() { return "<receiver NACK with no descriptor>" }
+    if !(value is .Object { .. }) { fail aorta.Fault.bad_request("Cannot parse the JSON") }
+    let message = "Receiver NACK"
+    for name in ["err", "description"] {
+        if value.get_view(name) is .Some(v) && !v.is_null() { message.push(" $name=${v.as_str() ?? v.encode()}") }
+    }
+    message.replace("\0", "\u{fffd}")
+}
+
+fn poll_signals(stay: hilum.Stay, client: plasma.Client) -> aorta.Reply needs { Tools } fails { aorta.Fault } {
+    let visit = stay.visit
+    let stream = visit.param(2) ?? return missing_stream()
+    if visit.param(1) != client.client_id || signal_attribute(client, "stream.id") != .Some(stream.clone()) { return missing_stream() }
+    let request = poll_input(visit)?
+    let limit = std.num.clamp(request.maximum.unwrap_or(100).to_i64(), 1, 1000)
+    let poll = marrow.signal.Poll { maximum: limit, ack: request.ack.take() ?? [] }
+    if poll.ack.len() > 1000 { return too_many("ack array") }
+    if request.rejected is .Some(value) {
+        let .Object { keys, values } = value else { fail aorta.Fault.bad_request("Cannot parse the JSON") }
+        if keys.len() > 1000 { return too_many("setErrs object") }
+        for i in 0..keys.len() { poll.rejected.push((keys[i].clone(), rejection(values[i])?)) }
+    }
+    let id = client.id ?? return missing_stream()
+    let result = marrow.signal.poll(stay.estate.id, id, stream, poll) catch { problem => fail hilum.trouble(visit, problem) }
+    let .Some(rows) = move result else { return missing_stream() }
+    let more = rows.len() > limit.to_u64()
+    if more { rows.truncate(limit.to_u64()) }
+    let body = "{\"sets\":{"
+    for row in rows {
+        if !body.ends_with("{") { body.push(",") }
+        body.push("${std.json.encode(row.jti)}:${std.json.encode(row.token)}")
+    }
+    body.push("},\"moreAvailable\":$more}")
+    let reply = aorta.Reply.text(200, body)
+    reply.media = "application/json"
+    move reply
+}

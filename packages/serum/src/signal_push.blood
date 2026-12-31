@@ -1,0 +1,67 @@
+namespace serum
+
+priv enum Outcome { Sent, Failed(str), Retry(str) }
+
+priv fn push_timeout(client: plasma.Client, field: str, maximum: u64) -> u64 {
+    let value = signal_number(client, field) ?? return maximum
+    if value > 0 { std.num.min(maximum, value.to_u64()) } else { maximum }
+}
+
+priv fn push_request(url: str, token: str, authorization: Option<str>) -> cannula.Request fails { http.InvalidHeader } {
+    let call = cannula.Request.post(url, "application/secevent+jwt", std.bytes.of_str(token))?
+    if authorization is .Some(header) { call.headers.set("Authorization", header)? }
+    move call
+}
+
+priv fn push_signal(row: marrow.signal.Parcel, config: aorta.Signals) -> Outcome needs { sql.Db, cannula.Cannula } fails { sql.Error } {
+    let realm = marrow.realm.find(row.realm_id)? ?? return .Failed("Realm removed")
+    if realm.enabled == .Some(false) || !vein.signboard.transmits(realm) { return .Failed("Transmitter disabled") }
+    let client = marrow.client.find(row.realm_id, row.client_id)? ?? return .Failed("Receiver removed")
+    if client.enabled != .Some(true) || !signal_flag(client, "enabled") { return .Failed("Receiver disabled") }
+    let stream = signal_stream(client) ?? return .Failed("Stream removed")
+    if stream.stream_id != .Some(row.stream_id.clone()) { return .Failed("Stream replaced") }
+    let channel = stream.delivery ?? return .Failed("Delivery not configured")
+    let url = channel.endpoint_url ?? return .Failed("Missing push URL")
+    if !(try allowed_push(url, setting(client.attributes, "ssf.validPushUrls"))).is_ok() { return .Failed("Push URL no longer allowed") }
+    if !config.insecure_targets && !url.ascii_lower_str().starts_with("https://") { return .Failed("HTTPS required") }
+    let .Ok(call) = move try push_request(url, row.token, channel.authorization_header) else { return .Failed("Invalid push headers") }
+    if config.insecure_targets { call.source = .Neighbour }
+    call.allow_redirects = false
+    call.connect_ms = push_timeout(client, "pushEndpointConnectTimeoutMillis", config.connect_ms)
+    call.socket_ms = push_timeout(client, "pushEndpointSocketTimeoutMillis", config.socket_ms)
+    call.limit_ms = call.connect_ms + call.socket_ms
+    call.max_bytes = 65_536
+    let reply = cannula.Cannula.send(call) catch { fault => return .Retry("Push transport failure: ${fault.name()}") }
+    if reply.status >= 200 && reply.status < 300 { return .Sent }
+    let status = "HTTP ${reply.status}"
+    if reply.status >= 400 && reply.status < 500 && reply.status != 408 && reply.status != 429 { .Failed(status) } else { .Retry(status) }
+}
+
+priv fn backoff(attempts: i64, lease: str) -> i64 {
+    let schedule: [i64; 8] = [1000, 5000, 30_000, 120_000, 600_000, 3_600_000, 21_600_000, 86_400_000]
+    let base = schedule[if attempts < 8 { attempts.to_u64() } else { 7 }]
+    let word = std.num.parse_i64_radix(lease[..6], 16) ?? 0
+    base * (750 + word % 501) / 1000
+}
+
+/// No SQL transaction or connection is held while waiting for an HTTP response.
+pub fn drain_signals(config: aorta.Signals, maintain: bool) -> bool needs { sql.Db, std.sys.Random, cannula.Cannula, pulse.Vitals } fails { sql.Error } {
+    if maintain {
+        marrow.signal.maintain(config.pending_ms, config.delivered_ms, config.dead_ms)?
+        let lost = marrow.signal.overflow()?
+        if config.metrics && lost > 0 { pulse.Vitals.signals_lost(lost) }
+    }
+    let lease = clot.random_uuid() catch { _ => fail sql.Error.Decode }
+    let ttl = (config.connect_ms + config.socket_ms).to_i64() + 5000
+    let row = marrow.signal.claim(lease, ttl)? ?? return false
+    let outcome = push_signal(row, config)?
+    match outcome {
+        .Sent => marrow.signal.finish(row.jti, lease, "DELIVERED", .None, 0)?,
+        .Retry(reason) => {
+            let retry = row.attempts + 1 < config.attempts
+            marrow.signal.finish(row.jti, lease, if retry { "PENDING" } else { "DEAD_LETTER" }, .Some(reason.clone()), if retry { backoff(row.attempts, lease) } else { 0 })?
+        },
+        .Failed(reason) => marrow.signal.finish(row.jti, lease, "DEAD_LETTER", .Some(reason.clone()), 0)?,
+    }
+    true
+}

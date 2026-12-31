@@ -1,0 +1,82 @@
+namespace marrow.signal
+
+@derive(sql.Row)
+pub struct Parcel {
+    pub jti: str,
+    pub realm_id: str,
+    pub client_id: str,
+    pub stream_id: str,
+    pub token: str,
+    pub attempts: i64,
+}
+
+/// Only the first eligible row per receiver competes for a worker. Locking an arbitrary later row
+/// when another replica is taking that first one would give a single receiver two workers.
+pub fn claim(lease: str, ttl: i64) -> Option<Parcel> needs { sql.Db } fails { sql.Error } {
+    let now = marrow.clock()
+    sql.tx_write(|mut tx: sql.Tx| -> Option<Parcel> {
+        provide { sql.InTx(tx.id()) } {
+            let id = sql"""
+                SELECT o.jti FROM signal_outbox o
+                WHERE o.delivery = 'PUSH' AND o.status = 'PENDING' AND o.due_at <= $now
+                AND NOT EXISTS (SELECT 1 FROM signal_outbox l WHERE l.client_id = o.client_id
+                    AND l.status = 'PENDING' AND l.lease IS NOT NULL AND l.due_at > $now)
+                AND o.jti = (SELECT h.jti FROM signal_outbox h WHERE h.client_id = o.client_id
+                    AND h.delivery = 'PUSH' AND h.status = 'PENDING' ORDER BY h.due_at, h.jti LIMIT 1)
+                ORDER BY o.due_at, o.jti LIMIT 1 ${marrow.locking("FOR UPDATE OF o SKIP LOCKED")}
+                """.scalar_opt<str>()? ?? return .None
+            sql"""
+                UPDATE signal_outbox SET lease = $lease, due_at = $now + $ttl WHERE jti = $id AND status = 'PENDING' AND due_at <= $now
+                RETURNING jti, realm_id, client_id, stream_id, token, attempts
+                """.query_opt<Parcel>()?
+        }
+    })?
+}
+
+/// An expired worker must never finish another worker's attempt. A crash before completion
+/// does not consume the retry budget. A retry retains the original signed bytes and jti.
+pub fn finish(jti: str, lease: str, status: str, reason: Option<str>, delay: i64) needs { sql.Db } fails { sql.Error } {
+    let now = marrow.clock()
+    let _ = sql"""
+        UPDATE signal_outbox SET status = $status, error = $reason, attempts = attempts + 1, lease = NULL,
+            due_at = $now + $delay, finished_at = CASE WHEN $status = 'PENDING' THEN NULL ELSE $now END
+        WHERE jti = $jti AND status = 'PENDING' AND lease = $lease
+        """.exec()?
+}
+
+/// The partial waiting index makes this independent of the volume of delivered events. Keep
+/// the newest 100000 per receiver. Do not touch an active lease or race an acknowledgement.
+pub fn overflow() -> u64 needs { sql.Db } fails { sql.Error } {
+    let now = marrow.clock()
+    let changed = sql"""
+        UPDATE signal_outbox SET status = 'DEAD_LETTER', lease = NULL, finished_at = $now,
+            error = 'Pending event limit exceeded (100000)'
+        WHERE status IN ('PENDING','HELD') AND (lease IS NULL OR due_at <= $now) AND jti IN (
+            SELECT jti FROM (
+                SELECT jti, row_number() OVER (PARTITION BY client_id ORDER BY created_at DESC, jti DESC) AS place
+                FROM signal_outbox WHERE status IN ('PENDING','HELD')
+            ) overflow WHERE place > 100000)
+        """.exec()?
+    changed.to_u64()
+}
+
+/// Limit each operation so expiry never holds up another realm's inserts for a large backlog.
+pub fn maintain(max_age: i64, delivered: i64, dead: i64) needs { sql.Db } fails { sql.Error } {
+    let now = marrow.clock()
+    let lock = marrow.locking("FOR UPDATE SKIP LOCKED")
+    if max_age > 0 {
+        for state in ["PENDING", "HELD"] {
+            let _ = sql"""
+                UPDATE signal_outbox SET status = 'DEAD_LETTER', lease = NULL, finished_at = $now, error = 'Pending event expired'
+                WHERE jti IN (SELECT jti FROM signal_outbox WHERE status = $state AND created_at < $now - $max_age
+                    AND (lease IS NULL OR due_at <= $now) ORDER BY created_at, jti LIMIT 500 $lock)
+                """.exec()?
+        }
+    }
+    for (state, retention) in [("DELIVERED", delivered), ("DEAD_LETTER", dead)] {
+        let _ = sql"""
+            DELETE FROM signal_outbox WHERE jti IN (SELECT jti FROM signal_outbox
+            WHERE status = $state AND finished_at <= $now - $retention ORDER BY finished_at, jti LIMIT 500 $lock)
+            """.exec()?
+    }
+}
