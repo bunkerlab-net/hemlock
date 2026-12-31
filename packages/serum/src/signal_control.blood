@@ -1,0 +1,147 @@
+namespace serum
+
+@derive(std.Json, aorta.Described)
+struct SignalStatus {
+    @std.Json(omit_empty: true) stream_id: Option<str> = .None,
+    @std.Json(omit_empty: true) status: Option<str> = .None,
+    @std.Json(omit_empty: true) reason: Option<str> = .None,
+}
+
+@derive(std.Json, aorta.Described)
+struct SignalVerification {
+    @std.Json(omit_empty: true) stream_id: Option<str> = .None,
+    @std.Json(omit_empty: true) state: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct Updated { status: SignalStatus, @std.Json(omit_empty: true) reason: Option<str> }
+
+fn current_status(client: plasma.Client) -> SignalStatus {
+    SignalStatus {
+        stream_id: signal_attribute(client, "stream.id"), status: .Some(signal_attribute(client, "stream.status") ?? "enabled"),
+        reason: signal_attribute(client, "stream.statusReason"),
+    }
+}
+
+fn change_status(client: plasma.Client, move sent: SignalStatus, mut changes: std.BTreeMap<str, Option<str>>) -> SignalStatus needs { std.sys.Clock } fails { aorta.Fault } {
+    let before = current_status(client)
+    if sent.status == before.status { return move before }
+    let status = sent.status ?? ""
+    if status != "enabled" && status != "paused" && status != "disabled" {
+        fail aorta.Fault { status: 500, error: "HTTP 500 Internal Server Error", description: aorta.Fault.internal().description }
+    }
+    changes.insert("ssf.stream.status", sent.status.clone())
+    changes.insert("ssf.stream.statusReason", sent.reason.clone())
+    changes.insert("ssf.stream.updatedAt", .Some("${wall_ms() / 1000}"))
+    move sent
+}
+
+/// Called with the stream locked, before saving its attributes. A leased push loses its lease
+/// if a pause, a change of channel or a narrower subscription takes the token out of circulation.
+fn align_stream(stay: hilum.Stay, client: plasma.Client, changes: std.BTreeMap<str, Option<str>>) needs { Tools } fails { sql.Error } {
+    let id = client.id ?? fail sql.Error.Decode
+    let stream = signal_attribute(client, "stream.id") ?? return
+    if changes.get_cloned("ssf.stream.status") is .Some(.Some(status)) {
+        if status != "paused" || signal_attribute(client, "stream.status") != .Some("disabled") {
+            marrow.signal.transition(id, stream, status)?
+        }
+        if signal_attribute(client, "stream.delivery.method").is_some() {
+            let reason = changes.get_cloned("ssf.stream.statusReason") ?? .None
+            let updated = SignalStatus { stream_id: .Some(stream.clone()), status: .Some(status.clone()), reason: reason.clone() }
+            let payload = std.json.encode(Updated { status: move updated, reason })
+            let row = hilum.stream_token(stay.estate.id, stay.issuer(), client, stay.visit.providers().signals, false, move payload)?
+            marrow.signal.enqueue(stay.estate.id, [move row])?
+        }
+    }
+    if changes.get_cloned("ssf.stream.delivery.method") is .Some(.Some(method)) && signal_attribute(client, "stream.delivery.method") != .Some(method.clone()) {
+        marrow.signal.redirect(id, stream, if poll_method(method) { "POLL" } else { "PUSH" })?
+    }
+    if changes.get_view("ssf.stream.eventsRequested").is_some() {
+        let allowed = (changes.get_cloned("ssf.stream.eventsDelivered") ?? .None) ?? ""
+        marrow.signal.narrow(id, stream, event_names(allowed.split(","), .Stored))?
+    }
+}
+
+fn schedule_verification(stay: hilum.Stay, client: plasma.Client, stream: str) needs { sql.Db } fails { sql.Error } {
+    if !signal_flag(client, "autoVerifyStream") { return }
+    let delay = signal_number(client, "verificationDelayMillis") ?? stay.visit.providers().signals.verification_delay_ms
+    marrow.signal.schedule(marrow.signal.Verification {
+        realm_id: stay.estate.id.clone(), client_id: client.id.clone() ?? fail sql.Error.Decode, stream_id: stream.clone(), issuer: stay.issuer(),
+    }, delay)?
+}
+
+priv fn verification_error(message: str, status: u16 = 400) -> aorta.Fault {
+    aorta.Fault { status, error: "stream_verification_error", description: .Some(message.clone()) }
+}
+
+/// Sign and queue poll delivery in the transaction. Push only after releasing the connection.
+priv fn verification(realm: str, issuer: str, client: plasma.Client, config: aorta.Signals, state: Option<str>)
+    -> Option<marrow.signal.Envelope> needs { sql.Db, std.sys.Random, std.sys.Clock } fails { sql.Error } {
+    let payload = std.json.encode(SignalVerification { state: state.clone() })
+    let row = hilum.stream_token(realm, issuer, client, config, true, move payload)?
+    if row.delivery == "PUSH" { return .Some(move row) }
+    marrow.signal.enqueue(realm, [move row])?
+    .None
+}
+
+fn explicit_verification(stay: hilum.Stay, client: plasma.Client, request: SignalVerification, admin: bool)
+    -> Option<marrow.signal.Envelope> needs { Tools } fails { sql.Error, aorta.Fault } {
+    let id = client.id ?? fail aorta.Fault.not_found()
+    let stream = request.stream_id ?? signal_attribute(client, "stream.id") ?? fail verification_error("Stream ID is required")
+    let realm = stay.estate.id
+    let config = stay.visit.providers().signals
+    stay.transact({ mut diary =>
+        provide { sql.InTx(diary.tx()) } {
+            marrow.realm.touch(realm)?
+            if !marrow.signal.lock_stream(id, stream)? { fail verification_error("Stream not found", 404) }
+            let fresh = marrow.client.find(realm, id)? ?? fail verification_error("Stream not found", 404)
+            let interval = signal_number(fresh, "minVerificationInterval") ?? signal_number(fresh, "stream.minVerificationInterval") ?? config.min_verification
+            let now = wall_ms() / 1000
+            if !admin && interval > 0 && signal_number(fresh, "stream.lastVerifiedAt") is .Some(last) {
+                let remaining = last.to_i64() + interval.to_i64() - now
+                if remaining > 0 {
+                    fail aorta.Fault { status: 429, error: "too_many_requests", description: .Some("Wait at least $remaining seconds before triggering another verification") }
+                }
+            }
+            let changes = std.BTreeMap.new<str, Option<str>>()
+            changes.insert("ssf.stream.lastVerifiedAt", .Some("$now"))
+            marrow.client.update(realm, id, plasma.Client { attributes: .Some(move changes) }) catch {
+                marrow.client.Unsupported { .. } => fail aorta.Fault.internal(), e => fail e,
+            }
+            verification(realm, stay.issuer(), fresh, config, request.state)?
+        }
+    })?
+}
+
+fn verify_signal(stay: hilum.Stay, client: plasma.Client, request: SignalVerification, admin: bool) -> bool needs { Tools } fails { aorta.Fault } {
+    let push = explicit_verification(stay, client, request, admin) catch {
+        aorta.Fault { status, error, description } => fail aorta.Fault { status, error, description },
+        e => fail hilum.trouble(stay.visit, e),
+    }
+    if move push is .Some(row) {
+        return push_verification(stay.estate.id, move row, stay.visit.providers().signals) catch { e => fail hilum.trouble(stay.visit, e) }
+    }
+    true
+}
+
+fn receiver_verification(stay: hilum.Stay, client: plasma.Client) -> aorta.Reply needs { Tools } fails { aorta.Fault } {
+    let request = stay.visit.json<SignalVerification>("StreamVerificationRequest")?
+    if !verify_signal(stay, client, request, false)? { fail verification_error("Stream verification failed") }
+    aorta.Reply.empty(204)
+}
+
+pub fn verify_due_stream(config: aorta.Signals) -> bool needs { sql.Db, std.sys.Random, std.sys.Clock, cannula.Cannula } fails { sql.Error } {
+    let job = marrow.signal.next_verification()? ?? return false
+    let realm = marrow.realm.find(job.realm_id)? ?? return true
+    if realm.enabled == .Some(false) || !vein.signboard.transmits(realm) { return true }
+    let push = sql.tx_write(|mut tx: sql.Tx| -> Option<marrow.signal.Envelope> {
+        provide { sql.InTx(tx.id()) } {
+            if !marrow.signal.lock_stream(job.client_id, job.stream_id)? { return .None }
+            let client = marrow.client.find(job.realm_id, job.client_id)? ?? return .None
+            if client.enabled != .Some(true) || !signal_flag(client, "enabled") { return .None }
+            verification(job.realm_id, job.issuer, client, config, .None)?
+        }
+    })?
+    if move push is .Some(row) { let _ = push_verification(job.realm_id, move row, config)? }
+    true
+}

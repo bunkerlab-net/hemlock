@@ -1,6 +1,10 @@
 namespace serum
 
-pub fn describe_signals(mut atlas: aorta.Atlas) { let _ = SignalStream.describe(mut atlas) }
+pub fn describe_signals(mut atlas: aorta.Atlas) {
+    let _ = SignalStream.describe(mut atlas)
+    let _ = SignalStatus.describe(mut atlas)
+    let _ = SignalVerification.describe(mut atlas)
+}
 
 fn signal_role(claims: std.json.Value, role: str) -> bool {
     let name = role.clone()
@@ -32,7 +36,13 @@ pub fn receive_signal(stay: hilum.Stay) -> aorta.Reply needs { Tools } fails { a
     let realm = stay.estate.id
     let id = guest.client.id ?? fail aorta.Fault.of_status(401)
     let .Some(client) = (marrow.client.find(realm, id) catch { e => fail hilum.trouble(stay.visit, e) }) else { fail aorta.Fault.of_status(401) }
-    let reply = receiver_request(stay, guest, client, subjects) catch { fault => aorta.Reply.of_fault(fault) }
+    let reply = receiver_request(stay, guest, client, subjects) catch { fault => {
+        // Entity decoding and exceptions are mapped outside the resource's no-cache filter.
+        if fault.status == 429 || fault.status == 500 || fault.status == 415 || fault.description == .Some("Cannot parse the JSON") {
+            return stay.guarded(aorta.Reply.of_fault(fault))
+        }
+        aorta.Reply.of_fault(fault)
+    } }
     // Subject acknowledgements are literal JSON. Only serialized representations carry a charset.
     if reply.media == "application/json" && (!subjects || reply.status >= 400) { reply.media = "application/json;charset=UTF-8" }
     stay.guarded(reply.with_header("Cache-Control", "no-cache"))
@@ -43,6 +53,7 @@ priv fn receiver_request(stay: hilum.Stay, guest: Guest, client: plasma.Client, 
     let poll = stay.visit.route == 8
     if !can_receive(guest, client, if method == .Get || poll { "ssf.read" } else { "ssf.manage" }) { return aorta.Reply.empty(401) }
     if poll { return poll_signals(stay, client)? }
+    if stay.visit.route == 11 { return receiver_verification(stay, client)? }
     let changes = std.BTreeMap.new<str, Option<str>>()
     let now = wall_ms() / 1000
     if signal_number(client, "stream.lastActivityTimeslot").unwrap_or(0).to_i64() <= now - 300 {
@@ -59,6 +70,12 @@ priv fn receiver_request(stay: hilum.Stay, guest: Guest, client: plasma.Client, 
             added.media = "application/json"
             move added
         } else { aorta.Reply.empty(204) }
+    } else if stay.visit.route == 9 || stay.visit.route == 10 {
+        let sent = if method == .Get { SignalStatus { stream_id: requested_id(stay.visit) } } else { stay.visit.json<SignalStatus>("StreamStatus")? }
+        if sent.stream_id.is_none() { fail stream_error("Stream ID is required") }
+        if sent.stream_id != signal_attribute(client, "stream.id") { return aorta.Reply.empty(404) }
+        let status = if method == .Get { current_status(client) } else { change_status(client, move sent, mut changes)? }
+        aorta.Reply.json(200, status)
     } else { manage_stream(stay, client, mut changes)? }
     if changes.len() > 0 || subject.is_some() {
         save_receiver(stay, client, move changes, subject) catch {
@@ -76,6 +93,9 @@ priv fn save_receiver(stay: hilum.Stay, client: plasma.Client, move changes: std
             let realm = stay.estate.id
             let id = client.id ?? fail aorta.Fault.not_found()
             marrow.realm.touch(realm)?
+            if subject.is_none() && signal_attribute(client, "stream.id") is .Some(stream) && !marrow.signal.lock_stream(id, stream)? {
+                fail aorta.Fault.not_found()
+            }
             let fresh = marrow.client.find(realm, id)? ?? fail aorta.Fault.not_found()
             if fresh.client_id != client.client_id || fresh.enabled != client.enabled || fresh.attributes != client.attributes || fresh.service_accounts_enabled != client.service_accounts_enabled {
                 fail stream_error("Receiver settings changed", 409)
@@ -84,9 +104,13 @@ priv fn save_receiver(stay: hilum.Stay, client: plasma.Client, move changes: std
                 notify_subject(realm, own, client.client_id ?? "", if stay.visit.route == 6 { .Add } else { .Withdraw })?
             }
             if changes.is_empty() { return }
+            let creating = stay.visit.route == 1
+            let stream = if creating { changes.get_cloned("ssf.stream.id") ?? .None } else { Option<str>.None }
+            if !creating && stay.visit.route != 5 { align_stream(stay, client, changes)? }
             marrow.client.update(realm, id, plasma.Client { attributes: .Some(move changes) }) catch {
                 marrow.client.Unsupported { .. } => fail aorta.Fault.internal(), e => fail e,
             }
+            if stream is .Some(own) { schedule_verification(stay, client, own)? }
         }
     })?
 }
@@ -206,6 +230,10 @@ fn prepare_stream(stay: hilum.Stay, client: plasma.Client, method: http.Method, 
     }
     changes.insert("ssf.stream.updatedAt", .Some("$now"))
     let attrs = stream_changes(stream)
+    if !requested {
+        let _ = attrs.remove("ssf.stream.eventsRequested")
+        let _ = attrs.remove("ssf.stream.eventsDelivered")
+    }
     for key in move attrs.keys_cloned() { let value = attrs.remove(key) ?? .None; changes.insert(move key, move value) }
     stream.overlay(client)
     move stream

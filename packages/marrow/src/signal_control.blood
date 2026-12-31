@@ -1,0 +1,61 @@
+namespace marrow.signal
+
+/// Status changes, verification requests, acknowledgements and stream edits serialize here.
+pub fn lock_stream(client: str, stream: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT value FROM client_attribute WHERE client_id = $client AND name = 'ssf.stream.id'
+        AND value = $stream ${marrow.locking("FOR UPDATE")}
+        """.scalar_opt<str>()?.is_some()
+}
+
+/// The stream-updated token itself is inserted after this change, even on a disabled stream.
+pub fn transition(client: str, stream: str, status: str) needs { sql.Db } fails { sql.Error } {
+    let own = sql"client_id = $client AND stream_id = $stream"
+    if status == "disabled" {
+        let _ = sql"DELETE FROM signal_outbox WHERE $own AND status IN ('PENDING','HELD')".exec()?
+    } else if status == "paused" {
+        let _ = sql"UPDATE signal_outbox SET status = 'HELD', lease = NULL WHERE $own AND status = 'PENDING'".exec()?
+    } else {
+        let _ = sql"UPDATE signal_outbox SET status = 'PENDING', due_at = ${marrow.clock()} WHERE $own AND status = 'HELD'".exec()?
+    }
+}
+
+pub fn redirect(client: str, stream: str, delivery: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"""
+        UPDATE signal_outbox SET delivery = $delivery, lease = NULL, due_at = ${marrow.clock()}
+        WHERE client_id = $client AND stream_id = $stream AND status IN ('PENDING','HELD') AND delivery <> $delivery
+        """.exec()?
+}
+
+pub fn narrow(client: str, stream: str, allowed: [str]) needs { sql.Db } fails { sql.Error } {
+    let dropped = if allowed.is_empty() { sql"TRUE" } else { sql"event_type NOT IN (SELECT value FROM ${marrow.given(allowed)})" }
+    let _ = sql"""
+        UPDATE signal_outbox SET status = 'DEAD_LETTER', lease = NULL, finished_at = ${marrow.clock()}, error = 'event_type_no_longer_requested'
+        WHERE client_id = $client AND stream_id = $stream AND status IN ('PENDING','HELD') AND $dropped
+        """.exec()?
+}
+
+pub fn leased(jti: str, lease: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT jti FROM signal_outbox WHERE jti = $jti AND lease = $lease AND delivery = 'PUSH' AND status = 'PENDING'".scalar_opt<str>()?.is_some()
+}
+
+pub fn schedule(job: Verification, delay: i32) needs { sql.Db } fails { sql.Error } {
+    let due = sql"${marrow.clock()} + ${delay.to_i64()}"
+    let _ = sql"""
+        INSERT INTO signal_verification (realm_id, client_id, stream_id, issuer, due_at)
+        VALUES (${job.realm_id}, ${job.client_id}, ${job.stream_id}, ${job.issuer}, $due)
+        """.exec()?
+}
+
+@derive(sql.Row)
+pub struct Verification { pub realm_id: str, pub client_id: str, pub stream_id: str, pub issuer: str }
+
+/// One automatic attempt. Never consume the interval reserved for explicit requests.
+pub fn next_verification() -> Option<Verification> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        DELETE FROM signal_verification WHERE client_id = (
+            SELECT client_id FROM signal_verification WHERE due_at <= ${marrow.clock()}
+            ORDER BY due_at LIMIT 1 ${marrow.locking("FOR UPDATE SKIP LOCKED")})
+        RETURNING realm_id, client_id, stream_id, issuer
+        """.query_opt<Verification>()?
+}
