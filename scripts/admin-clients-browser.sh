@@ -91,9 +91,11 @@ for tab in Keys Credentials Roles 'Client scopes' Sessions Advanced 'Download ad
 done
 open client-scopes '^button.*cataloguing'
 readonly_page
+if grep -Eq '^button.*Assigned type:' "$run/tree"; then shot failure; exit 1; fi
 press cataloguing
 await_text '^heading.*cataloguing'
 readonly_page
+if grep -Eq '^button.*Type \*:' "$run/tree"; then shot failure; exit 1; fi
 for tab in Mappers Scope; do press "$tab"; await_text "^heading.*$tab"; readonly_page; done
 open clients/add-client 'Access denied'
 call Network.clearBrowserCookies
@@ -264,7 +266,24 @@ open client-scopes '^button.*cataloguing'
 fi
 if [[ ${AREA:-all} == all || ${AREA:-} == scopes ]]; then
 open client-scopes '^button.*cataloguing'
-shots scopes 160
+shots scopes 365
+press 'Assigned type: None: cataloguing'
+press Default
+await_text '^button.*Assigned type: Default: cataloguing'
+press 'Select cataloguing'
+press 'Select ordering'
+press 'Assigned type (2)'
+await_text '^button.*Optional'
+shots scope-types 160
+press Optional
+await_text '^button.*Assigned type: Optional: ordering'
+await_text '^button.*Assigned type: Optional: cataloguing'
+press 'Select cataloguing'
+press 'Select ordering'
+press 'Assigned type (2)'
+press None
+await_text '^button.*Assigned type: None: ordering'
+await_text '^button.*Assigned type: None: cataloguing'
 press 'Create client scope'
 await_text '^textbox.*Name'
 shots scope-create 160
@@ -272,9 +291,20 @@ fill Name circulation-read
 saved
 press circulation-read
 await_text '^textbox.*Name'
-shots scope-settings 365
+shots scope-settings 520
+press 'Type *: None'
+press Default
+saved
+await_text '^button.*Type \*: Default'
+press 'Type *: Default'
+press Optional
 press 'Display on consent screen'
 saved
+await_text '^button.*Type \*: Optional'
+press 'Type *: Optional'
+press None
+saved
+await_text '^button.*Type \*: None'
 press Scope
 press 'Assign role'
 press 'Assign role: students'
