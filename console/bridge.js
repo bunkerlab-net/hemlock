@@ -201,6 +201,7 @@ async function request({ method, path, body, action, plain, handle, filename, se
     if (action === 'document') body.value = JSON.stringify(body.value, null, 2)
     return edit({ path, action, body })
   }
+  if (method === 'clock') return Response.json({ seconds: Math.floor(Date.now() / 1000) })
   if (method === 'reveal') return edit({ action: 'reveal', body: { ...body, value: consume(handle, 'secret').value } })
   if (method === 'endpoint' || method === 'bundle') {
     const url = new URL(base.href.replace(/\/admin$/, '') + path)
@@ -261,6 +262,7 @@ async function request({ method, path, body, action, plain, handle, filename, se
     if (smtp || ldap) body[key] = entry.value
     else if (component) (body.config ??= {})[key] = [entry.value]
     else if (/^\/realms\/[^/]+\/(identity-provider|authentication)\//.test(path)) (body.config ??= {})[key] = entry.value
+    else if (method === 'POST' && key === 'authorization_header' && /^\/realms\/[^/]+\/ssf\/clients\/[^/]+\/stream$/.test(path)) body.delivery[key] = entry.value
     else body.smtpServer[key] = entry.value
   }
   if (action === 'now') body.notBefore = Math.floor(Date.now() / 1000)

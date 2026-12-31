@@ -1,0 +1,190 @@
+namespace office
+
+fn signal_error(mut m: frame.Model<Page>, data: std.json.Value) {
+    m.refusal = match frame.text(data, "error") {
+        "subject_not_found" => match frame.text(data.get("params") ?? .Null, "subjectMember") {
+            "user" => m.say("ssfEmitErrorUserSubjectMemberNotFound"),
+            "tenant" => m.say("ssfEmitErrorTenantSubjectMemberNotFound"),
+            _ => m.say("ssfEmitErrorSubjectNotFound").replace("{{type}}", input_value(m, "type")).replace("{{value}}", input_value(m, "value")),
+        },
+        "subject_mismatch" => m.say("ssfEmitErrorSubjectMismatch"),
+        "no_delivery_config" => m.say("ssfEmitErrorNoDeliveryConfig"),
+        "invalid_request" => m.say("ssfEmitErrorInvalidRequest").replace("{{detail}}", m.refusal),
+        _ => m.say("ssfEmitErrorUnknown").replace("{{detail}}", m.refusal),
+    }
+}
+
+fn subject_result(m: frame.Model<Page>, mut rows: Vec<frame.Row>) {
+    let data = m.page.app.signal.result
+    if data.is_null() { return }
+    let alias = frame.text(data, "source_org_alias")
+    let key = match frame.text(data, "status") {
+        "notified" => "ssfSubjectIsNotified",
+        "notified_via_org" => if alias.is_empty() { "ssfSubjectIsNotifiedViaOrg" } else { "ssfSubjectIsNotifiedViaOrgNamed" },
+        "implicitly_included" => "ssfSubjectIsImplicitlyIncluded",
+        "ignored" => "ssfSubjectIsIgnored",
+        "ignored_via_org" => if alias.is_empty() { "ssfSubjectIsIgnoredViaOrg" } else { "ssfSubjectIsIgnoredViaOrgNamed" },
+        _ => "ssfSubjectIsNotNotified",
+    }
+    frame.detail(mut rows, m.say("ssfSubjectStatusLabel"), m.say(key).replace("{{org}}", alias))
+}
+
+fn lookup_signal(mut m: frame.Model<Page>) {
+    m.page.app.signal.result = .Null
+    if !frame.validate_fields(mut m, m.page.specs) { show(mut m); return }
+    let jti = input_value(m, "jti")
+    send(mut m, .SignalLookup, "${signal_path(m)}/pending-events/${frame.component(jti.trim())}")
+}
+
+fn emit_signal(mut m: frame.Model<Page>, seconds: str) {
+    let raw = input_value(m, "event").replace("__now__", seconds)
+    let payload = frame.json(if raw.trim().is_empty() { "{}" } else { raw })
+    if !(payload is .Object { .. }) {
+        m.failed = true
+        m.refusal = m.say("ssfEmitPayloadInvalidJson").replace("{{error}}", "JSON")
+        show(mut m)
+        return
+    }
+    let body = std.json.Writer.new()
+    body.object { mut out =>
+        out.field_str("eventType", input_value(m, "eventType"))
+        out.field_str("subjectType", input_value(m, "type"))
+        out.field_str("subjectValue", input_value(m, "value").trim())
+        out.field("event", payload)
+    }
+    mutate(mut m, .SignalEmit, "POST", "${signal_path(m)}/events/emit", body.finish())
+}
+
+fn create_stream(mut m: frame.Model<Page>) {
+    let push = input_value(m, "delivery") == "PUSH"
+    let handle = input_value(m, "authorization_header")
+    let request = std.json.Writer.new()
+    request.object { mut out =>
+        out.field_str("method", "POST")
+        out.field_str("path", "${signal_path(m)}/stream")
+        if push && !handle.is_empty() { out.field_object("sealed") { mut sealed => sealed.field_str("authorization_header", handle) } }
+        out.field_object("body") { mut body =>
+            body.field_object("delivery") { mut delivery =>
+                delivery.field_str("method", if push { "urn:ietf:rfc:8935" } else { "urn:ietf:rfc:8936" })
+                if push { delivery.field_str("endpoint_url", input_value(m, "endpoint_url").trim()) }
+            }
+            let description = input_value(m, "description")
+            if !description.trim().is_empty() { body.field_str("description", description.trim()) }
+            let events = signal_values(m, "eventsRequested")
+            if !events.is_empty() { body.field("events_requested", events) }
+        }
+    }
+    m.page.app.purpose = "ssfCreateStreamSuccess"
+    m.page.pending = .SignalChange
+    m.waiting = true
+    m.request = request.finish()
+}
+
+priv fn save_stream(mut m: frame.Model<Page>) {
+    if !m.page.app.signal.stream.is_null() {
+        let body = std.json.Writer.new()
+        body.object { mut out =>
+            for field in m.fields {
+                if field.original == field.values { continue }
+                if field.name == "description" { out.field_str("description", field.values[0]) }
+                else { out.field(if field.name == "eventsRequested" { "events_requested" } else { "events_delivered" }, signal_values(m, field.name)) }
+            }
+        }
+        m.page.app.purpose = "ssfStreamUpdateSuccess"
+        mutate(mut m, .SignalChange, "PATCH", "${signal_path(m)}/stream", body.finish())
+        return
+    }
+    let url = input_value(m, "endpoint_url").trim().ascii_lower_str()
+    if input_value(m, "delivery") == "PUSH" && !url.is_empty() && !url.starts_with("http://") && !url.starts_with("https://") {
+        m.failed = true
+        m.refusal = m.say("ssfCreateStreamEndpointUrlInvalid")
+        show(mut m)
+        return
+    }
+    if input_value(m, "delivery") == "PUSH" && input_value(m, "endpoint_url").trim().is_empty() {
+        m.failed = true
+        m.refusal = m.say("ssfCreateStreamEndpointUrlRequired")
+        show(mut m)
+        return
+    }
+    if m.fields.any({ field => field.name == "ssf.profile" && field.values != field.original }) {
+        let profile = std.json.encode(input_value(m, "ssf.profile"))
+        mutate(mut m, .SignalProfile, "PUT", here(m), "{\"attributes\":{\"ssf.profile\":$profile}}")
+    } else { create_stream(mut m) }
+}
+
+priv fn signal_action(mut m: frame.Model<Page>, verb: str) {
+    let path = signal_path(m)
+    m.page.app.signal.result = .Null
+    m.page.app.purpose = ""
+    if verb == "lookup" { lookup_signal(mut m); return }
+    if !manages(m) && verb != "check" { return }
+    match verb {
+        "add" | "remove" | "ignore" | "check" => {
+            if !frame.validate_fields(mut m, m.page.specs) { show(mut m); return }
+            let kind = std.json.encode(input_value(m, "type"))
+            let value = std.json.encode(input_value(m, "value").trim().clone())
+            m.page.app.purpose = match verb { "add" => "ssfSubjectAdded", "remove" => "ssfSubjectRemoved", "ignore" => "ssfSubjectIgnored", _ => "" }
+            mutate(mut m, .SignalSubject, "POST", "$path/subjects/$verb", "{\"type\":$kind,\"value\":$value}")
+        },
+        "emit" => {
+            if !frame.validate_fields(mut m, m.page.specs) { show(mut m); return }
+            if input_value(m, "event").contains("__now__") { change(mut m, .SignalClock, "clock", "") }
+            else { emit_signal(mut m, "") }
+        },
+        "delete" | "clear" => {
+            let stream = verb == "delete"
+            let title = m.say(if stream { "ssfDeleteStreamConfirmTitle" } else { "deleteEvents" })
+            let subject = if stream { m.say("ssfDeleteStreamConfirmMessage") } else { frame.text(m.page.record, "clientId") }
+            m.page.confirm = .Some(Change { title, subject, method: "DELETE", path: if stream { "$path/stream" } else { "$path/events/queued" } })
+            if stream { m.page.app.purpose = "ssfDeleteStreamSuccess" }
+            show(mut m)
+        },
+        "enabled" | "paused" | "disabled" => {
+            m.page.app.purpose = "ssfStreamStatusUpdateSuccess"
+            mutate(mut m, .SignalChange, "POST", "$path/stream/status", "{\"status\":\"$verb\"}")
+        },
+        "verify" => {
+            m.page.app.purpose = "ssfVerifyStreamSuccess"
+            change(mut m, .SignalChange, "POST", "$path/stream/verify")
+        },
+        _ => {},
+    }
+}
+
+fn signal_message(mut m: frame.Model<Page>, msg: frame.Msg) -> bool {
+    match msg {
+        .Save if manages(m) => {
+            if !frame.validate_fields(mut m, m.page.specs) { show(mut m); return true }
+            if m.page.app.signal.tab == "receiver" { detail(mut m, .Check) }
+            else if m.page.app.signal.tab == "stream" { save_stream(mut m) }
+        },
+        .Choose { index, slot } if m.page.specs[index].hidden => {
+            m.choosing = .Some((index, slot))
+            m.page.room.target = "${signal_path(m)}/stream"
+            protected_input(mut m, index)
+        },
+        .Pick { index, choice } => {
+            choose_option(mut m, index, choice)
+            m.page.app.signal.result = .Null
+            if m.fields[index].name == "ssf.supportedEvents" { signal_options(mut m) }
+            show(mut m)
+        },
+        .Change { index, slot, value } if !m.page.app.signal.result.is_null() => {
+            m.fields[index].values[slot] = value.clone()
+            m.page.app.signal.result = .Null
+            show(mut m)
+        },
+        .Action { name } if name.starts_with("signal:") => signal_action(mut m, name[7..]),
+        .Confirm if m.page.confirm.is_some() && manages(m) => {
+            let .Some(task) = m.page.confirm.take() else { return false }
+            change(mut m, .SignalChange, task.method, task.path)
+        },
+        .Cancel if m.page.confirm.is_none() && m.choosing.is_none() && m.page.departure.is_empty() && m.page.conflict.is_empty() && !m.page.switching => {
+            m.fields = []
+            detail(mut m, .Detail)
+        },
+        _ => return false,
+    }
+    true
+}
