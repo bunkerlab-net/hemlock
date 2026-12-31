@@ -37,6 +37,7 @@ case " $* " in
     *" --only parameterized scopes "* | *" --only=parameterized scopes "*) features=parameterized-scopes ;;
     *" --only delegation "* | *" --only=delegation "*) features=parameterized-scopes,token-exchange-delegation ;;
     *" --only legacy exchange "* | *" --only=legacy exchange "*) features=token-exchange:v1,admin-fine-grained-authz:v1 ;;
+    *" --only resource indicators"* | *" --only=resource indicators"*) features=resource-indicators ;;
     *" --only Docker registry "*) features=docker ;;
 esac
 feature_flags=()
