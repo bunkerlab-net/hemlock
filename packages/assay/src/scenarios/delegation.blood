@@ -1,0 +1,102 @@
+namespace assay
+
+priv const ACCESS_KIND: str = "urn:ietf:params:oauth:token-type:access_token"
+
+priv fn delegated(subject: str, actor: str, client: str = "assay-web") -> Ask {
+    token_request(client, "$client-secret", "urn:ietf:params:oauth:grant-type:token-exchange")
+        .with_form("subject_token_type", ACCESS_KIND).with_form("subject_token", subject)
+        .with_form("actor_token_type", ACCESS_KIND).with_form("actor_token", actor)
+}
+
+priv fn delegate_user(mut s: Sample, name: str) -> str needs { http.Client, std.sys.Clock } {
+    let user = r#"{"username":"NAME","enabled":true,"firstName":"NAME","lastName":"Reader","email":"NAME@assay.test","credentials":[{"type":"password","value":"assay-NAME-password","temporary":false}]}"#.replace("NAME", name)
+    s.send("create $name", create("/users", user)).new_id()
+}
+
+priv fn on_behalf(mut s: Sample, step: str, move ask: Ask, subject: str, actors: Vec<str>) -> str needs { http.Client, std.sys.Clock } {
+    let answer = s.send(step, move ask)
+    let text = answer.member("access_token")
+    let .Some(token) = Token.parse(text) else { s.stain.put("delegated token", .Fault("missing")); return "" }
+    if member(token.claims, "sub") != subject || token.claims.get_view("sid").is_some() || !answer.member("refresh_token").is_empty() {
+        s.stain.put("delegated subject", .Fault("expected a transient token for the subject"))
+    }
+    let claim = token.claims.clone()
+    for id in actors {
+        claim = claim.get("act") ?? .Null
+        if member(claim, "sub") != id { s.stain.put("delegated actor", .Fault("wrong actor")); break }
+    }
+    if claim.get_view("act").is_some() { s.stain.put("delegated chain", .Fault("unexpected actor")) }
+    text
+}
+
+priv fn permit(mut s: Sample, name: str, scope: str) -> str needs { http.Client, std.sys.Clock } {
+    s.forget_cookies()
+    let page = s.browse("open $scope", authorize("assay-web", [("scope", "openid $scope")]))
+    let prompt = s.sign_in("login for $scope", page, name, "assay-$name-password")
+    let redirect = s.submit("grant $scope", prompt, "", [("accept", "Yes")])
+    s.send("redeem $scope", redeem(redirect.param("code"))).member("access_token")
+}
+
+pub fn delegation(mut s: Sample) needs { http.Client, std.sys.Clock } {
+    let web = s.send("web", read("/clients").with_query("clientId", "assay-web")).item("clientId", "assay-web", "id")
+    let service = s.send("service", read("/clients").with_query("clientId", "assay-service")).item("clientId", "assay-service", "id")
+    for item in [("web", web.clone()), ("service", service.clone())] {
+        s.see("enable ${item.0}", update("/clients/${item.1}", r#"{"attributes":{"standard.token.exchange.enabled":"true"}}"#))
+    }
+    let ada = s.send("ada", read("/users").with_query("username", "ada")).item("username", "ada", "id")
+    let rose = delegate_user(mut s, "rose")
+    let ben = delegate_user(mut s, "ben")
+    let sam = delegate_user(mut s, "sam")
+    let account = s.send("service user", read("/clients/$service/service-account-user")).member("id")
+    s.see("permissions on", update("", r#"{"adminPermissionsEnabled":true}"#))
+    let realm = s.exchange(read(""))
+    let guard = if realm is .Ok(own) && own.json.get_view("adminPermissionsClient") is .Some(inside) { member(inside, "id") } else { "" }
+    let server = "/clients/$guard/authz/resource-server"
+    // The intermediate actors have the same rights, so none is a stronger administrator.
+    let actors = "[\"$rose\",\"$ben\",\"$sam\",\"$account\"]"
+    let rule = s.send("actors", create("$server/policy/user", "{\"name\":\"delegates\",\"type\":\"user\",\"users\":$actors}")).member("id")
+    permission(mut s, server, "act for users", Resource { kind: "Users", id: "" }, "delegate", rule)
+    s.see("check may_act", update("/client-policies/profiles", r#"{"profiles":[{"name":"delegates","executors":[{"executor":"may-act","configuration":{}}]}]}"#))
+    s.see("apply profile", update("/client-policies/policies", r#"{"policies":[{"name":"delegates","enabled":true,"conditions":[{"condition":"any-client","configuration":{}}],"profiles":["delegates"]}]}"#))
+    s.see("require consent", update("/clients/$web", r#"{"consentRequired":true}"#))
+    let subject = permit(mut s, "ada", "delegation:user:rose")
+    let bound = permit(mut s, "ada", "delegation:client:assay-service")
+    let by_rose = permit(mut s, "rose", "delegation:user:ben")
+    let by_ben = permit(mut s, "ben", "delegation:user:sam")
+    s.see("restore web", update("/clients/$web", r#"{"consentRequired":false}"#))
+    let actor = s.send("rose", enter("rose", "assay-rose-password")).member("access_token")
+    let first = on_behalf(mut s, "user delegation", delegated(subject, actor), ada, [rose.clone()])
+    s.see("introspect", post("$OIDC/token/introspect").with_basic("assay-web", "assay-web-secret").with_form("token", first))
+    let machine = s.send("service token", token_request("assay-service", "assay-service-secret", "client_credentials")).member("access_token")
+    let _ = on_behalf(mut s, "client delegation", delegated(bound, machine, "assay-service"), ada, [account.clone()])
+    let by_sam = s.send("sam", enter("sam", "assay-sam-password")).member("access_token")
+    let one = on_behalf(mut s, "one link", delegated(by_ben, by_sam), ben, [sam.clone()])
+    let two = on_behalf(mut s, "two links", delegated(by_rose, one), rose, [ben.clone(), sam.clone()])
+    let _ = on_behalf(mut s, "three links", delegated(subject, two), ada, [rose.clone(), ben.clone(), sam.clone()])
+    let request = old_grant().with_form("subject_token_type", ACCESS_KIND).with_form("subject_token", subject)
+    s.see("no actor", request.clone())
+    s.see("missing actor type", request.clone().with_form("actor_token", actor))
+    s.see("wrong actor type", request.with_form("actor_token", actor).with_form("actor_token_type", "wrong"))
+    s.see("missing subject type", old_grant().with_form("subject_token", subject).with_form("actor_token", actor).with_form("actor_token_type", ACCESS_KIND))
+    s.see("invalid actor", delegated(subject, "wrong"))
+    s.see("invalid subject", delegated("wrong", actor))
+    s.see("wrong actor", delegated(subject, by_sam))
+    s.see("wrong audience", delegated(subject, machine))
+    s.see("same user", delegated(subject, subject))
+    s.see("no permission", delegated(actor, subject))
+    s.see("refresh not allowed", delegated(subject, actor).with_form("requested_token_type", "urn:ietf:params:oauth:token-type:refresh_token"))
+    s.see("identity not allowed", delegated(subject, actor).with_form("requested_token_type", "urn:ietf:params:oauth:token-type:id_token"))
+    if s.credential(Login { realm: "master", username: "", password: "" }) is .Ok(header) && header.starts_with("Bearer ") {
+        s.see("another realm", delegated(subject, header[7..]))
+    } else { s.stain.put("another realm", .Fault("missing actor")) }
+    s.see("revoke actor", post("$OIDC/revoke").with_basic("assay-web", "assay-web-secret").with_form("token", actor))
+    s.see("revoked actor", delegated(subject, actor))
+    s.see("mapped actor", create("/clients/$web/protocol-mappers/models", r#"{"name":"actor","protocol":"openid-connect","protocolMapper":"oidc-hardcoded-claim-mapper","config":{"claim.name":"act.sub","claim.value":"prior","jsonType.label":"String","access.token.claim":"true"}}"#))
+    let mapped = s.send("token with actor", enter("rose", "assay-rose-password")).member("access_token")
+    let _ = on_behalf(mut s, "mapper chain", delegated(subject, mapped), ada, [rose.clone(), "prior"])
+    s.see("deny may_act", update("/client-policies/profiles", r#"{"profiles":[{"name":"delegates","executors":[{"executor":"may-act","configuration":{"reject-any":true}}]}]}"#))
+    s.see("require consent again", update("/clients/$web", r#"{"consentRequired":true}"#))
+    let _ = permit(mut s, "ada", "delegation:user:rose@assay.test")
+    s.see("end consent", update("/clients/$web", r#"{"consentRequired":false}"#))
+    s.see("no delegate", password_request("openid"))
+}

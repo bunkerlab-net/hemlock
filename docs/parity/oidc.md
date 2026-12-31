@@ -24,7 +24,7 @@ The implicit flow has no grant type. It is a response type with the client switc
 | ID | Token exchange provider | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | OIDC-TX-01 | `standard` | RFC 8693, internal token to internal token: `subject_token`, `requested_token_type` (access, refresh or ID token), `audience`, `scope` | `services/src/main/java/org/keycloak/protocol/oidc/tokenexchange/StandardTokenExchangeProviderFactory.java` | default | vein | done |
-| OIDC-TX-02 | `delegation` | Exchange with an `actor_token`; adds the `act` claim; uses the `user-delegation` and `client-delegation` scope types | `services/src/main/java/org/keycloak/protocol/oidc/tokenexchange/TokenExchangeDelegationProviderFactory.java` | preview | vein | missing |
+| OIDC-TX-02 | `delegation` | Exchange with an `actor_token`; adds the `act` claim; uses the `user-delegation` and `client-delegation` scope types | `services/src/main/java/org/keycloak/protocol/oidc/tokenexchange/TokenExchangeDelegationProviderFactory.java` | preview | vein | done |
 | OIDC-TX-03 | `default` (version 1) | Internal and external tokens, SAML assertions and impersonation; permissions come from fine-grained permissions v1 | `services/src/main/java/org/keycloak/protocol/oidc/tokenexchange/V1TokenExchangeProviderFactory.java` | preview | vein | done |
 
 The `legacy exchange` comparison covers OIDC-TX-03, including expired subjects and transient and offline sessions. `legacy exchange attaches offline clients` checks the session on SQLite and PostgreSQL.
@@ -119,7 +119,7 @@ Public clients send `client_id` only (`none`). `client_secret_basic_unencoded` a
 | OIDC-CLAIM-18 | `allowed-origins` | access | CORS origins of the client | `core/src/main/java/org/keycloak/representations/AccessToken.java` | default | vein | done |
 | OIDC-CLAIM-19 | `authorization.permissions` | access | Granted UMA permissions | `core/src/main/java/org/keycloak/representations/AccessToken.java` | default | lymph | done |
 | OIDC-CLAIM-20 | `cnf` | access, refresh | `x5t#S256` or `jkt` | `core/src/main/java/org/keycloak/representations/AccessToken.java` | default | vein | done |
-| OIDC-CLAIM-21 | `act`, `may_act` | access | Actor of a delegated token | `services/src/main/java/org/keycloak/protocol/oidc/tokenexchange/TokenExchangeDelegationProviderFactory.java` | preview | vein | missing |
+| OIDC-CLAIM-21 | `act`, `may_act` | access | Actor of a delegated token | `services/src/main/java/org/keycloak/protocol/oidc/tokenexchange/TokenExchangeDelegationProviderFactory.java` | preview | vein | done |
 | OIDC-CLAIM-22 | `trusted-certs` | access | Optional field of the token class; the server never sets it | `core/src/main/java/org/keycloak/representations/AccessToken.java` | default | vein | n/a |
 | OIDC-CLAIM-23 | `authorization_details` | access, token response | Granted details | `core/src/main/java/org/keycloak/representations/AccessToken.java` | preview | vein | done |
 | OIDC-CLAIM-24 | Profile claims | ID, access, UserInfo | `name`, `given_name`, `family_name`, `middle_name`, `nickname`, `preferred_username`, `profile`, `picture`, `website`, `gender`, `birthdate`, `zoneinfo`, `locale`, `updated_at` | `core/src/main/java/org/keycloak/representations/IDToken.java` | default | vein | done |
