@@ -139,7 +139,7 @@ A profile is a list of executors. A policy applies profiles to clients that meet
 | ADM-EXEC-38 | `tls-client-auth-ca-subject-dn` | Only certificates of a given CA | `services/src/main/java/org/keycloak/services/clientpolicy/executor/TlsClientAuthCASubjectDNExecutorFactory.java` | default | vein | done |
 | ADM-EXEC-39 | `allowed-protocol-mappers` | Only listed mapper types | `services/src/main/java/org/keycloak/services/clientpolicy/executor/AllowedProtocolMappersExecutorFactory.java` | default | vein | done |
 | ADM-EXEC-40 | `may-act` | Refuse subject tokens with `may_act` | `services/src/main/java/org/keycloak/services/clientpolicy/executor/RejectMayActClaimExecutorFactory.java` | preview | vein | done |
-| ADM-EXEC-41 | `client-id-metadata-document` | Rules for client id metadata documents | `services/src/main/java/org/keycloak/protocol/oauth2/cimd/clientpolicy/executor/ClientIdMetadataDocumentExecutorFactory.java` | experimental | vein | missing |
+| ADM-EXEC-41 | `client-id-metadata-document` | Rules for client id metadata documents | `services/src/main/java/org/keycloak/protocol/oauth2/cimd/clientpolicy/executor/ClientIdMetadataDocumentExecutorFactory.java` | experimental | vein | done |
 
 | ID | Global profile | For | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|

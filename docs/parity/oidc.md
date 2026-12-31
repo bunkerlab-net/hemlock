@@ -95,7 +95,7 @@ Public clients send `client_id` only (`none`). `client_secret_basic_unencoded` a
 | OIDC-REQ-15 | `kc_idp_hint` | Go to this identity provider at once | `core/src/main/java/org/keycloak/constants/AdapterConstants.java` | default | graft | done |
 | OIDC-REQ-16 | `kc_action` | Start a required action | `services/src/main/java/org/keycloak/protocol/oidc/OIDCLoginProtocolFactory.java` | default | antigen | done |
 | OIDC-REQ-17 | Extra parameters | Unknown parameters are kept as `client_request_param_*` notes for authenticators and for forwarding to brokers | `services/src/main/java/org/keycloak/protocol/oidc/endpoints/request/AuthzEndpointRequestParser.java` | default | vein | done |
-| OIDC-REQ-18 | Client id metadata document | `client_id` is a URL and the client metadata is read from it | `services/src/main/java/org/keycloak/protocol/oauth2/cimd/provider/ClientIdMetadataDocumentProviderFactory.java`, `services/src/main/java/org/keycloak/protocol/oauth2/cimd/provider/PersistentClientIdMetadataDocumentProviderFactory.java` | experimental | vein | missing |
+| OIDC-REQ-18 | Client id metadata document | `client_id` is a URL and the client metadata is read from it | `services/src/main/java/org/keycloak/protocol/oauth2/cimd/provider/ClientIdMetadataDocumentProviderFactory.java`, `services/src/main/java/org/keycloak/protocol/oauth2/cimd/provider/PersistentClientIdMetadataDocumentProviderFactory.java` | experimental | vein | done |
 | OIDC-REQ-19 | OID4VCI request check | Refuses credential scopes that were not offered, if the client policy requires an offer | `services/src/main/java/org/keycloak/protocol/oid4vc/issuance/OID4VCAuthorizationCheckProviderFactory.java` | preview | capillary | done |
 | OIDC-REQ-20 | Scopes as request details | Turns requested client scopes and their parameters into authorization request details | `services/src/main/java/org/keycloak/protocol/oidc/rar/parsers/ClientScopeAuthorizationRequestParserProviderFactory.java` | preview | vein | done |
 
@@ -241,7 +241,7 @@ Fields of `/.well-known/openid-configuration` in the order of the Java class. UR
 | OIDC-DISC-57 | `mtls_endpoint_aliases` | Token, revocation, introspection, device, registration, UserInfo, PAR and CIBA endpoints | `core/src/main/java/org/keycloak/protocol/oidc/representations/MTLSEndpointAliases.java` | default | vein | done |
 | OIDC-DISC-58 | `authorization_response_iss_parameter_supported` | `true` | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | done |
 | OIDC-DISC-59 | `authorization_details_types_supported` | Types of the enabled processors | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | preview | vein | done |
-| OIDC-DISC-60 | `client_id_metadata_document_supported` | `true` with feature `cimd` | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | experimental | vein | missing |
+| OIDC-DISC-60 | `client_id_metadata_document_supported` | `true` with feature `cimd` | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | experimental | vein | done |
 
 A file named by the provider option `openid-configuration-override` can replace any field.
 
