@@ -13,16 +13,28 @@ priv fn Sample.wallet_exchange(mut s: Sample, move request: Ask) -> Reply needs 
     answer
 }
 
-fn answer_wallet(mut s: Sample, link: str) needs { http.Client, std.sys.Clock, std.sys.Random } fails { clot.Error } {
+fn answer_wallet(mut s: Sample, link: str, person: str, form: bool) -> str needs { http.Client, std.sys.Clock, std.sys.Random } fails { clot.Error } {
+    if person != "linked" && person != "new" && person != "collision" { fail clot.Error.Fault }
     let base = s.absolute("/realms/assay/broker/plain/endpoint")
-    let request = wallet_request(mut s, link, base, true)?
+    let cross = query_value(query_value(link, "request_uri"), "flow") == "cross_device"
+    let request = wallet_request(mut s, link, base, cross)?
     let issuer = clot.Thrombin.from_jwk(CLIENT_KEY)?
     defer issuer.wipe()
     let holder = clot.Thrombin.generate_ec(.P256)?
     defer holder.wipe()
-    let token = wallet_token(request, issuer, holder, s.epoch(), "")?
+    let token = wallet_token(request, issuer, holder, s.epoch(), person)?
+    if form {
+        if !cross || member(request, "response_mode") != "direct_post" { fail clot.Error.Fault }
+        let text = ""
+        std.url.push_query(mut text, "state", member(request, "state"))
+        text.push("&")
+        std.url.push_query(mut text, "vp_token", token)
+        return text
+    }
     let answer = s.wallet_exchange(direct(request, token, .A256GCM)?)?
-    if answer.status != 200 || !answer.member("redirect_uri").is_empty() { fail clot.Error.Fault }
+    let next = answer.member("redirect_uri")
+    if answer.status != 200 || cross != next.is_empty() || !cross && !next.starts_with("$base/complete-auth?") { fail clot.Error.Fault }
+    next
 }
 
 priv fn wallet_request(mut s: Sample, link: str, base: str, cross: bool) -> std.json.Value needs { http.Client, std.sys.Clock } fails { clot.Error } {
@@ -46,15 +58,23 @@ priv fn wallet_request(mut s: Sample, link: str, base: str, cross: bool) -> std.
 
 priv fn wallet_token(request: std.json.Value, issuer: clot.Thrombin, holder: clot.Thrombin, now: i64, fault: str) -> str needs { std.sys.Random } fails { clot.Error } {
     let phone = clot.Jwk.new(holder.public().to_owned(), .None, "ES256", "sig", [])
-    let email = std.enc.base64_str(r#"["credential-salt","email","ada@example.org"]"#, .UrlNoPad)
+    let subject = match fault { "new" => "grace-1", "collision" => "another-1", "no principal" => "", _ => "ada-1" }
+    let address = if fault == "new" { "grace@example.org" } else { "ada@example.org" }
+    let email = std.enc.base64_str("[\"credential-salt\",\"email\",\"$address\"]", .UrlNoPad)
     let digest = std.enc.base64_str(std.crypto.sha256(email), .UrlNoPad)
     let header = clot.JwsHeader { seal: .ES256, typ: .Some("dc+sd-jwt"), kid: .Some("college") }
     let age = if fault == "stale" { now - 600 } else { now }
     let expiry = if fault == "expired" { now - 600 } else { now + 600 }
     let start = if fault == "future" { now + 600 } else { now - 60 }
     let vct = if fault == "type" { "visitor" } else { "student" }
-    let claims = "{\"iss\":\"https://college.example\",\"iat\":$now,\"exp\":$expiry,\"nbf\":$start,\"vct\":\"$vct\",\"sub\":\"ada-1\",\"cnf\":{\"jwk\":${phone.to_json()}},\"_sd_alg\":\"sha-256\",\"_sd\":[\"$digest\"]}"
+    let claims = "{\"iss\":\"https://college.example\",\"iat\":$now,\"exp\":$expiry,\"nbf\":$start,\"vct\":\"$vct\",\"sub\":\"$subject\",\"cnf\":{\"jwk\":${phone.to_json()}},\"_sd_alg\":\"sha-256\",\"_sd\":[\"$digest\"]}"
     let credential = if fault == "issuer" { header.sign(claims, holder)? } else { header.sign(claims, issuer)? }
+    if fault == "issuer algorithm" {
+        let other = clot.Thrombin.generate_ec(.P384)?
+        defer other.wipe()
+        header.seal = .ES384
+        credential = header.sign(claims, other)?
+    }
     let prefix = "${credential}~${email}~"
     if fault == "extra" { prefix.push("${std.enc.base64_str(r#"["more","other",true]"#, .UrlNoPad)}~") }
     let hash = std.enc.base64_str(std.crypto.sha256(prefix), .UrlNoPad)
@@ -62,7 +82,16 @@ priv fn wallet_token(request: std.json.Value, issuer: clot.Thrombin, holder: clo
     let nonce = if fault == "nonce" { "other" } else { member(request, "nonce") }
     let aud = if fault == "audience" { "other" } else { member(request, "client_id") }
     let body = "{\"iat\":$age,\"nonce\":\"$nonce\",\"aud\":\"$aud\",\"sd_hash\":\"$hash\"}"
+    if fault == "no nonce" { body = body.replace("\"nonce\":\"$nonce\",", "") }
+    if fault == "no audience" { body = body.replace("\"aud\":\"$aud\",", "") }
+    if fault == "digest" { body = body.replace(hash, "different") }
     let signature = if fault == "missing" { "" } else if fault == "holder" { kb.sign(body, issuer)? } else { kb.sign(body, holder)? }
+    if fault == "holder algorithm" {
+        let other = clot.Thrombin.generate_ec(.P384)?
+        defer other.wipe()
+        kb.seal = .ES384
+        signature = kb.sign(body, other)?
+    }
     "{\"student\":[\"$prefix$signature\"]}"
 }
 
@@ -99,16 +128,18 @@ priv fn wallet_login(mut s: Sample, issuer: clot.Thrombin, holder: clot.Thrombin
     s.see("$label pending", get(status))
     let cipher: clot.Cipher = if cross { .A256GCM } else { .A128GCM }
     if !cross {
-        for fault in ["nonce", "audience", "missing", "holder", "stale", "issuer", "expired", "future", "extra"] {
+        wallet_refusals(mut s, request, base, alias, issuer, holder)?
+        for fault in ["nonce", "no nonce", "audience", "no audience", "digest", "missing", "holder", "stale", "issuer", "expired", "future", "extra", "issuer algorithm", "holder algorithm"] {
             let token = wallet_token(request, issuer, holder, s.epoch(), fault)?
             let answer = wallet.wallet_exchange(direct(request, token, cipher)?)?
-            s.note("$label $fault", "${answer.status} ${answer.member("error")}")
+            wallet_diagnostic(mut s, "$label $fault", request, answer)
             if answer.status != 400 || answer.member("error") != "access_denied" { fail clot.Error.Fault }
         }
     }
     let token = wallet_token(request, issuer, holder, s.epoch(), "")?
     if mode == "direct_post.jwt" { s.see("$label downgrade", post(base).with_form("state", state).with_form("vp_token", token)) }
     let reply = wallet.wallet_exchange(direct(request, token, cipher)?)?
+    s.see("$label spent request", get("$base/request-object/$state"))
     s.note("$label wallet response", "${reply.status} ${reply.member("error_description")}")
     if reply.status != 200 { fail clot.Error.Fault }
     let stranger = wallet.wallet_exchange(get(status))?
@@ -119,6 +150,10 @@ priv fn wallet_login(mut s: Sample, issuer: clot.Thrombin, holder: clot.Thrombin
     s.note("$label browser status", checked.member("status"))
     let url = if cross { checked.member("redirectUri") } else { reply.member("redirect_uri") }
     if !url.starts_with("$base/complete-auth?") || query_value(url, "state") != state || query_value(url, "response_code").is_empty() { fail clot.Error.Fault }
+    for bad in ["", "&response_code=", "&response_code=other", "&response_code=${wallet_large(4096)}", "&response_code=wrong&response_code=${query_value(url, "response_code")}"] {
+        let refused = s.wallet_exchange(get("$base/complete-auth?state=$state$bad"))?
+        wallet_page_error(mut s, "$label bad code ${bad.len()}", refused)
+    }
     let result = s.browse("$label complete", get(url))
     if result.param("code").is_empty() { fail clot.Error.Fault }
     let tokens = s.wallet_exchange(redeem(result.param("code")))?
@@ -154,5 +189,145 @@ pub fn wallet_presentation(mut s: Sample) needs { http.Client, std.sys.Clock, st
         s.stain.begin("$alias wrong credential type")
         s.stain.exact("result", "${reply.status} ${reply.member("error")}".trim().clone())
         for cross in [false, true] { wallet_login(mut s, issuer, holder, alias, cross)? }
+        wallet_completion_refusals(mut s, alias, issuer, holder)?
+    }
+    s.see("missing DCQL", post("$providers/instances").as_admin().with_json(r#"{"alias":"incomplete","providerId":"oid4vp","enabled":true,"config":{"principalAttribute":"sub","trustMaterialIdps":"college"}}"#))
+    s.forget_cookies()
+    let page = s.browse("incomplete login", authorize("assay-web", [("kc_idp_hint", "incomplete")]))
+    let uri = query_value(wallet_link(page.body, false), "request_uri")
+    if !uri.starts_with(s.absolute("/realms/assay/broker/incomplete/endpoint/request-object/")) { fail clot.Error.Fault }
+    s.see("incomplete request", get(uri))
+    wallet_expired(mut s, issuer, holder)?
+}
+
+priv fn wallet_large(size: u64) -> str {
+    let text = std.bytes.Bytes.with_capacity(size)
+    for _ in 0..size { text.push_str("x") }
+    text.to_str() ?? ""
+}
+
+priv fn wallet_diagnostic(mut s: Sample, label: str, request: std.json.Value, answer: Reply, foreign: str = "") needs { std.sys.Clock } {
+    let why = answer.member("error_description").replace(member(request, "nonce"), "<nonce>").replace(member(request, "client_id"), "<audience>")
+    if !foreign.is_empty() { why = why.replace(foreign, "<foreign>") }
+    s.stain.begin(label)
+    // The verifier quotes both its own clock and the dates in the signed credential.
+    if why.contains("now: '") {
+        let now = s.epoch()
+        for value in why.split("'") {
+            if (try std.num.parse_i64(value)).ok() is .Some(seconds) && seconds > 1_000_000_000 {
+                s.stain.put("date", .Near { unit: "seconds from now", amount: seconds.saturating_sub(now), within: 2 })
+                why = why.replace("'$value'", "'<date>'")
+            }
+        }
+    }
+    s.stain.text("result", "${answer.status} ${answer.member("error")} $why")
+}
+
+priv fn wallet_page_error(mut s: Sample, label: str, answer: Reply) {
+    let inactive = std.text.from_utf8_lossy(answer.body).contains("Session not active.")
+    s.note(label, "${answer.status} inactive=$inactive")
+    if answer.status != 400 || !inactive || !answer.header("location").is_empty() { s.stain.put("completion", .Fault("expected an inactive session page")) }
+}
+
+priv fn wallet_refusals(mut s: Sample, request: std.json.Value, base: str, alias: str, issuer: clot.Thrombin, holder: clot.Thrombin)
+    needs { http.Client, std.sys.Clock, std.sys.Random } fails { clot.Error }
+{
+    let state = member(request, "state")
+    let foreign = clot.random_uuid()?
+    let large = wallet_large(4096)
+    let stranger = Sample.new(s.donor)
+    let page = stranger.browse("other login", authorize("assay-web", [("kc_idp_hint", alias.clone())]))
+    let other_request = wallet_request(mut stranger, wallet_link(page.body, false), base, false)?
+    let foreign_state = member(other_request, "state")
+    s.see("$alias unrelated session", get("$base/status?state=$foreign_state"))
+    let wrong = wallet_token(other_request, issuer, holder, s.epoch(), "")?
+    let refused = stranger.wallet_exchange(direct(request, wrong, .A256GCM)?)?
+    wallet_diagnostic(mut s, "$alias foreign presentation", request, refused, member(other_request, "nonce"))
+    let other = stranger.wallet_exchange(get("$base/status?state=$state"))?
+    s.note("$alias other browser", "${other.status} ${other.member("status")} ${other.member("redirectUri")}")
+    s.see("$alias missing handle", get("$base/request-object/"))
+    s.see("$alias missing status state", get("$base/status"))
+    s.see("$alias duplicate status state", get("$base/status?state=$foreign&state=$state"))
+    s.see("$alias duplicate answer state", post(base).with_form("state", foreign).with_form("state", state).with_form("vp_token", "x"))
+    s.see("$alias no answer", post(base).with_form("flow", "cross_device"))
+    s.see("$alias no state", post(base).with_form("vp_token", "x"))
+    s.see("$alias no presentation", post(base).with_form("state", state))
+    s.see("$alias blank answer", post(base).with_form("state", state).with_form("vp_token", " ").with_form("response", " "))
+    wallet_page_error(mut s, "$alias missing completion state", s.wallet_exchange(get("$base/complete-auth?response_code=x"))?)
+    for (kind, value) in [("blank", "%20"), ("foreign", foreign), ("oversize", large), ("malformed", "a!")] {
+        s.see("$alias $kind handle", get("$base/request-object/$value"))
+        s.see("$alias $kind status", get("$base/status?state=$value"))
+        s.see("$alias $kind state", post(base).with_form("state", if kind == "blank" { " " } else { value.clone() }).with_form("vp_token", "x"))
+        wallet_page_error(mut s, "$alias $kind completion", s.wallet_exchange(get("$base/complete-auth?state=$value&response_code=x"))?)
+    }
+    for (kind, text) in [("broken", "bad.jwe"), ("oversized", wallet_large(196_609))] {
+        s.see("$alias $kind response", post(base).with_form("response", text))
+    }
+    let header = clot.JweHeader { wrapping: .EcdhEs, cipher: .A128GCM }
+    for (kind, kid) in [("missing", ""), ("unknown", clot.random_uuid()?), ("unusable", state.clone())] {
+        if !kid.is_empty() { header.kid = .Some(kid.clone()) }
+        s.see("$alias $kind recipient", post(base).with_form("response", header.encrypt("{}", holder.public())?))
+    }
+    if alias == "encrypted" {
+        let metadata = request.get_view("client_metadata") ?? fail clot.Error.Fault
+        let set = metadata.get_view("jwks") ?? fail clot.Error.Fault
+        let keys = clot.jwks_from_json(set.encode())?
+        if keys.len() != 1 { fail clot.Error.Fault }
+        for (kind, payload) in [("not json", "{"), ("absent", "{}"), ("null", "{\"vp_token\":null}"), ("blank", "{\"vp_token\":\" \"}"), ("no state", "{\"vp_token\":{}}"), ("swapped", "{\"vp_token\":{},\"state\":\"wrong\"}")] {
+            let sealed = header.encrypt(payload, keys[0].key)?
+            s.see("$alias $kind payload", post(base).with_form("response", sealed))
+        }
+    }
+    for (kind, token) in [("empty", "{}"), ("two", "{\"a\":[],\"b\":[]}"), ("none", "[]"), ("array", "[\"a\",\"b\"]"), ("object", "{\"student\":[{}]}"), ("malformed", "\"broken\""), ("oversized", std.json.encode(wallet_large(131_073)))] {
+        s.see("$alias $kind token", direct(request, token, .A128GCM)?)
+    }
+}
+
+priv fn wallet_expired(mut s: Sample, issuer: clot.Thrombin, holder: clot.Thrombin) needs { http.Client, std.sys.Clock, std.sys.Random } fails { clot.Error } {
+    s.see("short wallet lifetime", put(ADMIN).as_admin().with_json(r#"{"accessCodeLifespanLogin":2}"#))
+    for alias in ["plain", "encrypted"] {
+        s.forget_cookies()
+        let page = s.browse("$alias short login", authorize("assay-web", [("kc_idp_hint", alias.clone())]))
+        let base = s.absolute("/realms/assay/broker/$alias/endpoint")
+        let link = wallet_link(page.body, true)
+        let wallet = Sample.new(s.donor)
+        let request = wallet_request(mut wallet, link, base, true)?
+        let token = wallet_token(request, issuer, holder, s.epoch(), "")?
+        let state = member(request, "state")
+        let another = s.browse("$alias short completion", authorize("assay-web", [("kc_idp_hint", alias.clone())]))
+        let ready = wallet_request(mut wallet, wallet_link(another.body, false), base, false)?
+        let valid = wallet_token(ready, issuer, holder, s.epoch(), "")?
+        let answer = wallet.wallet_exchange(direct(ready, valid, .A256GCM)?)?
+        if answer.member("redirect_uri").is_empty() { fail clot.Error.Fault }
+        s.pause(3)
+        s.see("$alias expired handle", get(query_value(link, "request_uri")))
+        s.see("$alias expired status", get("$base/status?state=$state"))
+        s.see("$alias expired answer", direct(request, token, .A256GCM)?)
+        wallet_page_error(mut s, "$alias expired completion", s.wallet_exchange(get(answer.member("redirect_uri")))?)
+    }
+}
+
+priv fn wallet_completion_refusals(mut s: Sample, alias: str, issuer: clot.Thrombin, holder: clot.Thrombin)
+    needs { http.Client, std.sys.Clock, std.sys.Random } fails { clot.Error }
+{
+    let base = s.absolute("/realms/assay/broker/$alias/endpoint")
+    for fault in ["no principal", "no cookie", "foreign cookie"] {
+        s.forget_cookies()
+        let page = s.browse("$alias $fault login", authorize("assay-web", [("kc_idp_hint", alias.clone())]))
+        let wallet = Sample.new(s.donor)
+        let request = wallet_request(mut wallet, wallet_link(page.body, false), base, false)?
+        let token = wallet_token(request, issuer, holder, s.epoch(), fault)?
+        let answer = wallet.wallet_exchange(direct(request, token, .A256GCM)?)?
+        let next = answer.member("redirect_uri")
+        if !next.starts_with("$base/complete-auth?") { fail clot.Error.Fault }
+        if fault == "no principal" {
+            let page = s.wallet_exchange(get(next))?
+            let refused = std.text.from_utf8_lossy(page.body).contains("Unexpected error when authenticating with identity provider")
+            s.note("$alias $fault", "${page.status} provider error=$refused")
+            if page.status != 400 || !refused { fail clot.Error.Fault }
+        } else {
+            if fault == "foreign cookie" { let _ = wallet.browse("foreign browser", authorize("assay-web", [("kc_idp_hint", alias.clone())])) }
+            wallet_page_error(mut s, "$alias $fault", wallet.wallet_exchange(get(next))?)
+        }
     }
 }

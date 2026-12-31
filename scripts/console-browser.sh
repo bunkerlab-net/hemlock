@@ -20,7 +20,7 @@ mkdir "$run/import"
 
 launch() {
     HEMLOCK_IMPORT_DIR="$run/import" HEMLOCK_IMPORT_REALM=true \
-    HEMLOCK_HOSTNAME_STRICT=false HEMLOCK_DB_URL="sqlite:$run/realm.db" HEMLOCK_HTTP_HOST=127.0.0.1 HEMLOCK_HTTP_PORT="$port" \
+    HEMLOCK_HOSTNAME_STRICT=false HEMLOCK_DB_URL="${2:-sqlite:$run/realm.db}" HEMLOCK_HTTP_HOST=127.0.0.1 HEMLOCK_HTTP_PORT="$port" \
         HEMLOCK_HTTP_MANAGEMENT_PORT=$((port+1)) HEMLOCK_SHUTDOWN_DELAY_MS=0 timeout "${SERVER_TIMEOUT:-180}" "$server" start >"$run/server.log" 2>&1 &
     server_pid=$!
     if ! curl -fs --retry-connrefused --retry 500 --retry-delay 1 --retry-max-time "${START_TIMEOUT:-40}" -o /dev/null "$url/$1/.well-known/openid-configuration"; then
@@ -28,10 +28,14 @@ launch() {
         return 1
     fi
 
+    launch_browser --no-first-run
+}
+
+launch_browser() {
     # Chrome reads fd 3 and writes fd 4. Each message ends with a zero byte.
     mkfifo "$run/in" "$run/out"
     exec 5<>"$run/in" 6<>"$run/out"
-    timeout "${BROWSER_TIMEOUT:-90}" "$chrome" --headless --disable-background-networking --no-first-run --no-default-browser-check --disable-renderer-backgrounding \
+    timeout "${BROWSER_TIMEOUT:-90}" "$chrome" --headless "$@" --disable-background-networking --no-default-browser-check --disable-renderer-backgrounding \
         --user-data-dir="$run/chrome" --remote-debugging-pipe 3<"$run/in" 4>"$run/out" 5>&- 6>&- >"$run/chrome.log" 2>&1 &
     browser_pid=$!
 }
