@@ -802,7 +802,7 @@ Keycloak 26.8.4 issues credentials immediately. `OID4VCIssuerEndpoint` has neith
 | HTTP-VC-03 | GET | `/realms/{realm}/protocol/oid4vc/create-credential-offer` | Create a credential offer; needs feature `oid4vc-vci-rest-credential-offer` | `credential_configuration_id`, `pre_authorized`, `target_user`, `expire`, `type`, `width`, `height` | access token; role credential-offer-create for another user | `services/src/main/java/org/keycloak/protocol/oid4vc/issuance/OID4VCIssuerEndpoint.java` `createCredentialOffer` | experimental | capillary | missing |
 | HTTP-VC-04 | OPTIONS | `/realms/{realm}/protocol/oid4vc/credential-offer/{nonce}` | CORS preflight |  | public | `services/src/main/java/org/keycloak/protocol/oid4vc/issuance/OID4VCIssuerEndpoint.java` `getCredentialOfferPreflight` | preview | capillary | missing |
 | HTTP-VC-05 | GET | `/realms/{realm}/protocol/oid4vc/credential-offer/{nonce}` | Return the credential offer for a nonce |  | public | `services/src/main/java/org/keycloak/protocol/oid4vc/issuance/OID4VCIssuerEndpoint.java` `getCredentialOffer` | preview | capillary | missing |
-| HTTP-VC-06 | POST | `/realms/{realm}/protocol/oid4vc/credential` | Issue one or more credentials; the body is JSON or an encrypted JWT |  | access token | `services/src/main/java/org/keycloak/protocol/oid4vc/issuance/OID4VCIssuerEndpoint.java` `requestCredential` | preview | capillary | missing |
+| HTTP-VC-06 | POST | `/realms/{realm}/protocol/oid4vc/credential` | Issue one or more credentials; the body is JSON or an encrypted JWT |  | access token | `services/src/main/java/org/keycloak/protocol/oid4vc/issuance/OID4VCIssuerEndpoint.java` `requestCredential` | preview | capillary | done |
 
 ## Docker registry
 

@@ -344,14 +344,14 @@ The mapper ids that start with `script-` come from JAR files and need the `scrip
 | ID | Mapper id of another protocol | Does | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|
 | OIDC-VCMAP-01 | `docker-v2-allow-all-mapper` | Docker: grant every requested access | `services/src/main/java/org/keycloak/protocol/docker/mapper/AllowAllDockerProtocolMapper.java` | disabled | capillary | done |
-| OIDC-VCMAP-02 | `oid4vc-subject-id-mapper` | OID4VC: subject id | `services/src/main/java/org/keycloak/protocol/oid4vc/issuance/mappers/OID4VCSubjectIdMapper.java` | preview | capillary | missing |
-| OIDC-VCMAP-03 | `oid4vc-static-claim-mapper` | OID4VC: fixed claim | `services/src/main/java/org/keycloak/protocol/oid4vc/issuance/mappers/OID4VCStaticClaimMapper.java` | preview | capillary | missing |
-| OIDC-VCMAP-04 | `oid4vc-target-role-mapper` | OID4VC: roles of a client | `services/src/main/java/org/keycloak/protocol/oid4vc/issuance/mappers/OID4VCTargetRoleMapper.java` | preview | capillary | missing |
-| OIDC-VCMAP-05 | `oid4vc-user-attribute-mapper` | OID4VC: user attribute or property | `services/src/main/java/org/keycloak/protocol/oid4vc/issuance/mappers/OID4VCUserAttributeMapper.java` | preview | capillary | missing |
-| OIDC-VCMAP-06 | `oid4vc-vc-type-mapper` | OID4VC: credential type | `services/src/main/java/org/keycloak/protocol/oid4vc/issuance/mappers/OID4VCTypeMapper.java` | preview | capillary | missing |
-| OIDC-VCMAP-07 | `oid4vc-context-mapper` | OID4VC: JSON-LD context | `services/src/main/java/org/keycloak/protocol/oid4vc/issuance/mappers/OID4VCContextMapper.java` | preview | capillary | missing |
-| OIDC-VCMAP-08 | `oid4vc-issued-at-time-claim-mapper` | OID4VC: issuance time, optionally rounded | `services/src/main/java/org/keycloak/protocol/oid4vc/issuance/mappers/OID4VCIssuedAtTimeClaimMapper.java` | preview | capillary | missing |
-| OIDC-VCMAP-09 | `oid4vc-generated-id-mapper` | OID4VC: generated id | `services/src/main/java/org/keycloak/protocol/oid4vc/issuance/mappers/OID4VCGeneratedIdMapper.java` | preview | capillary | missing |
+| OIDC-VCMAP-02 | `oid4vc-subject-id-mapper` | OID4VC: subject id | `services/src/main/java/org/keycloak/protocol/oid4vc/issuance/mappers/OID4VCSubjectIdMapper.java` | preview | capillary | done |
+| OIDC-VCMAP-03 | `oid4vc-static-claim-mapper` | OID4VC: fixed claim | `services/src/main/java/org/keycloak/protocol/oid4vc/issuance/mappers/OID4VCStaticClaimMapper.java` | preview | capillary | done |
+| OIDC-VCMAP-04 | `oid4vc-target-role-mapper` | OID4VC: roles of a client | `services/src/main/java/org/keycloak/protocol/oid4vc/issuance/mappers/OID4VCTargetRoleMapper.java` | preview | capillary | done |
+| OIDC-VCMAP-05 | `oid4vc-user-attribute-mapper` | OID4VC: user attribute or property | `services/src/main/java/org/keycloak/protocol/oid4vc/issuance/mappers/OID4VCUserAttributeMapper.java` | preview | capillary | done |
+| OIDC-VCMAP-06 | `oid4vc-vc-type-mapper` | OID4VC: credential type | `services/src/main/java/org/keycloak/protocol/oid4vc/issuance/mappers/OID4VCTypeMapper.java` | preview | capillary | done |
+| OIDC-VCMAP-07 | `oid4vc-context-mapper` | OID4VC: JSON-LD context | `services/src/main/java/org/keycloak/protocol/oid4vc/issuance/mappers/OID4VCContextMapper.java` | preview | capillary | done |
+| OIDC-VCMAP-08 | `oid4vc-issued-at-time-claim-mapper` | OID4VC: issuance time, optionally rounded | `services/src/main/java/org/keycloak/protocol/oid4vc/issuance/mappers/OID4VCIssuedAtTimeClaimMapper.java` | preview | capillary | done |
+| OIDC-VCMAP-09 | `oid4vc-generated-id-mapper` | OID4VC: generated id | `services/src/main/java/org/keycloak/protocol/oid4vc/issuance/mappers/OID4VCGeneratedIdMapper.java` | preview | capillary | done |
 
 ## Algorithms
 
