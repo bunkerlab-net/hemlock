@@ -14,8 +14,8 @@ The endpoints are HTTP-VC, the grant is OIDC-GRANT-09 and the mappers are OIDC-V
 | PRV-VC-04 | Proof `jwt` | Key proof from the wallet | `services/src/main/java/org/keycloak/protocol/oid4vc/issuance/keybinding/JwtProofValidatorFactory.java` | preview | capillary | done |
 | PRV-VC-05 | Proof `attestation` | Key attestation with trusted keys | `services/src/main/java/org/keycloak/protocol/oid4vc/issuance/keybinding/AttestationProofValidatorFactory.java` | preview | capillary | done |
 | PRV-VC-06 | Nonce | Signed `c_nonce` without server state | `services/src/main/java/org/keycloak/protocol/oid4vc/issuance/keybinding/JwtCNonceHandlerFactory.java` | preview | capillary | done |
-| PRV-VC-07 | Pre-authorized code | Signed code without server state | `services/src/main/java/org/keycloak/protocol/oid4vc/issuance/credentialoffer/preauth/JwtPreAuthCodeHandlerFactory.java` | experimental | capillary | missing |
-| PRV-VC-08 | Offers | Creation and storage of credential offers | `services/src/main/java/org/keycloak/protocol/oid4vc/issuance/credentialoffer/DefaultCredentialOfferProviderFactory.java`, `services/src/main/java/org/keycloak/protocol/oid4vc/issuance/credentialoffer/DefaultCredentialOfferStorageFactory.java` | preview | capillary | missing |
+| PRV-VC-07 | Pre-authorized code | Signed code without server state | `services/src/main/java/org/keycloak/protocol/oid4vc/issuance/credentialoffer/preauth/JwtPreAuthCodeHandlerFactory.java` | experimental | capillary | done |
+| PRV-VC-08 | Offers | Creation and storage of credential offers | `services/src/main/java/org/keycloak/protocol/oid4vc/issuance/credentialoffer/DefaultCredentialOfferProviderFactory.java`, `services/src/main/java/org/keycloak/protocol/oid4vc/issuance/credentialoffer/DefaultCredentialOfferStorageFactory.java` | preview | capillary | done |
 
 ## Shared signals
 

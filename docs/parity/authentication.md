@@ -105,7 +105,7 @@ The defaults in a new realm are in [defaults.md](defaults.md). "AIA" means that 
 | AUTH-REQ-12 | `CONFIGURE_RECOVERY_AUTHN_CODES` | Create recovery codes | yes | `warning_threshold` | `services/src/main/java/org/keycloak/authentication/requiredactions/RecoveryAuthnCodesAction.java` | default | antigen | done |
 | AUTH-REQ-13 | `UPDATE_EMAIL` | Change the email address and verify the new one | yes | `verifyEmail`, `emailResendCooldownSeconds` | `services/src/main/java/org/keycloak/authentication/requiredactions/UpdateEmail.java` | default | antigen | done |
 | AUTH-REQ-14 | `idp_link` | Link an identity provider, named as `idp_link:<alias>` | yes |  | `services/src/main/java/org/keycloak/broker/provider/IdpLinkAction.java` | default | graft | done |
-| AUTH-REQ-15 | `verifiable_credential_offer` | Show a credential offer for a wallet | yes |  | `services/src/main/java/org/keycloak/protocol/oid4vc/issuance/requiredactions/VerifiableCredentialOfferAction.java` | preview | capillary | missing |
+| AUTH-REQ-15 | `verifiable_credential_offer` | Show a credential offer for a wallet | yes |  | `services/src/main/java/org/keycloak/protocol/oid4vc/issuance/requiredactions/VerifiableCredentialOfferAction.java` | preview | capillary | done |
 
 ## Action tokens
 
@@ -120,7 +120,7 @@ The defaults in a new realm are in [defaults.md](defaults.md). "AIA" means that 
 | AUTH-TOK-04 | `idp-verify-account-via-email` | Confirm the link to an identity provider | `services/src/main/java/org/keycloak/authentication/actiontoken/idpverifyemail/IdpVerifyAccountLinkActionTokenHandler.java` | default | graft | done |
 | AUTH-TOK-05 | `update-email` | Confirm a new email address | `services/src/main/java/org/keycloak/authentication/actiontoken/updateemail/UpdateEmailActionTokenHandler.java` | default | antigen | done |
 | AUTH-TOK-06 | `ORGIVT` | Accept an organization invitation | `services/src/main/java/org/keycloak/authentication/actiontoken/inviteorg/InviteOrgActionTokenHandler.java` | default | antigen | done |
-| AUTH-TOK-07 | `credential-offer` | Open a credential offer from an email | `services/src/main/java/org/keycloak/protocol/oid4vc/issuance/requiredactions/CredentialOfferActionTokenHandler.java` | preview | capillary | missing |
+| AUTH-TOK-07 | `credential-offer` | Open a credential offer from an email | `services/src/main/java/org/keycloak/protocol/oid4vc/issuance/requiredactions/CredentialOfferActionTokenHandler.java` | preview | capillary | done |
 
 ## Built-in flows
 

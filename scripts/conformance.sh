@@ -30,7 +30,7 @@ features=${ASSAY_FEATURES:-}
 case " $* " in
     *" --only AuthZEN "*) features=authzen ;;
     *" --only client admin v2 "* | *" --only=client admin v2 "*) features=client-admin-api:v2 ;;
-    *" --only credential issuer "* | *" --only=credential issuer "*) features=oid4vc-vci ;;
+    *" --only credential issuer "* | *" --only=credential issuer "*) features=oid4vc-vci,oid4vc-vci-rest-credential-offer,oid4vc-vci-preauth-code ;;
     *" --only parameterized scopes "* | *" --only=parameterized scopes "*) features=parameterized-scopes ;;
     *" --only delegation "* | *" --only=delegation "*) features=parameterized-scopes,token-exchange-delegation ;;
     *" --only legacy exchange "* | *" --only=legacy exchange "*) features=token-exchange:v1,admin-fine-grained-authz:v1 ;;
@@ -51,7 +51,7 @@ done
 mail_ports=()
 IFS=, read -ra texts <<< "$only"
 for text in "${texts[@]:-}"; do
-    if [[ 'organizations invitations' == *"$text"* ]]; then mail_ports=(-p 127.0.0.1::1025 -p 127.0.0.1::8025); fi
+    if [[ 'organizations invitations' == *"$text"* || 'credential issuer offers' == *"$text"* ]]; then mail_ports=(-p 127.0.0.1::1025 -p 127.0.0.1::8025); fi
 done
 
 cd "$(dirname "$0")/.."
