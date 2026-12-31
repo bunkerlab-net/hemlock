@@ -144,7 +144,7 @@ A React application in Keycloak. It uses the account REST API, rows HTTP-ACCT.
 | PAGE-ACCT-06 | Groups | Direct and inherited memberships | `js/apps/account-ui/src/routes.tsx` | default | skin | done |
 | PAGE-ACCT-07 | Organizations | Search memberships by name or domain. `scripts/account-browser.sh` | `js/apps/account-ui/src/routes.tsx` | default | skin | done |
 | PAGE-ACCT-08 | Resources | Share UMA resources, review requests and remove shares. `scripts/account-browser.sh` | `js/apps/account-ui/src/routes.tsx` | default | skin | done |
-| PAGE-ACCT-09 | Verifiable credentials | Waiting for U59. Credentials that a wallet can fetch | `js/apps/account-ui/src/routes.tsx` | preview | skin | missing |
+| PAGE-ACCT-09 | Verifiable credentials | Issue to a wallet, search the issued credentials and revoke a grant or a single credential. `scripts/admin-credentials-browser.sh` | `js/apps/account-ui/src/routes.tsx` | preview | skin | done |
 | PAGE-ACCT-10 | Content | Extra modules in a customer theme's `content.json`. Hemlock has one theme. See CONF-10 in [decisions.md](decisions.md) | `js/apps/account-ui/src/root/Root.tsx` | default | skin | n/a |
 
 ## Admin console
