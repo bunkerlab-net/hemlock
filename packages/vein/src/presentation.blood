@@ -1,0 +1,92 @@
+/// A wallet proves possession of the key named by the issuer, over the exact compact presentation.
+namespace vein.credential
+
+pub struct PresentationError { pub why: str }
+
+pub struct Challenge { pub audience: str, pub nonce: str }
+
+priv fn extract(raw: str) -> str fails { Denied } {
+    if raw.len() > 131_072 { fail malformed_presentation() }
+    let text = raw.trim()
+    if !text.starts_with("{") && !text.starts_with("[") && !text.starts_with("\"") { return text.clone() }
+    let one = proof_error("vp_token must carry exactly one credential")
+    let node = presentation_json(text)?
+    let value = if node is .Map(entries) {
+        if entries.len() != 1 { fail one }
+        node.field(entries.keys_cloned()[0])
+    } else { node.clone() }
+    if value is .List(items) {
+        if items.len() != 1 { fail one }
+        if items[0] is .Text(token) { return token.clone() }
+    } else if value is .Text(token) { return token.clone() }
+    fail proof_error("vp_token does not contain a credential presentation")
+}
+
+priv fn date(claims: vein.claim.Claim, name: str) -> Option<i64> fails { Denied } {
+    let .Map(entries) = claims else { fail malformed_presentation() }
+    let .Some(value) = entries.get_view(name) else { return .None }
+    let .Number(number) = value else { fail malformed_presentation() }
+    .Some(phenotype.number.parse_long(number) ?? fail malformed_presentation())
+}
+
+priv fn current(claims: vein.claim.Claim, now: i64) fails { Denied } {
+    if date(claims, "exp")? is .Some(exp) && exp < now - 60 { fail proof_error("Token has expired by exp: now: '$now', exp: '$exp'") }
+    if date(claims, "nbf")? is .Some(nbf) && nbf > now + 60 { fail proof_error("Token is not yet valid: now: '$now', nbf: '$nbf'") }
+}
+
+priv fn Challenge.check(c: Challenge, binding: vein.claim.Claim, now: i64) fails { Denied } {
+    current(binding, now)?
+    let iat = date(binding, "iat")? ?? fail proof_error("Missing required claim 'iat'")
+    if iat > now + 60 { fail proof_error("Token was issued in the future: now: '$now', iat: '$iat'") }
+    if iat < now - 360 { fail proof_error("Token has expired by iat: now: '$now', expired at: '${iat + 300}', iat: '$iat', maxLifetime: '300'") }
+    let audience = binding.field("aud")
+    if audience.word() != c.audience && !(audience is .List(items) && items.contains(.Text(c.audience.clone()))) { fail proof_error("Invalid key binding audience") }
+    if binding.field("nonce").word() != c.nonce { fail proof_error("Invalid key binding nonce") }
+}
+
+priv fn check_holder(jwt: clot.Jws, issuer: vein.claim.Claim, challenge: Challenge, now: i64, digest: str) fails { Denied } {
+    if jwt.header.typ != .Some("kb+jwt") { fail proof_error("Key Binding JWT is not of declared typ kb+jwt") }
+    let jwk = issuer.field("cnf").field("jwk")
+    let holder = clot.Jwk.from_json(jwk.json()) catch { _ => fail proof_error("Could not process cnf/jwk") }
+    let bytes = jwt.verify(holder.key, [.ES256]) catch { _ => fail proof_error("Key binding JWT invalid") }
+    let binding = presentation_json(bytes)?
+    challenge.check(binding, now)?
+    let .Text(actual) = binding.field("sd_hash") else { fail proof_error("Key binding JWT: Claim `sd_hash` missing or not a string") }
+    if digest != actual { fail proof_error("Key binding JWT: Invalid `sd_hash` digest") }
+}
+
+priv fn accepted(token: str, role: str) -> clot.Jws fails { Denied } {
+    let jwt = clot.Jws.parse(token) catch { _ => fail malformed_presentation() }
+    if jwt.header.seal != .ES256 { fail proof_error("Unsupported $role signature algorithm ${jwt.header.seal.name()}") }
+    jwt
+}
+
+fn verify_presentation(raw: str, realm: str, provider: plasma.IdentityProvider, challenge: Challenge, now: i64) -> vein.claim.Claim needs { Sources } fails { Denied, sql.Error } {
+    let text = extract(raw)?
+    let count = 0u64
+    let bytes: [u8] = text
+    for byte in bytes {
+        if byte == '~' { count += 1; if count > 129 { fail malformed_presentation() } }
+    }
+    if count == 0 { fail malformed_presentation() }
+    let parts = text.split("~")
+    let last = parts.len() - 1
+    if parts[last].is_empty() { fail proof_error("Missing Key Binding JWT") }
+    let issuer = accepted(parts[0], "issuer signed JWT")?
+    let binding = accepted(parts[last], "key binding JWT")?
+    let claims = presentation_json(issuer.unverified_payload())?
+    let hash = if claims is .Map(fields) && fields.contains("_sd_alg") { claims.field("_sd_alg").word() } else { "sha-256" }
+    let disclosures = Disclosures.read(parts[1..last], hash)?
+    verify_issuer(issuer, realm, provider, now)?
+    let seconds = vein.to_seconds(now)
+    current(claims, seconds)?
+    let revealed = disclosures.reveal(claims, 20)?
+    if !disclosures.remaining.is_empty() { fail proof_error("At least one disclosure is not protected by digest") }
+    let digest = disclosure_hash(text[0..text.len() - parts[last].len()], hash)?
+    check_holder(binding, claims, challenge, seconds, digest)?
+    revealed
+}
+
+pub fn present(raw: str, realm: str, provider: plasma.IdentityProvider, challenge: Challenge, now: i64) -> vein.claim.Claim needs { sql.Db, vein.badge.Ward, cannula.Cannula, std.Log } fails { PresentationError, sql.Error } {
+    verify_presentation(raw, realm, provider, challenge, now) catch { Denied { why, .. } => fail PresentationError { why: why.clone() }, _ => ? }
+}

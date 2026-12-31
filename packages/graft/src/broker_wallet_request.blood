@@ -1,0 +1,94 @@
+namespace graft.broker.wallet
+
+const CROSS: str = "?flow=cross_device"
+const MEDIA: str = "application/oauth-authz-req+jwt"
+priv const FORMATS: str = r#""vp_formats_supported":{"dc+sd-jwt":{"sd-jwt_alg_values":["ES256"],"kb-jwt_alg_values":["ES256"]}}"#
+
+fn handle(provider: plasma.IdentityProvider, state: str) -> str { "oid4vp:${provider.internal_id ?? ""}:$state" }
+
+fn note(item: plasma.SingleUseObject, name: str) -> str { item.notes.get_cloned(name) ?? "" }
+
+priv fn signing(keys: stem.key.Keyring, kid: str, now: i64) -> Option<view stem.key.Key> from { keys } {
+    if kid.trim().is_empty() { return keys.active(.Sig, "ES256", now) }
+    for key in keys.keys() { if key.kid == kid && key.algorithm == "ES256" && key.use == .Sig { return .Some(key) } }
+    .None
+}
+
+priv fn add_encryption(mut notes: std.BTreeMap<str, str>, state: str) needs { std.sys.Random } fails { clot.Error } {
+    let pair = clot.Thrombin.generate_ec(.P256)?
+    defer pair.wipe()
+    let public = clot.Jwk.new(pair.public().to_owned(), .Some(state.clone()), "ECDH-ES", "enc", [])
+    let der = pair.to_pkcs8()
+    notes.insert("private", std.enc.base64_str(der.expose_bytes(), .Standard))
+    der.wipe()
+    notes.insert("public", public.to_json())
+}
+
+priv fn wallet_url(scheme: str, audience: str, uri: str) -> str {
+    let prefix = if scheme.trim().is_empty() { "openid4vp://" } else if scheme.ends_with("://") { scheme.clone() } else { "${scheme}://" }
+    "$prefix?client_id=${graft.broker.escaped(audience)}&request_uri=${graft.broker.escaped(uri)}"
+}
+
+fn begin(d: antigen.desk.Desk, mut t: antigen.desk.Tray, client: plasma.Client, mut tab: plasma.AuthenticationSession, provider: plasma.IdentityProvider) -> aorta.Reply
+    needs { graft.broker.counter.Tools } fails { sql.Error, clot.Error, aorta.Fault }
+{
+    let pin = graft.broker.setting(provider, "signingKeyId")
+    let audience: Option<str> = d.ring.with({ keys =>
+        let key = signing(keys, pin, d.now)?
+        let .Some(cert) = key.certificate else { return .None }
+        .Some("x509_hash:${cert.x5t_s256()}")
+    })
+    let .Some(id) = audience else { return graft.broker.counter.failed(d, mut t, .Some(client.clone()), 502, "couldNotSendAuthenticationRequestMessage") }
+    let state = clot.random_uuid()?
+    let base = graft.broker.landing(d.stay, provider)
+    let scheme = graft.broker.setting(provider, "walletScheme")
+    let uri = "$base/request-object/$state"
+    let link = wallet_url(scheme, id, uri)
+    let qr = wallet_url(scheme, id, "$uri$CROSS")
+    let restart = "${d.address("restart", client.client_id ?? "", tab, .None)}&skip_logout=false"
+    let notes = std.BTreeMap.new<str, str>()
+    notes.insert("root", tab.root_id.clone())
+    notes.insert("tab", tab.tab_id.clone())
+    notes.insert("voice", provider.voice())
+    notes.insert("nonce", clot.random_token(32)?)
+    notes.insert("audience", id.clone())
+    notes.insert("client", client.client_id.clone() ?? "")
+    notes.insert("code", antigen.passage.code_of(mut tab)?)
+    if graft.broker.setting(provider, "responseMode") == "direct_post.jwt" { add_encryption(mut notes, state)? }
+    tab.state.auth_notes.insert("oid4vp.state", state.clone())
+    if !d.keep(mut tab)? { return d.lost(mut t, client)? }
+    let expiry = d.now + antigen.counter.login_seconds(d.stay.realm()).to_i64() * 1_000
+    if !marrow.once.put(d.stay.estate.id, plasma.SingleUseObject { key: handle(provider, state), notes, expires_at: expiry })? { fail sql.Error.UniqueViolation }
+    let view = skin.Wallet { address: link, remote: qr, status: "$base/status?state=$state", restart }
+    d.stay.wallet_page(skin.TongueWishes { picked: .Some(d.tongue_of(tab)) }, { frame => skin.wallet_page(frame, view) })
+}
+
+priv fn metadata(item: plasma.SingleUseObject) -> str {
+    let public = note(item, "public")
+    if public.is_empty() { return "{$FORMATS}" }
+    "{$FORMATS,\"jwks\":{\"keys\":[$public]},\"encrypted_response_enc_values_supported\":[\"A128GCM\",\"A256GCM\"]}"
+}
+
+fn request(d: antigen.desk.Desk, provider: plasma.IdentityProvider, state: str, item: plasma.SingleUseObject, cross: bool) -> aorta.Reply needs { std.sys.Random } fails { clot.Error } {
+    let failed = aorta.Reply.of_fault(aorta.Fault { status: 500, error: "server_error", description: .Some("Failed to build the request object") })
+    let dcql = graft.broker.setting(provider, "dcqlQuery")
+    if vein.claim.Claim.parse(dcql).is_none() { return failed }
+    let id = note(item, "audience")
+    let mode = if item.notes.contains("private") { "direct_post.jwt" } else { "direct_post" }
+    let uri = "${graft.broker.landing(d.stay, provider)}${if cross { CROSS } else { "" }}"
+    let now = d.now / 1_000
+    let expiry = now + antigen.counter.login_seconds(d.stay.realm()).to_i64()
+    let body = "{\"jti\":\"${clot.random_uuid()?}\",\"iat\":$now,\"exp\":$expiry,\"iss\":\"$id\",\"aud\":\"https://self-issued.me/v2\",\"client_id\":\"$id\",\"response_type\":\"vp_token\",\"response_mode\":\"$mode\",\"response_uri\":${std.json.encode(uri)},\"nonce\":\"${note(item, "nonce")}\",\"state\":${std.json.encode(state)},\"client_metadata\":${metadata(item)},\"dcql_query\":$dcql}"
+    let pin = graft.broker.setting(provider, "signingKeyId")
+    let signed: Option<str> = d.ring.with({ keys =>
+        let key = signing(keys, pin, d.now)?
+        let .Some(cert) = key.certificate else { return .None }
+        if id != "x509_hash:${cert.x5t_s256()}" { return .None }
+        let header = clot.JwsHeader { seal: .ES256, typ: .Some("oauth-authz-req+jwt"), kid: .Some(key.kid.clone()), x5c: [cert.to_base64()] }
+        (try key.sign(move header, body)).ok()
+    })
+    let .Some(jwt) = move signed else { return failed }
+    let reply = aorta.Reply.text(200, move jwt)
+    reply.media = MEDIA.clone()
+    reply
+}

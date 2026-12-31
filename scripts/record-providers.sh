@@ -16,6 +16,8 @@ name=
 features=instagram-broker,spiffe,docker
 if [[ ${1:-} == --credentials ]]; then
     features=oid4vc-vci,oid4vc-vci-rest-credential-offer,oid4vc-vci-preauth-code,oid4vc-mdoc
+elif [[ ${1:-} == --wallet ]]; then
+    features=oid4vc-vp
 fi
 work=$(mktemp -d)
 
@@ -77,6 +79,23 @@ admin() {
 
 curl --silent --output /dev/null --request DELETE "$url/admin/realms/$realm" --header "Authorization: Bearer $token"
 admin POST "" "{\"realm\": \"$realm\", \"enabled\": true}"
+if [[ ${1:-} == --wallet ]]; then
+    brokers=/$realm/identity-provider
+    admin GET "$brokers/providers/oid4vp" > "$work/wallet.json"
+    admin POST "$brokers/instances" '{"alias":"wallet","providerId":"oid4vp","config":{"trustedIssuerJwks":"{}","principalAttribute":"sub"}}'
+    admin GET "$brokers/instances/wallet/mapper-types" > "$work/types.json"
+    {
+        echo '/// Wallet provider from scripts/record-providers.sh --wallet.'
+        echo 'namespace serum'
+        jq -r '"const WALLET_PROVIDER: str = r#\"" + (del(..| nulls) | tojson) + "\"#"' "$work/wallet.json"
+        jq -r '"const WALLET_NAMES: str = " + (keys | join(" ") | tojson),
+            (to_entries | map(select(.key | startswith("oid4vp-"))) |
+            "const WALLET_MAPPERS: [(str, str); \(length)] = [",
+            (.[] | "    (\(.key | tojson), r#\"" + (.value | del(..| nulls) | tojson) + "\"#),"), "]")' "$work/types.json"
+    } > packages/serum/src/wallet_inventory.blood
+    admin DELETE "/$realm"
+    exit 0
+fi
 base=/$realm/authentication
 
 # steps KIND LIST FLOW. A flow of its own tells which requirements each of them can have.

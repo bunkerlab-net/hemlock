@@ -29,6 +29,7 @@ case " $* " in *" --reference-only "*) candidate=none ;; esac
 features=${ASSAY_FEATURES:-}
 case " $* " in
     *" --only AuthZEN "*) features=authzen ;;
+    *" --only wallet presentation "* | *" --only=wallet presentation "*) features=oid4vc-vp ;;
     *" --only client admin v2 "* | *" --only=client admin v2 "*) features=client-admin-api:v2 ;;
     *" --only credential issuer "* | *" --only=credential issuer "*) features=oid4vc-vci,oid4vc-vci-rest-credential-offer,oid4vc-vci-preauth-code,oid4vc-mdoc ;;
     *" --only parameterized scopes "* | *" --only=parameterized scopes "*) features=parameterized-scopes ;;

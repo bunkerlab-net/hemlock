@@ -1,0 +1,96 @@
+/// SD-JWT disclosures can introduce objects containing further digests. Count the depth of the
+/// reconstructed tree, not just the depth of each individual JSON document.
+namespace vein.credential
+
+struct Disclosures {
+    remaining: std.BTreeMap<str, Vec<vein.claim.Claim>>,
+    visited: std.BTreeMap<str, bool>,
+    salts: std.BTreeMap<str, bool>,
+}
+
+fn malformed_presentation() -> Denied { proof_error("Malformed vp_token presentation") }
+
+priv fn within_limit(node: std.json.DocNode, depth: u64) -> bool {
+    if depth == 0 { return false }
+    if node.is_object() {
+        let seen = std.BTreeMap.new<str, bool>()
+        let fields = node.fields()
+        while fields.next(node) is .Some(field) {
+            let name = field.key_str()
+            if seen.contains(name) || !within_limit(field.value, depth - 1) { return false }
+            seen.insert(name, true)
+        }
+    } else if node.is_array() {
+        let items = node.elems()
+        while items.next(node) is .Some(item) { if !within_limit(item, depth - 1) { return false } }
+    }
+    true
+}
+
+fn presentation_json(data: [u8]) -> vein.claim.Claim fails { Denied } {
+    let text = std.text.from_utf8_slice(data) catch { _ => fail malformed_presentation() }
+    let doc = std.json.Doc.parse(text) catch { _ => fail malformed_presentation() }
+    if !within_limit(doc.root(), 20) { fail malformed_presentation() }
+    vein.claim.Claim.from_json(doc.root())
+}
+
+fn Disclosures.read(parts: [str], hash: str) -> Disclosures fails { Denied } {
+    let remaining = std.BTreeMap.new<str, Vec<vein.claim.Claim>>()
+    for part in parts {
+        let bytes = std.enc.base64_decode_vec(part, .UrlNoPad) catch { _ => fail malformed_presentation() }
+        let .List(fields) = move presentation_json(bytes)? else { fail malformed_presentation() }
+        let digest = disclosure_hash(part, hash)?
+        if remaining.contains(digest) { fail malformed_presentation() }
+        remaining.insert(digest, fields)
+    }
+    Disclosures { remaining, visited: std.BTreeMap.new(), salts: std.BTreeMap.new() }
+}
+
+priv fn Disclosures.open(mut d: Disclosures, value: vein.claim.Claim) -> Option<Vec<vein.claim.Claim>> fails { Denied } {
+    let .Text(digest) = value else { fail malformed_presentation() }
+    if d.visited.contains(digest) { fail proof_error("A digest was encountered more than once: $digest") }
+    d.visited.insert(digest.clone(), true)
+    let .Some(parts) = move d.remaining.remove(digest) else { return .None }
+    let .Some(.Text(salt)) = parts.get_view(0) else { fail malformed_presentation() }
+    if d.salts.contains(salt) { fail proof_error("A salt value was reused: $salt") }
+    d.salts.insert(salt.clone(), true)
+    .Some(move parts)
+}
+
+fn Disclosures.reveal(mut d: Disclosures, value: vein.claim.Claim, depth: u64) -> vein.claim.Claim fails { Denied } {
+    if depth == 0 { fail malformed_presentation() }
+    match value {
+        .Map(entries) => {
+            let out = std.BTreeMap.new<str, vein.claim.Claim>()
+            for name in entries.keys_cloned() {
+                let .Some(child) = entries.get_view(name) else { continue }
+                if name == "_sd" || name == "_sd_alg" && depth == 20 { continue }
+                out.insert(name.clone(), d.reveal(child, depth - 1)?)
+            }
+            if entries.get_view("_sd") is .Some(digests) {
+                let .List(items) = digests else { fail malformed_presentation() }
+                for item in items {
+                    let .Some(fields) = move d.open(item)? else { continue }
+                    if fields.len() != 3 { fail proof_error("A field disclosure must contain exactly three elements") }
+                    let .Text(name) = fields[1] else { fail malformed_presentation() }
+                    if name == "_sd" || name == "..." { fail proof_error("Disclosure claim name must not be '_sd' or '...'") }
+                    if out.contains(name) || entries.contains(name) { fail proof_error("Disclosure claim name already present in the payload: $name") }
+                    out.insert(name.clone(), d.reveal(fields[2], depth - 1)?)
+                }
+            }
+            .Map(out)
+        }
+        .List(items) => {
+            let out: Vec<vein.claim.Claim> = []
+            for item in items {
+                if item is .Map(entries) && entries.len() == 1 && entries.get_view("...") is .Some(digest) {
+                    let .Some(fields) = move d.open(digest)? else { continue }
+                    if fields.len() != 2 { fail proof_error("An array element disclosure must contain exactly two elements") }
+                    out.push(d.reveal(fields[1], depth - 1)?)
+                } else { out.push(d.reveal(item, depth - 1)?) }
+            }
+            .List(out)
+        }
+        _ => value.clone(),
+    }
+}

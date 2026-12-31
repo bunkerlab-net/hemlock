@@ -1,0 +1,142 @@
+/// The QR code is public. Only the initiating browser can learn the cross-device response code,
+/// and only the still-current login in that tab can spend it.
+namespace graft.broker.wallet
+
+priv const UNKNOWN: str = "Unknown or expired state"
+
+priv fn rejected(mut t: antigen.desk.Tray, reason: str, denied: bool = false) -> aorta.Reply {
+    t.report(if denied { "identity_provider_login_failure" } else { "invalid_request" })
+    aorta.Reply.of_fault(aorta.Fault { status: 400, error: if denied { "access_denied" } else { "invalid_request" }, description: .Some(reason.clone()) })
+}
+
+priv fn fetch(d: antigen.desk.Desk, provider: plasma.IdentityProvider, state: str) -> Option<plasma.SingleUseObject> needs { sql.Db } fails { sql.Error } {
+    if state.len() != 36 { return .None }
+    let .Some(item) = move marrow.once.peek(d.stay.estate.id, handle(provider, state))? else { return .None }
+    if provider.voice() != note(item, "voice") { return .None }
+    .Some(move item)
+}
+
+priv fn redirect(d: antigen.desk.Desk, provider: plasma.IdentityProvider, state: str, code: str) -> str {
+    "${graft.broker.landing(d.stay, provider)}/complete-auth?state=$state&response_code=$code"
+}
+
+priv fn decrypt(jwe: clot.Jwe, encoded: str) -> Option<vein.claim.Claim> needs { std.sys.Random } {
+    let der = std.enc.base64_decode_vec(encoded, .Standard) ?? return .None
+    defer std.mem.volatile_zero_slice(mut der)
+    let pair = clot.Thrombin.from_der(der) ?? return .None
+    defer pair.wipe()
+    let bytes = jwe.decrypt(pair, [.EcdhEs], [.A128GCM, .A256GCM]) ?? return .None
+    vein.claim.Claim.parse(std.text.from_utf8_slice(bytes) ?? return .None)
+}
+
+fn post(d: antigen.desk.Desk, mut t: antigen.desk.Tray, provider: plasma.IdentityProvider) -> aorta.Reply
+    needs { graft.broker.counter.Tools } fails { sql.Error, clot.Error }
+{
+    let sealed = d.request.field("response") ?? ""
+    if sealed.len() > 196_608 { return rejected(mut t, "Malformed encrypted response") }
+    let encrypted: Option<clot.Jwe> = if sealed.trim().is_empty() { .None } else {
+        let .Ok(jwe) = move try clot.Jwe.parse(sealed) else { return rejected(mut t, "Malformed encrypted response") }
+        .Some(move jwe)
+    }
+    let state = if encrypted is .Some(jwe) { jwe.header.kid.clone() ?? "" } else { d.request.field("state") ?? "" }
+    let token = if encrypted.is_some() { "" } else { d.request.field("vp_token") ?? "" }
+    if state.trim().is_empty() || encrypted.is_none() && token.trim().is_empty() {
+        return rejected(mut t, if encrypted.is_some() { "Encrypted response is missing the key id" } else { "Missing vp_token or state" })
+    }
+    let .Some(item) = move fetch(d, provider, state)? else { return rejected(mut t, UNKNOWN) }
+    if item.notes.contains("response") { return rejected(mut t, UNKNOWN) }
+    if encrypted is .Some(jwe) {
+        let .Some(secret) = item.notes.get_view("private") else { return rejected(mut t, "Unknown or expired response encryption key") }
+        let .Some(payload) = move decrypt(jwe, secret) else { return rejected(mut t, "Failed to decrypt the response") }
+        let vp = payload.field("vp_token")
+        if vp is .Null || vp is .Text(value) && value.trim().is_empty() { return rejected(mut t, "Encrypted response is missing vp_token") }
+        if payload.field("state").word() != state { return rejected(mut t, "Encrypted response state mismatch") }
+        token = if vp is .Text(value) { value.clone() } else { vp.json() }
+    } else if item.notes.contains("private") { return rejected(mut t, "Expected an encrypted response") }
+    let realm = d.stay.estate.id
+    let .Some(tab) = move marrow.login.find(realm, note(item, "root"), note(item, "tab"), d.now)? else { return rejected(mut t, "Authentication session not found") }
+    if tab.state.auth_notes.get_cloned("oid4vp.state") != .Some(state.clone()) { return rejected(mut t, UNKNOWN) }
+    let challenge = vein.credential.Challenge { audience: note(item, "audience"), nonce: note(item, "nonce") }
+    let claims = vein.credential.present(token, realm, provider, challenge, d.now) catch {
+        vein.credential.PresentationError { why } => return rejected(mut t, why, true),
+        _ => ?,
+    }
+    let cross = d.request.parameter("flow") == .Some("cross_device")
+    let code = clot.random_uuid()?
+    let deferred = std.BTreeMap.new<str, str>()
+    for name in ["voice", "root", "tab", "client", "code"] { deferred.insert(name.clone(), note(item, name)) }
+    deferred.insert("claims", claims.json())
+    deferred.insert("response", code.clone())
+    if cross { deferred.insert("cross", "true") }
+    if !marrow.once.swap(realm, item.key, item.notes, deferred)? { return rejected(mut t, UNKNOWN) }
+    let result = std.BTreeMap.new<str, str>()
+    if !cross { result.insert("redirect_uri", redirect(d, provider, state, code)) }
+    json(200, result)
+}
+
+priv fn json(code: u16, result: std.BTreeMap<str, str>) -> aorta.Reply {
+    let reply = aorta.Reply.text(code, plasma.encode(result))
+    reply.media = "application/json"
+    reply
+}
+
+priv fn status(value: str, url: str = "", http_status: u16 = 200) -> aorta.Reply {
+    let result = std.BTreeMap.new<str, str>()
+    result.insert("status", value.clone())
+    if !url.is_empty() { result.insert("redirectUri", url.clone()) }
+    json(http_status, result)
+}
+
+priv fn guest_of(provider: plasma.IdentityProvider, item: plasma.SingleUseObject) -> Option<antigen.guest.Guest> {
+    let json = note(item, "claims")
+    let claims = vein.claim.Claim.parse(json)?
+    let principal = claims.field(graft.broker.setting(provider, "principalAttribute"))
+    if principal is .Map(_) | .List(_) | .Null || principal.text().trim().is_empty() { return .None }
+    let guest = antigen.guest.Guest {
+        provider: provider.internal_id.clone() ?? "", alias: provider.alias.clone() ?? "", title: graft.broker.title_of(provider), voice: provider.voice(),
+        id: principal.text(), name: principal.text(), email_trusted: provider.trust_email ?? false, identity: json,
+    }
+    guest.set("username", guest.id)
+    let email = claims.field("email")
+    if email is .Text(_) | .Number(_) | .Bool(_) { guest.set("email", email.text()) }
+    .Some(guest)
+}
+
+fn answer(d: antigen.desk.Desk, mut t: antigen.desk.Tray, alias: str, route: u32) -> aorta.Reply
+    needs { graft.broker.counter.Tools } fails { sql.Error, clot.Error, aorta.Fault }
+{
+    let .Some(provider) = move graft.broker.find(d.stay.estate.id, alias)? else { fail aorta.Fault.not_found() }
+    if provider.provider_id != .Some("oid4vp") { fail aorta.Fault.not_found() }
+    let state = if route == graft.broker.counter.REQUEST { d.stay.visit.param(2) ?? "" } else { d.request.parameter("state") ?? "" }
+    let found = fetch(d, provider, state)?
+    if route == graft.broker.counter.REQUEST {
+        let .Some(item) = found else { return rejected(mut t, UNKNOWN) }
+        if item.notes.contains("response") { return rejected(mut t, UNKNOWN) }
+        return request(d, provider, state, item, d.request.parameter("flow") == .Some("cross_device"))?
+    }
+    let root = d.root(t)
+    if route == graft.broker.counter.STATUS {
+        if state.trim().is_empty() { return status("error", "", 400) }
+        if root.is_none() { return status("error") }
+        let .Some(item) = found else { return status("expired") }
+        if root != .Some(note(item, "root")) { return status("error") }
+        let .Some(code) = item.notes.get_view("response") else { return status("pending") }
+        if !item.notes.contains("cross") { return status("error") }
+        return status("complete", redirect(d, provider, state, code))
+    }
+    let .Some(item) = found else { return graft.broker.counter.failed(d, mut t, .None, 400, "sessionNotActiveMessage") }
+    let code = d.request.parameter("response_code") ?? ""
+    if code.is_empty() || code != note(item, "response") || root != .Some(note(item, "root")) || marrow.once.consume(d.stay.estate.id, item.key)?.is_none() {
+        return graft.broker.counter.failed(d, mut t, .None, 400, "sessionNotActiveMessage")
+    }
+    let own = d.about(antigen.desk.Ask { code: .Some(note(item, "code")), client_id: .Some(note(item, "client")), tab_id: note(item, "tab") })
+    let case = match move graft.broker.counter.claim(own, mut t)? {
+        .Ready { case } => move case,
+        .Answered { reply } => return move reply,
+    }
+    if case.tab.state.auth_notes.remove("oid4vp.state") != .Some(state) { return graft.broker.counter.failed(d, mut t, .None, 400, "sessionNotActiveMessage") }
+    let .Some(guest) = move guest_of(provider, item) else { return graft.broker.counter.failed(d, mut t, .None, 400, "identityProviderUnexpectedErrorMessage") }
+    graft.broker.mapper.prepare(mut guest, marrow.broker.mappers(d.stay.estate.id, provider.alias)?)?
+    if case.tab.state.auth_notes.remove(antigen.duty.link.GOES_TO) == .Some(alias.clone()) { return graft.broker.reception.tie(own, mut t, case.client, case.tab, provider, guest)? }
+    graft.broker.reception.receive(own, mut t, case.client, case.tab, provider, guest)?
+}
