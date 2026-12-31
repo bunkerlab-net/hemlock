@@ -148,6 +148,7 @@ The tests take 31 recorded walks through a login of Keycloak 26.8.4, with its re
 | Dates of consents in an import | They stay as in the file. |
 | Exports into a folder | The files can be read by their owner only. They take their places when all of them are whole, and then files with users from an earlier export of the same realm go away. |
 | A realm file with masks | A mask is no secret. The setting stays empty, a client or a key gets a new one, and the log names each of them. |
+| A realm file with an identity provider of a type that only an extension has | The provider comes in, nobody can use it, and the log names it. |
 | A realm file with a step whose requirement does not exist, or a user profile that cannot be used | Answers 400. |
 | A flow or settings that several steps share | They stay until the last of these steps goes. |
 | A client description with a mistake | The converter answers 400 with the reason. |

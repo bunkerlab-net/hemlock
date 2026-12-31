@@ -88,8 +88,8 @@ priv fn cast_of(sent: plasma.Realm, usual: plasma.Realm, default_role: str, fres
     let all = given.client.clone() ?? std.BTreeMap.new()
     all.insert("", given.realm.clone() ?? [])
     let out = Cast.new(move all)
-    let described = sent.default_role ?? plasma.Role {}
-    let _ = out.add("", plasma.Role { id: described.id.clone(), name: .Some(default_role.clone()), description: .Some(described.description.clone() ?? "$${role_default-roles}"), attributes: described.attributes.clone() })
+    let described = sent.default_role.clone() ?? plasma.Role { description: .Some("$${role_default-roles}") }
+    let _ = out.add("", plasma.Role { id: described.id.clone(), name: .Some(default_role.clone()), description: described.description.clone(), attributes: described.attributes.clone() })
 
     if usual.roles is .Some(own) {
         for role in own.realm ?? [] {
@@ -128,11 +128,12 @@ priv fn cast_of(sent: plasma.Realm, usual: plasma.Realm, default_role: str, fres
 
     // Roles that others name
     if sent.default_role.is_none() {
-        let names = sent.default_roles ?? []
+        let names = [name.trim().clone() for name in sent.default_roles ?? []]
         out.add_named("", names)
         out.enclose("", default_role, "", names)
         for client in sent.clients ?? [] {
-            if client.default_roles is .Some(own_names) {
+            if client.default_roles is .Some(given) {
+                let own_names = [name.trim().clone() for name in given]
                 out.add_named(client.client_id ?? "", own_names)
                 out.enclose("", default_role, client.client_id ?? "", own_names)
             }
@@ -235,8 +236,14 @@ priv fn whole_client(given: plasma.Client) -> plasma.Client needs { aorta.Genome
     out
 }
 
+/// How SAML messages were encrypted before Keycloak 26.4.
+priv const OLD_ENCRYPTION: [(str, str); 3] = [
+    ("saml.encryption.algorithm", "http://www.w3.org/2001/04/xmlenc#aes128-cbc"), ("saml.encryption.keyAlgorithm", "http://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p"),
+    ("saml.encryption.digestMethod", "http://www.w3.org/2000/09/xmldsig#sha1"),
+]
+
 /// Merges the clients of a file with those of every realm. Returns the names of the ones that are added.
-priv fn merge_clients(sent: plasma.Realm, usual: plasma.Realm, mut whole: plasma.Realm) -> Vec<str> needs { aorta.Genome, std.sys.Clock, std.sys.Random } fails { Refusal, clot.Error, std.os.Errno } {
+priv fn merge_clients(sent: plasma.Realm, usual: plasma.Realm, age: Age, mut whole: plasma.Realm) -> Vec<str> needs { aorta.Genome, std.sys.Clock, std.sys.Random } fails { Refusal, clot.Error, std.os.Errno } {
     let out: Vec<plasma.Client> = []
     let names = std.BTreeSet.new<str>()
     let flow_ids = [own.id.clone() ?? "" for own in sent.authentication_flows ?? []]
@@ -245,6 +252,10 @@ priv fn merge_clients(sent: plasma.Realm, usual: plasma.Realm, mut whole: plasma
         // Keycloak shows this for the clients of a file, whether it has it or not.
         let attributes = client.attributes.take() ?? std.BTreeMap.new()
         put_missing(mut attributes, [("post.logout.redirect.uris", "+")])
+        // The defaults for encryption are stronger since Keycloak 26.4, and such an application may not know them.
+        if age.before(26, 4) && client.protocol == .Some("saml") && attributes.get_cloned("saml.encrypt") == .Some(.Some("true")) {
+            for pair in OLD_ENCRYPTION { attributes.insert(pair.0.clone(), .Some(pair.1.clone())) }
+        }
         client.attributes = .Some(move attributes)
         client.authentication_flow_binding_overrides = .Some(client.authentication_flow_binding_overrides.clone() ?? std.BTreeMap.new())
         let name = client.client_id.clone() ?? ""
@@ -315,12 +326,27 @@ priv fn known_scopes(names: Vec<str>, all: Vec<plasma.ClientScope>, mut notes: V
     out
 }
 
+/// The clients that call the admin API have its scope, whatever a file says about them.
+priv fn open_admin_api(mut whole: plasma.Realm) {
+    let clients = whole.clients.take() ?? []
+    for own in mut clients {
+        if own.client_id != .Some("security-admin-console") && own.client_id != .Some("admin-cli") { continue }
+        if own.default_client_scopes.is_none() && own.optional_client_scopes.is_none() {
+            own.default_client_scopes = whole.default_default_client_scopes.clone()
+            own.optional_client_scopes = whole.default_optional_client_scopes.clone()
+        }
+        if (own.optional_client_scopes ?? []).contains(ADMIN_API) { continue }
+        own.default_client_scopes = .Some(with_name(own.default_client_scopes, ADMIN_API))
+    }
+    whole.clients = .Some(move clients)
+}
+
 // Components and keys
 
 priv const USER_STORES: str = "org.keycloak.storage.UserStorageProvider"
 
 /// The keys among the components of a file, ready to be stored. A masked or a broken one is left out.
-priv fn keys_of(name: str, sent: plasma.Realm, mut notes: Vec<str>) -> Vec<plasma.Component> needs { std.sys.Clock, std.sys.Random } fails { clot.Error } {
+priv fn keys_of(name: str, sent: plasma.Realm, mut notes: Vec<str>) -> Vec<plasma.Component> needs { std.sys.Clock, std.sys.Random } fails { Refusal, clot.Error } {
     let out: Vec<plasma.Component> = []
     for own in (sent.components ?? std.BTreeMap.new()).get_cloned(marrow.component.KEY_PROVIDER) ?? [] {
         let key = plasma.Component { id: own.id.clone(), name: own.name.clone(), provider_id: own.provider_id.clone(), config: own.config.clone() }
@@ -335,18 +361,13 @@ priv fn keys_of(name: str, sent: plasma.Realm, mut notes: Vec<str>) -> Vec<plasm
         }
         out.push(key)
     }
-    if out.is_empty() { if sent.private_key is .Some(text) {
-        let config = std.BTreeMap.new<str, Vec<str>>()
-        config.insert("privateKey", [text.clone()])
-        config.insert("priority", ["100"])
-        if sent.certificate is .Some(certificate) { config.insert("certificate", [certificate.clone()]) }
-        let key = plasma.Component { name: .Some("rsa"), provider_id: .Some("rsa"), config: .Some(move config) }
-        let is_ready = true
-        stem.key.make_ready(name, mut key) catch { stem.Refused { message } => { notes.push("The key of the realm was left out: $message"); is_ready = false }, problem => fail problem }
-        if is_ready { out.push(move key) }
+    // A file from before Keycloak 3 has one key, and nothing among the components.
+    if out.is_empty() && !(sent.components ?? std.BTreeMap.new()).contains(marrow.component.KEY_PROVIDER) { if sent.private_key is .Some(text) {
+        return stem.key.around(name, text, sent.certificate) catch { stem.Refused { message } => fail wrong("The key of the realm was refused: $message"), problem => fail problem }
     } }
-    // Without a key to sign with nobody could log in.
-    if !out.any({ own => (own.provider_id ?? "").starts_with("rsa") || (own.provider_id ?? "").starts_with("ec") || (own.provider_id ?? "").starts_with("ed") || (own.provider_id ?? "").starts_with("mldsa") }) {
+    // Without a key to sign with nobody could log in. If the file never had one, the realm makes one when it needs it.
+    let is_short = out.is_empty() || out.len() < ((sent.components ?? std.BTreeMap.new()).get_cloned(marrow.component.KEY_PROVIDER) ?? []).len()
+    if is_short && !out.any({ own => (own.provider_id ?? "").starts_with("rsa") || (own.provider_id ?? "").starts_with("ec") || (own.provider_id ?? "").starts_with("ed") || (own.provider_id ?? "").starts_with("mldsa") }) {
         for own in move stem.key.defaults(name)? { out.push(own) }
     }
     out
@@ -354,26 +375,70 @@ priv fn keys_of(name: str, sent: plasma.Realm, mut notes: Vec<str>) -> Vec<plasm
 
 /// A user store of a file from before Keycloak 3 as a component.
 priv fn old_store(own: plasma.UserFederationProvider) -> plasma.ComponentExport {
-    let config = std.BTreeMap.new<str, Vec<str>>()
-    (own.config ?? std.BTreeMap.new()).for_each { name, value => if value is .Some(text) { config.insert(name.clone(), [text.clone()]) } }
-    for pair in [("priority", own.priority), ("fullSyncPeriod", own.full_sync_period), ("changedSyncPeriod", own.changed_sync_period), ("lastSync", own.last_sync)] { config.insert(pair.0.clone(), ["${pair.1}"]) }
-    plasma.ComponentExport { id: own.id.clone(), name: .Some(own.display_name.clone() ?? (own.provider_name.clone() ?? "")), provider_id: own.provider_name.clone(), config: .Some(move config) }
+    let config = single_values(own.config)
+    for pair in [("priority", own.priority), ("fullSyncPeriod", own.full_sync_period), ("changedSyncPeriod", own.changed_sync_period)] { config.insert(pair.0.clone(), ["${pair.1}"]) }
+    plasma.ComponentExport { id: own.id.clone(), name: own.display_name.clone(), provider_id: own.provider_name.clone(), config: .Some(move config) }
 }
 
-priv fn merge_components(sent: plasma.Realm, usual: plasma.Realm, mut whole: plasma.Realm, mut notes: Vec<str>) {
+/// The user stores of such a file. A store that brings no mapper gets those of a new one.
+priv fn old_stores(sent: plasma.Realm, age: Age, mut whole: plasma.Realm, mut notes: Vec<str>) -> Vec<plasma.ComponentExport> {
+    let out: Vec<plasma.ComponentExport> = []
+    for given in sent.user_federation_providers ?? [] {
+        let own = old_store(given)
+        let is_ldap = own.provider_id == .Some("ldap")
+        if !is_ldap && own.provider_id != .Some("kerberos") { notes.push("The user store '${own.name ?? ""}' was left out: only stores of the kinds ldap and kerberos can come from such an old file"); continue }
+        let mappers = [plasma.ComponentExport { id: one.id.clone(), name: one.name.clone(), provider_id: one.federation_mapper_type.clone(), config: .Some(single_values(one.config)) }
+            for one in sent.user_federation_mappers ?? [] if is_ldap && one.federation_provider_display_name == given.display_name]
+        if mappers.is_empty() {
+            let store = plasma.Component { provider_id: own.provider_id.clone(), provider_type: .Some(USER_STORES.clone()), config: own.config.clone() }
+            if is_ldap {
+                name_principal(mut store)
+                for one in first_mappers(store) { mappers.push(plasma.ComponentExport { name: one.name.clone(), provider_id: one.provider_id.clone(), config: one.config.clone() }) }
+            }
+            if takes_tickets(store) { ask_for_tickets_in(mut whole) }
+            own.config = store.config.take()
+        }
+        if !mappers.is_empty() {
+            let below = std.BTreeMap.new<str, Vec<plasma.ComponentExport>>()
+            below.insert(LDAP_MAPPERS.clone(), move mappers)
+            own.sub_components = .Some(move below)
+        }
+        renew_store(age, mut own)
+        out.push(own)
+    }
+    out
+}
+
+/// Lets the login flows ask for Kerberos tickets, unless the file has chosen something else.
+priv fn ask_for_tickets_in(mut whole: plasma.Realm) {
+    let .Some(flows) = whole.authentication_flows.take() else { return }
+    for flow in mut flows {
+        let steps = flow.authentication_executions.take() ?? []
+        for step in mut steps { if step.authenticator == .Some("auth-spnego") && step.requirement == .Some("DISABLED") { step.requirement = .Some("ALTERNATIVE") } }
+        flow.authentication_executions = .Some(move steps)
+    }
+    whole.authentication_flows = .Some(move flows)
+}
+
+priv fn single_values(config: Option<std.BTreeMap<str, Option<str>>>) -> std.BTreeMap<str, Vec<str>> {
+    let out = std.BTreeMap.new<str, Vec<str>>()
+    (config ?? std.BTreeMap.new()).for_each { name, value => if value is .Some(text) { out.insert(name.clone(), [text.clone()]) } }
+    out
+}
+
+priv fn merge_components(sent: plasma.Realm, usual: plasma.Realm, age: Age, mut whole: plasma.Realm, mut notes: Vec<str>) {
     let all = sent.components.clone() ?? std.BTreeMap.new()
     let _ = all.remove(marrow.component.KEY_PROVIDER)
-    let old = sent.user_federation_providers ?? []
+    let old = old_stores(sent, age, mut whole, mut notes)
     if !old.is_empty() {
         let stores = all.remove(USER_STORES) ?? []
-        for own in old { stores.push(old_store(own)) }
+        std.Vec.append_move(mut stores, old)
         all.insert(USER_STORES.clone(), move stores)
-        if !(sent.user_federation_mappers ?? []).is_empty() { notes.push("The old userFederationMappers were left out: export the realm again with a newer Keycloak") }
     }
     let known = usual.components ?? std.BTreeMap.new()
     for type in known.keys_cloned() { if (all.get_cloned(type) ?? []).is_empty() && (type != stem.USER_PROFILE || sent.components.is_none()) { all.insert(type.clone(), known.get_cloned(type) ?? []) } }
     for type in all.keys_cloned() {
-        if known.contains(type) || type == stem.USER_PROFILE { continue }
+        if known.contains(type) || type == stem.USER_PROFILE || type == USER_STORES { continue }
         let count = (all.get_cloned(type) ?? []).len()
         if count > 0 { notes.push("$count components of the type $type are stored, but this version of Hemlock does not use them") }
     }
@@ -465,6 +530,7 @@ fn read_in(move sent: plasma.Realm, may_exist: bool) -> Intake needs { sql.Db, a
         oid4vc_vci_rest_credential_offer: aorta.Genome.is_on(.Oid4vcVciRestCredentialOffer), oid4vc_mdoc: aorta.Genome.is_on(.Oid4vcMdoc),
     }
     let usual = stem.seed(name, plasma.Realm { realm: .Some(name.clone()) }, features)
+    if sent.required_credentials is .Some(kinds) { stem.need_credentials(mut usual, kinds) }
     let age = age_of(sent.keycloak_version)
     rejuvenate(age, usual, mut sent, mut notes)
     let whole = stem.seed(name, sent.clone(), features)
@@ -481,17 +547,23 @@ fn read_in(move sent: plasma.Realm, may_exist: bool) -> Intake needs { sql.Db, a
         } else { all.push(own.clone()) }
         sent.clients = .Some(move all)
     }
-    let fresh = merge_clients(sent, usual, mut whole)?
+    let fresh = merge_clients(sent, usual, age, mut whole)?
     merge_scopes(sent, usual, fresh, mut whole, mut notes)
+    open_admin_api(mut whole)
     let cast = cast_of(sent, usual, default_role, fresh, age)
     let realm_roles = cast.roles.remove("")
     whole.roles = .Some(plasma.Roles { realm: realm_roles, client: .Some(cast.roles) })
     merge_flows(sent, usual, mut whole, mut notes)
-    merge_components(sent, usual, mut whole, mut notes)
+    merge_components(sent, usual, age, mut whole, mut notes)
     let keys = keys_of(name, sent, mut notes)?
+    if age.before(26, 8, 3) { for own in mut keys { stem.key.note_size(mut own) } }
     whole.groups = sent.groups.clone()
     whole.default_groups = if sent.groups.is_some() { sent.default_groups.clone() } else { .None }
-    whole.identity_providers = sent.identity_providers.clone()
+    if sent.identity_providers.is_some() {
+        let brokers = sent.identity_providers.clone() ?? []
+        for own in mut brokers { fill_in(mut own) }
+        whole.identity_providers = .Some(move brokers)
+    }
     // As in Keycloak, a mapper of a provider that the file does not have changes nothing.
     let aliases = [own.alias.clone() ?? "" for own in sent.identity_providers ?? []]
     let mappers: Vec<plasma.IdentityProviderMapper> = []
@@ -503,8 +575,7 @@ fn read_in(move sent: plasma.Realm, may_exist: bool) -> Intake needs { sql.Db, a
     whole.identity_provider_mappers = .Some(move mappers)
     for own in sent.identity_providers ?? [] {
         let kind = own.provider_id.clone() ?? ""
-        if kind == "oid4vp" && aorta.Genome.is_on(.Oid4vcVp) || kind == "default-trust" && trust_available() { continue }
-        if !(kind == "oidc" || kind == "keycloak-oidc" || kind == "oauth2" || kind == "jwt-authorization-grant") { notes.push("the identity provider '${own.alias ?? ""}' is stored, but this version of Hemlock does not use the type '$kind'") }
+        if broker_kind(kind).is_none() { notes.push("the identity provider '${own.alias ?? ""}' is stored, but this version of Hemlock does not use the type '$kind'") }
     }
     if sent.client_profiles is .Some(profiles) { whole.client_profiles = .Some(sound_profiles(profiles)?) }
     if sent.client_policies is .Some(policies) { whole.client_policies = .Some(sound_policies(sent.client_profiles ?? .Null, policies)?) }
