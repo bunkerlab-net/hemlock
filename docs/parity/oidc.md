@@ -136,7 +136,7 @@ Public clients send `client_id` only (`none`). `client_secret_basic_unencoded` a
 | OIDC-TOKEN-02 | Access token type | Header `typ` `JWT`, or `at+jwt` with `access.token.header.type.rfc9068` | `services/src/main/java/org/keycloak/protocol/oidc/TokenManager.java` | default | vein | done |
 | OIDC-TOKEN-03 | Lightweight access token | Leaves out most claims; introspection adds them | `services/src/main/java/org/keycloak/protocol/oidc/TokenManager.java` | default | vein | done |
 | OIDC-TOKEN-04 | Refresh token | Signed with the realm's HMAC key; types `Refresh` and `Offline` | `services/src/main/java/org/keycloak/protocol/oidc/refresh/DefaultRefreshTokenProviderFactory.java` | default | vein | done |
-| OIDC-TOKEN-05 | Tokens for OID4VCI | Refresh tokens of a credential session; the access token audience is only the credential endpoint | `services/src/main/java/org/keycloak/protocol/oid4vc/refresh/OID4VCIRefreshTokenProviderFactory.java`, `services/src/main/java/org/keycloak/protocol/oid4vc/refresh/OID4VCITokenPostProcessorProviderFactory.java` | preview | capillary | missing |
+| OIDC-TOKEN-05 | Tokens for OID4VCI | Refresh tokens of a credential session; the access token audience is only the credential endpoint | `services/src/main/java/org/keycloak/protocol/oid4vc/refresh/OID4VCIRefreshTokenProviderFactory.java`, `services/src/main/java/org/keycloak/protocol/oid4vc/refresh/OID4VCITokenPostProcessorProviderFactory.java` | preview | capillary | done |
 | OIDC-TOKEN-06 | Offline access | Scope `offline_access` and the realm role of the same name; sessions survive logout | `services/src/main/java/org/keycloak/protocol/oidc/TokenManager.java` | default | vein | done |
 | OIDC-TOKEN-07 | Transient sessions | A service account gets no stored session, unless `client_credentials.use_refresh_token` is on | `services/src/main/java/org/keycloak/services/util/UserSessionUtil.java` | default | vein | done |
 | OIDC-TOKEN-08 | Not-before | Realm, client and user `notBefore` revoke older tokens | `services/src/main/java/org/keycloak/protocol/oidc/TokenManager.java` | default | vein | done |
@@ -150,7 +150,7 @@ Public clients send `client_id` only (`none`). `client_secret_basic_unencoded` a
 | OIDC-TOKEN-16 | Organization in refresh tokens | Post processor that keeps the selected organization across refreshes | `services/src/main/java/org/keycloak/organization/protocol/mappers/oidc/OrganizationTokenPostProcessorFactory.java` | default | vein | done |
 | OIDC-TOKEN-17 | Pairwise subjects | Salted SHA-256 with a sector identifier | `services/src/main/java/org/keycloak/protocol/oidc/mappers/SHA256PairwiseSubMapper.java` | default | vein | done |
 | OIDC-TOKEN-18 | ID token as detached signature | `id.token.as.detached.signature` for FAPI | `services/src/main/java/org/keycloak/protocol/oidc/TokenManager.java` | default | vein | done |
-| OIDC-TOKEN-19 | OID4VCI token check | Extra checks for access tokens of a credential session | `services/src/main/java/org/keycloak/protocol/oid4vc/verifier/OID4VCITokenVerifierProviderFactory.java` | preview | capillary | missing |
+| OIDC-TOKEN-19 | OID4VCI token check | Extra checks for access tokens of a credential session | `services/src/main/java/org/keycloak/protocol/oid4vc/verifier/OID4VCITokenVerifierProviderFactory.java` | preview | capillary | done |
 
 ## Consent and scopes
 

@@ -204,8 +204,9 @@ if (( ${#mail_ports[@]} )); then
     fi
 fi
 reference=$(await_keycloak "${servers[0]}")
+export ASSAY_REFERENCE_INTERNAL_BASE=http://127.0.0.1:8080
 case $candidate in
-    keycloak) candidate=$(await_keycloak "${servers[1]}") ;;
+    keycloak) candidate=$(await_keycloak "${servers[1]}"); export ASSAY_CANDIDATE_INTERNAL_BASE=$ASSAY_REFERENCE_INTERNAL_BASE ;;
     hemlock) start_directory; start_hemlock ;;
     none) ;;
     *) start_directory ;;
