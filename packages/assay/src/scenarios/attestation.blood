@@ -3,14 +3,21 @@ namespace assay
 pub fn client_attestation(mut s: Sample) needs { http.Client, std.sys.Clock, std.sys.Random } fails { clot.Error } {
     let issuer = clot.Thrombin.generate_ec(.P256)?
     defer issuer.wipe()
-    let holder = clot.Thrombin.generate_ec(.P256)?
+    // The instance thumbprint in both refresh tokens must compare byte for byte.
+    let holder = clot.Thrombin.from_jwk(CLIENT_KEY)?
     defer holder.wipe()
     let trust = std.json.encode(clot.jwks_to_json([clot.Jwk.new(issuer.public().to_owned(), .Some("attester"), "ES256", "sig", [])]))
     let phone = clot.Jwk.new(holder.public().to_owned(), .None, "ES256", "sig", [])
     s.see("/authentication/client-authenticator-providers", get("$ADMIN/authentication/client-authenticator-providers").as_admin())
     s.see("client authenticator settings", get("$ADMIN/authentication/per-client-config-description").as_admin())
     s.see("trust", post("$ADMIN/identity-provider/instances").as_admin().with_json("{\"alias\":\"attester\",\"providerId\":\"default-trust\",\"enabled\":true,\"config\":{\"publicKeySignatureVerifier\":$trust}}"))
-    s.see("client", post("$ADMIN/clients").as_admin().with_json(r#"{"clientId":"wallet-app","enabled":true,"protocol":"openid-connect","publicClient":false,"clientAuthenticatorType":"attestation-based","serviceAccountsEnabled":true,"attributes":{"attester_trust_idps":"attester"}}"#))
+    s.see("client", post("$ADMIN/clients").as_admin().with_json(r#"{
+        "clientId":"wallet-app","enabled":true,"protocol":"openid-connect","publicClient":false,
+        "clientAuthenticatorType":"attestation-based","serviceAccountsEnabled":true,"redirectUris":["https://wallet.example/cb"],
+        "attributes":{"attester_trust_idps":"attester","oauth2.device.authorization.grant.enabled":"true","oauth2.device.polling.interval":"2"},
+        "protocolMappers":[{"name":"self","protocol":"openid-connect","protocolMapper":"oidc-audience-mapper",
+            "config":{"included.client.audience":"wallet-app","access.token.claim":"true","introspection.token.claim":"true"}}]
+    }"#))
     let now = s.epoch()
     let realm = s.absolute("/realms/assay")
     let attester = clot.JwsHeader { seal: .ES256, kid: .Some("attester"), typ: .Some("oauth-client-attestation+jwt") }
@@ -35,4 +42,81 @@ pub fn client_attestation(mut s: Sample) needs { http.Client, std.sys.Clock, std
             }
         } else { s.see(fault, move request) }
     }
+    attested_grants(mut s, issuer, holder)?
+    attested_registration(mut s)
+    attested_policies(mut s, issuer, holder)?
+}
+
+priv fn attested(s: Sample, issuer: clot.Thrombin, holder: clot.Thrombin, move request: Ask) -> Ask needs { std.sys.Clock, std.sys.Random } fails { clot.Error } {
+    let now = s.epoch()
+    let realm = s.absolute("/realms/assay")
+    let phone = clot.Jwk.new(holder.public().to_owned(), .None, "ES256", "sig", [])
+    let attester = clot.JwsHeader { seal: .ES256, kid: .Some("attester"), typ: .Some("oauth-client-attestation+jwt") }
+    let device = clot.JwsHeader { seal: .ES256, typ: .Some("oauth-client-attestation-pop+jwt") }
+    let assertion = attester.sign("{\"iss\":\"attester\",\"sub\":\"wallet-app\",\"iat\":$now,\"exp\":${now + 300},\"cnf\":{\"jwk\":${phone.to_json()}}}", issuer)?
+    let proof = device.sign("{\"iss\":\"wallet-app\",\"aud\":\"$realm\",\"iat\":$now,\"jti\":\"${clot.random_uuid()?}\"}", holder)?
+    request.with_form("client_id", "wallet-app").with_header("OAuth-Client-Attestation", assertion).with_header("OAuth-Client-Attestation-PoP", proof)
+}
+
+priv fn attested_grants(mut s: Sample, issuer: clot.Thrombin, holder: clot.Thrombin) needs { http.Client, std.sys.Clock, std.sys.Random } fails { clot.Error } {
+    let par = post("$OIDC/ext/par/request").with_form("response_type", "code").with_form("redirect_uri", "https://wallet.example/cb").with_form("scope", "openid")
+    let pushed = s.send("push", attested(s, issuer, holder, par)?)
+    if pushed.member("request_uri").is_empty() { s.stain.put("PAR", .Fault("no request URI")) }
+    let device = s.send("authorize device", attested(s, issuer, holder, post("$OIDC/auth/device").with_form("scope", "openid"))?)
+    let uri = device.member("verification_uri_complete")
+    if uri.is_empty() { s.stain.put("device", .Fault("no verification URI")); return }
+    let page = s.browse("device user", get(uri))
+    let consent = s.sign_in("authenticate Ada", page, "ada", ADA_PASSWORD)
+    s.submit("allow", consent, "", [("accept", "Yes")])
+    s.pause(3)
+    let poll = post("$OIDC/token").with_form("grant_type", "urn:ietf:params:oauth:grant-type:device_code").with_form("device_code", device.member("device_code"))
+    let tokens = s.send("poll", attested(s, issuer, holder, poll)?)
+    let refresh = tokens.member("refresh_token")
+    if refresh.is_empty() { s.stain.put("device", .Fault("no refresh token")); return }
+    let other = clot.Thrombin.generate_ec(.P256)?
+    defer other.wipe()
+    let grant = post("$OIDC/token").with_form("grant_type", "refresh_token").with_form("refresh_token", refresh)
+    let refused = s.send("other instance", attested(s, issuer, other, grant.clone())?)
+    if refused.member("error") != "invalid_grant" { s.stain.put("binding", .Fault("another instance could use the refresh token")) }
+    let renewed = s.send("original instance", attested(s, issuer, holder, grant)?)
+    if renewed.member("access_token").is_empty() { s.stain.put("refresh", .Fault("could not renew token")); return }
+    for token in [refresh, renewed.member("refresh_token")] {
+        let jwt = clot.Jws.parse(token)?
+        let payload = std.json.Value.parse_bytes(jwt.unverified_payload()) ?? fail clot.Error.Fault
+        let cnf = payload.get_view("cnf") ?? fail clot.Error.Fault
+        if member(cnf, "jkt") != holder.public().thumbprint() || member(cnf, "kc-jkt-type") != "Client-Attestation" { fail clot.Error.BadSignature }
+    }
+    let inspect = post("$OIDC/token/introspect").with_form("token", renewed.member("access_token"))
+    s.see("introspect", attested(s, issuer, holder, inspect.clone())?)
+    let revoke = post("$OIDC/revoke").with_form("token", renewed.member("refresh_token")).with_form("token_type_hint", "refresh_token")
+    s.see("revoke", attested(s, issuer, holder, revoke)?)
+    s.see("after revocation", attested(s, issuer, holder, inspect)?)
+    let used = post("$OIDC/token").with_form("grant_type", "refresh_token").with_form("refresh_token", renewed.member("refresh_token"))
+    s.see("refresh after revocation", attested(s, issuer, holder, used)?)
+}
+
+priv fn attested_registration(mut s: Sample) needs { http.Client, std.sys.Clock } {
+    let base = "/realms/assay/clients-registrations/openid-connect"
+    let initial = s.send("initial token", post("$ADMIN/clients-initial-access").as_admin().with_json(r#"{"count":1,"expiration":90}"#))
+    let data = r#"{"client_name":"Phone","redirect_uris":["https://wallet.example/cb"],"token_endpoint_auth_method":"attest_jwt_client_auth"}"#
+    let created = s.send("register", post(base).with_bearer(initial.member("token")).with_json(data))
+    let id = created.member("client_id")
+    if id.is_empty() { s.stain.put("registration", .Fault("no registered client")); return }
+    let path = "$base/$id"
+    let token = created.member("registration_access_token")
+    s.see("read registration", get(path).with_bearer(token))
+    s.see("remove registration", delete(path).with_bearer(token))
+}
+
+priv fn attested_policies(mut s: Sample, issuer: clot.Thrombin, holder: clot.Thrombin) needs { http.Client, std.sys.Clock, std.sys.Random } fails { clot.Error } {
+    let profiles = "$ADMIN/client-policies/profiles"
+    let policies = "$ADMIN/client-policies/policies"
+    for method in ["attestation-based", "client-jwt"] {
+        let profile = "{\"profiles\":[{\"name\":\"phone\",\"executors\":[{\"executor\":\"secure-client-authenticator\",\"configuration\":{\"allowed-client-authenticators\":[\"$method\"],\"default-client-authenticator\":\"$method\"}}]}]}"
+        s.see("$method profile", put(profiles).as_admin().with_json(profile))
+        s.see("$method policy", put(policies).as_admin().with_json(r#"{"policies":[{"name":"phone","enabled":true,"conditions":[{"condition":"any-client","configuration":{}}],"profiles":["phone"]}]}"#))
+        s.see("$method grant", attested(s, issuer, holder, post("$OIDC/token").with_form("grant_type", "client_credentials"))?)
+        s.see("$method clear", put(policies).as_admin().with_json(r#"{"policies":[]}"#))
+    }
+    s.see("clear profiles", put(profiles).as_admin().with_json(r#"{"profiles":[]}"#))
 }
