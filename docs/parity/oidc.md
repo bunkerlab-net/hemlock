@@ -25,7 +25,9 @@ The implicit flow has no grant type. It is a response type with the client switc
 |---|---|---|---|---|---|---|
 | OIDC-TX-01 | `standard` | RFC 8693, internal token to internal token: `subject_token`, `requested_token_type` (access, refresh or ID token), `audience`, `scope` | `services/src/main/java/org/keycloak/protocol/oidc/tokenexchange/StandardTokenExchangeProviderFactory.java` | default | vein | done |
 | OIDC-TX-02 | `delegation` | Exchange with an `actor_token`; adds the `act` claim; uses the `user-delegation` and `client-delegation` scope types | `services/src/main/java/org/keycloak/protocol/oidc/tokenexchange/TokenExchangeDelegationProviderFactory.java` | preview | vein | missing |
-| OIDC-TX-03 | `default` (version 1) | Older exchange: external to internal, internal to external (`requested_issuer`), and impersonation (`requested_subject`); permissions come from fine-grained permissions v1 | `services/src/main/java/org/keycloak/protocol/oidc/tokenexchange/V1TokenExchangeProviderFactory.java` | preview | vein | partial |
+| OIDC-TX-03 | `default` (version 1) | Internal and external tokens, SAML assertions and impersonation; permissions come from fine-grained permissions v1 | `services/src/main/java/org/keycloak/protocol/oidc/tokenexchange/V1TokenExchangeProviderFactory.java` | preview | vein | done |
+
+The `legacy exchange` comparison covers OIDC-TX-03, including expired subjects and transient and offline sessions. `legacy exchange attaches offline clients` checks the session on SQLite and PostgreSQL.
 
 ## Client authentication
 

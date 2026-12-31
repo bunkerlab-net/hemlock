@@ -88,13 +88,15 @@ priv fn give(stay: hilum.Stay, alias: str, mut report: hilum.Report, mut cors: a
 priv const MIN_VALIDITY: i64 = 5
 
 /// The kept tokens, or new ones if they have run out and there is a refresh token.
-priv fn fresh(stay: hilum.Stay, provider: plasma.IdentityProvider, user_id: str, kept: str) -> str needs { graft.broker.counter.Tools } fails { Denied, sql.Error } {
+fn fresh(stay: hilum.Stay, provider: plasma.IdentityProvider, user_id: str, kept: str, exchanging: bool = false) -> str needs { graft.broker.token.Tools, trocar.Clamp } fails { Denied, sql.Error } {
     let .Some(.Map(old)) = vein.claim.Claim.parse(kept) else { return kept.clone() }
     let now = stem.key.wall_ms()
     let ends = if old.get_cloned("accessTokenExpiration") is .Some(own) { antigen.level.number(.Some(own.text())) ?? 0 } else { 0 }
     let min = antigen.level.number(.Some(graft.broker.setting(provider, "minValidityToken"))) ?? MIN_VALIDITY
     let renewal = vein.claim.text_of(old.get_cloned("refresh_token"))
-    if ends == 0 || ends >= (now / 1_000).saturating_add(min) || renewal.is_empty() { return kept.clone() }
+    let threshold = (now / 1_000).saturating_add(min)
+    if ends == 0 || ends > threshold || (!exchanging && (ends == threshold || renewal.is_empty())) { return kept.clone() }
+    if renewal.is_empty() { fail deny(400, "Token expired") }
     let alias = provider.alias.clone() ?? ""
     let made = try renew(stay, provider, renewal, kept, now)
     if made is .Ok(text) {
@@ -110,7 +112,7 @@ priv fn fresh(stay: hilum.Stay, provider: plasma.IdentityProvider, user_id: str,
     fail deny(502, "Unable to refresh token")
 }
 
-priv fn renew(stay: hilum.Stay, provider: plasma.IdentityProvider, renewal: str, kept: str, now: i64) -> str needs { graft.broker.counter.Tools } fails { graft.broker.Refusal } {
+fn renew(stay: hilum.Stay, provider: plasma.IdentityProvider, renewal: str, kept: str, now: i64) -> str needs { graft.broker.token.Tools, trocar.Clamp } fails { graft.broker.Refusal } {
     let server = "provider ${provider.internal_id ?? ""}"
     trocar.Clamp.enter(server) catch { trocar.Busy {} => fail graft.broker.refuse("too many logins wait for other servers") }
     defer trocar.Clamp.leave(server)
@@ -126,4 +128,73 @@ priv fn renew(stay: hilum.Stay, provider: plasma.IdentityProvider, renewal: str,
     let lasts = if own.get_cloned("expires_in") is .Some(count) { antigen.level.number(.Some(count.text())) ?? 0 } else { 0 }
     if lasts > 0 { own.insert("accessTokenExpiration", vein.claim.Claim.number((now / 1_000).saturating_add(lasts))) }
     graft.broker.reception.with_old_refresh(vein.claim.encode(own), kept)
+}
+
+/// The exchange never hands out a refresh token, even after renewal.
+fn exchange(stay: hilum.Stay, provider: plasma.IdentityProvider, session: plasma.UserSession, client: str, kind: str, now: i64) -> (str, Option<str>)
+    needs { graft.broker.token.Tools, trocar.Clamp } fails { vein.Refusal, sql.Error, clot.Error }
+{
+    let alias = provider.alias.clone() ?? ""
+    let access = session.notes.get_cloned("FEDERATED_ACCESS_TOKEN:$alias")
+    if session.notes.get_cloned("EXCHANGE_PROVIDER") == .Some(alias.clone()) {
+        if kind == graft.broker.ACCESS && access is .Some(token) { return (response(kind, token, 0, .None, .None), .None) }
+        if kind == graft.broker.IDENTITY && session.notes.get_cloned("FEDERATED_ID_TOKEN:$alias") is .Some(token) { return (response(kind, token, 0, .None, .None), .None) }
+    }
+    if kind != graft.broker.ACCESS { fail vein.Refusal { error: "invalid_target", description: "response_token_type_unsupported", event: "invalid_request" } }
+    let nonce = clot.random_uuid()?
+    let hash = std.enc.base64_str(std.crypto.sha256("$nonce${session.id}$client$alias"), .UrlNoPad)
+    let link = graft.broker.with_query("${stay.issuer()}/broker/${graft.broker.escaped(alias)}/link", [("nonce", nonce), ("hash", hash), ("client_id", client.clone())])
+    let seconds = now / 1_000
+    let kept = ""
+    let tokens = if provider.store_token ?? false {
+        kept = marrow.credential.identity_token(stay.estate.id, session.user_id, alias)? ?? return unlinked(link, false, false)
+        fresh(stay, provider, session.user_id, kept, true) catch {
+            Denied { .. } => return unlinked(link, true, false),
+            problem => fail problem,
+        }
+    } else {
+        let broker = session.notes.get_cloned("identity_provider") ?? session.notes.get_cloned("EXTERNAL_IDENTITY_PROVIDER") ?? ""
+        if broker != alias { return unlinked(link, false, true) }
+        let token = access.clone() ?? return unlinked(link, true, false)
+        let ends = antigen.level.number(session.notes.get_cloned("FEDERATED_TOKEN_EXPIRATION:$alias")) ?? 0
+        let min = antigen.level.number(.Some(graft.broker.setting(provider, "minValidityToken"))) ?? MIN_VALIDITY
+        if ends == 0 || ends > seconds.saturating_add(min) {
+            return (response(kind, token, if ends == 0 { 0 } else { ends.saturating_sub(seconds) }, .Some(link), .None), .None)
+        }
+        let again = session.notes.get_cloned("FEDERATED_REFRESH_TOKEN:$alias") ?? return unlinked(link, true, false)
+        renew(stay, provider, again, "{}", now) catch { graft.broker.Refusal { .. } => return unlinked(link, true, false) }
+    }
+    let .Some(.Map(values)) = vein.claim.Claim.parse(tokens) else { return unlinked(link, true, false) }
+    let token = vein.claim.text_of(values.get_cloned("access_token"))
+    if token.is_empty() { return unlinked(link, true, false) }
+    let ends = if values.get_cloned("accessTokenExpiration") is .Some(value) { antigen.level.number(.Some(value.text())) ?? 0 } else { 0 }
+    if tokens != kept && access.is_some() && (kept.is_empty() || (vein.claim.Claim.parse(kept) is .Some(old) && old.field("access_token").word() == (access ?? ""))) {
+        let updated = session.clone()
+        updated.notes.insert("FEDERATED_ACCESS_TOKEN:$alias", token.clone())
+        updated.notes.insert("FEDERATED_TOKEN_EXPIRATION:$alias", "$ends")
+        if values.get_cloned("refresh_token") is .Some(.Text(again)) { updated.notes.insert("FEDERATED_REFRESH_TOKEN:$alias", again.clone()) }
+        let _ = marrow.session.save(mut updated)?
+    }
+    let left = if ends > 0 { ends.saturating_sub(seconds) } else if values.get_cloned("expires_in") is .Some(value) { antigen.level.number(.Some(value.text())) ?? 0 } else { 0 }
+    (response(kind, token, left, .Some(link), .Some(move values)), .None)
+}
+
+priv fn unlinked(link: str, expired: bool, session_only: bool) -> (str, Option<str>) {
+    let code = if expired { "token_expired" } else { "not_linked" }
+    let reason = if expired { "linked token is expired" } else if session_only { "identity provider is not linked, can only link to current user session" } else { "identity provider is not linked" }
+    ("{\"error\":\"$code\",\"error_description\":\"$reason\",\"account-link-url\":${std.json.encode(link)}}", .Some(if session_only { "invalid_request" } else { "invalid_token" }))
+}
+
+fn response(kind: str, token: str, seconds: i64, link: Option<str>, source: Option<std.BTreeMap<str, vein.claim.Claim>>) -> str {
+    let result = std.BTreeMap.new<str, vein.claim.Claim>()
+    result.insert(if kind == graft.broker.IDENTITY { "id_token" } else { "access_token" }, .Text(token.clone()))
+    result.insert("issued_token_type", .Text(kind.clone()))
+    result.insert("expires_in", vein.claim.Claim.number(seconds))
+    result.insert("refresh_expires_in", vein.claim.Claim.number(0))
+    result.insert("not-before-policy", vein.claim.Claim.number(0))
+    if link is .Some(url) { result.insert("account-link-url", .Text(url.clone())) }
+    if source is .Some(values) {
+        for name in ["token_type", "scope", "session_state"] { if values.get_cloned(name) is .Some(.Text(text)) { result.insert(name.clone(), .Text(text.clone())) } }
+    }
+    vein.claim.encode(result)
 }

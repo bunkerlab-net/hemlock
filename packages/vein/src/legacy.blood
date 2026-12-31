@@ -78,34 +78,95 @@ priv fn audience(stay: hilum.Stay, plan: vein.plan.Plan, target: plasma.Client, 
     if !same && !exchange_to(stay, plan, .Client(target.id.clone() ?? ""), subject, now)? { fail denied() }
 }
 
-fn legacy(stay: hilum.Stay, niche: stem.key.Niche, plan: vein.plan.Plan, form: Vec<(str, str)>, mut report: hilum.Report, now: i64, mut spoor: vein.grant.Spoor, proof: vein.proof.Proof) -> vein.grant.Answer
-    needs { aorta.Genome, sql.Db, phenotype.kin.Kin, vein.Shelf, std.Log, std.sys.Clock, std.sys.Random } fails { vein.Refusal, sql.Error, clot.Error, stem.Refused, aorta.Fault }
+/// Calls to the provider run outside the transaction. Only `admit` writes the user and link.
+pub service Broker {
+    fn incoming(stay: hilum.Stay, provider: plasma.IdentityProvider, token: str, kind: str, now: i64) -> antigen.guest.Guest fails { vein.Refusal, sql.Error, aorta.Fault, clot.Error }
+    fn admit(stay: hilum.Stay, tx: u64, guest: antigen.guest.Guest, now: i64) -> (plasma.UserSession, bool) fails { vein.Refusal, sql.Error, clot.Error }
+    fn outgoing(stay: hilum.Stay, provider: plasma.IdentityProvider, session: plasma.UserSession, client: str, kind: str, now: i64) -> (str, Option<str>) fails { vein.Refusal, sql.Error, clot.Error }
+}
+
+priv const JWT: str = "urn:ietf:params:oauth:token-type:jwt"
+
+/// The unverified issuer is only a lookup key. Never send a request to it.
+fn issuer_of(form: Vec<(str, str)>, token: str, kind: str) -> Option<str> fails { vein.Refusal } {
+    let alias = vein.badge.first(form, "subject_issuer")
+    if alias.is_some() || kind != JWT { return alias }
+    let fields = std.text.split(token, ".")
+    if fields.len() == 3 && part(fields[0]).is_some() && part(fields[1]) is .Some(body) {
+        if body.field("iss") is .Text(issuer) { return .Some(issuer.clone()) }
+        return .None
+    }
+    fail vein.refuse("invalid_request", "Invalid token type, must be access token", "invalid_token")
+}
+
+priv fn provider_for(stay: hilum.Stay, plan: vein.plan.Plan, name: str, incoming: bool, now: i64) -> plasma.IdentityProvider
+    needs { aorta.Genome, sql.Db } fails { sql.Error, vein.Refusal }
+{
+    let found = marrow.broker.find_by_alias(plan.realm_id, name)?
+    if incoming && found.is_none() && !name.is_empty() {
+        for own in marrow.broker.list(plan.realm_id, "", marrow.Page.all())? {
+            if own.enabled && own.provider_id is .Some("oidc" | "keycloak-oidc") && std.text.split(vein.witness.setting(own, "issuer"), ",").any({ issuer => issuer.trim() == name }) {
+                found = .Some(own.clone())
+                break
+            }
+        }
+    }
+    let unknown = if incoming { vein.refuse("invalid_issuer", "Invalid subject_issuer parameter", "invalid_issuer") } else { bad("Invalid issuer") }
+    let provider = found ?? fail unknown
+    if !provider.enabled { fail unknown }
+    if provider.provider_id == .Some("saml") {
+        if incoming { fail unknown }
+        fail bad("Issuer does not support token exchange")
+    }
+    let id = provider.internal_id.clone() ?? fail unknown
+    if !exchange_to(stay, plan, .Provider(id), .None, now)? { fail denied() }
+    if incoming && (provider.link_only ?? false) { fail denied("Identity provider not allowed to exchange") }
+    provider
+}
+
+fn legacy(stay: hilum.Stay, niche: stem.key.Niche, plan: vein.plan.Plan, form: Vec<(str, str)>, mut report: hilum.Report, now: i64, mut spoor: vein.grant.Spoor, proof: vein.proof.Proof) -> Payout
+    needs { Broker, aorta.Genome, sql.Db, phenotype.kin.Kin, hilum.Memory, hilum.Trail, vein.Shelf, std.Log, std.sys.Clock, std.sys.Random } fails { vein.Refusal, sql.Error, clot.Error, stem.Refused, aorta.Fault }
 {
     let subject: Option<vein.claim.Claims> = .None
     let old: Option<vein.mapper.Login> = .None
+    let guest: Option<antigen.guest.Guest> = .None
     let address = vein.realm.address_of(stay)
     if vein.badge.first(form, "subject_token") is .Some(token) {
-        if vein.badge.first(form, "subject_issuer") is .Some(issuer) && issuer != stay.issuer() { fail bad("Invalid issuer") }
-        if vein.badge.first(form, "subject_token_type") is .Some(type) && type != ACCESS_TOKEN { fail vein.refuse("invalid_request", "Invalid token type, must be access token", "invalid_token") }
-        let claims = vein.check.read(niche, address, stay.estate.id, stay.estate.version, token)? ?? fail invalid()
-        let login = login_behind(stay, claims, now)? ?? fail invalid()
-        vein.proof.check_subject(plan.client, claims, proof)?
-        report.detail(plasma.detail.SUBJECT_TOKEN_CLIENT_ID, claims.client_id.clone() ?? "")
-        vein.policy.assertion(plan, .Exchange, "", claims, vein.badge.first(form, "scope") ?? "")?
-        subject = .Some(move claims)
-        old = .Some(move login)
+        let type = vein.badge.first(form, "subject_token_type") ?? ACCESS_TOKEN
+        if issuer_of(form, token, type)? is .Some(issuer) && issuer != stay.issuer() {
+            let provider = provider_for(stay, plan, issuer, true, now)?
+            report.detail("subject_issuer", issuer)
+            guest = .Some(Broker.incoming(stay, provider, token, type, now)?)
+        } else {
+            if type != ACCESS_TOKEN { fail vein.refuse("invalid_request", "Invalid token type, must be access token", "invalid_token") }
+            let claims = vein.check.read(niche, address, stay.estate.id, stay.estate.version, token)? ?? fail invalid()
+            let login = login_behind(stay, claims, now)? ?? fail invalid()
+            vein.proof.check_subject(plan.client, claims, proof)?
+            report.detail(plasma.detail.SUBJECT_TOKEN_CLIENT_ID, claims.client_id.clone() ?? "")
+            vein.policy.assertion(plan, .Exchange, "", claims, vein.badge.first(form, "scope") ?? "")?
+            subject = .Some(move claims)
+            old = .Some(move login)
+        }
     }
-    let requested = vein.badge.first(form, "requested_subject")
-    let session = if requested is .Some(name) {
+    let requested: Option<str> = if guest.is_some() { .None } else { vein.badge.first(form, "requested_subject") }
+    let local: Option<plasma.UserSession> = if requested is .Some(name) {
         report.detail(plasma.detail.REQUESTED_SUBJECT, name)
-        impersonate(stay, plan, name, subject, old, now)?
-    } else if old is .Some(login) { login.session.clone() } else { fail bad("Invalid token") }
+        .Some(impersonate(stay, plan, name, subject, old, now)?)
+    } else if old is .Some(login) { .Some(login.session.clone()) } else if guest.is_some() { .None } else { fail bad("Invalid token") }
+    let transient = requested.is_none() && old is .Some(login) && login.is_transient
+    if local is .Some(session) && vein.badge.first(form, "requested_issuer") is .Some(issuer) {
+        report.detail("requested_issuer", issuer)
+        let provider = provider_for(stay, plan, issuer, false, now)?
+        spoor.user_id = session.user_id.clone()
+        if !transient && subject.is_some() { spoor.session = .Some(session.clone()) }
+        let (body, error) = Broker.outgoing(stay, provider, session, plan.client_id(), vein.badge.first(form, "requested_token_type") ?? ACCESS_TOKEN, now)?
+        return .Other(move body, move error, .None)
+    }
     let kind = vein.badge.first(form, "requested_token_type") ?? REFRESH_TOKEN
     report.detail(plasma.detail.REQUESTED_TOKEN_TYPE, kind)
-    if kind != ACCESS_TOKEN && kind != REFRESH_TOKEN { fail bad("requested_token_type unsupported") }
+    if kind != ACCESS_TOKEN && kind != REFRESH_TOKEN && kind != SAML { fail bad("requested_token_type unsupported") }
     let names = [pair.1.clone() for pair in form if pair.0 == "audience"]
     if names.is_empty() { names.push(plan.client_id()) }
-    if vein.badge.first(form, "requested_issuer").is_some() { fail bad("Invalid issuer") }
     for name in names {
         let client = marrow.client.glance(plan.realm_id, name)? ?? fail vein.refuse("invalid_client", "Audience not found", "client_not_found")
         audience(stay, plan, client, subject, now)?
@@ -113,24 +174,42 @@ fn legacy(stay: hilum.Stay, niche: stem.key.Niche, plan: vein.plan.Plan, form: V
     let target = vein.plan.find(plan.realm_id, names[0])? ?? fail vein.refuse("invalid_client", "Audience not found", "client_not_found")
     target.parameters = plan.parameters
     let scope = permitted_scope(target, subject, vein.badge.first(form, "scope"))
-    if !scope.is_empty() { vein.scope.check(target, .Some(scope.clone()))? }
+    if kind != SAML && !scope.is_empty() { vein.scope.check(target, .Some(scope.clone()))? }
     let notes = std.BTreeMap.new<str, str>()
     notes.insert("scope", scope.clone())
-    let issue = if kind == REFRESH_TOKEN && vein.attribute(plan.client, "use.refresh.tokens") != "false" && !(old is .Some(login) && login.is_transient) { REFRESH_TOKEN } else { ACCESS_TOKEN }
+    let issue = if kind == REFRESH_TOKEN && vein.attribute(plan.client, "use.refresh.tokens") != "false" && !transient { REFRESH_TOKEN } else { ACCESS_TOKEN }
     let wish = vein.grant.Trade { scope, kind: issue, requester: .Some(plan.client_id()) }
     report.detail(plasma.detail.AUDIENCE, names[0])
-    spoor.user_id = session.user_id.clone()
-    let answer = sql.tx_write(|mut tx: sql.Tx| -> vein.grant.Answer {
-        provide { sql.InTx(tx.id()) } {
+    stay.transact({ mut diary =>
+        provide { sql.InTx(diary.tx()) } {
+            let session = if guest is .Some(own) {
+                let (fresh, registered) = Broker.admit(stay, diary.tx(), own, now)?
+                if registered {
+                    let event = stay.event(.Register)
+                    event.user(fresh.user_id)
+                    event.detail("register_method", "token-exchange")
+                    event.detail("identity_provider", own.alias)
+                    diary.record(stay, event)
+                }
+                fresh
+            } else { local.clone() ?? fail invalid() }
             let bearer = target.bearer(session.user_id)? ?? fail denied()
             if bearer.user.enabled != .Some(true) { fail denied() }
-            if requested.is_some() { marrow.session.create(session)? }
-            let client_session = vein.session.enter(target, session, notes, .None, now)?
-            if target.key() != plan.key() && marrow.session.client(session, plan.key())?.is_none() { let _ = vein.session.enter(plan, session, notes, .None, now)? }
-            let login = vein.mapper.Login { bearer, session: session.clone(), client_session }
-            vein.grant.trade(niche, address, target, login, wish, now, proof)?
+            if requested.is_some() || guest.is_some() { marrow.session.create(session)? }
+            spoor.user_id = session.user_id.clone()
+            if !transient { spoor.session = .Some(session.clone()) }
+            if kind == SAML {
+                let (body, cookies) = vein.saml.exchange(stay, target, session, transient, now)?
+                Payout.Other(move body, .None, .Some(move cookies))
+            } else {
+                let client_session = if transient { vein.session.visit(target, session, notes, now)? } else { vein.session.enter(target, session, notes, .None, now)? }
+                if !transient && target.key() != plan.key() {
+                    let existing = marrow.session.client(session, plan.key())?
+                    if !(existing is .Some(own) && vein.lifespan.is_alive(plan, session, own, now)) { let _ = vein.session.enter(plan, session, notes, .None, now)? }
+                }
+                let login = vein.mapper.Login { bearer, session, client_session, is_transient: transient }
+                Payout.Tokens(vein.grant.trade(niche, address, target, login, wish, now, proof)?)
+            }
         }
     })?
-    spoor.session = .Some(session)
-    answer
 }

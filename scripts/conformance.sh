@@ -163,6 +163,29 @@ start_keycloak
 if [ "$candidate" = keycloak ]; then start_keycloak; fi
 servers=("${containers[@]}")
 for own in "${servers[@]}"; do start_directory "$own"; done
+if [[ $only == 'legacy exchange' ]]; then
+    # The fixture needs a current glibc. Share Keycloak's loopback, not its older runtime.
+    provider_image=docker.io/debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
+    for own in "${servers[@]}"; do
+        provider=$(docker run -d --rm --memory 128m --network "container:$own" "$provider_image" sleep 900)
+        containers+=("$provider")
+        docker cp --quiet target/assay "$provider:/tmp/assay"
+        docker exec -d "$provider" bash -c '/tmp/assay --serve-provider > /tmp/provider.log 2>&1'
+        if ! docker exec "$provider" bash -c 'for i in {1..20}; do
+            if (exec 3<> /dev/tcp/127.0.0.1/19683
+                printf "GET /keys HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n" >&3
+                read -rt 1 -u 3 status && [[ $status == *" 200 "* ]]) 2>/dev/null; then exit 0; fi
+            sleep .1
+        done
+        while read -r line; do echo "$line" >&2; done < /tmp/provider.log
+        exit 1'; then
+            echo "assay: provider did not serve keys on Keycloak loopback" >&2
+            exit 1
+        fi
+    done
+    export ASSAY_REFERENCE_PROVIDER=http://127.0.0.1:19683
+    if [[ $candidate == keycloak ]]; then export ASSAY_CANDIDATE_PROVIDER=$ASSAY_REFERENCE_PROVIDER; fi
+fi
 if (( ${#mail_ports[@]} )); then
     mailbox "${containers[0]}"
     ASSAY_REFERENCE_INBOX="http://$(docker port "${containers[0]}" 8025)"

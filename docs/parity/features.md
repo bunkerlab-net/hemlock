@@ -9,6 +9,7 @@ How Keycloak decides what is on:
 - Two versions of one feature cannot run together. If no version is named, the highest `DEFAULT` version wins.
 - A versioned name in `features-disabled` is an error. So is a feature whose dependency is off.
 - `GET /admin/serverinfo` lists all features with name, label, type, dependencies and whether they are on.
+- The `legacy exchange` comparison covers FEAT-17 with a UserInfo and JWKS provider, client and provider permissions, impersonation and SAML assertions.
 
 "Update" says if a running cluster can change the feature with a rolling update.
 A change to `client-admin-api:v2` permits a rolling update. Wait until every node has it on before using v2. Stop sending v2 requests before switching it off. Both versions use the same clients.
@@ -31,7 +32,7 @@ A change to `client-admin-api:v2` permits a rolling update. Wait until every nod
 | FEAT-14 | `impersonation:v1` | `IMPERSONATION` | Ability for admins to impersonate users. | DEFAULT | 1 | on |  | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | default | serum | done |
 | FEAT-15 | `scripts:v1` | `SCRIPTS` | Write custom authenticators using JavaScript. | PREVIEW | 1 | off; on with `features=preview` |  | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | preview | lymph | missing |
 | FEAT-16 | `parameterized-scopes:v1` | `PARAMETERIZED_SCOPES` | Parameterized OAuth 2.0 client scopes. | PREVIEW | 1 | off; on with `features=preview` |  | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | preview | vein | done |
-| FEAT-17 | `token-exchange:v1` | `TOKEN_EXCHANGE` | Token Exchange Service. Legacy version 1. | PREVIEW | 1 | off; on with `features=preview` |  | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | preview | vein | partial |
+| FEAT-17 | `token-exchange:v1` | `TOKEN_EXCHANGE` | Token Exchange Service. Legacy version 1. | PREVIEW | 1 | off; on with `features=preview` |  | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | preview | vein | done |
 | FEAT-18 | `token-exchange-standard:v2` | `TOKEN_EXCHANGE_STANDARD_V2` | Standard Token Exchange version 2. | DEFAULT | 2 | on |  | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | default | vein | done |
 | FEAT-19 | `token-exchange-delegation:v1` | `TOKEN_EXCHANGE_DELEGATION` | Token Exchange Delegation. | PREVIEW | 1 | off; on with `features=preview` | `parameterized-scopes`, `token-exchange-standard-v2` | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | preview | vein | missing |
 | FEAT-20 | `jwt-authorization-grant:v1` | `JWT_AUTHORIZATION_GRANT` | JWT Profile for Oauth 2.0 Authorization Grant. | DEFAULT | 1 | on |  | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | default | vein | done |

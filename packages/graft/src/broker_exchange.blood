@@ -1,0 +1,138 @@
+/// The identity-provider half of V1 token exchange. The caller has checked the permission on the provider's internal id.
+namespace graft.broker
+
+const ACCESS: str = "urn:ietf:params:oauth:token-type:access_token"
+const IDENTITY: str = "urn:ietf:params:oauth:token-type:id_token"
+priv const JWT: str = "urn:ietf:params:oauth:token-type:jwt"
+
+priv fn invalid_token(why: str = "invalid token", event: str = "invalid_token") -> vein.Refusal {
+    vein.Refusal { error: "invalid_token", description: why.clone(), event: event.clone() }
+}
+
+pub layer Exchange: vein.trade.Broker needs { graft.broker.token.Tools, trocar.Clamp, aorta.Genome } {
+    fn incoming(stay: hilum.Stay, provider: plasma.IdentityProvider, token: str, kind: str, now: i64) -> antigen.guest.Guest fails { vein.Refusal, sql.Error, aorta.Fault, clot.Error } {
+        let server = "provider ${provider.internal_id ?? ""}"
+        trocar.Clamp.enter(server) catch { trocar.Busy {} => fail invalid_token() }
+        defer trocar.Clamp.leave(server)
+        let own = current(stay, provider)?
+        let guest = presented(stay, own, token, kind, now) catch {
+            Refusal { .. } => fail invalid_token(),
+            _ => ?,
+        }
+        graft.broker.mapper.prepare(mut guest, marrow.broker.mappers(stay.estate.id, own.alias)?)?
+        if guest.id.is_empty() || guest.id.len() > 255 || guest.id.contains("\0") { fail invalid_token() }
+        guest.notes.insert("EXTERNAL_IDENTITY_PROVIDER", guest.alias.clone())
+        guest.notes.insert("FEDERATED_ACCESS_TOKEN:${guest.alias}", token.clone())
+        if is_not_off(own, "storeTokenInSession") {
+            guest.notes.insert("EXCHANGE_PROVIDER", guest.alias.clone())
+            if kind == IDENTITY && !guest.identity.is_empty() { guest.notes.insert("FEDERATED_ID_TOKEN:${guest.alias}", token.clone()) }
+        }
+        guest
+    }
+
+    fn admit(stay: hilum.Stay, tx: u64, guest: antigen.guest.Guest, now: i64) -> (plasma.UserSession, bool) fails { vein.Refusal, sql.Error, clot.Error } {
+        provide { sql.InTx(tx) } { admitted(stay, guest, now)? }
+    }
+
+    fn outgoing(stay: hilum.Stay, provider: plasma.IdentityProvider, session: plasma.UserSession, client: str, kind: str, now: i64) -> (str, Option<str>) fails { vein.Refusal, sql.Error, clot.Error } {
+        graft.broker.stash.exchange(stay, current(stay, provider)?, session, client, kind, now)?
+    }
+}
+
+priv fn admitted(stay: hilum.Stay, guest: antigen.guest.Guest, now: i64) -> (plasma.UserSession, bool)
+    needs { sql.Db, std.Log, std.sys.Random } fails { vein.Refusal, sql.Error, clot.Error }
+{
+    let realm = stay.estate.id
+    let provider = marrow.broker.hold(realm, guest.provider, false)? ?? fail invalid_token()
+    if !provider.enabled || (provider.link_only ?? false) || provider.voice() != guest.voice { fail invalid_token() }
+    let existing = marrow.user.find_by_identity(realm, guest.alias, guest.id)?
+    let user = if existing is .Some(found) {
+        let locked = marrow.user.lock(realm, found.id ?? "")? ?? fail invalid_token()
+        if !(locked.enabled ?? false) { fail invalid_token("Invalid Token", "user_disabled") }
+        if !(antigen.guard.lock_of(stay.realm(), locked, now)? is .Open) { fail invalid_token("Invalid Token", "user_temporarily_disabled") }
+        locked
+    } else {
+        register_guest(stay, provider, guest, now) catch {
+            phenotype.Refused.Duplicate | sql.Error.UniqueViolation { .. } => fail invalid_token("User already exists", "federated_identity_exists"),
+            phenotype.Refused.Invalid { .. } | phenotype.Refused.Damaged { .. } | phenotype.Refused.Unstorable { .. } | sql.Error.NotFound => fail invalid_token(),
+            _ => ?,
+        }
+    }
+    let id = user.id.clone() ?? fail invalid_token()
+    graft.broker.mapper.give(realm, id, provider, marrow.broker.mappers(realm, provider.alias)?, guest, existing.is_none())?
+    let session = plasma.UserSession {
+        id: clot.random_uuid()?, realm_id: realm.clone(), user_id: id, login_username: user.username.clone() ?? "", auth_method: "external-exchange",
+        started_at: now, last_seen_at: now, ip_address: stay.visit.caller.address.clone(), notes: guest.notes.clone(),
+    }
+    (session, existing.is_none())
+}
+
+priv fn current(stay: hilum.Stay, provider: plasma.IdentityProvider) -> plasma.IdentityProvider needs { sql.Db, aorta.Genome } fails { sql.Error, vein.Refusal } {
+    let found = find(stay.estate.id, provider.alias ?? "")? ?? fail invalid_token()
+    if found.internal_id != provider.internal_id { fail invalid_token() }
+    found
+}
+
+/// Access tokens go to UserInfo. A JWT can instead be vouched for by the provider's signature, never by its contents alone.
+priv fn presented(stay: hilum.Stay, provider: plasma.IdentityProvider, token: str, kind: str, now: i64) -> antigen.guest.Guest
+    needs { graft.broker.token.Tools } fails { Refusal, vein.Refusal, sql.Error, aorta.Fault }
+{
+    let voice = Kind.of(provider.provider_id ?? "") ?? fail invalid_token()
+    let keycloak = voice is .KeycloakOidc
+    if !keycloak && kind != ACCESS && kind != IDENTITY && kind != JWT { fail invalid_token("invalid token type", "invalid_token_type") }
+    if voice is .Known(brand) {
+        if brand is .Twitter | .Instagram { fail vein.Refusal { error: "invalid_issuer", description: "Invalid subject_issuer parameter", event: "invalid_issuer" } }
+        if brand != .LinkedIn && kind != ACCESS { fail invalid_token("invalid token type", "invalid_token_type") }
+        if !brand.speaks_oidc() || brand == .GitLab { return graft.broker.social.meet(brand, provider, token)? }
+    }
+    if !voice.speaks_oidc() { fail vein.Refusal { error: "invalid_issuer", description: "Invalid subject_issuer parameter", event: "invalid_issuer" } }
+    let guest = if (keycloak || kind != ACCESS) && is_on(provider, "validateSignature") {
+        let key = if is_on(provider, "useJwksUrl") { "jwksUrl" } else { "publicKeySignatureVerifier" }
+        if setting(provider, key).is_empty() { fail vein.Refusal { error: "invalid_config", description: "Invalid server config", event: "invalid_config" } }
+        let opened = graft.broker.token.open(stay, provider, token, true, now)?
+        graft.broker.token.check(provider, opened.claims, true, now)?
+        let supported: Vec<str> = ["ID", "Bearer", "at+jwt", "application/at+jwt"]
+        if !is_on(provider, "disableTypeClaimCheck") && !supported.contains(opened.claims.type ?? "") { fail invalid_token("token type not supported") }
+        let subject = opened.claims.subject.clone() ?? fail invalid_token()
+        let own = graft.broker.voyage.blank(provider, subject)
+        if kind != IDENTITY {
+            own.profile = graft.broker.voyage.ask_about(stay, provider, token, subject, now)?
+            own.access = opened.text.clone()
+        }
+        graft.broker.voyage.check_filter(provider, opened.text)?
+        own.identity = opened.text.clone()
+        own
+    } else {
+        let url = setting(provider, "userInfoUrl")
+        if url.is_empty() || is_on(provider, "disableUserInfo") { fail invalid_token() }
+        let profile = graft.broker.voyage.ask_profile(url, token)?
+        let claims = vein.claim.Claim.parse(profile.text) ?? fail invalid_token()
+        if voice == .Known(.Google) && !vein.witness.is_hosted(provider, claims) { fail invalid_token() }
+        let own = graft.broker.voyage.blank(provider, graft.broker.voyage.word_in(claims, "sub") ?? fail invalid_token())
+        own.profile = profile.text.clone()
+        own
+    }
+    graft.broker.voyage.describe(mut guest, provider)
+    guest
+}
+
+priv fn register_guest(stay: hilum.Stay, provider: plasma.IdentityProvider, guest: antigen.guest.Guest, now: i64) -> plasma.User
+    needs { sql.Db, std.Log, std.sys.Random } fails { sql.Error, clot.Error, phenotype.Refused }
+{
+    let realm = stay.estate.id
+    let plan = phenotype.plan.load(realm)?
+    let id = clot.random_uuid()?
+    let name = graft.broker.reception.name_for(stay.realm(), guest)
+    let attributes = guest.attributes.clone()
+    for field in ["firstName", "lastName", "username", "email"] { let _ = attributes.remove(field) }
+    let user = plasma.User {
+        id: .Some(id.clone()), username: .Some(name.clone()), enabled: .Some(true), first_name: guest.first("firstName"), last_name: guest.first("lastName"),
+        email: guest.first("email"), attributes: .Some(move attributes),
+    }
+    phenotype.person.admit(plan, user, [], now)?
+    let link = graft.broker.reception.link_to(guest)
+    link.user_name = .Some(name)
+    marrow.credential.link_identity(realm, id, link, .None)?
+    if (provider.trust_email ?? false) && user.email is .Some(email) && !plasma.java.is_blank(email) { graft.broker.mapper.change_address(realm, id, email, .Some(true))? }
+    user
+}

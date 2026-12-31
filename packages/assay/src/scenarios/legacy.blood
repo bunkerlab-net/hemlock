@@ -15,7 +15,7 @@ priv fn allow_exchange(mut s: Sample, server: str, step: str, entry: Reply, scop
     s.see("allow $step", update(path, data.finish().encode()))
 }
 
-pub fn legacy_exchange(mut s: Sample) needs { http.Client, std.sys.Clock } {
+pub fn legacy_exchange(mut s: Sample, provider: str) needs { http.Client, std.sys.Clock, std.sys.Random } {
     let web = s.send("requester", read("/clients").with_query("clientId", "assay-web")).item("clientId", "assay-web", "id")
     let manager = s.send("manager", read("/clients").with_query("clientId", "realm-management")).item("clientId", "realm-management", "id")
     let service = s.send("service", read("/clients").with_query("clientId", "assay-service")).item("clientId", "assay-service", "id")
@@ -35,6 +35,25 @@ pub fn legacy_exchange(mut s: Sample) needs { http.Client, std.sys.Clock } {
     allow_exchange(mut s, server, "exchange", target, "token-exchange", policy)
     s.see("permitted target", cross)
     s.see("another target", original.clone().with_form("audience", "account"))
+    external_exchange(mut s, server, policy, original, provider)
+    let saml = original.clone().with_form("requested_token_type", "urn:ietf:params:oauth:token-type:saml2")
+    s.see("missing assertion consumer", saml.clone())
+    let sp = register_sp(mut s, false)
+    let permissions = s.send("enable SAML", update("/clients/$sp/management/permissions", r#"{"enabled":true}"#))
+    allow_exchange(mut s, server, "SAML", permissions, "token-exchange", policy)
+    let assertion = saml.with_form("audience", "https://sp.assay.test")
+    s.see("bad second audience", assertion.clone().with_form("audience", "missing"))
+    let issued = s.send("SAML exchange", assertion.generates("access_token"))
+    if (try std.enc.base64_decode_vec(issued.member("access_token"), .UrlNoPad)) is .Ok(xml) && move (try artery.parse(xml, artery.Limits {})) is .Ok(doc) {
+        s.xml_note("assertion", doc.unverified())
+    } else { s.stain.put("assertion", .Fault("no SAML assertion")) }
+    let transient = s.send("service login", token_request("assay-service", "assay-service-secret", "client_credentials"))
+    s.see("transient", token_request("assay-service", "assay-service-secret", "urn:ietf:params:oauth:grant-type:token-exchange").with_form("subject_token", transient.member("access_token")))
+    let offline = s.send("offline login", password_request("openid offline_access"))
+    let renewed = s.send("offline refresh", token_request("assay-web", "assay-web-secret", "refresh_token").with_form("refresh_token", offline.member("refresh_token")))
+    let from_offline = old_grant().with_form("subject_token", renewed.member("access_token"))
+    s.see("offline to same client", from_offline.clone())
+    s.see("offline to another client", from_offline.with_form("audience", "assay-service"))
     let other = s.send("user", create("/users", r#"{"username":"rose","enabled":true,"firstName":"Rose","lastName":"Doe","email":"rose@assay.test"}"#)).new_id()
     let direct = old_grant().with_form("requested_subject", "rose")
     s.see("not permitted", direct.clone())
@@ -52,4 +71,46 @@ pub fn legacy_exchange(mut s: Sample) needs { http.Client, std.sys.Clock } {
     s.see("revoked", original)
     s.see("disable target", update(switch, r#"{"enabled":false}"#))
     s.see("remove user", delete("$ADMIN/users/$other").as_admin())
+    s.see("short lifespan", update("", r#"{"accessTokenLifespan":1}"#))
+    let short = s.send("short login", password_request("openid"))
+    s.pause(3)
+    s.see("expired subject", old_grant().with_form("subject_token", short.member("access_token")))
+}
+
+priv fn external_exchange(mut s: Sample, server: str, policy: str, original: Ask, provider: str) needs { http.Client, std.sys.Clock, std.sys.Random } {
+    let path = "/identity-provider/instances"
+    let config = r#"{"alias":"ALIAS","providerId":"oidc","enabled":true,"trustEmail":true,"storeToken":false,"config":{"issuer":"STUB","userInfoUrl":"STUB/userinfo","authorizationUrl":"STUB/auth","tokenUrl":"STUB/token","clientId":"web","clientSecret":"test","validateSignature":"false"}}"#.replace("STUB", provider)
+    s.see("create local", create(path, config.replace("ALIAS", "local")))
+    s.see("create neighbor", create(path, config.replace("ALIAS", "neighbor").replace("\"issuer\":\"$provider\"", "\"issuer\":\"$provider/other\"")))
+    let received = old_grant().with_form("subject_token", "assay-external")
+    let inbound = received.clone().with_form("subject_issuer", "local")
+    let outward = original.clone().with_form("requested_issuer", "local")
+    s.see("unknown provider", received.clone().with_form("subject_issuer", "absent"))
+    s.see("unknown requested issuer", original.clone().with_form("requested_issuer", "absent"))
+    s.see("incoming denied", inbound.clone())
+    s.see("outgoing denied", outward.clone())
+    let permissions = s.send("enable provider", update("$path/local/management/permissions", r#"{"enabled":true}"#))
+    s.see("no provider policy", inbound.clone())
+    allow_exchange(mut s, server, "provider", permissions, "token-exchange", policy)
+    s.see("other provider", received.clone().with_form("subject_issuer", "neighbor"))
+    s.see("unlinked", outward.clone().generates("account-link-url"))
+    s.see("unsupported external type", outward.with_form("requested_token_type", "urn:ietf:params:oauth:token-type:refresh_token"))
+    s.see("invalid external", old_grant().with_form("subject_token", "expired").with_form("subject_issuer", "local"))
+    s.see("wrong external type", inbound.clone().with_form("subject_token_type", "urn:ietf:params:oauth:token-type:refresh_token"))
+    let imported = s.send("external to internal", inbound.clone())
+    let back = old_grant().with_form("subject_token", imported.member("access_token"))
+    let outgoing = s.send("internal to external", back.clone().with_form("requested_issuer", "local"))
+    if outgoing.member("access_token") != "assay-external" { s.stain.put("session token", .Fault("missing or changed")) }
+    s.see("other requested provider", back.with_form("requested_issuer", "neighbor"))
+    s.see("same identity by issuer", received.with_form("subject_issuer", provider))
+    let signed = config.replace("ALIAS", "local").replace("\"validateSignature\":\"false\"", "\"validateSignature\":\"true\",\"useJwksUrl\":\"true\",\"jwksUrl\":\"$provider/keys\",\"disableUserInfo\":\"true\"")
+    s.see("validate signature", update("$path/local", signed))
+    let claims = "{\"iss\":\"$provider\",\"sub\":\"external-1\",\"preferred_username\":\"guest\",\"typ\":\"Bearer\",\"exp\":${s.epoch() + 90}}"
+    if (try fixture_token(claims)) is .Ok(jwt) {
+        let signed_request = old_grant().with_form("subject_token", jwt).with_form("subject_token_type", "urn:ietf:params:oauth:token-type:jwt")
+        let answer = s.send("signed external JWT", signed_request)
+        if answer.member("access_token").is_empty() { s.stain.put("signed identity", .Fault("no internal token")) }
+    } else { s.stain.put("external proof", .Fault("could not sign the external token")) }
+    s.see("link only", update("$path/local", config.replace("ALIAS", "local").replace("\"enabled\":true", "\"enabled\":true,\"linkOnly\":true")))
+    s.see("link only denied", inbound)
 }
