@@ -148,6 +148,8 @@ hemlock export --dir backup --realm shop --users different_files --users-per-fil
 
 - Both need `HEMLOCK_DB_URL` or `HEMLOCK_DB_URL_HOST`. Use `--file` for a single file.
 - An import replaces a realm that is there already. With `--override false` it leaves that realm alone.
+- Realm files keep verifiable credential grants, their saved attributes and issuance history even when `oid4vc-vci` is off. Keep wallet client IDs and user IDs with those records. Import assigns new IDs to individual issuances.
+- For existing users, `hemlock apply` adds missing grants. It never withdraws a grant or changes issuance history. Use a realm import to restore that history. For a new user with issuance history, `apply` needs permission to run a partial import.
 - A realm goes in completely or not at all. Read the warnings: they name what Hemlock left out or does not use yet.
 - A folder needs less memory than one file: 100,000 users took 90 MB from a folder and 620 MB from one file.
 - An export contains password hashes, client secrets and private keys. Keep it as safe as the database. Only its owner can read the files.

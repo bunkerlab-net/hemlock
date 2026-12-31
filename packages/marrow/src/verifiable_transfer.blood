@@ -1,0 +1,76 @@
+/// Realm files carry the whole grant history even when the issuer is disabled.
+namespace marrow.verifiable
+
+/// Keep the realm's resolved references together. A historical issuance may predate the current revision.
+pub struct Transfer {
+    pub grants: Vec<(str, Grant)> = [],
+    pub issued: Vec<(str, Issued)> = [],
+}
+
+pub fn restore(realm_id: str, records: Transfer) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.insert_many_chunked("verifiable_credential", [
+        "id", "realm_id", "user_id", "scope_id", "revision", "user_attributes", "created_at", "updated_at",
+    ], records.grants, marrow.MAX_BINDS, |row: (str, Grant), mut out: Vec<sql.Val>| -> () {
+        out.push(sql.text(row.1.id))
+        out.push(sql.text(realm_id))
+        out.push(sql.text(row.0))
+        out.push(sql.text(row.1.scope_id))
+        out.push(sql.text(row.1.revision))
+        out.push(sql.text(plasma.encode(row.1.attributes)))
+        out.push(sql.int(row.1.created_at))
+        out.push(sql.int(row.1.updated_at))
+    })?
+    let _ = sql.insert_many_chunked("issued_verifiable_credential", [
+        "id", "realm_id", "credential_id", "client_id", "revision", "issued_at", "expires_at",
+    ], records.issued, marrow.MAX_BINDS, |row: (str, Issued), mut out: Vec<sql.Val>| -> () {
+        out.push(sql.text(row.1.id))
+        out.push(sql.text(realm_id))
+        out.push(sql.text(row.0))
+        out.push(sql.text(row.1.client_id))
+        out.push(sql.text(row.1.revision))
+        out.push(sql.int(row.1.issued_at))
+        out.push(if row.1.expires_at is .Some(end) { sql.int(end) } else { sql.null() })
+    })?
+}
+
+@derive(sql.Row)
+priv struct FileRow {
+    user_id: str, name: str, revision: str, created: i64, updated: Option<i64>, settings: Option<str>, snapshot: Option<str>, issued: Option<str>, client: Option<str>,
+}
+
+/// UNION ALL keeps large snapshots out of the rows for individual issuances.
+pub fn export_page(realm_id: str, ids: [str], mut users: Vec<plasma.User>) needs { sql.Db } fails { sql.Error } {
+    let grants = std.BTreeMap.new<str, Vec<plasma.UserVerifiableCredential>>()
+    let issued = std.BTreeMap.new<str, Vec<plasma.IssuedVerifiableCredential>>()
+    let rows = sql"""
+        WITH page AS (
+            SELECT g.id, g.user_id, g.scope_id FROM ${marrow.given(ids)} CROSS JOIN verifiable_credential g
+            WHERE g.user_id = w.value AND g.realm_id = $realm_id
+        )
+        SELECT p.user_id, s.name, g.revision, g.created_at AS created, g.updated_at AS updated,
+            s.settings, g.user_attributes AS snapshot, NULL AS issued, NULL AS client
+        FROM page p JOIN client_scope s ON s.id = p.scope_id AND s.realm_id = $realm_id JOIN verifiable_credential g ON g.id = p.id
+        UNION ALL
+        SELECT p.user_id, s.name, i.revision, i.issued_at, i.expires_at, NULL, NULL, i.id, i.client_id
+        FROM page p JOIN client_scope s ON s.id = p.scope_id AND s.realm_id = $realm_id
+            JOIN issued_verifiable_credential i ON i.credential_id = p.id AND i.realm_id = $realm_id
+        ORDER BY user_id, created, name, issued
+        """.query_as<FileRow>()?
+    for row in move rows {
+        if row.issued.is_some() {
+            let own = plasma.IssuedVerifiableCredential {
+                id: row.issued, credential_type: .Some(row.name), user_id: .Some(row.user_id.clone()), client_id: row.client,
+                revision: .Some(row.revision), issued_at: .Some(row.created), expires_at: row.updated,
+            }
+            marrow.gather(mut issued, row.user_id, move own)
+        } else {
+            let grant = granted_record(row.name, row.settings ?? fail sql.Error.NotFound, row.revision, row.created, row.updated ?? fail sql.Error.NotFound, row.snapshot)?
+            marrow.gather(mut grants, row.user_id, move grant)
+        }
+    }
+    for user in mut users {
+        let id = user.id ?? ""
+        user.verifiable_credentials = grants.remove(id)
+        user.issued_verifiable_credentials = issued.remove(id)
+    }
+}
