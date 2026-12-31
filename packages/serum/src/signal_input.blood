@@ -1,0 +1,106 @@
+namespace serum
+
+/// Authentication precedes JSON binding; receiver role and scope checks follow it.
+enum ReceiverInput {
+    Stream(Option<SignalStream>),
+    Status(Option<SignalStatus>),
+    Verify(Option<SignalVerification>),
+    Subject(Option<str>, Option<std.json.Value>),
+    Poll(marrow.signal.Poll),
+}
+
+fn unreadable_signal(error: str = "unknown_error") -> aorta.Fault {
+    aorta.Fault { status: 400, error: error.clone(), description: .Some("Cannot parse the JSON") }
+}
+
+priv fn signal_fields(data: std.json.Value, raw: str, kind: str, allowed: [str], prefix: str = "") fails { aorta.Fault } {
+    let .Object { keys, .. } = data else { fail unreadable_signal() }
+    for i in 0..keys.len() {
+        let key = keys[i]
+        let known = for name in allowed { if name == key { break true } } else { false }
+        if !known { fail aorta.unknown_field(kind, key, raw, place_of(raw, "$prefix$key")) }
+    }
+}
+
+/// Jackson binds primitive values to string fields, but not arrays or objects.
+fn signal_text(value: std.json.Value) -> Option<str> fails { aorta.Fault } {
+    match value {
+        .Null => .None,
+        .Str { value: text } => .Some(text.clone()),
+        .List { .. } | .Object { .. } => fail unreadable_signal(),
+        _ => .Some(value.encode()),
+    }
+}
+
+fn signal_field(data: std.json.Value, field: str) -> Option<str> fails { aorta.Fault } {
+    let .Some(value) = data.get_view(field) else { return .None }
+    signal_text(value)?
+}
+
+priv fn signal_set(data: std.json.Value, field: str) -> Option<Vec<str>> fails { aorta.Fault } {
+    let .Some(value) = data.get_view(field) else { return .None }
+    if value.is_null() { return .None }
+    let .List { items } = value else { fail unreadable_signal() }
+    let names: Vec<str> = []
+    let seen = std.BTreeSet.new<str>()
+    for i in 0..items.len() {
+        if move signal_text(items[i])? is .Some(name) && seen.insert(name.clone()) { names.push(move name) }
+    }
+    .Some(move names)
+}
+
+fn read_signal(data: std.json.Value, raw: str, create: bool) -> SignalStream fails { aorta.Fault } {
+    if create {
+        signal_fields(data, raw, "StreamConfigInputRepresentation", ["description", "events_requested", "delivery", "iss", "aud", "format"])?
+    } else {
+        signal_fields(data, raw, "StreamConfigUpdateRepresentation", ["stream_id", "description", "events_requested", "delivery", "iss", "aud", "format"])?
+    }
+    let stream = SignalStream {
+        stream_id: signal_field(data, "stream_id")?, description: signal_field(data, "description")?, events_requested: signal_set(data, "events_requested")?,
+        iss: signal_field(data, "iss")?, aud: signal_set(data, "aud")?, format: signal_field(data, "format")?,
+    }
+    if data.get_view("delivery") is .Some(channel) && !channel.is_null() {
+        signal_fields(channel, raw, "StreamDeliveryConfig", ["method", "endpoint_url", "authorization_header", "additional_parameters"], "delivery.")?
+        let extra: Option<std.json.Value> = .None
+        if channel.get_view("additional_parameters") is .Some(params) && !params.is_null() {
+            if !(params is .Object { .. }) { fail unreadable_signal() }
+            extra = .Some(params.to_owned())
+        }
+        stream.delivery = .Some(SignalDelivery {
+            method: signal_field(channel, "method")?, endpoint_url: signal_field(channel, "endpoint_url")?,
+            authorization_header: signal_field(channel, "authorization_header")?, additional_parameters: move extra,
+        })
+    }
+    move stream
+}
+
+fn receiver_input(visit: aorta.Visit) -> ReceiverInput fails { aorta.Fault } {
+    let route = visit.route
+    if route == 2 || route == 5 { return .Stream(.None) }
+    if route == 9 { return .Status(.Some(SignalStatus { stream_id: requested_id(visit) })) }
+    let media = visit.media()
+    if !media.is_empty() && !aorta.is_media(media, "application/json") {
+        fail aorta.Fault { status: 415, error: "The content-type header value did not match the value in @Consumes" }
+    }
+    let raw = std.bytes.to_str(visit.request.body_bytes()) ?? fail unreadable_signal("invalid_request")
+    let data = if raw.is_empty() { std.json.Value.Null } else { std.json.Value.parse(raw) ?? fail unreadable_signal("invalid_request") }
+    if route == 8 { return .Poll(poll_input(data)?) }
+    if route == 6 || route == 7 {
+        if !data.is_null() && !(data is .Object { .. }) { fail unreadable_signal() }
+        let subject = (try data.get("subject")).ok()
+        if subject is .Some(own) && !own.is_null() && subject_format(own).is_empty() { fail aorta.Fault.internal() }
+        return .Subject(signal_field(data, "stream_id")?, move subject)
+    }
+    if route == 10 {
+        if data.is_null() { return .Status(.None) }
+        signal_fields(data, raw, "StreamStatus", ["stream_id", "status", "reason"])?
+        return .Status(.Some(SignalStatus { stream_id: signal_field(data, "stream_id")?, status: signal_field(data, "status")?, reason: signal_field(data, "reason")? }))
+    }
+    if route == 11 {
+        if data.is_null() { return .Verify(.None) }
+        signal_fields(data, raw, "StreamVerificationRequest", ["stream_id", "state"])?
+        return .Verify(.Some(SignalVerification { stream_id: signal_field(data, "stream_id")?, state: signal_field(data, "state")? }))
+    }
+    if data.is_null() { return .Stream(.None) }
+    .Stream(.Some(read_signal(data, raw, route == 1)?))
+}

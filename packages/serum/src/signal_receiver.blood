@@ -36,11 +36,9 @@ pub fn receive_signal(stay: hilum.Stay) -> aorta.Reply needs { Tools } fails { a
     let realm = stay.estate.id
     let id = guest.client.id ?? fail aorta.Fault.of_status(401)
     let .Some(client) = (marrow.client.find(realm, id) catch { e => fail hilum.trouble(stay.visit, e) }) else { fail aorta.Fault.of_status(401) }
-    let reply = receiver_request(stay, guest, client, subjects) catch { fault => {
-        // Entity decoding and exceptions are mapped outside the resource's no-cache filter.
-        if fault.status == 429 || fault.status == 500 || fault.status == 415 || fault.description == .Some("Cannot parse the JSON") {
-            return stay.guarded(aorta.Reply.of_fault(fault))
-        }
+    let input = receiver_input(stay.visit) catch { fault => return stay.guarded(aorta.Reply.of_fault(fault)) }
+    let reply = receiver_request(stay, guest, client, move input) catch { fault => {
+        if fault.status == 429 || (fault.status == 500 && fault.error != "stream_error") { return stay.guarded(aorta.Reply.of_fault(fault)) }
         aorta.Reply.of_fault(fault)
     } }
     // Subject acknowledgements are literal JSON. Only serialized representations carry a charset.
@@ -48,35 +46,39 @@ pub fn receive_signal(stay: hilum.Stay) -> aorta.Reply needs { Tools } fails { a
     stay.guarded(reply.with_header("Cache-Control", "no-cache"))
 }
 
-priv fn receiver_request(stay: hilum.Stay, guest: Guest, client: plasma.Client, subjects: bool) -> aorta.Reply needs { Tools } fails { aorta.Fault } {
+priv fn receiver_request(stay: hilum.Stay, guest: Guest, client: plasma.Client, move input: ReceiverInput) -> aorta.Reply needs { Tools } fails { aorta.Fault } {
     let method = stay.visit.request.method()
     let poll = stay.visit.route == 8
     if !can_receive(guest, client, if method == .Get || poll { "ssf.read" } else { "ssf.manage" }) { return aorta.Reply.empty(401) }
-    if poll { return poll_signals(stay, client)? }
-    if stay.visit.route == 11 { return receiver_verification(stay, client)? }
     let changes = std.BTreeMap.new<str, Option<str>>()
     let now = wall_ms() / 1000
     if signal_number(client, "stream.lastActivityTimeslot").unwrap_or(0).to_i64() <= now - 300 {
         changes.insert("ssf.stream.lastActivityTimeslot", .Some("$now"))
     }
     let subject: Option<SignalSubject> = .None
-    let reply = if subjects {
-        subject = subject_change(stay, client) catch {
-            aorta.Fault { status, error, description } => fail aorta.Fault { status, error, description },
-            e => fail hilum.trouble(stay.visit, e),
-        }
-        if stay.visit.route == 6 {
-            let added = aorta.Reply.text(200, "{}")
-            added.media = "application/json"
-            move added
-        } else { aorta.Reply.empty(204) }
-    } else if stay.visit.route == 9 || stay.visit.route == 10 {
-        let sent = if method == .Get { SignalStatus { stream_id: requested_id(stay.visit) } } else { stay.visit.json<SignalStatus>("StreamStatus")? }
-        if sent.stream_id.is_none() { fail stream_error("Stream ID is required") }
-        if sent.stream_id != signal_attribute(client, "stream.id") { return aorta.Reply.empty(404) }
-        let status = if method == .Get { current_status(client) } else { change_status(client, move sent, mut changes)? }
-        aorta.Reply.json(200, status)
-    } else { manage_stream(stay, client, mut changes)? }
+    let reply = match move input {
+        .Poll(request) => return poll_signals(stay, client, move request)?,
+        .Verify(request) => return receiver_verification(stay, client, request)?,
+        .Subject(stream, body) => {
+            subject = subject_change(stay, client, stream, body) catch {
+                aorta.Fault { status, error, description } => fail aorta.Fault { status, error, description },
+                e => fail hilum.trouble(stay.visit, e),
+            }
+            if stay.visit.route == 6 {
+                let added = aorta.Reply.text(200, "{}")
+                added.media = "application/json"
+                move added
+            } else { aorta.Reply.empty(204) }
+        },
+        .Status(request) => {
+            let sent = request ?? fail aorta.Fault.internal()
+            if sent.stream_id.is_none() { fail stream_error("Stream ID is required") }
+            if sent.stream_id != signal_attribute(client, "stream.id") { return aorta.Reply.empty(404) }
+            let status = if method == .Get { current_status(client) } else { change_status(client, move sent, mut changes)? }
+            aorta.Reply.json(200, status)
+        },
+        .Stream(sent) => manage_stream(stay, client, move sent, mut changes)?,
+    }
     if changes.len() > 0 || subject.is_some() {
         save_receiver(stay, client, move changes, subject) catch {
             aorta.Fault { status, error, description } => fail aorta.Fault { status, error, description },
@@ -115,19 +117,12 @@ priv fn save_receiver(stay: hilum.Stay, client: plasma.Client, move changes: std
     })?
 }
 
-fn read_signal(raw: str) -> SignalStream fails { aorta.Fault } {
-    if raw.len() > 65_536 { fail aorta.Fault.of_status(413) }
-    let stream = std.json.decode<SignalStream>(raw) catch { _ => fail aorta.Fault.bad_request("Cannot parse the JSON") }
-    check_stream_size(stream)?
-    stream
-}
-
-priv fn requested_id(visit: aorta.Visit) -> Option<str> {
+fn requested_id(visit: aorta.Visit) -> Option<str> {
     for (name, value) in visit.query() { if name == "stream_id" { return .Some(value.clone()) } }
     .None
 }
 
-priv fn manage_stream(stay: hilum.Stay, client: plasma.Client, mut changes: std.BTreeMap<str, Option<str>>) -> aorta.Reply needs { Tools } fails { aorta.Fault } {
+priv fn manage_stream(stay: hilum.Stay, client: plasma.Client, move input: Option<SignalStream>, mut changes: std.BTreeMap<str, Option<str>>) -> aorta.Reply needs { Tools } fails { aorta.Fault } {
     let method = stay.visit.request.method()
     let current = signal_stream(client)
     if method == .Get {
@@ -147,10 +142,7 @@ priv fn manage_stream(stay: hilum.Stay, client: plasma.Client, mut changes: std.
         for name in ["status", "statusReason", "createdAt", "updatedAt", "managedBy"] { changes.insert("ssf.stream.$name", .None) }
         return aorta.Reply.empty(204)
     }
-    let media = stay.visit.media()
-    if !media.is_empty() && !aorta.is_media(media, "application/json") { fail aorta.Fault.of_status(415) }
-    let raw = std.bytes.to_str(stay.visit.request.body_bytes()) ?? fail aorta.Fault.of_status(400)
-    let sent = read_signal(raw)?
+    let sent = input ?? fail (if method == .Post { stream_error("Failed to create stream", 500) } else { stream_error("Stream ID is required") })
     if method != .Post {
         if sent.stream_id.is_none() { fail stream_error("Stream ID is required") }
         if !(current is .Some(stream) && stream.stream_id == sent.stream_id) { return aorta.Reply.empty(404) }
