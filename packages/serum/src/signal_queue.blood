@@ -1,0 +1,76 @@
+namespace serum
+
+@derive(Copy, std.Json)
+priv struct SignalCount { count: i64, oldestCreatedAt: f64 }
+
+@derive(std.Json)
+priv struct SignalCounts { statuses: std.json.Value }
+
+fn signal_stats(realm: str, client: Option<str>) -> aorta.Reply needs { sql.Db } fails { sql.Error } {
+    let statuses: Vec<str> = []
+    for row in move marrow.signal.counts(realm, client)? {
+        let count = SignalCount { count: row.total, oldestCreatedAt: row.oldest.to_f64() / 1000.0 }
+        statuses.push("${std.json.encode(row.status)}:${std.json.encode(count)}")
+    }
+    let data = std.json.Value.parse("{${std.text.join(statuses, ",")}}") catch { _ => fail sql.Error.Decode }
+    aorta.Reply.json(200, SignalCounts { statuses: move data })
+}
+
+@derive(std.Json)
+priv struct SignalDetail {
+    jti: str, eventType: str, deliveryMethod: str, status: str, attempts: i64,
+    createdAt: i64, nextAttemptAt: i64,
+    @std.Json(omit_empty: true) deliveredAt: Option<i64>,
+    @std.Json(omit_empty: true) lastError: Option<str>,
+    streamId: str, decodedSet: std.json.Value,
+    @std.Json(omit_empty: true) userId: Option<str>,
+}
+
+fn pending_signal(t: Turn, client: plasma.Client) -> aorta.Reply needs { Tools } fails { Refusal, sql.Error, aorta.Fault } {
+    let jti = t.slot("jti")
+    let row = marrow.signal.pending(t.realm_id(), client.id ?? fail broken(), jti)? ?? fail not_found("Pending event not found")
+    let token = clot.Jws.parse(row.token) catch { _ => fail broken() }
+    let json = std.text.from_utf8_slice(token.unverified_payload()) catch { _ => fail broken() }
+    let decoded = std.json.Value.parse(json) catch { _ => fail broken() }
+    let user: Option<str> = .None
+    if decoded.get_view("sub_id") is .Some(subject) && resolve_signal_subject(t.stay, subject)? is .Some(.User(id)) { user = .Some(id.clone()) }
+    aorta.Reply.json(200, SignalDetail {
+        jti, eventType: row.event_type, deliveryMethod: row.delivery, attempts: row.attempts,
+        createdAt: row.created_at / 1000, nextAttemptAt: row.due_at / 1000,
+        deliveredAt: if row.status == "DELIVERED" && row.finished_at is .Some(at) { .Some(at / 1000) } else { .None },
+        status: row.status, lastError: row.error, streamId: row.stream_id, decodedSet: move decoded, userId: move user,
+    })
+}
+
+@derive(std.Json)
+priv struct Discarded {
+    @std.Json(omit_empty: true) status: Option<str> = .None,
+    @std.Json(omit_empty: true) olderThan: Option<str> = .None,
+    deleted: u64,
+}
+
+fn delete_signals(mut t: Turn, client: Option<str>) -> aorta.Reply needs { sql.Db, std.sys.Clock } fails { Refusal, sql.Error } {
+    let status: Option<str> = .None
+    let older: Option<str> = .None
+    let cutoff: Option<i64> = .None
+    if t.door.act is .DeleteSignals | .DeleteClientSignals {
+        let raw = t.text("status") ?? ""
+        if raw.trim().is_empty() { fail signal_problem("status query parameter is required") }
+        let name = raw.trim().ascii_upper_str()
+        if !is_one_of(["PENDING", "HELD", "DELIVERED", "DEAD_LETTER"], name) { fail signal_problem("Unknown status: $raw") }
+        status = .Some(move name)
+        older = t.text("olderThan")
+        if older is .Some(value) && !value.trim().is_empty() {
+            let iso = value.trim().ascii_upper_str()
+            let duration: Option<i64> = if iso.starts_with("P") || iso.starts_with("+P") || iso.starts_with("-P") { plasma.workflow.duration(iso) } else { .None }
+            let ms = duration ?? fail signal_problem("olderThan must be an ISO-8601 duration (e.g. PT720H): $value")
+            if ms <= 0 { fail signal_problem("olderThan must be a positive ISO-8601 duration") }
+            cutoff = .Some(wall_ms() - ms)
+        }
+    }
+    let deleted = marrow.signal.discard(t.realm_id(), client, status, cutoff)?
+    let report = t.report(.Delete, .SsfSyntheticEvent)
+    report.signal_result(std.json.encode(Discarded { status, olderThan: move older, deleted }))
+    t.record(move report)
+    aorta.Reply.json(200, Discarded { deleted })
+}

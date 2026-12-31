@@ -1,0 +1,135 @@
+namespace serum
+
+fn allow_emitter(t: Turn, client: plasma.Client) fails { Refusal } {
+    if !signal_flag(client, "allowEmitEvents") { fail signal_problem("Receiver has not enabled synthetic event emission", "emit_not_allowed", 403) }
+    let role = signal_attribute(client, "emitEventsRole") ?? ""
+    if role.trim().is_empty() { fail signal_problem("Receiver has no emit-events role configured", "emit_role_not_configured", 403) }
+    if t.login.bearer.user.service_account_client_id.is_none() { fail signal_problem("Synthetic event emission requires a service account token", "not_service_account", 403) }
+    if t.home.estate.id != t.stay.estate.id || !signal_role(t.who.claims, role) { fail signal_problem("Caller does not hold the configured emit-events role", "emit_role_missing", 403) }
+}
+
+@derive(std.Json)
+priv struct Emitted {
+    @std.Json(omit_empty: true) eventType: Option<str> = .None,
+    @std.Json(omit_empty: true) subjectType: Option<str> = .None,
+    @std.Json(omit_empty: true) subjectValue: Option<str> = .None,
+    status: str,
+    @std.Json(omit_empty: true) jti: Option<str> = .None,
+    @std.Json(omit_empty: true) eventData: Option<std.json.Value> = .None,
+}
+
+priv fn missing_subject() -> Refusal { signal_problem("Subject referenced by the request does not exist", "subject_not_found") }
+
+priv fn shorthand_identifier(t: Turn, client: plasma.Client, kind: str, value: str) -> std.json.Value needs { Tools } fails { Refusal, sql.Error } {
+    let subject = admin_shorthand(t, kind, value) catch {
+        Refusal.Thrown(fault) => {
+            if fault.status == 404 {
+                let message = std.json.encode("Subject not found for type=$kind value=$value")
+                let params = "{\"subjectType\":${std.json.encode(kind)},\"subjectValue\":${std.json.encode(value)}}"
+                fail Refusal.Told { status: 400, body: "{\"error\":\"subject_not_found\",\"error_description\":$message,\"params\":$params}" }
+            }
+            fail Refusal.Thrown(fault)
+        },
+        e => fail e,
+    }
+    let raw = match subject {
+        .User(id) => {
+            let user = marrow.user.find(t.realm_id(), id)? ?? fail missing_subject()
+            t.stay.signal_identifier(client, move user)? ?? fail missing_subject()
+        },
+        .Organization(_) => {
+            let uri = std.json.encode("urn:keycloak:org:alias:$value")
+            "{\"format\":\"complex\",\"tenant\":{\"format\":\"uri\",\"uri\":$uri}}"
+        },
+    }
+    std.json.Value.parse(raw) catch { _ => fail broken() }
+}
+
+priv fn subscribed(t: Turn, client: plasma.Client, data: std.json.Value) -> bool needs { Tools } fails { Refusal, sql.Error } {
+    let found = resolve_signal_subject(t.stay, data) catch {
+        aorta.Fault { status, error, description } => fail Refusal.Thrown(aorta.Fault { status, error, description }), e => fail e,
+    }
+    let subject = found ?? fail missing_subject()
+    if subject_format(data) == "complex" && subject is .User(id) && data.get_view("tenant") is .Some(tenant) && !tenant.is_null() {
+        let .Some(.Organization(org)) = tenant_subject(t.stay, tenant)? else { fail missing_subject() }
+        if marrow.organization.membership(t.realm_id(), org, id)?.is_none() { fail signal_problem("User subject is not a member of the tenant organization", "subject_mismatch") }
+    }
+    let state = subject_state(t, client, subject)?
+    is_one_of(["notified", "notified_via_org", "implicitly_included"], state.status)
+}
+
+/// Only the closed vocabulary of credential types may enter the audit trail.
+priv fn emission_data(request: std.json.Value, alias: str, uri: str) -> (str, Option<std.json.Value>) fails { Refusal } {
+    let body = request.get("event") ?? std.json.object().finish()
+    let .Object { keys, values } = body else { fail signal_problem("Invalid event data", "invalid_event_data") }
+    if body.get_view("subject").is_some() { fail signal_problem("Invalid event data", "invalid_event_data") }
+    if !alias.starts_with("Caep") { return (body.encode(), .None) }
+    let audit = std.json.object()
+    let payload = std.json.object()
+    let credential = alias == "CaepCredentialChange"
+    for i in 0..keys.len() {
+        let name = keys[i]
+        if values[i].is_null() || (credential && name == "change_type") { continue }
+        payload.push(name, values[i])
+    }
+    if body.get_view("event_timestamp") is .Some(time) && time.as_i64().is_some() { audit.push("event_timestamp", time) }
+    if subject_text(body, "initiating_entity") is .Some(actor) && is_one_of(["admin", "user", "policy", "system"], actor) { audit.push("initiating_entity", .Str(actor.clone())) }
+    if credential {
+        let kind = subject_text(body, "credential_type") ?? ""
+        if kind.trim().is_empty() { fail signal_problem("invalid_event_data: CaepCredentialChange.credential_type", "invalid_event_data") }
+        let raw = subject_text(body, "change_type") ?? fail signal_problem("invalid_event_data: CaepCredentialChange.change_type", "invalid_event_data")
+        let change = match raw.ascii_lower_str() {
+            "create" | "created" => "create", "update" | "updated" => "update",
+            "delete" | "deleted" => "delete", "revoke" | "revoked" => "revoke",
+            _ => fail signal_problem("Event payload does not match the schema for $uri: Unknown changeType value: ${raw.ascii_lower_str()}"),
+        }
+        let known = is_one_of(["password", "pin", "x509", "fido2-platform", "fido2-roaming", "fido-u2f", "verifiable-credential", "phone-voice", "phone-sms", "app"], kind)
+        audit.push("credential_type", .Str(if known { kind.clone() } else { "custom" }))
+        audit.push("change_type", .Str(change.clone()))
+        payload.push("change_type", .Str(change.clone()))
+    }
+    let details = audit.finish()
+    if details is .Object { keys: fields, .. } && fields.len() == 0 { return (payload.finish().encode(), .None) }
+    (payload.finish().encode(), .Some(move details))
+}
+
+fn emit_signal(mut t: Turn, client: plasma.Client) -> aorta.Reply needs { Tools } fails { Refusal, sql.Error, lymph.Undecided } {
+    let request = std.json.Value.parse(t.raw()?) catch { _ => fail signal_problem("eventType is required") }
+    let event = subject_text(request, "eventType") ?? fail signal_problem("eventType is required")
+    let kind = subject_text(request, "subjectType")
+    let value = subject_text(request, "subjectValue")
+    let subject = if request.get_view("sub_id") is .Some(sent) && !sent.is_null() { sent.to_owned() } else {
+        if !t.ward.client(client.id)?.manage { fail signal_problem("sub_id is required") }
+        let message = "Either sub_id or (subjectType, subjectValue) is required"
+        if kind.is_none() || (value ?? "").trim().is_empty() { fail signal_problem(message) }
+        if signal_attribute(client, "stream.id").is_none() { fail no_signal_stream() }
+        shorthand_identifier(t, client, kind ?? "", value ?? "")?
+    }
+    if client.enabled != .Some(true) { fail signal_problem("Receiver client is disabled", "receiver_disabled") }
+    let (alias, uri) = for (name, address) in hilum.SIGNAL_EVENTS {
+        if event == name || event == address { break (name.clone(), address.clone()) }
+    } else { fail signal_problem("Unknown eventType", "unknown_event_type") }
+    if alias.starts_with("SsfStream") { fail signal_problem("Requested event type not emittable", "event_type_not_emittable") }
+    let stream = signal_stream(client) ?? fail signal_problem("No SSF stream registered for client", "stream_not_found")
+    if stream.delivery.is_none() { fail signal_problem("Stream has no delivery configuration", "no_delivery_config") }
+    let result = if stream.events_requested is .Some(requested) && !requested.contains(uri) {
+        Emitted { status: "dropped_filtered" }
+    } else if !subscribed(t, client, subject)? {
+        Emitted { status: "dropped_unsubscribed" }
+    } else {
+        let (payload, details) = emission_data(request, alias, uri)?
+        let jti = t.stay.emit_signal(client, hilum.Synthetic { alias, uri, subject: subject.encode(), payload })?
+        Emitted { status: "dispatched", jti: .Some(move jti), eventData: move details }
+
+
+
+    }
+    let reply = aorta.Reply.json(200, Emitted { status: result.status.clone(), jti: result.jti.clone() })
+    result.eventType = .Some(move event)
+    result.subjectType = move kind
+    result.subjectValue = move value
+    let report = t.report(.Action, .SsfSyntheticEvent)
+    report.signal_result(std.json.encode(result))
+    t.record(move report)
+    move reply
+}

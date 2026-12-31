@@ -1,0 +1,75 @@
+namespace serum
+
+@derive(std.Json)
+struct SubjectState {
+    status: str, entity_type: str, entity_id: str,
+    @std.Json(omit_empty: true) source_org_alias: Option<str> = .None,
+}
+
+priv fn preference(attrs: Option<std.BTreeMap<str, Vec<str>>>, key: str) -> str {
+    if attrs is .Some(all) && all.get_view(key) is .Some(values) && values.get_view(0) is .Some(value) { value.to_owned().ascii_lower_str() } else { "" }
+}
+
+fn subject_state(t: Turn, client: plasma.Client, subject: SignalSubject) -> SubjectState needs { sql.Db } fails { sql.Error, Refusal } {
+    let key = "ssf.notify.${client.client_id ?? fail broken()}"
+    let all = (signal_attribute(client, "stream.defaultSubjects") ?? signal_attribute(client, "defaultSubjects") ?? t.stay.visit.providers().signals.default_subjects).eq_ignore_ascii_case("ALL")
+    let state = SubjectState { status: if all { "implicitly_included" } else { "not_notified" }, entity_type: "user", entity_id: "" }
+    let own = match subject {
+        .User(id) => {
+            state.entity_id = id.clone()
+            let user = marrow.user.find(t.realm_id(), id)? ?? fail not_found("Subject not found")
+            preference(user.attributes, key)
+        },
+        .Organization(id) => {
+            state.entity_type = "organization"
+            state.entity_id = id.clone()
+            let org = marrow.organization.find(t.realm_id(), id)? ?? fail not_found("Subject not found")
+            preference(org.attributes, key)
+        },
+    }
+    if own == "true" { state.status = "notified" }
+    else if own == "false" { state.status = "ignored" }
+    else if subject is .User(id) && t.realm().organizations_enabled == .Some(true) && t.stay.visit.providers().signals.organizations {
+        for org in marrow.organization.of_user(t.realm_id(), id)? {
+            let value = preference(org.attributes, key)
+            if value == "true" || (value == "false" && all) {
+                state.source_org_alias = org.alias.clone()
+                state.status = if value == "true" { "notified_via_org" } else { "ignored_via_org" }
+                if value == "true" { break }
+            }
+        }
+    }
+    move state
+}
+
+fn admin_shorthand(t: Turn, kind: str, value: str) -> SignalSubject needs { Tools } fails { sql.Error, Refusal } {
+    let text = std.json.encode(value)
+    let organizations = aorta.Genome.is_on(.Organization)
+    let raw = match kind {
+        "user-id" => "{\"format\":\"opaque\",\"id\":$text}",
+        "user-email" => "{\"format\":\"email\",\"email\":$text}",
+        "org-alias" if t.realm().organizations_enabled == .Some(true) && organizations => {
+            let org = marrow.organization.find_by_alias(t.realm_id(), value)? ?? fail not_found("Subject not found")
+            return SignalSubject.Organization(org.id ?? fail broken())
+        },
+        _ => fail signal_problem("unsupported subject type: $kind"),
+    }
+    let data = std.json.Value.parse(raw) catch { _ => fail broken() }
+    let found = resolve_signal_subject(t.stay, data) catch { aorta.Fault { status, error, description } => fail Refusal.Thrown(aorta.Fault { status, error, description }), e => fail e }
+    found ?? fail not_found("Subject not found")
+}
+
+fn admin_subject(t: Turn, client: plasma.Client) -> aorta.Reply needs { Tools } fails { Refusal, sql.Error } {
+    let body = std.json.Value.parse(t.raw()?) catch { _ => fail signal_problem("type and value are required") }
+    let kind = subject_text(body, "type") ?? fail signal_problem("type and value are required")
+    let value = subject_text(body, "value") ?? fail signal_problem("type and value are required")
+    let subject = admin_shorthand(t, kind, value)?
+    if t.door.act == .CheckSignalSubject { return aorta.Reply.json(200, subject_state(t, client, subject)?) }
+    let (operation, status): (Notification, str) = match t.door.act {
+        .AddSignalSubject => (.Add, "notified"), .RemoveSignalSubject => (.Withdraw, "not_notified"),
+        .IgnoreSignalSubject => (.Ignore, "ignored"), _ => fail broken(),
+    }
+    notify_subject(t.realm_id(), subject, client.client_id ?? fail broken(), operation)?
+    let (entity_type, entity_id) = match move subject { .User(id) => ("user", move id), .Organization(id) => ("organization", move id) }
+    aorta.Reply.json(200, SubjectState { status, entity_type, entity_id })
+}

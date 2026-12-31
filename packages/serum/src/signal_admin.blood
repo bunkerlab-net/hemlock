@@ -1,0 +1,166 @@
+namespace serum
+
+@derive(std.Json)
+priv struct SignalDefaults {
+    defaultSupportedEvents: Vec<str>,
+    availableSupportedEvents: Vec<str>,
+    nativelyEmittedEvents: Vec<str>,
+    defaultPushEndpointConnectTimeoutMillis: u64,
+    defaultPushEndpointSocketTimeoutMillis: u64,
+    defaultUserSubjectFormat: str,
+}
+
+priv fn signal_defaults(config: aorta.Signals) -> aorta.Reply {
+    let available = [alias.clone() for (alias, _) in hilum.SIGNAL_EVENTS if !alias.starts_with("SsfStream")]
+    aorta.Reply.json(200, SignalDefaults {
+        defaultSupportedEvents: event_names(receiver_events(plasma.Client {}, config), .Stored),
+        availableSupportedEvents: available.clone(), nativelyEmittedEvents: move available,
+        defaultPushEndpointConnectTimeoutMillis: config.connect_ms, defaultPushEndpointSocketTimeoutMillis: config.socket_ms,
+        defaultUserSubjectFormat: config.subject_format.clone(),
+    })
+}
+
+@derive(std.Json)
+priv struct ReceiverStream {
+    streamId: str,
+    @std.Json(omit_empty: true) description: Option<str>,
+    status: str,
+    @std.Json(omit_empty: true) statusReason: Option<str>,
+    @std.Json(omit_empty: true) audience: Option<Vec<str>>,
+    @std.Json(omit_empty: true) delivery: Option<SignalDelivery>,
+    @std.Json(omit_empty: true) eventsSupported: Option<Vec<str>>,
+    @std.Json(omit_empty: true) eventsRequested: Option<Vec<str>>,
+    @std.Json(omit_empty: true) eventsDelivered: Option<Vec<str>>,
+    @std.Json(omit_empty: true) createdAt: Option<i32>,
+    @std.Json(omit_empty: true) updatedAt: Option<i32>,
+    @std.Json(omit_empty: true) lastVerifiedAt: Option<i32>,
+    @std.Json(omit_empty: true) managedBy: Option<str>,
+}
+
+priv fn signal_aliases(items: Option<Vec<str>>) -> Option<Vec<str>> {
+    let .Some(names) = items else { return .None }
+    .Some(event_names(names, .Stored))
+}
+
+fn no_signal_stream() -> Refusal { not_found("No SSF stream registered for client") }
+
+priv fn show_stream(client: plasma.Client, status: u16) -> aorta.Reply fails { Refusal } {
+    let stream = signal_stream(client) ?? fail no_signal_stream()
+    if move stream.delivery.take() is .Some(d) {
+        d.authorization_header = .None
+        stream.delivery = .Some(move d)
+    }
+    aorta.Reply.json(status, ReceiverStream {
+        streamId: stream.stream_id ?? fail no_signal_stream(), description: stream.description.take(),
+        status: signal_attribute(client, "stream.status") ?? "enabled", statusReason: signal_attribute(client, "stream.statusReason"),
+        audience: stream.aud.take(), delivery: stream.delivery.take(), eventsSupported: signal_aliases(stream.events_supported),
+        eventsRequested: signal_aliases(stream.events_requested), eventsDelivered: signal_aliases(stream.events_delivered),
+        createdAt: signal_number(client, "stream.createdAt"), updatedAt: signal_number(client, "stream.updatedAt"),
+        lastVerifiedAt: signal_number(client, "stream.lastVerifiedAt"), managedBy: signal_attribute(client, "stream.managedBy"),
+    })
+}
+
+fn signal_problem(message: str, code: str = "invalid_request", status: u16 = 400) -> Refusal {
+    .Thrown(aorta.Fault { status, error: code.clone(), description: .Some(message.clone()) })
+}
+
+priv fn signal_target(mut t: Turn, manage: bool) -> plasma.Client needs { sql.Db } fails { Refusal, sql.Error, lymph.Undecided } {
+    let client = marrow.client.find_by_client_id(t.realm_id(), t.slot("clientId"))? ?? fail not_found("Client not found")
+    let rights = t.ward.client(client.id)?
+    if t.door.act == .EmitSignal && !rights.manage { allow_emitter(t, client)? }
+    t.allow(if manage { rights.manage || t.door.act == .EmitSignal } else { rights.view })?
+    move client
+}
+
+fn inspect_signal(mut t: Turn) -> aorta.Reply needs { Tools } fails { Refusal, aorta.Fault, sql.Error, lymph.Undecided } {
+    if t.door.act == .SignalConfig { return signal_defaults(t.stay.visit.providers().signals) }
+    if t.door.act == .SignalStats { return signal_stats(t.realm_id(), .None)? }
+    let client = signal_target(mut t, t.door.act == .VerifySignalStream)?
+    match t.door.act {
+        .GetSignalStream => show_stream(client, 200)?,
+        .CheckSignalSubject => admin_subject(t, client)?,
+        .GetPendingSignal => pending_signal(t, client)?,
+        .ClientSignalStats => signal_stats(t.realm_id(), client.id)?,
+        .VerifySignalStream => {
+            let stream = signal_attribute(client, "stream.id") ?? fail no_signal_stream()
+            let _ = verify_signal(t.stay, client, SignalVerification { stream_id: .Some(move stream) }, true)?
+            aorta.Reply.empty(204)
+        },
+        _ => fail broken(),
+    }
+}
+
+priv fn patch_stream(client: plasma.Client, move sent: SignalStream, mut changes: std.BTreeMap<str, Option<str>>, config: aorta.Signals) needs { std.sys.Clock } fails { Refusal } {
+    let stream = signal_stream(client) ?? fail no_signal_stream()
+    if sent.description.is_some() { stream.description = sent.description.take() }
+    if sent.events_requested.is_some() {
+        let requested = event_names(sent.events_requested ?? [], .Wire)
+        let supported = receiver_events(client, config)
+        stream.events_delivered = .Some([item.clone() for item in requested if supported.contains(item)])
+        stream.events_requested = .Some(move requested)
+    }
+    if sent.events_delivered.is_some() { stream.events_delivered = sent.events_delivered.take() }
+    check_stream_size(stream) catch { e => fail Refusal.Thrown(e) }
+    let saved = stream_changes(stream)
+    for key in ["description", "eventsRequested", "eventsDelivered"] {
+        let name = "ssf.stream.$key"
+        changes.insert(name.clone(), saved.remove(name) ?? .None)
+    }
+    changes.insert("ssf.stream.updatedAt", .Some("${wall_ms() / 1000}"))
+}
+
+/// Resolve the push target and prepare signing keys before opening a write transaction.
+fn prepare_admin_stream(mut t: Turn) needs { Tools } fails { Refusal, sql.Error, lymph.Undecided, aorta.Fault } {
+    let client = signal_target(mut t, true)?
+    let sent = std.json.decode<SignalStream>(t.raw()?) ?? fail signal_problem("Invalid stream configuration", "stream_error")
+    let changes = std.BTreeMap.new<str, Option<str>>()
+    let _ = prepare_stream(t.stay, client, .Post, signal_stream(client), move sent, mut changes, true)?
+    t.prepared = .Stream { client: move client, changes: move changes }
+}
+
+fn administer_signal(mut t: Turn) -> aorta.Reply needs { Tools } fails { Refusal, sql.Error, lymph.Undecided } {
+    if t.door.act is .DeleteSignals | .ClearSignals { return delete_signals(mut t, .None)? }
+    let client = signal_target(mut t, true)?
+    let id = client.id.clone() ?? fail broken()
+    if t.door.act is .DeleteClientSignals | .ClearClientSignals { return delete_signals(mut t, .Some(id))? }
+    if t.door.act is .AddSignalSubject | .RemoveSignalSubject | .IgnoreSignalSubject { return admin_subject(t, client)? }
+    let stream = signal_attribute(client, "stream.id")
+    if stream is .Some(own) && !marrow.signal.lock_stream(id, own)? { fail no_signal_stream() }
+    if t.door.act == .EmitSignal { return emit_signal(mut t, client)? }
+    let changes = std.BTreeMap.new<str, Option<str>>()
+    let reply = match t.door.act {
+        .SetSignalStatus => {
+            let sent = std.json.decode<SignalStatus>(t.raw()?) ?? SignalStatus {}
+            if (sent.status ?? "").trim().is_empty() { fail signal_problem("status is required") }
+            sent.stream_id = .Some(stream ?? fail no_signal_stream())
+            if (sent.reason ?? "").trim().is_empty() { sent.reason = .Some("Transmitter status override") }
+            let updated = change_status(client, move sent, mut changes) catch { e => fail Refusal.Thrown(e) }
+            aorta.Reply.json(200, updated)
+        },
+        .DeleteSignalStream => {
+            if stream.is_none() { fail no_signal_stream() }
+            manage_stream(t.stay, client, .None, mut changes) catch { e => fail Refusal.Thrown(e) }
+        },
+        .CreateSignalStream => {
+            let .Stream { client: previous, changes: prepared } = std.mem.replace(mut t.prepared, .Nothing) else { fail broken() }
+            if previous.id != client.id || previous.attributes != client.attributes || previous.enabled != client.enabled { fail signal_problem("Receiver settings changed", "stream_error", 409) }
+            changes = move prepared
+            aorta.Reply.empty(201)
+        },
+        .PatchSignalStream => {
+            let sent = std.json.decode<SignalStream>(t.raw()?) ?? fail signal_problem("Invalid stream update: request body is required", "stream_error")
+            patch_stream(client, move sent, mut changes, t.stay.visit.providers().signals)?
+            aorta.Reply.empty(200)
+        },
+        _ => fail broken(),
+    }
+    if changes.is_empty() { return move reply }
+    if t.door.act is .PatchSignalStream | .SetSignalStatus { align_stream(t.stay, client, changes)? }
+    marrow.client.update(t.realm_id(), id, plasma.Client { attributes: .Some(move changes) }) catch {
+        marrow.client.Unsupported { .. } => fail broken(), e => fail e,
+    }
+    if t.door.act is .DeleteSignalStream | .SetSignalStatus { return move reply }
+    let saved = marrow.client.find(t.realm_id(), id)? ?? fail broken()
+    if t.door.act == .CreateSignalStream { schedule_verification(t.stay, saved, signal_attribute(saved, "stream.id") ?? fail broken())? }
+    show_stream(saved, if t.door.act == .CreateSignalStream { 201 } else { 200 })?
+}
