@@ -34,7 +34,7 @@ Three more files plan the work:
   - `disabled`: supported, but off until someone turns it on.
   - `deprecated`: still works, but Keycloak plans to remove it.
 - **Package** is the owner in Hemlock.
-- **Status** starts as `missing` for every row that Hemlock has to do. It becomes `done` when the item works like Keycloak and has a test. `partial` says that a part works, and the row or the work notes say which. 184 rows have `n/a`, because they have no meaning in Hemlock: 133 options and commands, 24 providers, 16 pages, scripts and themes, 3 rows about federation, 3 about SAML, 2 about OpenID Connect, 2 endpoints and request rules, and 1 default. Each row gives its reason, or [decisions.md](decisions.md#rows-that-do-not-apply) does. The customer can change that.
+- **Status** starts as `missing` for every row that Hemlock has to do. It becomes `done` when the item works like Keycloak and has a test. `partial` says that a part works, and the row or the work notes say which. 187 rows have `n/a`, because they have no meaning in Hemlock: 132 options and commands, 24 providers, 16 pages, scripts and themes, 3 rows about federation, 3 about SAML, 3 about the operator, 2 about OpenID Connect, 2 endpoints and request rules, 1 feature and 1 default. Each row gives its reason, or [decisions.md](decisions.md#rows-that-do-not-apply) does. The customer can change that.
 
 A row that says `missing` tells nothing about the current code. Someone may have written it already without comparing it with the row. Some rows stay `missing` because Blood cannot do them today. They say why.
 
