@@ -128,6 +128,7 @@ shot wallet-rtl
 call Network.clearBrowserCookies
 await_text 'QR code is no longer valid'
 jq -e 'any(.result.nodes[]; .role.value == "status" and any(.properties[]; .name == "live" and .value.value == "polite"))' <<<"$reply" >/dev/null
+jq -e 'any(.result.nodes[]; .role.value == "link" and .name.value == "Open wallet app" and .ignored != true) | not' <<<"$reply" >/dev/null
 tab_to '^link.*انقر هنا'
 shot wallet-expired
 call Emulation.setScriptExecutionDisabled '{"value":true}'
