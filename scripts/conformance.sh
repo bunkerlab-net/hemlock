@@ -39,6 +39,7 @@ case " $* " in
     *" --only legacy exchange "* | *" --only=legacy exchange "*) features=token-exchange:v1,admin-fine-grained-authz:v1 ;;
     *" --only resource indicators"* | *" --only=resource indicators"*) features=resource-indicators ;;
     *" --only metadata documents"* | *" --only=metadata documents"*) features=cimd,resource-indicators ;;
+    *" --only identity assertions"* | *" --only=identity assertions"*) features=${ASSAY_FEATURES:-identity-assertion-jwt} ;;
     *" --only Docker registry "*) features=docker ;;
 esac
 feature_flags=()
