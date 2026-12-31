@@ -18,7 +18,8 @@ case "${1:-}" in
         if [ -x /usr/bin/clang ]; then export BLOOD_CC=/usr/bin/clang; fi
         cd console
         blood pkg fetch
-        git diff --exit-code package.lock
+        # In a commit hook of a linked worktree, Git takes the current folder for the root.
+        git -C .. diff --exit-code -- console/package.lock
         blood check
         blood test account
         blood test office
