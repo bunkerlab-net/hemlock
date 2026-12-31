@@ -13,6 +13,10 @@ out=packages/serum/src/providers.blood
 user=${ASSAY_ADMIN_USER:-admin} password=${ASSAY_ADMIN_PASSWORD:-admin}
 realm=record-providers
 name=
+features=instagram-broker,spiffe,docker
+if [[ ${1:-} == --credentials ]]; then
+    features=oid4vc-vci,oid4vc-vci-rest-credential-offer,oid4vc-vci-preauth-code,oid4vc-mdoc
+fi
 work=$(mktemp -d)
 
 cleanup() {
@@ -28,7 +32,7 @@ if [ -z "$url" ]; then
     # The container's own time limit removes it if this script is killed.
     docker run --detach --rm --name "$name" --memory 1g --publish 127.0.0.1::8080 \
         --env KC_BOOTSTRAP_ADMIN_USERNAME="$user" --env KC_BOOTSTRAP_ADMIN_PASSWORD="$password" \
-        --entrypoint timeout "$image" 600 /opt/keycloak/bin/kc.sh start --db=dev-file --http-enabled=true --hostname-strict=false --features=instagram-broker,spiffe,docker > /dev/null
+        --entrypoint timeout "$image" 600 /opt/keycloak/bin/kc.sh start --db=dev-file --http-enabled=true --hostname-strict=false --features="$features" > /dev/null
     url="http://$(docker port "$name" 8080)"
     tries=0
     until curl --fail --silent --max-time 2 --output /dev/null "$url/realms/master"; do
@@ -43,6 +47,27 @@ fi
 
 token=$(curl --fail --silent --show-error "$url/realms/master/protocol/openid-connect/token" \
     --data grant_type=password --data client_id=admin-cli --data-urlencode "username=$user" --data-urlencode "password=$password" | jq --raw-output .access_token)
+
+if [[ ${1:-} == --credentials ]]; then
+    curl --fail --silent --show-error "$url/admin/serverinfo" --header "Authorization: Bearer $token" > "$work/info.json"
+    {
+        echo '/// Credential mappers from scripts/record-providers.sh --credentials.'
+        echo 'namespace serum'
+        for part in protocolMapperTypes builtinProtocolMappers; do
+            jq --raw-output --arg part "$part" '.[$part].oid4vc[] | del(..| nulls) | tojson' "$work/info.json" > "$work/mappers"
+            table=CREDENTIAL_MAPPERS
+            if [[ $part == builtinProtocolMappers ]]; then table=CREDENTIAL_BUILTINS; fi
+            echo
+            echo "const $table: [str; $(wc -l < "$work/mappers")] = ["
+            jq --raw-input --raw-output '"    r#\"" + gsub("\\bKeycloak\\b"; "Hemlock") + "\"#,"' "$work/mappers"
+            echo ']'
+        done
+        echo
+        jq -r 'first(.componentTypes[][] | select(.id == "allowed-protocol-mappers") | .properties[] | select(.name == "allowed-protocol-mapper-types") | .options) |
+            "const ISSUER_MAPPER_OPTIONS: [str; \(length)] = [", (.[] | "    \(tojson),"), "]"' "$work/info.json"
+    } > packages/serum/src/credential_inventory.blood
+    exit 0
+fi
 
 # admin METHOD PATH [JSON]. It has to succeed.
 admin() {
