@@ -1,0 +1,127 @@
+namespace serum
+
+@derive(Eq)
+enum SignalSubject { User(str), Organization(str) }
+
+fn subject_text(subject: std.json.Value, name: str) -> Option<str> {
+    if subject.get_view(name) is .Some(.Str { value }) && !value.is_empty() { .Some(value.clone()) } else { .None }
+}
+
+priv fn subject_format(subject: std.json.Value) -> str {
+    (subject_text(subject, "format") ?? subject_text(subject, "subject_type") ?? "").replace("-", "_")
+}
+
+priv fn tenant_subject(stay: hilum.Stay, tenant: std.json.Value) -> Option<SignalSubject> needs { sql.Db, aorta.Genome } fails { sql.Error } {
+    if !aorta.Genome.is_on(.Organization) || stay.realm().organizations_enabled != .Some(true) { return .None }
+    let realm = stay.estate.id
+    let org = match subject_format(tenant) {
+        "opaque" => marrow.organization.find(realm, subject_text(tenant, "id") ?? return .None)?,
+        "iss_sub" if subject_text(tenant, "iss") == .Some(stay.issuer()) => marrow.organization.find(realm, subject_text(tenant, "sub") ?? return .None)?,
+        "email" => {
+            let value = subject_text(tenant, "email") ?? return .None
+            let by_domain = marrow.organization.find_by_domain(realm, value)?
+            if by_domain.is_some() { move by_domain } else { marrow.organization.find_by_alias(realm, value)? }
+        },
+        "uri" => {
+            let uri = subject_text(tenant, "uri") ?? return .None
+            let alias = "urn:keycloak:org:alias:"
+            let id = "urn:keycloak:org:id:"
+            if uri.starts_with(alias) { marrow.organization.find_by_alias(realm, uri[alias.len()..])? }
+            else if uri.starts_with(id) { marrow.organization.find(realm, uri[id.len()..])? }
+            else { return .None }
+        },
+        _ => return .None,
+    }
+    let .Some(own) = move org else { return .None }
+    .Some(.Organization(own.id ?? return .None))
+}
+
+priv fn signal_user(stay: hilum.Stay, plan: phenotype.plan.Plan, subject: std.json.Value) -> Option<SignalSubject> needs { sql.Db, phenotype.kin.Kin, std.sys.Clock } fails { sql.Error, phenotype.kin.Away } {
+    let realm = stay.estate.id
+    let found = match subject_format(subject) {
+        "email" => {
+            let users = phenotype.kin.find_by_email(plan, subject_text(subject, "email") ?? return .None)?
+            if users.len() != 1 { return .None }
+            users.pop() ?? return .None
+        },
+        "opaque" => phenotype.kin.find(plan, subject_text(subject, "id") ?? return .None, wall_ms())? ?? return .None,
+        "iss_sub" => {
+            let iss = subject_text(subject, "iss") ?? return .None
+            let sub = subject_text(subject, "sub") ?? return .None
+            if iss == stay.issuer() { phenotype.kin.find(plan, sub, wall_ms())? ?? return .None } else {
+                let alias = for provider in marrow.broker.list(realm, "", marrow.Page.all())? {
+                    if setting(provider.config, "issuer") == iss { break provider.alias.clone() }
+                } else { Option<str>.None }
+                marrow.user.find_by_identity(realm, alias ?? return .None, sub)? ?? return .None
+            }
+        },
+        _ => return .None,
+    }
+    if phenotype.kin.store_of(plan, found) is .Some(store) && phenotype.kin.setting(store.component, "editMode") == .Some("READ_ONLY") && phenotype.kin.setting(store.component, "importEnabled") == .Some("false") { return .None }
+    .Some(.User(found.id ?? return .None))
+}
+
+fn resolve_signal_subject(stay: hilum.Stay, subject: std.json.Value) -> Option<SignalSubject> needs { Tools } fails { sql.Error, aorta.Fault } {
+    if subject_format(subject) == "complex" {
+        if subject.get_view("user") is .Some(user) && !user.is_null() { return resolve_signal_user(stay, user)? }
+        if subject.get_view("tenant") is .Some(tenant) { return tenant_subject(stay, tenant)? }
+        return .None
+    }
+    resolve_signal_user(stay, subject)?
+}
+
+priv fn resolve_signal_user(stay: hilum.Stay, subject: std.json.Value) -> Option<SignalSubject> needs { Tools } fails { sql.Error, aorta.Fault } {
+    let rules = antigen.open(stay.realm(), stay.estate.version, stay.visit.providers()) catch { _ => fail aorta.Fault.internal() }
+    defer std.sync.Shared.release(move rules)
+    let plan = std.sync.Shared.with(rules, { own => own.profile.clone() })
+    signal_user(stay, plan, subject) catch {
+        phenotype.kin.Away {} => fail aorta.Fault.of_status(503), problem => fail problem,
+    }
+}
+
+@derive(Copy, Eq)
+enum Notification { Add, Withdraw }
+
+priv fn notify(mut attrs: std.BTreeMap<str, Vec<str>>, client: str, operation: Notification, now: i64) {
+    let name = "ssf.notify.$client"
+    let stamp = "ssf.notifyRemovedAt.$client"
+    if operation == .Add {
+        attrs.insert(move name, ["true"])
+        let _ = attrs.remove(stamp)
+    } else {
+        let _ = attrs.remove(name)
+        if attrs.get_view(stamp) is .Some(values) && values.get_view(0) is .Some(raw) && (std.num.parse_i64(raw) ?? 0) > now - 300 { return }
+        attrs.insert(move stamp, ["$now"])
+    }
+}
+
+fn notify_subject(realm: str, subject: SignalSubject, client: str, operation: Notification) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = wall_ms() / 1000
+    match subject {
+        .User(id) => {
+            let current = marrow.user.lock(realm, id)? ?? return
+            let attrs = current.attributes.take() ?? std.BTreeMap.new()
+            notify(mut attrs, client, operation, now)
+            marrow.user.update(realm, id, plasma.User { attributes: .Some(move attrs) })?
+        },
+        .Organization(id) => {
+            let org = marrow.organization.find(realm, id)? ?? return
+            let attrs = org.attributes.take() ?? std.BTreeMap.new()
+            notify(mut attrs, client, operation, now)
+            org.attributes = .Some(move attrs)
+            org.domains = .None
+            marrow.organization.update(realm, id, org)?
+        },
+    }
+}
+
+/// Missing streams, unknown subjects, read-only stores and unsupported identifiers all answer alike.
+fn subject_change(stay: hilum.Stay, client: plasma.Client) -> Option<SignalSubject> needs { Tools } fails { sql.Error, aorta.Fault } {
+    let data = std.json.Value.parse_bytes(stay.visit.request.body_bytes()) ?? fail aorta.Fault.bad_request("Cannot parse the JSON")
+    let missing = aorta.Fault { status: 400, error: "invalid_request", description: .Some("stream_id and subject are required") }
+    let .Some(.Str { value }) = data.get_view("stream_id") else { fail missing }
+    let .Some(subject) = data.get_view("subject") else { fail missing }
+    if subject.is_null() { fail missing }
+    if signal_attribute(client, "stream.id") != .Some(value.clone()) { return .None }
+    resolve_signal_subject(stay, subject)?
+}

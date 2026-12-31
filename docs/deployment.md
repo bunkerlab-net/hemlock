@@ -255,6 +255,24 @@ Port 8443 of Hemlock asks for no certificates, so this needs a proxy ([CONF-13](
 
 A client with OpenID Connect CIBA names a user, and that user agrees on a phone. Hemlock doesn't reach phones itself. It calls a server of yours, the authentication channel. Set its address in `HEMLOCK_SPI_CIBA_AUTH_CHANNEL__CIBA_HTTP_AUTH_CHANNEL__HTTP_AUTHENTICATION_CHANNEL_URI`. It gets the same call as from Keycloak, answers with status 201, and reports what the user said to `/realms/{realm}/protocol/openid-connect/ext/ciba/auth/callback`. Use HTTPS, because each call has a token that can answer for the user.
 
+### Publish Shared Signals Framework metadata
+
+Set `HEMLOCK_FEATURES=ssf`. In each realm that sends security events, set the realm attribute `ssf.transmitterEnabled` to `true`. Receivers can then read `/realms/REALM/.well-known/ssf-configuration` or `/.well-known/ssf-configuration/realms/REALM`. To publish the older document at `/realms/REALM/.well-known/sse-configuration` too, set `HEMLOCK_SPI_WELL_KNOWN__SSE_CONFIGURATION__ENABLED=true`.
+
+The following settings have the prefix `HEMLOCK_SPI_SSF_TRANSMITTER__DEFAULT__`:
+
+| Setting | Default | Purpose |
+|---|---|---|
+| `SSE_CAEP_ENABLED` | `true` | Allow the older RISC delivery methods. |
+| `SUBJECT_MANAGEMENT_ENABLED` | `true` | Let receivers add and remove subjects. |
+| `DEFAULT_SUBJECTS` | `NONE` | Notify a receiver only about subjects it subscribes to. Use `ALL` to include subjects by default. |
+| `CRITICAL_SUBJECT_MEMBERS` | `user` | List the required members of a complex subject, separated by commas. |
+| `SUPPORTED_EVENTS` | All five account and session events | List supported event aliases or URIs, separated by commas. |
+| `MIN_VERIFICATION_INTERVAL_SECONDS` | `60` | Minimum time between verification requests. |
+| `ALLOW_INSECURE_PUSH_TARGETS` | `false` | Permit HTTP and private addresses for closed networks. The receiver's `ssf.validPushUrls` list still applies. |
+
+Set `ssf.enabled` to `true` on the client. Use its service account to request `ssf.read` for reading streams or `ssf.manage` for creating, changing and deleting streams and subscriptions. You can require an additional realm role or `client.role` with `ssf.requiredRole`. To accept user tokens too, set `ssf.requireServiceAccount` to `false`. For push, set `ssf.validPushUrls` to permitted HTTPS URLs separated by `##`. An entry ending in `/*` covers paths below it.
+
 ### Serve HTTPS without a gateway
 
 Set `HEMLOCK_HTTPS_CERTIFICATE_FILE` and `HEMLOCK_HTTPS_CERTIFICATE_KEY_FILE` to open port 8443 with TLS 1.3. The first certificate must be the one of the server, and not of a certificate authority. Restart Hemlock when the certificate changes. The TLS code hasn't been audited, so prefer a gateway.

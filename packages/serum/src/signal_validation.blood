@@ -1,0 +1,106 @@
+namespace serum
+
+fn stream_error(message: str, status: u16 = 400) -> aorta.Fault {
+    aorta.Fault { status, error: "stream_error", description: .Some(message.clone()) }
+}
+
+fn invalid_stream(reason: str) -> aorta.Fault { stream_error("Invalid stream configuration: $reason") }
+
+priv fn at_most_units(value: Option<str>, field: str, max: u64) fails { aorta.Fault } {
+    if value is .Some(text) && plasma.java.length(text) > max { fail invalid_stream("$field exceeds $max characters") }
+}
+
+fn check_stream_size(stream: SignalStream) fails { aorta.Fault } {
+    at_most_units(stream.description, "description", 255)?
+    if stream.events_requested is .Some(items) {
+        if items.len() > 32 { fail invalid_stream("events_requested exceeds 32 entries") }
+        for item in items { if plasma.java.length(item) > 256 { fail invalid_stream("events_requested entry exceeds 256 characters") } }
+    }
+    let .Some(delivery) = stream.delivery else { return }
+    at_most_units(delivery.endpoint_url, "delivery.endpoint_url", 512)?
+    at_most_units(delivery.authorization_header, "delivery.authorization_header", 1024)?
+    if delivery.authorization_header is .Some(header) {
+        if header.contains("\u{24}{vault.") { fail invalid_stream("delivery.authorization_header must not contain a vault expression") }
+        if header.contains("\r") || header.contains("\n") { fail invalid_stream("invalid delivery.authorization_header") }
+    }
+    if delivery.additional_parameters is .Some(params) {
+        let .Object { keys, values } = params else { fail invalid_stream("delivery.additional_parameters must be an object") }
+        if keys.len() > 8 { fail invalid_stream("delivery.additional_parameters exceeds 8 entries") }
+        for i in 0..keys.len() {
+            if plasma.java.length(keys[i]) > 64 { fail invalid_stream("delivery.additional_parameters key exceeds 64 characters") }
+            if plasma.java.length(values[i].as_str() ?? values[i].encode()) > 256 { fail invalid_stream("delivery.additional_parameters value for key '${keys[i]}' exceeds 256 characters") }
+        }
+    }
+}
+
+priv fn web_scheme(value: str) -> bool { value == "https" || value == "http" }
+
+/// Never expand a wildcard in an authority. `https://host*` covers that host's paths only.
+fn allowed_push(url: str, configured: str) fails { aorta.Fault } {
+    let present = false
+    let usable = false
+    for raw in configured.split("##") {
+        let entry = raw.trim()
+        if entry.is_empty() { continue }
+        present = true
+        let wide = entry.ends_with("*")
+        let prefix = if wide { entry[..entry.len() - 1].clone() } else { entry.clone() }
+        let parsed = phenotype.uri.parse(prefix) catch { phenotype.uri.Bad { .. } => continue }
+        if !web_scheme((parsed.scheme ?? "").ascii_lower_str()) || is_blank(parsed.host) { continue }
+        usable = true
+        if !wide || entry.contains("?") { if entry == url { return }; continue }
+        let stop = url.find("?") ?? url.find("#") ?? url.len()
+        let address = url[..stop].clone()
+        if is_blank(parsed.path) && prefix != address && !address.starts_with("$prefix/") { continue }
+        if address.starts_with(prefix) || prefix == "$address/" { return }
+    }
+    if !present { fail stream_error("delivery method 'push' requires the receiver client to declare ssf.validPushUrls") }
+    if !usable { fail stream_error("delivery method 'push' requires at least one usable ssf.validPushUrls entry (bare '*' entries are not honoured)") }
+    fail stream_error("delivery.endpoint_url is not in the receiver client's ssf.validPushUrls")
+}
+
+priv fn check_push(url: str, receiver: plasma.Client, insecure: bool) needs { cannula.Cannula } fails { aorta.Fault } {
+    let parsed = phenotype.uri.parse(url) catch { _ => fail invalid_stream("delivery.endpoint_url is not a valid URI") }
+    let scheme = parsed.scheme ?? fail invalid_stream("delivery.endpoint_url must be absolute")
+    if !web_scheme(scheme.ascii_lower_str()) { fail invalid_stream("delivery.endpoint_url must use http or https") }
+    let host = parsed.host ?? fail invalid_stream("delivery.endpoint_url must include a host")
+    allowed_push(url, setting(receiver.attributes, "ssf.validPushUrls"))?
+    if insecure { return }
+    if scheme.ascii_lower_str() != "https" { fail stream_error("delivery.endpoint_url must use https; set the allow-insecure-push-targets SPI option to permit http for closed-network deployments") }
+    // The courier checks again on the addresses it actually uses, including when lookup failed here.
+    let addresses = if http.parse_ip(host).is_some() { [host.clone()].to_vec() } else {
+        cannula.Cannula.find(host, 1000) catch {
+            cannula.Fault.NoAddress { .. } | cannula.Fault.TimedOut { .. } => return,
+            _ => fail stream_error("delivery.endpoint_url host lookup failed"),
+        }
+    }
+    for address in addresses {
+        if http.is_private(address) { fail stream_error("delivery.endpoint_url resolves to a non-routable, loopback, link-local, or private-network address ($address); set the allow-insecure-push-targets SPI option to permit this for closed-network deployments") }
+    }
+}
+
+priv fn check_family(receiver: plasma.Client, requested: str) fails { aorta.Fault } {
+    let raw = signal_attribute(receiver, "allowedDeliveryMethods") ?? return
+    if raw.trim().is_empty() { return }
+    let allowed: Vec<str> = []
+    for token in raw.split("##") {
+        let family = token.trim().ascii_lower_str()
+        if (family == "push" || family == "poll") && !allowed.contains(family) { allowed.push(move family) }
+    }
+    if allowed.is_empty() { fail invalid_stream("ssf.allowedDeliveryMethods is configured but contains no recognised delivery family (expected push and/or poll)") }
+    if !allowed.contains(requested) { fail invalid_stream("delivery method '$requested' is not allowed for this receiver (ssf.allowedDeliveryMethods = [${std.text.join(allowed, ", ")}])") }
+}
+
+fn poll_method(method: str) -> bool { method == aorta.SIGNAL_POLL || method == aorta.RISC_POLL }
+
+fn check_delivery(stream: SignalStream, receiver: plasma.Client, config: aorta.Signals) needs { cannula.Cannula } fails { aorta.Fault } {
+    let .Some(delivery) = stream.delivery else { fail invalid_stream("missing delivery configuration") }
+    let method = delivery.method ?? fail invalid_stream("missing delivery method")
+    if !config.legacy_delivery && (method == aorta.RISC_PUSH || method == aorta.RISC_POLL) { fail invalid_stream("SSE CAEP delivery methods are disabled on this transmitter") }
+    if poll_method(method) { check_family(receiver, "poll")? }
+    else if method == aorta.SIGNAL_PUSH || method == aorta.RISC_PUSH {
+        check_family(receiver, "push")?
+        check_push(delivery.endpoint_url ?? fail invalid_stream("missing delivery endpoint push URL"), receiver, config.insecure_targets)?
+    } else { fail invalid_stream("unsupported delivery method") }
+    check_stream_size(stream)?
+}

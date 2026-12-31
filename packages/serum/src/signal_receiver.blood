@@ -1,0 +1,203 @@
+namespace serum
+
+pub fn describe_signals(mut atlas: aorta.Atlas) { let _ = SignalStream.describe(mut atlas) }
+
+fn signal_role(claims: std.json.Value, role: str) -> bool {
+    let name = role.clone()
+    let access: std.json.Value = if (try role.find(".")) is .Ok(dot) && dot > 0 && dot + 1 < role.len() {
+        name = role[dot + 1..].clone()
+        let .Some(clients) = claims.get_view("resource_access") else { return false }
+        clients.get(role[..dot]) ?? return false
+    } else { claims.get("realm_access") ?? return false }
+    let .Some(.List { items }) = access.get_view("roles") else { return false }
+    for i in 0..items.len() { if items[i] is .Str { value } && value == name { return true } }
+    false
+}
+
+priv fn can_receive(guest: Guest, client: plasma.Client, scope: str) -> bool {
+    if client.enabled != .Some(true) || !signal_flag(client, "enabled") { return false }
+    if signal_flag(client, "requireServiceAccount", true) && (client.service_accounts_enabled != .Some(true) || guest.login.bearer.user.service_account_client_id != client.client_id) { return false }
+    if signal_attribute(client, "requiredRole") is .Some(role) && !role.trim().is_empty() && !signal_role(guest.claims, role) { return false }
+    let .Some(scopes) = guest.claims.get_view("scope") else { return false }
+    (scopes.as_str() ?? "").split(" ").contains(scope)
+}
+
+/// SSF uses a token of the receiver's own realm, not the admin API audience.
+pub fn receive_signal(stay: hilum.Stay) -> aorta.Reply needs { Tools } fails { aorta.Fault } {
+    if !vein.signboard.transmits(stay.realm()) { fail aorta.Fault.not_found() }
+    let subjects = stay.visit.route >= 6
+    if subjects && !stay.visit.providers().signals.subjects { fail aorta.Fault.not_found() }
+    let brought = vein.proof.brought_by(stay.visit) ?? fail aorta.Fault.of_status(401)
+    let guest = greet(stay, brought, false)?
+    let realm = stay.estate.id
+    let id = guest.client.id ?? fail aorta.Fault.of_status(401)
+    let .Some(client) = (marrow.client.find(realm, id) catch { e => fail hilum.trouble(stay.visit, e) }) else { fail aorta.Fault.of_status(401) }
+    let reply = receiver_request(stay, guest, client, subjects) catch { fault => aorta.Reply.of_fault(fault) }
+    // Subject acknowledgements are literal JSON. Only serialized representations carry a charset.
+    if reply.media == "application/json" && (!subjects || reply.status >= 400) { reply.media = "application/json;charset=UTF-8" }
+    stay.guarded(reply.with_header("Cache-Control", "no-cache"))
+}
+
+priv fn receiver_request(stay: hilum.Stay, guest: Guest, client: plasma.Client, subjects: bool) -> aorta.Reply needs { Tools } fails { aorta.Fault } {
+    let method = stay.visit.request.method()
+    if !can_receive(guest, client, if method == .Get { "ssf.read" } else { "ssf.manage" }) { return aorta.Reply.empty(401) }
+    let changes = std.BTreeMap.new<str, Option<str>>()
+    let now = wall_ms() / 1000
+    if signal_number(client, "stream.lastActivityTimeslot").unwrap_or(0).to_i64() <= now - 300 {
+        changes.insert("ssf.stream.lastActivityTimeslot", .Some("$now"))
+    }
+    let subject: Option<SignalSubject> = .None
+    let reply = if subjects {
+        subject = subject_change(stay, client) catch {
+            aorta.Fault { status, error, description } => fail aorta.Fault { status, error, description },
+            e => fail hilum.trouble(stay.visit, e),
+        }
+        if stay.visit.route == 6 {
+            let added = aorta.Reply.text(200, "{}")
+            added.media = "application/json"
+            move added
+        } else { aorta.Reply.empty(204) }
+    } else { manage_stream(stay, client, mut changes)? }
+    if changes.len() > 0 || subject.is_some() {
+        save_receiver(stay, client, move changes, subject) catch {
+            aorta.Fault { status, error, description } => fail aorta.Fault { status, error, description },
+            e => fail hilum.trouble(stay.visit, e),
+        }
+    }
+    move reply
+}
+
+/// Do not hold the realm lock during DNS. After taking it, reject an edit based on stale receiver settings.
+priv fn save_receiver(stay: hilum.Stay, client: plasma.Client, move changes: std.BTreeMap<str, Option<str>>, subject: Option<SignalSubject>) needs { Tools } fails { sql.Error, aorta.Fault } {
+    stay.transact({ mut diary =>
+        provide { sql.InTx(diary.tx()) } {
+            let realm = stay.estate.id
+            let id = client.id ?? fail aorta.Fault.not_found()
+            marrow.realm.touch(realm)?
+            let fresh = marrow.client.find(realm, id)? ?? fail aorta.Fault.not_found()
+            if fresh.client_id != client.client_id || fresh.enabled != client.enabled || fresh.attributes != client.attributes || fresh.service_accounts_enabled != client.service_accounts_enabled {
+                fail stream_error("Receiver settings changed", 409)
+            }
+            if subject is .Some(own) {
+                notify_subject(realm, own, client.client_id ?? "", if stay.visit.route == 6 { .Add } else { .Withdraw })?
+            }
+            if changes.is_empty() { return }
+            marrow.client.update(realm, id, plasma.Client { attributes: .Some(move changes) }) catch {
+                marrow.client.Unsupported { .. } => fail aorta.Fault.internal(), e => fail e,
+            }
+        }
+    })?
+}
+
+fn read_signal(raw: str) -> SignalStream fails { aorta.Fault } {
+    if raw.len() > 65_536 { fail aorta.Fault.of_status(413) }
+    let stream = std.json.decode<SignalStream>(raw) catch { _ => fail aorta.Fault.bad_request("Cannot parse the JSON") }
+    check_stream_size(stream)?
+    stream
+}
+
+priv fn requested_id(visit: aorta.Visit) -> Option<str> {
+    for (name, value) in visit.query() { if name == "stream_id" { return .Some(value.clone()) } }
+    .None
+}
+
+priv fn manage_stream(stay: hilum.Stay, client: plasma.Client, mut changes: std.BTreeMap<str, Option<str>>) -> aorta.Reply needs { Tools } fails { aorta.Fault } {
+    let method = stay.visit.request.method()
+    let current = signal_stream(client)
+    if method == .Get {
+        if requested_id(stay.visit) is .Some(id) {
+            if current is .Some(stream) && stream.stream_id == .Some(id) { return aorta.Reply.json(200, stream) }
+            return aorta.Reply.empty(404)
+        }
+        let streams: Vec<SignalStream> = []
+        if move current is .Some(stream) { streams.push(move stream) }
+        return aorta.Reply.json(200, streams)
+    }
+    if method == .Delete {
+        let id = requested_id(stay.visit) ?? signal_attribute(client, "stream.id") ?? fail stream_error("Stream ID is required")
+        if !(current is .Some(stream) && stream.stream_id == .Some(id)) { return aorta.Reply.empty(404) }
+        let remove = stream_changes(SignalStream {})
+        for key in move remove.keys_cloned() { changes.insert(move key, .None) }
+        for name in ["status", "statusReason", "createdAt", "updatedAt", "managedBy"] { changes.insert("ssf.stream.$name", .None) }
+        return aorta.Reply.empty(204)
+    }
+    let media = stay.visit.media()
+    if !media.is_empty() && !aorta.is_media(media, "application/json") { fail aorta.Fault.of_status(415) }
+    let raw = std.bytes.to_str(stay.visit.request.body_bytes()) ?? fail aorta.Fault.of_status(400)
+    let sent = read_signal(raw)?
+    if method != .Post {
+        if sent.stream_id.is_none() { fail stream_error("Stream ID is required") }
+        if !(current is .Some(stream) && stream.stream_id == sent.stream_id) { return aorta.Reply.empty(404) }
+    }
+    let stream = prepare_stream(stay, client, method, move current, move sent, mut changes)?
+    aorta.Reply.json(if method == .Post { 201 } else { 200 }, stream)
+}
+
+priv fn check_legacy(sent: SignalStream, legacy: bool) fails { aorta.Fault } {
+    if legacy { return }
+    let fields: Vec<str> = []
+    if sent.iss.is_some() { fields.push("iss") }
+    if sent.aud.is_some() { fields.push("aud") }
+    if sent.format.is_some() { fields.push("format") }
+    if !fields.is_empty() { fail invalid_stream("[${std.text.join(fields, ", ")}] are transmitter-supplied under SSF 1.0 §8.1.1 and may only be set by receivers configured with the SSE_CAEP profile") }
+}
+
+priv fn check_subject_format(value: str, field: str) fails { aorta.Fault } {
+    if !["iss_sub", "email", "complex.iss_sub+tenant", "complex.email+tenant"].any({ own => own == value }) {
+        fail invalid_stream("$field is not in the transmitter allow-list [iss_sub, email, complex.iss_sub+tenant, complex.email+tenant]")
+    }
+}
+
+fn prepare_stream(stay: hilum.Stay, client: plasma.Client, method: http.Method, move current: Option<SignalStream>, move sent: SignalStream, mut changes: std.BTreeMap<str, Option<str>>) -> SignalStream needs { Tools } fails { aorta.Fault } {
+    let create = method == .Post
+    let legacy = signal_attribute(client, "profile") == .Some("SSE_CAEP")
+    check_legacy(sent, legacy)?
+    let config = stay.visit.providers().signals
+    let duplicate = create && current.is_some()
+    let stream = if create { SignalStream {} } else { current.take() ?? fail aorta.Fault.not_found() }
+    if method == .Put && sent.delivery.is_none() { fail stream_error("Invalid stream replace: delivery is required") }
+    if method != .Patch || sent.description.is_some() { stream.description = sent.description.take() }
+    if method != .Patch || sent.delivery.is_some() { stream.delivery = sent.delivery.take() }
+    let requested = method != .Patch || sent.events_requested.is_some()
+    if requested { stream.events_requested = sent.events_requested.take() }
+    check_delivery(stream, client, config)?
+    if duplicate { fail stream_error("Only one stream per receiver is allowed", 409) }
+    if sent.format is .Some(value) {
+        check_subject_format(value, "format '$value'")?
+        changes.insert("ssf.userSubjectFormat", .Some(value.clone()))
+        stream.format = .Some(value.clone())
+    } else if signal_attribute(client, "userSubjectFormat") is .Some(value) && !value.trim().is_empty() { check_subject_format(value, "user subject format $value")? }
+    if signal_attribute(client, "signatureAlgorithm") is .Some(alg) && !alg.trim().is_empty() && alg != "RS256" { fail invalid_stream("signature algorithm $alg is not in the transmitter allow-list [RS256]") }
+    let now = wall_ms() / 1000
+    let owner = client.client_id ?? ""
+    if create {
+        let id = plasma.new_id() catch { _ => fail aorta.Fault.internal() }
+        stream.iss = .Some(stay.issuer())
+        stream.aud = if signal_attribute(client, "streamAudience") is .Some(value) && !value.trim().is_empty() { .Some([value.clone()]) }
+            else if sent.aud is .Some(aud) && !aud.is_empty() { .Some(aud.clone()) } else { .Some(["$owner/$id"]) }
+        stream.stream_id = .Some(move id)
+        stream.min_verification_interval = .Some(config.min_verification)
+        changes.insert("ssf.stream.createdAt", .Some("$now"))
+        changes.insert("ssf.stream.managedBy", .Some("RECEIVER"))
+        changes.insert("ssf.stream.status", .Some("enabled"))
+    }
+    if stream.delivery is .Some(d) && poll_method(d.method ?? "") && (create || d.method != signal_attribute(client, "stream.delivery.method")) {
+        let delivery = stream.delivery.take() ?? fail stream_error("Delivery is required")
+        delivery.endpoint_url = .Some("${stay.issuer()}/ssf/transmitter/receivers/$owner/streams/${stream.stream_id ?? ""}/poll")
+        stream.delivery = .Some(move delivery)
+    }
+    if requested {
+        let supported = receiver_events(client, config)
+        if create && !supported.is_empty() { stream.events_supported = .Some(supported.clone()) }
+        let names = event_names(stream.events_requested ?? [], .Wire)
+        let delivered = [name.clone() for name in names if supported.contains(name)]
+        delivered.sort()
+        stream.events_requested = if names.is_empty() { .None } else { .Some(move names) }
+        stream.events_delivered = if delivered.is_empty() { .None } else { .Some(move delivered) }
+    }
+    changes.insert("ssf.stream.updatedAt", .Some("$now"))
+    let attrs = stream_changes(stream)
+    for key in move attrs.keys_cloned() { let value = attrs.remove(key) ?? .None; changes.insert(move key, move value) }
+    stream.overlay(client)
+    move stream
+}
