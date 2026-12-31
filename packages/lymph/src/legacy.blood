@@ -1,0 +1,130 @@
+/// The exchange permissions of ClientPermissions, IdentityProviderPermissions and UserPermissions.
+/// They are resources of realm-management, never of the client that asks for exchange.
+namespace lymph.legacy
+
+pub enum Target { Client(str), Provider(str), Users }
+
+fn Target.name(t: Target) -> str {
+    match t { .Client(id) => "client.resource.$id", .Provider(id) => "idp.resource.$id", .Users => "Users" }
+}
+
+fn Target.policy(t: Target, scope: str) -> str {
+    match t {
+        .Client(id) => "token-exchange.permission.client.$id",
+        .Provider(id) => "token-exchange.permission.idp.$id",
+        .Users => if scope == "impersonate" { "admin-impersonating.permission.users" } else { "user-impersonated.permission.users" },
+    }
+}
+
+pub fn server(realm: plasma.Realm) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let name = if realm.realm == .Some("master") { "master-realm" } else { "realm-management" }
+    let .Some(client) = marrow.client.glance(realm.id ?? "", name)? else { return .None }
+    client.id.clone()
+}
+
+@derive(plasma.Transfuse)
+pub struct Switch {
+    pub enabled: bool = false,
+    pub resource: Option<str> = .None,
+    pub scope_permissions: Option<std.BTreeMap<str, str>> = .None,
+}
+
+fn Target.scopes(t: Target) -> Vec<str> { if t is .Users { ["impersonate", "user-impersonated"] } else { ["token-exchange"] } }
+
+pub fn current(realm: str, client: str, t: Target) -> Switch needs { sql.Db } fails { sql.Error } {
+    let .Some(chart) = marrow.authorization.chart(realm, client, .All)? else { return Switch {} }
+    let name = t.name()
+    for holding in chart.holdings {
+        if holding.name != name || holding.owner_id != client { continue }
+        let permissions = std.BTreeMap.new<str, str>()
+        for scope in t.scopes() {
+            let policy = t.policy(scope)
+            for rule in chart.rules {
+                if rule.name == policy && rule.type == "scope" && chart.rule_holdings.any({ link => link.source == rule.id && link.target == holding.id }) &&
+                    chart.rule_scopes.any({ link => link.source == rule.id && link.target == scope }) { permissions.insert(scope.clone(), rule.id.clone()) }
+            }
+        }
+        return Switch { enabled: true, resource: .Some(holding.id.clone()), scope_permissions: .Some(move permissions) }
+    }
+    Switch {}
+}
+
+/// Called inside the admin transaction. Share the server and scopes; the resource and its
+/// permissions belong to this switch alone.
+pub fn change(realm: str, client: str, t: Target, enabled: bool) -> Switch needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    marrow.realm.touch(realm)?
+    let old = current(realm, client, t)?
+    if !enabled {
+        if old.resource is .Some(id) { let _ = marrow.authorization.delete_resource(realm, client, id, .Delete)? }
+        return Switch {}
+    }
+    if marrow.authorization.find_server(realm, client)?.is_none() { marrow.authorization.create_server(realm, client, plasma.ResourceServer {})? }
+    let id = old.resource.clone() ?? plasma.new_id()?
+    let scopes: Vec<plasma.AuthorizationScope> = []
+    for name in t.scopes() {
+        let found = marrow.authorization.scopes(realm, client, marrow.authorization.ScopeFilter { names: .Some([name.clone()]) }, marrow.Page.all())?
+        if found.get_cloned(0) is .Some(scope) { scopes.push(scope.clone()); continue }
+        let key = plasma.new_id()?
+        let scope = plasma.AuthorizationScope { id: .Some(key.clone()), name: .Some(name.clone()) }
+        marrow.authorization.add_scopes(realm, client, [scope.clone()])?
+        scopes.push(move scope)
+    }
+    if !old.enabled {
+        let resource = plasma.Resource { id: .Some(id.clone()), name: .Some(t.name()), scopes: scopes.clone(), owner: .Some(plasma.ResourceOwner { id: .Some(client.clone()) }) }
+        marrow.authorization.add_resources(realm, client, [move resource])?
+    }
+    for scope in scopes {
+        let name = scope.name ?? ""
+        if old.scope_permissions is .Some(known) && known.contains(name) { continue }
+        let rule = plasma.Policy { name: .Some(t.policy(name)), type: .Some("scope"), scopes: .Some([scope.id.clone() ?? ""]), resources: .Some([id.clone()]) }
+        rule.id = .Some(plasma.new_id()?)
+        marrow.authorization.add_policies(realm, client, [move rule])?
+    }
+    current(realm, client, t)?
+}
+
+/// `user-impersonated` can only narrow an existing impersonation grant. An absent policy
+/// grants nothing for the other two scopes. A broken policy never grants anything.
+pub fn allows(realm: plasma.Realm, target: Target, scope: str, who: lymph.Identity, context: std.BTreeMap<str, Vec<str>>) -> bool needs { sql.Db } fails { sql.Error } {
+    let restriction = scope == "user-impersonated"
+    let .Some(client) = server(realm)? else { return restriction }
+    let id = realm.id ?? ""
+    let .Some(chart) = marrow.authorization.chart(id, client, .All)? else { return restriction }
+    let name = target.name()
+    let policy = target.policy(scope)
+    for holding in chart.holdings {
+        if holding.name != name || holding.owner_id != client { continue }
+        for i in 0..chart.rules.len() {
+            let rule = chart.rules[i]
+            if rule.name != policy { continue }
+            if rule.type != "scope" || !chart.rule_holdings.any({ link => link.source == rule.id && link.target == holding.id }) ||
+                !chart.rule_scopes.any({ link => link.source == rule.id && link.target == scope }) { return false }
+            if !chart.rule_children.any({ link => link.source == rule.id }) { return restriction }
+            let court = lymph.court.open(id, client, chart.clone(), who.clone(), context.clone())?
+            let .Some(said) = court.hear(i) catch { lymph.Undecided { .. } => return false } else { return false }
+            return said.is_granted
+        }
+    }
+    restriction
+}
+
+/// For a direct exchange only a client policy can grant impersonation. For an exchange with
+/// a subject, the subject's role can grant it as well. Both go through Ward.users so that
+/// a policy never gives someone the token of an administrator stronger than himself.
+pub fn may_impersonate(realm: plasma.Realm, actor: lymph.ward.Administrator, subject: str, legacy: bool) -> bool needs { sql.Db } fails { sql.Error } {
+    let direct = actor.user_id.is_empty()
+    if direct && !legacy { return false }
+    let ward = lymph.ward.open(realm, actor)?
+    let permitted = false
+    if legacy {
+        let identity = lymph.Identity.of_token(actor.realm_id, actor.user_id, actor.claims)?
+        let facts = actor.request.attributes(identity, std.BTreeMap.new())
+        permitted = allows(realm, .Users, "impersonate", identity, facts)?
+        if direct && !permitted { return false }
+    }
+    let own = ward.impersonation(subject, permitted) catch { lymph.Undecided { .. } => return false, _ => ? }
+    if !own { return false }
+    if !legacy { return true }
+    let user = lymph.Identity.of_token(actor.realm_id, subject, .Null)?
+    allows(realm, .Users, "user-impersonated", user, actor.request.attributes(user, std.BTreeMap.new()))?
+}

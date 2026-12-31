@@ -32,6 +32,7 @@ case " $* " in
     *" --only client admin v2 "* | *" --only=client admin v2 "*) features=client-admin-api:v2 ;;
     *" --only credential issuer "* | *" --only=credential issuer "*) features=oid4vc-vci ;;
     *" --only parameterized scopes "* | *" --only=parameterized scopes "*) features=parameterized-scopes ;;
+    *" --only legacy exchange "* | *" --only=legacy exchange "*) features=token-exchange:v1,admin-fine-grained-authz:v1 ;;
     *" --only Docker registry "*) features=docker ;;
 esac
 feature_flags=()
