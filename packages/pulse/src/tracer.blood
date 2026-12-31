@@ -9,7 +9,14 @@ pub const SPAN_BATCH: u64 = 512
 /// Longer texts in a span are cut.
 priv const MAX_SPAN_TEXT: u32 = 2_048
 
+@derive(Copy, Eq, Show)
+pub enum Signal { Traces, Logs, Metrics }
+
+priv fn Signal.index(signal: Signal) -> u64 { match signal { .Traces => 0, .Logs => 1, .Metrics => 2 } }
+
 pub struct TracerConfig {
+    pub log_level: Option<std.log.Level> = .None,
+    pub metrics: bool = false,
     /// Without it, [[Tracer.Live]] does nothing, as [[Tracer.Off]].
     pub on: bool = true,
     pub sampler: otel.Sampler,
@@ -32,12 +39,12 @@ pub shareable service Tracer default Tracer.Off {
     fn start(name: str, kind: otel.SpanKind, parent: Option<otel.TraceContext>, start_ns: u64) -> Option<otel.Span>
     /// Ends a span and queues it. Never waits for the collector.
     fn finish(move span: otel.Span)
+    fn record(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field])
+    fn points(move families: Vec<metrics.MetricFamily>, start: u64)
     /// Waits until a batch is full or `limit_ms` passed, and takes everything that is there.
-    fn collect(limit_ms: u64) -> Batch
-    /// The collector took `sent` spans but refused `refused` of them.
-    fn delivered(sent: u64, refused: u64)
-    /// `count` spans could not be sent.
-    fn lost(count: u64)
+    fn collect(limit_ms: u64, signal: Signal = .Traces) -> Batch
+    fn delivered(sent: u64, refused: u64, signal: Signal = .Traces)
+    fn lost(count: u64, signal: Signal = .Traces)
     /// Ends all waits, now and later. What is still queued can be collected.
     fn retire()
     fn is_retired() -> bool
@@ -53,9 +60,11 @@ pub layer Tracer.Off: Tracer {
     @inline fn sees_database() -> bool { false }
     @inline fn start(_name: str, _kind: otel.SpanKind, _parent: Option<otel.TraceContext>, _start_ns: u64) -> Option<otel.Span> { .None }
     @inline fn finish(move _span: otel.Span) {}
-    fn collect(_limit_ms: u64) -> Batch { Batch { count: 0, message: [] } }
-    fn delivered(_sent: u64, _refused: u64) {}
-    fn lost(_count: u64) {}
+    fn record(_level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, _msg: str, _fields: [std.log.Field]) {}
+    fn points(move _families: Vec<metrics.MetricFamily>, _start: u64) {}
+    fn collect(_limit_ms: u64, _signal: Signal) -> Batch { Batch { count: 0, message: [] } }
+    fn delivered(_sent: u64, _refused: u64, _signal: Signal) {}
+    fn lost(_count: u64, _signal: Signal) {}
     fn retire() {}
     fn is_retired() -> bool { true }
     fn rest(_limit_ms: u64) {}
@@ -73,18 +82,19 @@ priv fn open_tracer(config: TracerConfig) -> std.sync.Mutex<otel.Tracer> needs {
     std.sync.Mutex.new(move tracer)
 }
 
-priv fn open_basket(config: TracerConfig) -> std.sync.Mutex<Basket> { std.sync.Mutex.new(Basket.new(config.resource)) }
+priv fn open_baskets(config: TracerConfig) -> std.sync.Mutex<Vec<Basket>> {
+    std.sync.Mutex.new([Basket.new(config.resource, config.on), Basket.new(config.resource, config.log_level.is_some()), Basket.new(config.resource, config.metrics)])
+}
 
 priv fn close_tracer(move tracer: std.sync.Mutex<otel.Tracer>) { let _ = std.sync.Mutex.into_inner(move tracer) }
-priv fn close_basket(move basket: std.sync.Mutex<Basket>) { let _ = std.sync.Mutex.into_inner(move basket) }
+priv fn close_baskets(move baskets: std.sync.Mutex<Vec<Basket>>) { let _ = std.sync.Mutex.into_inner(move baskets) }
 
 pub layer Tracer.Live(config: TracerConfig): Tracer needs { std.sys.Clock, std.sys.Random } fails { std.os.Errno } {
     let tracer: std.sync.Mutex<otel.Tracer> = open_tracer(config)?
     defer close_tracer(move tracer)
-    let basket: std.sync.Mutex<Basket> = open_basket(config)
-    defer close_basket(move basket)
-    // One permit each time a batch is full, so the sender wakes up early when many spans come in.
-    let full: std.sync.Semaphore = std.sync.Semaphore.new(0)
+    let baskets: std.sync.Mutex<Vec<Basket>> = open_baskets(config)
+    defer close_baskets(move baskets)
+    let full: Vec<std.sync.Semaphore> = [std.sync.Semaphore.new(0), std.sync.Semaphore.new(0), std.sync.Semaphore.new(0)]
     let over: std.sync.WaitFlag = std.sync.WaitFlag.new()
     defer std.sync.WaitFlag.close(move over)
 
@@ -103,38 +113,64 @@ pub layer Tracer.Live(config: TracerConfig): Tracer needs { std.sys.Clock, std.s
         let done = span.finish_now() ?? return
         if !done.context.span.is_sampled() { return }
         let bytes = wrap_span(done)
-        let waiting = basket.with { mut b => b.add(bytes) }
-        if waiting > 0 && waiting % SPAN_BATCH == 0 { full.release(1) }
+        let waiting = baskets.with { mut b => b[0].add(bytes.view_of(), 1) }
+        if waiting > 0 && waiting % SPAN_BATCH == 0 { full[0].release(1) }
     }
 
-    fn collect(limit_ms: u64) -> Batch {
-        if !config.on { return Batch { count: 0, message: [] } }
-        if !over.is_set() { let _ = full.acquire_timeout(1, std.time.millis(limit_ms.to_i64())) }
-        basket.with { mut b => b.empty_out() }
+    fn record(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let .Some(minimum) = config.log_level else { return }
+        if level < minimum || over.is_set() { return }
+        let bytes = log_bytes(level, target, ctx, msg, fields, wall_ns(), config.version)
+        let waiting = baskets.with { mut b => b[1].add(bytes.view_of()[first_field(bytes.view_of()).0..], 1) }
+        if waiting > 0 && waiting % SPAN_BATCH == 0 { full[1].release(1) }
     }
 
-    fn delivered(sent: u64, refused: u64) {
-        basket.with { mut b =>
+    fn points(move families: Vec<metrics.MetricFamily>, start: u64) {
+        let time = wall_ns()
+        for family in families {
+            let count = family.samples.len() + family.histograms.len()
+            if count == 0 { continue }
+            let encoded = try metric_bytes(family, start, time, config.version)
+            baskets.with { mut b =>
+                if encoded is .Ok(bytes) { let _ = b[2].add(bytes.view_of()[first_field(bytes.view_of()).0..], count) }
+                else { b[2].lost += count }
+            }
+        }
+        full[2].release(1)
+    }
+
+    fn collect(limit_ms: u64, signal: Signal) -> Batch {
+        let i = signal.index()
+        if !over.is_set() { let _ = full[i].acquire_timeout(1, std.time.millis(limit_ms.to_i64())) }
+        baskets.with { mut b => b[i].empty_out() }
+    }
+
+    fn delivered(sent: u64, refused: u64, signal: Signal) {
+        baskets.with { mut all =>
             let bad = std.num.min(sent, refused)
-            b.sent += sent - bad
-            b.lost += bad
+            all[signal.index()].sent += sent - bad
+            all[signal.index()].lost += bad
         }
     }
 
-    fn lost(count: u64) { basket.with { mut b => b.lost += count } }
+    fn lost(count: u64, signal: Signal) { baskets.with { mut b => b[signal.index()].lost += count } }
 
     fn retire() {
         over.notify_all()
-        full.release(1)
+        for i in 0..full.len() { full[i].release(1) }
     }
 
-    fn is_retired() -> bool { !config.on || over.is_set() }
+    fn is_retired() -> bool { over.is_set() }
 
-    fn rest(limit_ms: u64) { if config.on { let _ = over.wait_timeout(limit_ms * 1_000_000) } }
+    fn rest(limit_ms: u64) { let _ = over.wait_timeout(limit_ms * 1_000_000) }
 
     fn scrape() -> str {
-        if !config.on { return "" }
-        let (sent, lost) = basket.with { mut b => (b.sent, b.lost) }
-        "# HELP hemlock_spans_sent_total Spans that the trace collector took\n# TYPE hemlock_spans_sent_total counter\nhemlock_spans_sent_total $sent\n# HELP hemlock_spans_lost_total Spans that never reached the trace collector\n# TYPE hemlock_spans_lost_total counter\nhemlock_spans_lost_total $lost\n"
+        let text = ""
+        for (signal, active, name) in [(Signal.Traces, config.on, "spans"), (.Logs, config.log_level.is_some(), "logs"), (.Metrics, config.metrics, "metric_points")] {
+            if !active { continue }
+            let (sent, lost) = baskets.with { mut b => (b[signal.index()].sent, b[signal.index()].lost) }
+            text.push("# HELP hemlock_${name}_sent_total Records that the collector took\n# TYPE hemlock_${name}_sent_total counter\nhemlock_${name}_sent_total $sent\n# HELP hemlock_${name}_lost_total Records that never reached the collector\n# TYPE hemlock_${name}_lost_total counter\nhemlock_${name}_lost_total $lost\n")
+        }
+        text
     }
 }

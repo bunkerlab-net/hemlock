@@ -3,10 +3,8 @@ namespace heart
 
 /// The names of these settings end with a category or with a header.
 priv const LEVEL_PREFIX: str = "HEMLOCK_LOG_LEVEL_"
-priv const TRACING_HEADER_PREFIX: str = "HEMLOCK_TRACING_HEADER_"
 priv const TELEMETRY_HEADER_PREFIX: str = "HEMLOCK_TELEMETRY_HEADER_"
 priv const DEFAULT_COLLECTOR: str = "http://localhost:4317"
-priv const TRACES_PATH: str = "/v1/traces"
 
 @derive(Copy, Eq, Show)
 pub enum LogFormat { Ecs, Pretty }
@@ -22,10 +20,11 @@ pub struct Scroll {
     pub chart: pulse.ChartConfig,
 }
 
-/// Traces are on.
-pub struct Tracing {
+/// Each signal can have its own destination. All use the same resource and exporter.
+pub struct Telemetry {
     pub tracer: pulse.TracerConfig,
-    pub collector: cannula.Collector,
+    pub collectors: Vec<cannula.Collector> = [],
+    pub interval_ms: u64 = 0,
 }
 
 priv fn telemetry_settings() -> Vec<Setting> {
@@ -50,9 +49,19 @@ priv fn telemetry_settings() -> Vec<Setting> {
         Setting { name: "HEMLOCK_TRACING_HEADER_<HEADER>", help: "Header for the collector, such as AUTHORIZATION", secret: true },
         Setting { name: "HEMLOCK_TELEMETRY_ENDPOINT", help: "URL of the collector", fallback: .Some(DEFAULT_COLLECTOR) },
         Setting { name: "HEMLOCK_TELEMETRY_PROTOCOL", help: "grpc or http/protobuf", fallback: .Some("grpc") },
-        Setting { name: "HEMLOCK_TELEMETRY_SERVICE_NAME", help: "service.name in the traces", fallback: .Some("hemlock") },
+        Setting { name: "HEMLOCK_TELEMETRY_SERVICE_NAME", help: "service.name in telemetry", fallback: .Some("hemlock") },
         Setting { name: "HEMLOCK_TELEMETRY_RESOURCE_ATTRIBUTES", help: "More attributes of this server, as key=value items" },
         Setting { name: "HEMLOCK_TELEMETRY_HEADER_<HEADER>", help: "Header for the collector, such as AUTHORIZATION", secret: true },
+        Setting { name: "HEMLOCK_TELEMETRY_LOGS_ENABLED", help: "Send logs to an OpenTelemetry collector", fallback: .Some("false") },
+        Setting { name: "HEMLOCK_TELEMETRY_LOGS_ENDPOINT", help: "URL of the collector for logs", fallback: .Some("HEMLOCK_TELEMETRY_ENDPOINT") },
+        Setting { name: "HEMLOCK_TELEMETRY_LOGS_PROTOCOL", help: "grpc or http/protobuf", fallback: .Some("HEMLOCK_TELEMETRY_PROTOCOL") },
+        Setting { name: "HEMLOCK_TELEMETRY_LOGS_LEVEL", help: "Most verbose level to export", fallback: .Some("all") },
+        Setting { name: "HEMLOCK_TELEMETRY_LOGS_HEADER_<HEADER>", help: "Header for the log collector", secret: true },
+        Setting { name: "HEMLOCK_TELEMETRY_METRICS_ENABLED", help: "Send metrics to an OpenTelemetry collector", fallback: .Some("false") },
+        Setting { name: "HEMLOCK_TELEMETRY_METRICS_ENDPOINT", help: "URL of the collector for metrics", fallback: .Some("HEMLOCK_TELEMETRY_ENDPOINT") },
+        Setting { name: "HEMLOCK_TELEMETRY_METRICS_PROTOCOL", help: "grpc or http/protobuf", fallback: .Some("HEMLOCK_TELEMETRY_PROTOCOL") },
+        Setting { name: "HEMLOCK_TELEMETRY_METRICS_INTERVAL", help: "How often to export metrics, such as 30s or 1m", fallback: .Some("60s") },
+        Setting { name: "HEMLOCK_TELEMETRY_METRICS_HEADER_<HEADER>", help: "Header for the metrics collector", secret: true },
     ]
 }
 
@@ -153,49 +162,80 @@ priv fn put_fact(mut facts: Vec<(str, str)>, key: str, value: str) {
     facts.push((key.clone(), value.clone()))
 }
 
-/// The address and the protocol of the collector. The settings for traces replace those for all
-/// telemetry.
-priv fn read_collector() -> cannula.Collector needs { std.sys.Env } fails { Arrest } {
-    let protocol_name = if text("HEMLOCK_TRACING_PROTOCOL") is .Some(_) { "HEMLOCK_TRACING_PROTOCOL" } else { "HEMLOCK_TELEMETRY_PROTOCOL" }
+/// Signal-specific settings override the shared endpoint, protocol and individual headers.
+priv fn read_collector(signal: pulse.Signal, prefix: str, path: str, genotype: aorta.Genotype) -> cannula.Collector needs { std.sys.Env } fails { Arrest } {
+    let protocol_name = if text("${prefix}PROTOCOL").is_some() { "${prefix}PROTOCOL" } else { "HEMLOCK_TELEMETRY_PROTOCOL" }
     let protocol: cannula.Protocol = match text(protocol_name) ?? "grpc" {
         "grpc" => .Grpc,
         "http/protobuf" => .HttpProtobuf,
         _ => fail Arrest { message: "$protocol_name must be grpc or http/protobuf" },
     }
-    let endpoint_name = if text("HEMLOCK_TRACING_ENDPOINT") is .Some(_) { "HEMLOCK_TRACING_ENDPOINT" } else { "HEMLOCK_TELEMETRY_ENDPOINT" }
+    if protocol == .HttpProtobuf && !genotype.on.contains(.HttpClient) { fail Arrest { message: "exports with http/protobuf need the feature http-client" } }
+    let endpoint_name = if text("${prefix}ENDPOINT").is_some() { "${prefix}ENDPOINT" } else { "HEMLOCK_TELEMETRY_ENDPOINT" }
     let url = text(endpoint_name) ?? DEFAULT_COLLECTOR.clone()
     if url.ends_with("/") { url = url[..url.len() - 1].clone() }
-    if protocol == .HttpProtobuf && !url.ends_with(TRACES_PATH) { url.push(TRACES_PATH) }
+    if protocol == .HttpProtobuf && !url.ends_with(path) { url.push(path) }
     let headers: Vec<(str, str)> = []
-    for prefix in [TELEMETRY_HEADER_PREFIX, TRACING_HEADER_PREFIX] {
-        for (name, value) in family(prefix) { put_fact(mut headers, name.replace("_", "-"), value) }
+    for group in [TELEMETRY_HEADER_PREFIX, "${prefix}HEADER_"] {
+        for (name, value) in family(group) { put_fact(mut headers, name.replace("_", "-"), value) }
     }
-    let gzip = match text("HEMLOCK_TRACING_COMPRESSION") ?? "none" {
+    let gzip = signal == .Traces && match text("HEMLOCK_TRACING_COMPRESSION") ?? "none" {
         "none" => false,
         "gzip" => true,
         _ => fail Arrest { message: "HEMLOCK_TRACING_COMPRESSION must be none or gzip" },
     }
-    let collector = cannula.Collector { protocol, url, headers, gzip }
+    let collector = cannula.Collector { signal, protocol, url, headers, gzip }
     collector.check() catch { cannula.Misfit { why } => fail Arrest { message: "$endpoint_name: $why" } }
     collector
 }
 
-priv fn read_tracing(genotype: aorta.Genotype) -> Option<Tracing> needs { std.sys.Env } fails { Arrest } {
-    if !flag("HEMLOCK_TRACING_ENABLED", false)? {
-        let known = telemetry_settings()
-        for entry in std.sys.Env.vars_bytes() {
-            let name = std.text.from_utf8_lossy(entry.key)
-            if (name.starts_with("HEMLOCK_TRACING_") || name.starts_with("HEMLOCK_TELEMETRY_")) && name != "HEMLOCK_TRACING_ENABLED" && known.any({ s => s.covers(name) }) && text(name) is .Some(_) {
-                fail Arrest { message: "$name has no effect without HEMLOCK_TRACING_ENABLED=true" }
+priv fn read_telemetry(genotype: aorta.Genotype, metrics: bool) -> Telemetry needs { std.sys.Env } fails { Arrest } {
+    let output = Telemetry { tracer: pulse.TracerConfig.off() }
+    let known = telemetry_settings()
+    for (signal, prefix, path, gene, feature) in [
+        (pulse.Signal.Traces, "HEMLOCK_TRACING_", "/v1/traces", aorta.Gene.Opentelemetry, "opentelemetry"),
+        (.Logs, "HEMLOCK_TELEMETRY_LOGS_", "/v1/logs", .OpentelemetryLogs, "opentelemetry-logs"),
+        (.Metrics, "HEMLOCK_TELEMETRY_METRICS_", "/v1/metrics", .OpentelemetryMetrics, "opentelemetry-metrics"),
+    ] {
+        let enabled = "${prefix}ENABLED"
+        if !flag(enabled, false)? {
+            for entry in std.sys.Env.vars_bytes() {
+                let name = std.text.from_utf8_lossy(entry.key)
+                if name.starts_with(prefix) && name != enabled && known.any({ s => s.covers(name) }) && text(name).is_some() {
+                    fail Arrest { message: "$name has no effect without $enabled=true" }
+                }
+            }
+            continue
+        }
+        if !genotype.on.contains(gene) { fail Arrest { message: "$enabled needs the feature $feature" } }
+        match signal {
+            .Traces => {
+                output.tracer.on = true
+                output.tracer.sampler = read_sampler()?
+                output.tracer.database = flag("HEMLOCK_TRACING_DB_ENABLED", true)?
+            }
+            .Logs => {
+                let level = "HEMLOCK_TELEMETRY_LOGS_LEVEL"
+                output.tracer.log_level = read_level(level, text(level) ?? "all")?
+            }
+            .Metrics => {
+                if !metrics { fail Arrest { message: "$enabled needs HEMLOCK_METRICS_ENABLED" } }
+                output.tracer.metrics = true
+                output.interval_ms = positive_duration("HEMLOCK_TELEMETRY_METRICS_INTERVAL", 60_000)?
             }
         }
-        return .None
+        output.collectors.push(read_collector(signal, prefix, path, genotype)?)
     }
-    if !genotype.on.contains(.Opentelemetry) { fail Arrest { message: "HEMLOCK_TRACING_ENABLED needs the feature opentelemetry" } }
-    let collector = read_collector()?
-    if collector.protocol == .HttpProtobuf && !genotype.on.contains(.HttpClient) { fail Arrest { message: "traces with http/protobuf need the feature http-client" } }
-    .Some(Tracing {
-        tracer: pulse.TracerConfig { sampler: read_sampler()?, resource: read_resource()?, version: VERSION.clone(), database: flag("HEMLOCK_TRACING_DB_ENABLED", true)? },
-        collector,
-    })
+    if output.collectors.is_empty() {
+        for entry in std.sys.Env.vars_bytes() {
+            let name = std.text.from_utf8_lossy(entry.key)
+            if name.starts_with("HEMLOCK_TELEMETRY_") && !name.ends_with("_ENABLED") && known.any({ s => s.covers(name) }) && text(name).is_some() {
+                fail Arrest { message: "$name needs at least one telemetry signal" }
+            }
+        }
+    } else {
+        output.tracer.resource = read_resource()?
+        output.tracer.version = VERSION.clone()
+    }
+    output
 }

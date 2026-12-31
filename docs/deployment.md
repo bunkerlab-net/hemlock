@@ -311,6 +311,17 @@ Then set `HEMLOCK_VAULT=file` and `HEMLOCK_VAULT_DIR=/vault`. Hemlock reads the 
 
 For a key store of passwords, set `HEMLOCK_VAULT=keystore`, mount the file read-only at `HEMLOCK_VAULT_FILE` and supply `HEMLOCK_VAULT_PASS` from a Secret. The file is PKCS12, or JCEKS with `HEMLOCK_VAULT_TYPE=JCEKS`. Use a secret key entry, as `keytool -importpass` makes it, not a certificate or private key. Hemlock reads the store again at each use.
 
+## Send logs and metrics
+
+Set `HEMLOCK_FEATURES=opentelemetry-logs,opentelemetry-metrics` to make both exporters available. You can also choose just one. Each stays off until you enable it.
+
+- Set `HEMLOCK_TELEMETRY_LOGS_ENABLED=true` to send the same masked entries that go to the server log. `HEMLOCK_TELEMETRY_LOGS_LEVEL` can narrow that selection. For example, `warn` sends warnings and errors. The default is `all`.
+- Set `HEMLOCK_METRICS_ENABLED=true` and `HEMLOCK_TELEMETRY_METRICS_ENABLED=true` to send counters, gauges and histograms. `HEMLOCK_TELEMETRY_METRICS_INTERVAL` sets the time between exports. The default is `60s`.
+
+Use `HEMLOCK_TELEMETRY_ENDPOINT` and `HEMLOCK_TELEMETRY_PROTOCOL` for all signals, including traces. The defaults are `http://localhost:4317` and `grpc`. For HTTP, use `http/protobuf` and usually port 4318. Set `HEMLOCK_TELEMETRY_HEADER_AUTHORIZATION` in a Secret if the collector needs a token.
+
+To change these for one signal, use `HEMLOCK_TELEMETRY_LOGS_ENDPOINT`, `HEMLOCK_TELEMETRY_LOGS_PROTOCOL` and `HEMLOCK_TELEMETRY_LOGS_HEADER_<HEADER>`, or their `HEMLOCK_TELEMETRY_METRICS_` counterparts. If the collector stops, the server continues to answer requests. Check `hemlock_logs_lost_total` and `hemlock_metric_points_lost_total` on the management port for records that could not be queued or delivered.
+
 ## Send traces
 
 Set `HEMLOCK_TRACING_ENABLED=true`. That is the only setting that turns traces on: without it, the server refuses to start if any other setting for traces is there, such as an endpoint alone.
