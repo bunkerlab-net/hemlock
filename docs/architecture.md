@@ -21,7 +21,7 @@ PostgreSQL 19 is the production database, and high availability requires it. SQL
 
 **A choice at start is a value in a layer, never another layer in a `provide`.** Blood compiles everything below a `provide` once for each combination of layers, so two layers for the database, the log, the tracer or the vault each compile nearly the whole program twice. That is why all code reaches either database through the one layer `Cava` in `packages/heart/src/cava.blood`, which asks at run time which one it has, and also gives statements their spans and their lines in the log. `scripts/build-binary.sh` fails when the number of compiled functions jumps.
 
-For a list of keys in a large table, put `marrow.given` on the left of a `CROSS JOIN` and match each key against an indexed column so SQLite can look up rows by key.
+A realm can have 100,000 users, so a statement that looks for a few of them must read only a few rows. Neither database does that by itself for a list of keys. [The page of `marrow`](../packages/marrow/README.md#a-few-rows-of-a-large-realm) has the form for each case.
 
 Replicas may start, stop and fail in any order:
 

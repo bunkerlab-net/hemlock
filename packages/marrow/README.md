@@ -112,13 +112,28 @@ To add one:
 Blood's SQLite does not support `WITH RECURSIVE`, indexes on expressions, an alias in `DELETE`, or a
 subquery in `VALUES`.
 
-It uses an index for `column = $x`, and reads the whole table for `IN (...)`, for `IN (SELECT ...)` and for
-several conditions joined by `OR`. Where a table grows with the number of users or sessions, start with
-the list: `FROM ${marrow.given(ids)} CROSS JOIN user_role l WHERE l.user_id = w.value`. For 20 of 100,000
-users that takes 0.03 ms, and `IN` takes 28 ms. PostgreSQL is quick with both.
+### A few rows of a large realm
 
-A subquery that runs for each row, such as `EXISTS (...)`, uses an index only if it has one table. A join in it
-reads the whole table each time. Put one `EXISTS` into the other instead.
+Find them by an index, on both databases. `src/lookup_tests.blood` counts what the lookups read.
+
+| You have | Use |
+|---|---|
+| One key | `u.realm_id = $realm_id AND u.username = $name` |
+| A list of keys | `FROM ${marrow.given(ids)} CROSS JOIN user_role l WHERE l.user_id = w.value` |
+| A list of keys of a realm or another owner | `FROM ${marrow.given_in(realm_id, names)} CROSS JOIN user_account u WHERE u.realm_id = w.owner AND u.username = w.value` |
+| A query that finds the keys | `marrow.given_from(realm_id, sql"SELECT role_id AS value ...")`, with the same conditions |
+| A list of rows to change | One statement for each condition of `marrow.each_among(column, ids)` |
+
+With 100,000 users in a realm, two names take 0.05 ms this way, and 50 to 200 ms in others:
+
+- In a join, SQLite looks up an index only by columns that equal other columns. A realm that is a parameter ends the lookup
+  before it gets to the name. `IN (...)` and `IN (SELECT ...)` read the whole realm.
+- A join uses no index at all if its condition can fail, as `LIKE`, `instr` and JSON functions can. Put the join into a
+  subquery and such a condition outside of it, or return the value as a column.
+- `EXISTS (...)` and `(SELECT count(*) ...)` for each row use an index only with one table, with nothing nested, and if the
+  statement finds one row or has a `LIMIT`. Ask for all rows at once in a statement of the same batch instead.
+- PostgreSQL keeps a plan after five calls, and that plan expects a realm of average size. A realm that is a parameter then
+  makes it read the whole realm, even to find users by id. `w.owner` hides the realm from it.
 
 ## Sharing resources
 

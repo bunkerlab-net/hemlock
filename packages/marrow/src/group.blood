@@ -8,7 +8,10 @@ namespace marrow.group
 pub const MAX_DEPTH: u64 = 100
 
 @derive(sql.Row)
-priv struct GroupRow { id: str, parent_id: Option<str>, name: str, description: Option<str>, children: i64 }
+priv struct GroupRow { id: str, parent_id: Option<str>, name: str, description: Option<str> }
+
+@derive(sql.Row)
+priv struct ChildrenRow { parent_id: str, children: i64 }
 
 @derive(sql.Row)
 priv struct AttributeRow { group_id: str, name: str, value: str }
@@ -122,7 +125,7 @@ pub fn find_by_path(realm_id: str, path: str, escape: bool = false) -> Option<pl
     if wanted.len() > 1 && wanted.ends_with("/") && !(escape && wanted.ends_with("\\/")) { wanted = wanted[..wanted.len() - 1].clone() }
     // Only the last name must match, so a name with a slash in it is found by its full path.
     let literal = if escape { wanted.replace("\\/", "/") } else { wanted.clone() }
-    let candidates = query(sql"WHERE g.realm_id = $realm_id AND g.is_organization = FALSE AND g.name = w.value", .Some(marrow.given(endings(literal))), escape)?
+    let candidates = query(sql"WHERE g.realm_id = w.owner AND g.is_organization = FALSE AND g.name = w.value", .Some(marrow.given_in(realm_id, endings(literal))), escape)?
     for group in move candidates { if (group.path.clone() ?? "") == wanted { return .Some(move group) } }
     .None
 }
@@ -187,14 +190,14 @@ pub fn is_of_organization(realm_id: str, id: str) -> bool needs { sql.Db } fails
 /// Which of these groups are of an organization.
 pub fn of_organizations(realm_id: str, ids: [str]) -> std.BTreeSet<str> needs { sql.Db } fails { sql.Error } {
     let found = std.BTreeSet.new<str>()
-    for id in move sql.column<str>(sql"SELECT g.id FROM ${marrow.given(ids)} CROSS JOIN user_group g WHERE g.id = w.value AND g.realm_id = $realm_id AND g.is_organization")? { let _ = found.insert(id) }
+    for id in move sql.column<str>(sql"SELECT g.id FROM ${marrow.given_in(realm_id, ids)} CROSS JOIN user_group g WHERE g.id = w.value AND g.realm_id = w.owner AND g.is_organization")? { let _ = found.insert(id) }
     found
 }
 
 /// The groups with these ids, by id.
 pub fn find_each(realm_id: str, ids: [str]) -> std.BTreeMap<str, plasma.Group> needs { sql.Db } fails { sql.Error } {
     let found = std.BTreeMap.new<str, plasma.Group>()
-    for group in move query(sql"WHERE g.id = w.value AND g.realm_id = $realm_id", .Some(marrow.given(ids)))? { found.insert(group.id.clone() ?? "", move group) }
+    for group in move query(sql"WHERE g.id = w.value AND g.realm_id = w.owner", .Some(marrow.given_in(realm_id, ids)))? { found.insert(group.id.clone() ?? "", move group) }
     found
 }
 
@@ -206,7 +209,7 @@ pub fn tree(realm_id: str, found: Vec<plasma.Group>) -> Vec<plasma.Group> needs 
     let missing: Vec<str> = []
     for id in with_ancestors(known.keys_cloned())? { if !known.contains(id) { missing.push(id.clone()) } }
     if !missing.is_empty() {
-        for parent in move query(sql"WHERE g.realm_id = $realm_id AND g.id = w.value", .Some(marrow.given(missing)))? { known.insert(parent.id.clone() ?? "", move parent) }
+        for parent in move query(sql"WHERE g.realm_id = w.owner AND g.id = w.value", .Some(marrow.given_in(realm_id, missing)))? { known.insert(parent.id.clone() ?? "", move parent) }
     }
     // Deepest first, so that each group is complete when it goes into its parent.
     let order: Vec<(u64, str)> = []
@@ -228,18 +231,21 @@ pub fn tree(realm_id: str, found: Vec<plasma.Group>) -> Vec<plasma.Group> needs 
 /// subgroups. The number of queries depends on the depth of the tree, not on the number of groups.
 fn query(tail: sql.Query, driver: Option<sql.Query> = .None, escape: bool = false) -> Vec<plasma.Group> needs { sql.Db } fails { sql.Error } {
     let source = if driver is .Some(ids) { sql"$ids CROSS JOIN user_group g" } else { sql.frag("user_group g") }
-    let rows = sql"""
-        SELECT g.id, g.parent_id, g.name, g.description,
-        (SELECT count(*) FROM user_group c WHERE c.parent_id = g.id) AS children FROM $source $tail
-    """.query_as<GroupRow>()?
-    let ids = [row.id.clone() for row in rows]
+    let rows = sql"SELECT g.id, g.parent_id, g.name, g.description FROM $source $tail".query_as<GroupRow>()?
     let attributes = std.BTreeMap.new<str, std.BTreeMap<str, Vec<str>>>()
-    if !ids.is_empty() {
-        for row in move sql"SELECT a.group_id, a.name, a.value FROM ${marrow.given(ids)} CROSS JOIN group_attribute a WHERE a.group_id = w.value ORDER BY a.group_id, a.name, a.position".query_as<AttributeRow>()? {
+    let children = std.BTreeMap.new<str, i64>()
+    if !rows.is_empty() {
+        let wanted = marrow.given([row.id.clone() for row in rows])
+        let batch = sql.Batch.with_capacity(2)
+        let said = batch.query_all<AttributeRow>(sql"SELECT a.group_id, a.name, a.value FROM $wanted CROSS JOIN group_attribute a WHERE a.group_id = w.value ORDER BY a.group_id, a.name, a.position")
+        let below = batch.query_all<ChildrenRow>(sql"SELECT c.parent_id, count(*) AS children FROM $wanted CROSS JOIN user_group c WHERE c.parent_id = w.value GROUP BY c.parent_id")
+        let done = batch.run()?
+        for row in move done.rows(said)? {
             let own = attributes.remove(row.group_id) ?? std.BTreeMap.new()
             marrow.gather(mut own, row.name, row.value)
             attributes.insert(row.group_id, move own)
         }
+        for row in move done.rows(below)? { children.insert(row.parent_id, row.children) }
     }
     let parents: Vec<str> = []
     for row in rows { if row.parent_id is .Some(parent) { parents.push(parent.clone()) } }
@@ -247,6 +253,7 @@ fn query(tail: sql.Query, driver: Option<sql.Query> = .None, escape: bool = fals
     let groups: Vec<plasma.Group> = Vec.with_capacity(rows.len())
     for row in move rows {
         let path = path_of(nodes, row.parent_id, row.name, escape)
+        let count = children.get_cloned(row.id) ?? 0
         groups.push(plasma.Group {
             path: .Some(path),
             attributes: .Some(attributes.remove(row.id) ?? std.BTreeMap.new()),
@@ -254,7 +261,7 @@ fn query(tail: sql.Query, driver: Option<sql.Query> = .None, escape: bool = fals
             parent_id: row.parent_id,
             name: .Some(row.name),
             description: row.description,
-            sub_group_count: .Some(row.children),
+            sub_group_count: .Some(count),
         })
     }
     groups
@@ -265,7 +272,7 @@ pub fn nodes(realm_id: str, ids: [str]) -> std.BTreeMap<str, Node> needs { sql.D
 
 priv fn of_realm(realm_id: str, ids: [str]) -> Vec<str> needs { sql.Db } fails { sql.Error } {
     let own = std.BTreeSet.new<str>()
-    if ids.len > 0 { for id in move sql.column<str>(sql"SELECT g.id FROM ${marrow.given(ids)} CROSS JOIN user_group g WHERE g.id = w.value AND g.realm_id = $realm_id")? { let _ = own.insert(id) } }
+    if ids.len > 0 { for id in move sql.column<str>(sql"SELECT g.id FROM ${marrow.given_in(realm_id, ids)} CROSS JOIN user_group g WHERE g.id = w.value AND g.realm_id = w.owner")? { let _ = own.insert(id) } }
     own.to_vec_cloned()
 }
 
@@ -324,7 +331,7 @@ pub fn tops(realm_id: str, names: [str]) -> std.BTreeMap<str, str> needs { sql.D
     let found = std.BTreeMap.new<str, str>()
     if names.len > 0 {
         for link in move sql"""
-            SELECT g.name AS source, g.id AS target FROM ${marrow.given(names)} CROSS JOIN user_group g WHERE g.realm_id = $realm_id AND g.parent_id IS NULL AND g.is_organization = FALSE AND g.name = w.value
+            SELECT g.name AS source, g.id AS target FROM ${marrow.given_in(realm_id, names)} CROSS JOIN user_group g WHERE g.realm_id = w.owner AND g.parent_id IS NULL AND g.is_organization = FALSE AND g.name = w.value
             """.query_as<marrow.authorization.Link>()? { found.insert(link.source, link.target) }
     }
     found
@@ -334,8 +341,8 @@ pub fn tops(realm_id: str, names: [str]) -> std.BTreeMap<str, str> needs { sql.D
 pub fn memberships(realm_id: str, user_ids: [str]) -> std.BTreeMap<str, Vec<str>> needs { sql.Db } fails { sql.Error } {
     let found = std.BTreeMap.new<str, Vec<str>>()
     for link in move sql"""
-        SELECT m.user_id AS source, m.group_id AS target FROM ${marrow.given(user_ids)} CROSS JOIN user_group_member m CROSS JOIN user_group g
-        WHERE m.user_id = w.value AND g.id = m.group_id AND g.realm_id = $realm_id ORDER BY g.name, g.id
+        SELECT m.user_id AS source, m.group_id AS target FROM ${marrow.given_in(realm_id, user_ids)} CROSS JOIN user_group_member m CROSS JOIN user_group g
+        WHERE m.user_id = w.value AND g.id = m.group_id AND g.realm_id = w.owner ORDER BY g.name, g.id
         """.query_as<marrow.authorization.Link>()? { marrow.gather(mut found, link.source, link.target) }
     found
 }
@@ -386,7 +393,7 @@ pub fn remove_role(realm_id: str, id: str, role_id: str) needs { sql.Db } fails 
 
 /// The roles that the group has directly, by name.
 pub fn roles(realm_id: str, id: str) -> Vec<plasma.Role> needs { sql.Db } fails { sql.Error } {
-    marrow.role.query(sql"WHERE r.realm_id = $realm_id AND r.id IN (SELECT role_id FROM group_role WHERE group_id = $id) ORDER BY r.name, r.id")?
+    marrow.role.query(sql"WHERE r.realm_id = w.owner AND r.id = w.value ORDER BY r.name, r.id", .Some(marrow.given_from(realm_id, sql"SELECT role_id AS value FROM group_role WHERE group_id = $id")))?
 }
 
 /// The roles that each of these groups has directly, by name. The number of queries does not depend on the
@@ -394,10 +401,10 @@ pub fn roles(realm_id: str, id: str) -> Vec<plasma.Role> needs { sql.Db } fails 
 pub fn roles_of(realm_id: str, ids: [str]) -> std.BTreeMap<str, Vec<plasma.Role>> needs { sql.Db } fails { sql.Error } {
     let holders = std.BTreeMap.new<str, Vec<str>>()
     for link in move sql"""
-        SELECT l.role_id AS source, l.group_id AS target FROM ${marrow.given(ids)} CROSS JOIN group_role l CROSS JOIN user_group g
-        WHERE l.group_id = w.value AND g.id = l.group_id AND g.realm_id = $realm_id
+        SELECT l.role_id AS source, l.group_id AS target FROM ${marrow.given_in(realm_id, ids)} CROSS JOIN group_role l CROSS JOIN user_group g
+        WHERE l.group_id = w.value AND g.id = l.group_id AND g.realm_id = w.owner
         """.query_as<marrow.authorization.Link>()? { marrow.gather(mut holders, link.source, link.target) }
-    let roles = marrow.role.query(sql"WHERE r.realm_id = $realm_id AND r.id = w.value", .Some(marrow.given(holders.keys_cloned())))?
+    let roles = marrow.role.query(sql"WHERE r.realm_id = w.owner AND r.id = w.value", .Some(marrow.given_in(realm_id, holders.keys_cloned())))?
     roles.sort_by { (a: plasma.Role, b: plasma.Role) -> Ordering => (a.name ?? "").cmp(b.name ?? "") }
     let found = std.BTreeMap.new<str, Vec<plasma.Role>>()
     for role in roles { for group in holders.get_cloned(role.id ?? "") ?? [] { marrow.gather(mut found, group, role.clone()) } }
@@ -407,9 +414,9 @@ pub fn roles_of(realm_id: str, ids: [str]) -> std.BTreeMap<str, Vec<plasma.Role>
 /// The groups that a user is directly in, by name.
 pub fn of_user(realm_id: str, user_id: str, page: marrow.Page) -> Vec<plasma.Group> needs { sql.Db } fails { sql.Error } {
     query(sql"""
-        WHERE g.realm_id = $realm_id AND g.id IN (SELECT group_id FROM user_group_member WHERE user_id = $user_id) AND g.is_organization = FALSE
+        WHERE g.realm_id = w.owner AND g.id = w.value AND g.is_organization = FALSE
         ORDER BY g.name, g.id ${page.clause()}
-    """)?
+    """, .Some(marrow.given_from(realm_id, sql"SELECT group_id AS value FROM user_group_member WHERE user_id = $user_id")))?
 }
 
 /// [[marrow.user.join_group]] or [[marrow.user.leave_group]] for many users at once. It locks them first, by id, so that two
@@ -418,18 +425,19 @@ pub fn change_members(realm_id: str, id: str, user_ids: [str], joins: bool) need
     sql.tx_write(|mut tx: sql.Tx| -> () {
         provide { sql.InTx(tx.id()) } {
             let users = sql.column<str>(sql"""
-                SELECT u.id FROM ${marrow.given(user_ids)} CROSS JOIN user_account u WHERE u.id = w.value AND u.realm_id = $realm_id
+                SELECT u.id FROM ${marrow.given_in(realm_id, user_ids)} CROSS JOIN user_account u WHERE u.id = w.value AND u.realm_id = w.owner
                 ORDER BY u.id ${marrow.locking("FOR KEY SHARE OF u")}
             """)?
             if users.is_empty() { return }
-            let change = if joins {
-                sql"""
+            let changes: Vec<sql.Query> = if joins {
+                [sql"""
                     INSERT INTO user_group_member (user_id, group_id, membership_type)
                     SELECT w.value, g.id, 'UNMANAGED' FROM ${marrow.given(users)} CROSS JOIN user_group g WHERE g.id = $id AND g.realm_id = $realm_id
                     ON CONFLICT (user_id, group_id) DO UPDATE SET is_own = TRUE WHERE NOT user_group_member.is_own
-                """
-            } else { sql"DELETE FROM user_group_member WHERE group_id = $id AND ${marrow.among(sql"user_id", users)}" }
-            let changed = sql.column<str>(sql"$change RETURNING user_id")?
+                """]
+            } else { [sql"DELETE FROM user_group_member WHERE group_id = $id AND $which" for which in marrow.each_among(sql.frag("user_id"), users)] }
+            let changed: Vec<str> = []
+            for change in changes { changed.append_move(sql.column<str>(sql"$change RETURNING user_id")?) }
             if !changed.is_empty() { marrow.workflow.changed_members(realm_id, if joins { "user-group-membership-added" } else { "user-group-membership-removed" }, id, changed)? }
         }
     })?
@@ -438,5 +446,5 @@ pub fn change_members(realm_id: str, id: str, user_ids: [str], joins: bool) need
 /// The users directly in the group, by username.
 pub fn members(realm_id: str, id: str, page: marrow.Page, sight: marrow.Sight = marrow.Sight {}) -> Vec<plasma.User> needs { sql.Db } fails { sql.Error } {
     let conditions = sql.where_all([sql"m.group_id = $id AND u.id = m.user_id AND u.realm_id = $realm_id", sight.clause("u.id")])
-    marrow.user.query_from(sql"user_group_member m CROSS JOIN user_account u $conditions ORDER BY u.username, u.id ${page.clause()}", false)?
+    marrow.user.query_from(sql"user_group_member m CROSS JOIN user_account u $conditions ORDER BY u.username, u.id ${page.clause()}", false, .Never)?
 }

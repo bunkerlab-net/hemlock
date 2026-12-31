@@ -1,0 +1,169 @@
+/// Whoever looks for a few names or ids in a large realm reads these rows and no others.
+namespace marrow
+
+/// What Blood's SQLite reads from its files. A page that a connection still has does not count.
+priv shareable service Reads {
+    fn bytes() -> u64
+    fn add(count: u64)
+}
+
+priv layer Meter: Reads {
+    let total: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+
+    fn bytes() -> u64 { total.load(.Relaxed) }
+    fn add(count: u64) { let _ = total.fetch_add(count, .Relaxed) }
+}
+
+priv layer Metered: std.sys.Fs needs { std.sys.Fs, Reads } {
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let count = std.sys.Fs.read_at(fd, at, len, mut into)?
+        Reads.add(count)
+        count
+    }
+
+    ..
+}
+
+/// A row for each of 5,000 places in the realm `r0`, and for one place in each of thirty others. SQLite may read a table with
+/// fewer than 4,096 rows at once.
+priv fn places() -> sql.Query needs { sql.Db } {
+    let all: Vec<str> = ["$n" for n in 0..5_000]
+    for n in 1..31 { all.push("r$n") }
+    sql"(SELECT CASE WHEN w.value LIKE 'r%' THEN w.value ELSE 'r0' END AS realm, w.value AS n, '${sql.frag("{}")}' AS settings FROM ${marrow.given(all)}) p"
+}
+
+priv fn fill_users(last_name: str) needs { sql.Db } fails { sql.Error } {
+    let all = places()
+    let _ = marrow.run_all([
+        sql"INSERT INTO realm (id, name, enabled, duplicate_emails, version, settings) SELECT DISTINCT realm, realm, TRUE, FALSE, 1, settings FROM $all",
+        sql"""
+            INSERT INTO user_account (id, realm_id, username, email, unique_email, last_name, enabled, email_verified, created_at, not_before)
+            SELECT 'u' || n, realm, 'user' || n, 'mail' || n, 'mail' || n, $last_name, TRUE, TRUE, 0, 0 FROM $all
+        """,
+    ])?
+}
+
+priv fn fill_others() needs { sql.Db } fails { sql.Error } {
+    let all = places()
+    let _ = marrow.run_all([
+        sql"INSERT INTO client (id, realm_id, client_id, client_id_lower, enabled, settings) SELECT 'c' || n, realm, 'app' || n, 'app' || n, TRUE, settings FROM $all",
+        sql"INSERT INTO role (id, realm_id, client_id, name, name_lower, settings) SELECT 'o' || n, realm, NULL, 'role' || n, 'role' || n, settings FROM $all",
+        sql"INSERT INTO role (id, realm_id, client_id, name, name_lower, settings) SELECT 'p' || n, realm, 'c7', 'own' || n, 'own' || n, settings FROM $all WHERE realm = 'r0'",
+        sql"INSERT INTO user_group (id, realm_id, is_organization, name, name_lower) SELECT 'g' || n, realm, FALSE, 'group' || n, 'group' || n FROM $all",
+        sql"INSERT INTO client_scope (id, realm_id, name, protocol, settings) SELECT 's' || n, realm, 'scope' || n, 'openid-connect', settings FROM $all",
+        sql"INSERT INTO identity_provider (id, realm_id, alias, alias_lower, display_name_lower, provider_id, enabled, settings) SELECT DISTINCT 'i' || realm, realm, 'idp', 'idp', 'idp', 'oidc', TRUE, settings FROM $all",
+        sql"INSERT INTO federated_identity (user_id, identity_provider_id, external_id) SELECT 'u' || n, 'i' || realm, 'far' || n FROM $all",
+        sql"INSERT INTO login_failure (realm_id, user_id, failures, temporary_lockouts, secondary_failures, last_failure_at, last_ip, locked_until) SELECT realm, 'u' || n, 1, 0, 0, 1, '::1', 0 FROM $all",
+        sql"INSERT INTO user_attribute (user_id, name, position, value, value_key) SELECT 'u' || n, 'LDAP_ID', 0, 'key' || n, 'key' || n FROM $all",
+        sql"INSERT INTO user_role (user_id, role_id) SELECT 'u' || n, 'o' || n FROM $all",
+        sql"INSERT INTO user_group_member (user_id, group_id, membership_type) SELECT 'u' || n, 'g' || n, 'UNMANAGED' FROM $all",
+        sql"INSERT INTO organization (id, realm_id, group_id, name, name_lower, alias, enabled) SELECT 'z' || n, realm, 'g' || n, 'org' || n, 'org' || n, 'org' || n, TRUE FROM $all",
+        sql"INSERT INTO organization_domain (realm_id, name, organization_id, verified, auto_redirect) SELECT realm, 'domain' || n, 'z' || n, TRUE, FALSE FROM $all",
+    ])?
+    marrow.denylist.put("list", "list", 2, Vec.filled(100 * marrow.denylist.PART, 0u8), 0)?
+}
+
+/// Lookups that find two rows each, or one where there can be only one.
+priv const OF_USERS: [str; 6] = ["namesakes", "users by id", "users by name", "users by address", "names of an import", "addresses of an import"]
+priv const OF_OTHERS: [str; 25] = [
+    "user", "bearer", "identity", "identities", "attribute", "directory", "search by attribute", "search by identity", "page", "clients by name", "clients by id", "groups by path", "groups by name",
+    "groups by id", "groups of users", "roles by name", "roles of the realm", "roles of a client", "roles of a user", "roles of users", "failures", "domains", "parts of a password list",
+    "administrators", "search in an organization",
+]
+
+priv fn look(lookup: str) -> u64 needs { sql.Db } fails { sql.Error } {
+    match lookup {
+        "namesakes" => marrow.user.namesakes("r0", ["user1500", "mail2500"])?.len(),
+        "users by id" => marrow.user.find_each("r0", .Id, ["u1500", "u2500"])?.len(),
+        "users by name" => marrow.user.find_each("r0", .Username, ["user1500", "user2500"])?.len(),
+        "users by address" => marrow.user.find_each("r0", .Email, ["mail1500", "mail2500"])?.len(),
+        "names of an import" => marrow.census.known_names("r0", ["user1500", "user2500"])?.len(),
+        "addresses of an import" => marrow.census.known_emails("r0", ["mail1500", "mail2500"])?.len(),
+        "user" => if marrow.user.find("r0", "u1500")?.is_some() { 1 } else { 0 },
+        "bearer" => if marrow.bearer.find("r0", "u1500")?.is_some() { 1 } else { 0 },
+        "identity" => if marrow.user.find_by_identity("r0", "idp", "far1500")?.is_some() { 1 } else { 0 },
+        "identities" => marrow.credential.identities("r0", "u1500")?.len(),
+        "attribute" => marrow.kin.find_by_attribute("r0", "LDAP_ID", "key1500")?.len(),
+        "directory" => marrow.kin.find_by_directory_id("r0", ["key1500", "key2500"])?.len(),
+        "search by attribute" => marrow.user.search("r0", marrow.user.Filter { attributes: [("LDAP_ID", "key1500")] }, false, Page { max: .Some(10) })?.len(),
+        "search by identity" => marrow.user.search("r0", marrow.user.Filter { identity_provider: .Some("idp"), external_id: .Some("far1500") }, false, Page { max: .Some(10) })?.len(),
+        "page" => marrow.user.search("r0", marrow.user.Filter {}, true, Page { max: .Some(2) })?.len(),
+        "clients by name" => marrow.bearer.enabled_clients("r0", ["app1500", "app2500"])?.len(),
+        "clients by id" => marrow.client.glances("r0", ["c1500", "c2500"])?.len(),
+        "groups by path" => if marrow.group.find_by_path("r0", "/group1500")?.is_some() { 1 } else { 0 },
+        "groups by name" => marrow.kin.groups_named("r0", ["group1500", "group2500"])?.len(),
+        "groups by id" => marrow.group.find_each("r0", ["g1500", "g2500"])?.len(),
+        "groups of users" => marrow.group.memberships("r0", ["u1500", "u2500"])?.len(),
+        "roles by name" => marrow.role.named("r0", ["role1500", "own2500"])?.len(),
+        "roles of the realm" => marrow.kin.roles_named("r0", .None, ["role1500", "role2500"])?.len(),
+        "roles of a client" => marrow.kin.roles_named("r0", .Some("c7"), ["own1500", "own2500"])?.len(),
+        "roles of a user" => marrow.role.of_user("r0", "u1500")?.len(),
+        "roles of users" => marrow.role.held_by("r0", ["u1500", "u2500"])?.len(),
+        "failures" => marrow.failure.find_each("r0", ["u1500", "u2500"])?.len(),
+        "domains" => marrow.organization.with_domains("r0", ["domain1500", "domain2500"])?.len(),
+        "parts of a password list" => marrow.denylist.parts("list", [40, 60])?.len(),
+        "administrators" => marrow.role.holding("r0", .Users, ["u1500"], ["role1500"], "c7", true)?.len(),
+        "search in an organization" => marrow.organization.members("r0", "z1500", "user1", false, .None, Page { max: .Some(10) })?.len(),
+        _ => 0,
+    }
+}
+
+@tag("slow")
+test "SQLite reads a few pages for a few names in a large realm" {
+    provide { std.sys.Host } {
+        let path = vial.sqlite(migrations())?
+        provide { sql.sqlite.Open(path, trusted: true) } {
+            fill_users("A last name")?
+            fill_others()?
+        }
+        let lookups = OF_USERS.to_vec()
+        for own in OF_OTHERS { lookups.push(own.clone()) }
+        let wide: Vec<str> = []
+        for lookup in lookups {
+            provide { Meter, Metered } {
+                // A connection of its own begins without any page. The first statement reads the schema.
+                provide { sql.sqlite.Open(path, trusted: true) } {
+                    assert sql"SELECT count(*) FROM realm".scalar<i64>()? == 31
+                    let before = Reads.bytes()
+                    let found = look(lookup) catch { e => { wide.push("$lookup: $e"); continue } }
+                    let pages = (Reads.bytes() - before) / 4_096
+                    if found == 0 || pages >= 50 { wide.push("$lookup: $found found on $pages pages") }
+                }
+            }
+        }
+        assert std.text.join(wide, "\n") == ""
+    }
+}
+
+@tag("postgres")
+test "PostgreSQL reads a few rows for a few names in a large realm, also by a plan that it keeps" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Unaudited } {
+        let url = vial.postgres()?
+        let pool = postgres_specimen(url)?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let _ = migrate()?
+            // Wide rows make the table large enough for its indexes.
+            fill_users("x".repeat(1_800))?
+            let _ = sql"ANALYZE user_account".exec()?
+            let wide: Vec<str> = []
+            for lookup in OF_USERS {
+                let (found, rows) = sql.tx_write(|mut tx: sql.Tx| -> (u64, i64) {
+                    provide { sql.InTx(tx.id()) } {
+                        // Such a plan expects a realm of average size.
+                        let _ = sql"SET LOCAL plan_cache_mode = force_generic_plan".exec()?
+                        let before = rows_read()?
+                        let found = look(lookup)?
+                        (found, rows_read()? - before)
+                    }
+                })?
+                if found == 0 || rows >= 100 { wide.push("$lookup: $found found in $rows rows") }
+            }
+            assert std.text.join(wide, "\n") == ""
+        }
+    }
+}
+
+priv fn rows_read() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT CAST(coalesce(sum(seq_tup_read + coalesce(idx_tup_fetch, 0)), 0) AS BIGINT) FROM pg_stat_xact_user_tables".scalar<i64>()?
+}

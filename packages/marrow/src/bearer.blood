@@ -47,6 +47,10 @@ priv struct GroupRow { id: str, parent_id: Option<str>, name: str, is_organizati
 @derive(sql.Row)
 priv struct IdRow { id: str }
 
+/// A group that the user is directly in, and whether it is an organization that keeps the user out.
+@derive(sql.Row)
+priv struct MemberRow { id: str, is_out: bool }
+
 priv fn gather(rows: Vec<AttributeRow>) -> std.BTreeMap<str, std.BTreeMap<str, Vec<str>>> {
     let all = std.BTreeMap.new<str, std.BTreeMap<str, Vec<str>>>()
     for row in rows {
@@ -84,19 +88,20 @@ priv struct Roles {
     inside: sql.RowsSlot<IdRow>,
 }
 
-priv fn groups(mut batch: sql.Batch, realm_id: str, ids: sql.Query) -> Groups {
+/// `ids` is a table `w`, as [[marrow.given_in]] makes it for the realm.
+priv fn groups(mut batch: sql.Batch, ids: sql.Query) -> Groups {
     Groups {
-        names: batch.query_all<GroupRow>(sql"SELECT g.id, g.parent_id, g.name, g.is_organization FROM $ids CROSS JOIN user_group g WHERE g.id = w.value AND g.realm_id = $realm_id"),
+        names: batch.query_all<GroupRow>(sql"SELECT g.id, g.parent_id, g.name, g.is_organization FROM $ids CROSS JOIN user_group g WHERE g.id = w.value AND g.realm_id = w.owner"),
         attributes: batch.query_all<AttributeRow>(sql"SELECT a.group_id AS owner, a.name, a.value FROM $ids CROSS JOIN group_attribute a WHERE a.group_id = w.value ORDER BY a.group_id, a.name, a.position"),
         given: batch.query_all<IdRow>(sql"SELECT DISTINCT l.role_id AS id FROM $ids CROSS JOIN group_role l WHERE l.group_id = w.value"),
     }
 }
 
-priv fn roles(mut batch: sql.Batch, realm_id: str, ids: sql.Query) -> Roles {
+priv fn roles(mut batch: sql.Batch, ids: sql.Query) -> Roles {
     Roles {
         names: batch.query_all<Held>(sql"""
             SELECT r.id, r.name, c.client_id, c.id AS client_key, COALESCE(c.enabled, TRUE) AS enabled
-            FROM $ids CROSS JOIN role r LEFT JOIN client c ON c.id = r.client_id WHERE r.id = w.value AND r.realm_id = $realm_id
+            FROM $ids CROSS JOIN role r LEFT JOIN client c ON c.id = r.client_id WHERE r.id = w.value AND r.realm_id = w.owner
         """),
         inside: batch.query_all<IdRow>(sql"SELECT DISTINCT l.child_id AS id FROM $ids CROSS JOIN role_composite l WHERE l.parent_id = w.value"),
     }
@@ -126,8 +131,8 @@ priv fn Walk.take_groups(mut w: Walk, done: sql.BatchResults, level: Groups) fai
 priv fn Walk.finish(mut w: Walk, realm_id: str, projected: bool) needs { sql.Db } fails { sql.Error } {
     while !w.next_groups.is_empty() || (!projected && !w.next_roles.is_empty()) {
         let batch = sql.batch()
-        let above: Option<Groups> = if w.next_groups.is_empty() { .None } else { .Some(groups(mut batch, realm_id, marrow.given(w.next_groups))) }
-        let inside: Option<Roles> = if projected || w.next_roles.is_empty() { .None } else { .Some(roles(mut batch, realm_id, marrow.given(w.next_roles))) }
+        let above: Option<Groups> = if w.next_groups.is_empty() { .None } else { .Some(groups(mut batch, marrow.given_in(realm_id, w.next_groups))) }
+        let inside: Option<Roles> = if projected || w.next_roles.is_empty() { .None } else { .Some(roles(mut batch, marrow.given_in(realm_id, w.next_roles))) }
         w.next_groups = []
         w.next_roles = []
         let done = batch.run()?
@@ -151,8 +156,8 @@ priv fn ask_for(mut batch: sql.Batch, realm_id: str, select: Selection) -> Vec<s
     let slots: Vec<sql.RowsSlot<IdRow>> = []
     if !select.clients.is_empty() {
         slots.push(batch.query_all<IdRow>(sql"""
-            SELECT r.id FROM ${marrow.given(select.clients)} CROSS JOIN client c CROSS JOIN role r
-            WHERE c.realm_id = $realm_id AND c.client_id = w.value AND r.client_id = c.id AND r.realm_id = $realm_id
+            SELECT r.id FROM ${marrow.given_in(realm_id, select.clients)} CROSS JOIN client c CROSS JOIN role r
+            WHERE c.realm_id = w.owner AND c.client_id = w.value AND r.client_id = c.id AND r.realm_id = $realm_id
         """))
     }
     if !select.realm_roles.is_empty() {
@@ -196,7 +201,7 @@ priv fn selected(realm_id: str, requested: std.BTreeSet<str>, direct: std.BTreeS
     if matches.is_empty() { return [] }
     sql"""
         SELECT r.id, r.name, c.client_id, c.id AS client_key, COALESCE(c.enabled, TRUE) AS enabled
-        FROM ${marrow.given(matches)} CROSS JOIN role r LEFT JOIN client c ON c.id = r.client_id WHERE r.id = w.value AND r.realm_id = $realm_id
+        FROM ${marrow.given_in(realm_id, matches)} CROSS JOIN role r LEFT JOIN client c ON c.id = r.client_id WHERE r.id = w.value AND r.realm_id = w.owner
     """.query_as<Held>()?
 }
 
@@ -211,22 +216,27 @@ pub fn find(realm_id: str, user_id: str, select: Option<Selection> = .None, esca
         FROM user_account u WHERE u.id = $user_id AND u.realm_id = $realm_id
     """)
     let own_slot = batch.query_all<AttributeRow>(sql"SELECT user_id AS owner, name, value FROM user_attribute WHERE user_id = $user_id ORDER BY name, position")
-    let member_slot = batch.query_all<IdRow>(sql"SELECT group_id AS id FROM user_group_member WHERE user_id = $user_id")
-    let own_groups = groups(mut batch, realm_id, sql"(SELECT group_id AS value FROM user_group_member WHERE user_id = $user_id) w")
+    let member_slot = batch.query_all<MemberRow>(sql"""
+        SELECT m.group_id AS id, (m.membership_type = 'MANAGED' AND o.id IS NOT NULL AND ${marrow.organization.keeps_out()}) AS is_out
+        FROM ${marrow.given([user_id.clone()])} CROSS JOIN user_group_member m LEFT JOIN organization o ON o.group_id = m.group_id LEFT JOIN realm r ON r.id = o.realm_id
+        WHERE m.user_id = w.value
+    """)
+    let own_groups = groups(mut batch, sql"(SELECT CAST($realm_id AS text) AS owner, group_id AS value FROM user_group_member WHERE user_id = $user_id) w")
     let targets = if select is .Some(own) { ask_for(mut batch, realm_id, own) } else { [] }
     let direct_roles: Option<sql.RowsSlot<IdRow>> = if select.is_some() {
         .Some(batch.query_all<IdRow>(sql"SELECT role_id AS id FROM user_role WHERE user_id = $user_id"))
     } else { .None }
-    let own_roles: Option<Roles> = if select.is_none() { .Some(roles(mut batch, realm_id, sql"(SELECT role_id AS value FROM user_role WHERE user_id = $user_id) w")) } else { .None }
+    let own_roles: Option<Roles> = if select.is_none() { .Some(roles(mut batch, sql"(SELECT CAST($realm_id AS text) AS owner, role_id AS value FROM user_role WHERE user_id = $user_id) w")) } else { .None }
     let done = batch.run()?
     let .Some(row) = done.opt(user_slot)? else { return .None }
+    let members = done.rows(member_slot)?
     let user = plasma.User {
         id: .Some(user_id.clone()),
         username: .Some(marrow.user.name_of(user_id, row.username)),
         email: row.email,
         first_name: row.first_name,
         last_name: row.last_name,
-        enabled: .Some(row.enabled),
+        enabled: .Some(row.enabled && !members.any({ own => own.is_out })),
         email_verified: .Some(row.email_verified),
         created_timestamp: .Some(row.created_at),
         not_before: .Some(std.num.clamp(row.not_before, 0, std.i32.MAX.to_i64()).to_i32()),
@@ -248,8 +258,7 @@ pub fn find(realm_id: str, user_id: str, select: Option<Selection> = .None, esca
         walk.roles = selected(realm_id, requested, walk.asked_roles)?
     }
     walk.groups.sort_by { (a: GroupRow, b: GroupRow) -> std.Ordering => if a.name != b.name { a.name.cmp(b.name) } else { a.id.cmp(b.id) } }
-    let direct = done.rows(member_slot)?
-    let (groups, ancestors) = groups_of(walk.groups, [own.id.clone() for own in direct], gather(walk.attributes), escape)
+    let (groups, ancestors) = groups_of(walk.groups, [own.id.clone() for own in members], gather(walk.attributes), escape)
     .Some(Bearer { user, groups, ancestors, roles: walk.roles })
 }
 
@@ -289,10 +298,7 @@ pub fn hold(realm_id: str, role_ids: [str]) -> Vec<Held> needs { sql.Db } fails 
 pub fn organization_groups(realm_id: str, organization_id: str, user_id: str) -> Vec<plasma.Group> needs { sql.Db } fails { sql.Error } {
     let top = "/$organization_id"
     let found: Vec<plasma.Group> = []
-    for group in move marrow.group.query(sql"""
-        WHERE g.realm_id = $realm_id AND g.is_organization = TRUE AND g.id IN (SELECT group_id FROM user_group_member WHERE user_id = $user_id)
-        ORDER BY g.name, g.id
-        """)? {
+    for group in move marrow.group.query(sql"WHERE g.realm_id = w.owner AND g.is_organization = TRUE AND g.id = w.value ORDER BY g.name, g.id", .Some(marrow.given_from(realm_id, sql"SELECT group_id AS value FROM user_group_member WHERE user_id = $user_id")))? {
         let path = group.path.clone() ?? ""
         if !path.starts_with("$top/") { continue }
         group.path = .Some(path[top.len()..].clone())
@@ -304,5 +310,5 @@ pub fn organization_groups(realm_id: str, organization_id: str, user_id: str) ->
 /// Which of these clients exist and are enabled, by `clientId`.
 pub fn enabled_clients(realm_id: str, client_ids: [str]) -> Vec<str> needs { sql.Db } fails { sql.Error } {
     if client_ids.len == 0 { return [] }
-    sql.column<str>(sql"SELECT c.client_id FROM ${marrow.given(client_ids)} CROSS JOIN client c WHERE c.client_id = w.value AND c.realm_id = $realm_id AND c.enabled = TRUE")?
+    sql.column<str>(sql"SELECT c.client_id FROM ${marrow.given_in(realm_id, client_ids)} CROSS JOIN client c WHERE c.client_id = w.value AND c.realm_id = w.owner AND c.enabled = TRUE")?
 }

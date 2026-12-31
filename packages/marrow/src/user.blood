@@ -18,11 +18,13 @@ priv struct UserRow {
     not_before: i64,
     federation_id: Option<str>,
     service_client_id: Option<str>,
-    otp_count: i64,
 }
 
 @derive(sql.Row)
 priv struct AttributeRow { user_id: str, name: str, value: str }
+
+@derive(sql.Row)
+priv struct IdRow { id: str }
 
 @derive(sql.Row)
 priv struct ActionRow { user_id: str, action: str }
@@ -192,7 +194,7 @@ pub fn find_each(realm_id: str, key: Key, terms: [str]) -> Vec<plasma.User> need
     let found = std.BTreeMap.new<str, Vec<plasma.User>>()
     let once = std.BTreeSet.new<str>()
     for term in wanted { let _ = once.insert(term.clone()) }
-    for user in move query_from(sql"${marrow.given(once.to_vec_cloned())} CROSS JOIN user_account u WHERE $column = w.value AND u.realm_id = $realm_id", false)? {
+    for user in move query_from(sql"${marrow.given_in(realm_id, once.to_vec_cloned())} CROSS JOIN user_account u WHERE $column = w.value AND u.realm_id = w.owner", false)? {
         let own = match key { .Id => user.id.clone(), .Username => user.username.clone(), .Email => user.email.clone() } ?? ""
         marrow.gather(mut found, own, user)
     }
@@ -208,9 +210,10 @@ pub struct Namesake { pub id: str, pub username: str, pub email: Option<str> }
 /// Everyone who has one of `names` as username or email address. `names` are in lower case.
 pub fn namesakes(realm_id: str, names: [str]) -> Vec<Namesake> needs { sql.Db } fails { sql.Error } {
     if names.len == 0 { return [] }
+    let wanted = marrow.given_in(realm_id, names)
     sql"""
-        SELECT u.id, u.username, u.email FROM ${marrow.given(names)} CROSS JOIN user_account u WHERE u.username = w.value AND u.realm_id = $realm_id
-        UNION SELECT u.id, u.username, u.email FROM ${marrow.given(names)} CROSS JOIN user_account u WHERE u.email = w.value AND u.realm_id = $realm_id
+        SELECT u.id, u.username, u.email FROM $wanted CROSS JOIN user_account u WHERE u.username = w.value AND u.realm_id = w.owner
+        UNION SELECT u.id, u.username, u.email FROM $wanted CROSS JOIN user_account u WHERE u.email = w.value AND u.realm_id = w.owner
         """.query_as<Namesake>()?
 }
 
@@ -241,10 +244,19 @@ pub fn lock(realm_id: str, id: str) -> Option<plasma.User> needs { sql.Db } fail
 
 /// The user who has this account at an identity provider.
 pub fn find_by_identity(realm_id: str, provider_alias: str, external_id: str) -> Option<plasma.User> needs { sql.Db } fails { sql.Error } {
-    marrow.only(look_up(sql"""
-        WHERE u.id IN (SELECT f.user_id FROM federated_identity f JOIN identity_provider p ON p.id = f.identity_provider_id
-            WHERE p.realm_id = $realm_id AND p.alias = $provider_alias AND f.external_id = $external_id)
-    """)?)
+    let holders = identity_holders(realm_id, .Some(provider_alias.clone()), .Some(external_id.clone()))
+    marrow.only(look_up_from(sql"($holders) w CROSS JOIN user_account u WHERE u.id = w.value")?)
+}
+
+/// The ids of the users who have an account at an identity provider of the realm. The provider carries the wanted id,
+/// because SQLite looks up an index only by columns that equal other columns.
+priv fn identity_holders(realm_id: str, provider_alias: Option<str>, external_id: Option<str>) -> sql.Query {
+    let named = sql.opt(provider_alias) { alias => sql"AND p.alias = $alias" }
+    let wanted = if external_id.is_some() { sql.frag("AND f.external_id = p.external_id") } else { sql.frag("") }
+    sql"""
+        SELECT f.user_id AS value FROM (SELECT p.id, CAST($external_id AS text) AS external_id FROM identity_provider p WHERE p.realm_id = $realm_id $named) p
+        CROSS JOIN federated_identity f WHERE f.identity_provider_id = p.id $wanted
+    """
 }
 
 /// The service account of a client, by the client's internal id.
@@ -256,7 +268,7 @@ pub fn find_service_account(realm_id: str, client_id: str) -> Option<plasma.User
 pub fn service_accounts(realm_id: str, clients: [str]) -> std.BTreeMap<str, str> needs { sql.Db } fails { sql.Error } {
     let found = std.BTreeMap.new<str, str>()
     if clients.len == 0 { return found }
-    for own in move sql"SELECT u.service_client_id AS source, u.id AS target FROM ${marrow.given(clients)} CROSS JOIN user_account u WHERE u.service_client_id = w.value AND u.realm_id = $realm_id".query_as<marrow.authorization.Link>()? { found.insert(own.source.clone(), own.target.clone()) }
+    for own in move sql"SELECT u.service_client_id AS source, u.id AS target FROM ${marrow.given_in(realm_id, clients)} CROSS JOIN user_account u WHERE u.service_client_id = w.value AND u.realm_id = w.owner".query_as<marrow.authorization.Link>()? { found.insert(own.source.clone(), own.target.clone()) }
     found
 }
 
@@ -269,6 +281,7 @@ pub fn link_service_account(realm_id: str, id: str, client_id: str) needs { sql.
 }
 
 /// What `GET /admin/realms/{realm}/users` can filter by. Every set field must match.
+@derive(Eq)
 pub struct Filter {
     /// Words that must each start the username, email address, first name or last name. `*` stands
     /// for anything, and quotes ask for the whole field.
@@ -317,7 +330,11 @@ priv fn word_matches(word: str) -> sql.Query {
 /// The most words that a text search looks at, because each one adds four comparisons.
 priv const MAX_WORDS: u64 = 32
 
-priv fn where_clause(realm_id: str, f: Filter) -> sql.Query needs { sql.Db } {
+/// How many users [[crowd]] looks up by id.
+priv const FEW: i64 = 1_000
+
+/// Everything after `FROM` that finds the matching users.
+priv fn crowd(realm_id: str, f: Filter) -> sql.Query needs { sql.Db } fails { sql.Error } {
     let whole = f.exact ?? false
     let parts: Vec<sql.Query> = [
         sql"u.realm_id = $realm_id",
@@ -336,54 +353,77 @@ priv fn where_clause(realm_id: str, f: Filter) -> sql.Query needs { sql.Db } {
         let words = std.text.split_whitespace(text)
         for i in 0..std.num.min(words.len(), MAX_WORDS) { parts.push(word_matches(words[i])) }
     }
-    if f.identity_provider.is_some() || f.external_id.is_some() {
-        let provider = sql.opt(f.identity_provider) { alias => sql"p.alias = $alias" }
-        let external = sql.opt(f.external_id) { id => sql"f.external_id = $id" }
-        parts.push(sql"""
-            u.id IN (SELECT f.user_id FROM federated_identity f JOIN identity_provider p ON p.id = f.identity_provider_id
-            ${sql.where_all([provider, external])})
-        """)
+    // Queries for the ids of users, each with whether it finds few of them by an index.
+    let sets: Vec<(sql.Query, bool)> = []
+    if f.identity_provider.is_some() || f.external_id.is_some() { sets.push((identity_holders(realm_id, f.identity_provider, f.external_id), f.external_id.is_some())) }
+    let whole_values = f.exact ?? true
+    for (name, value) in f.attributes {
+        let matching = if whole_values { sql"value_key = ${value_key(value)}" } else { sql"value_key LIKE ${marrow.contains_pattern(value)} ESCAPE '\\'" }
+        sets.push((sql"SELECT user_id AS value FROM user_attribute WHERE name = $name AND $matching", whole_values))
     }
-    for pair in f.attributes {
-        let name = pair.0
-        let value = pair.1
-        let matching = if f.exact ?? true { sql"value_key = ${value_key(value)}" } else { sql"value_key LIKE ${marrow.contains_pattern(value)} ESCAPE '\\'" }
-        parts.push(sql"u.id IN (SELECT user_id FROM user_attribute WHERE name = $name AND $matching)")
+    // SQLite reads the whole realm for `IN (SELECT ...)`, which is only right for many users. A few are found by id first, in
+    // a table of their own, because it uses no index for a join if its condition can fail, as `LIKE` can.
+    let few: Option<Vec<str>> = .None
+    for (ids, is_small) in move sets {
+        if is_small && few.is_none() && sql.Db.dialect() is .Sqlite {
+            let found = sql.column<str>(sql"$ids LIMIT ${FEW + 1}")?
+            if found.len().to_i64() <= FEW { few = .Some(found); continue }
+        }
+        parts.push(sql"u.id IN ($ids)")
     }
-    sql.where_all(parts)
+    let .Some(ids) = few else { return sql"user_account u ${sql.where_all(parts)}" }
+    sql"(SELECT u.* FROM ${marrow.given_in(realm_id, ids)} CROSS JOIN user_account u WHERE u.id = w.value AND u.realm_id = w.owner) u ${sql.where_all(parts)}"
 }
+
+/// Up to which user [[search]] reads a page by name alone, and how many service accounts may be among them.
+priv const NEAR: i64 = 1_000
+priv const SPARE: i64 = 100
 
 /// Users that match, by username. A brief result has no attributes.
 pub fn search(realm_id: str, filter: Filter, brief: bool, page: marrow.Page) -> Vec<plasma.User> needs { sql.Db } fails { sql.Error } {
-    query(sql"${where_clause(realm_id, filter)} ORDER BY u.username ${page.clause()}", brief)?
+    let first = (page.first ?? 0).to_i64()
+    let most = (page.max ?? -1).to_i64()
+    if sql.Db.dialect() is .Sqlite && first >= 0 && most > 0 && first + most <= NEAR && filter == (Filter {}) {
+        // SQLite stops at the end of a page only if the index has the whole condition, and this one lacks service accounts.
+        let near = query_from(sql"""
+            (SELECT id AS value FROM user_account WHERE realm_id = $realm_id ORDER BY username LIMIT ${first + most + SPARE}) w
+            CROSS JOIN user_account u WHERE u.id = w.value AND u.service_client_id IS NULL ORDER BY u.username ${page.clause()}
+            """, brief)?
+        if near.len().to_i64() == most { return near }
+    }
+    query_from(sql"${crowd(realm_id, filter)?} ORDER BY u.username ${page.clause()}", brief)?
 }
 
 /// How many users [[search]] finds without a page.
 pub fn count(realm_id: str, filter: Filter) -> i64 needs { sql.Db } fails { sql.Error } {
-    sql"SELECT count(*) FROM user_account u ${where_clause(realm_id, filter)}".scalar<i64>()?
+    sql"SELECT count(*) FROM ${crowd(realm_id, filter)?}".scalar<i64>()?
 }
 
 /// The users that `tail` selects from `user_account u`, each with required actions and, unless
 /// `brief`, attributes. The number of queries does not depend on the number of users.
 fn query(tail: sql.Query, brief: bool) -> Vec<plasma.User> needs { sql.Db } fails { sql.Error } { query_from(sql"user_account u $tail", brief)? }
 
-/// [[query]] with everything after `FROM`, which has `user_account u` somewhere.
-fn query_from(source: sql.Query, brief: bool) -> Vec<plasma.User> needs { sql.Db } fails { sql.Error } {
-    let rows = heads(source).query_as<UserRow>()?
-    let ids = [row.id.clone() for row in rows]
-    let given = if ids.is_empty() { [] } else { actions_of(marrow.given(ids)).query_as<ActionRow>()? }
-    let said = if ids.is_empty() || brief { [] } else { attributes_of(marrow.given(ids)).query_as<AttributeRow>()? }
-    thaw_all(move rows, move given, move said)?
+/// [[query]] with everything after `FROM`, which has `user_account u` somewhere. Pass `.Never` for the members of something
+/// that can be small or large, because PostgreSQL then plans for this one: a plan for any group reads the whole realm to
+/// find a group of 20.
+fn query_from(source: sql.Query, brief: bool, keeps_plan: sql.PrepareMode = .Auto) -> Vec<plasma.User> needs { sql.Db } fails { sql.Error } {
+    let rows = heads(source).with_prepare(keeps_plan).query_as<UserRow>()?
+    if rows.is_empty() { return [] }
+    let batch = sql.Batch.with_capacity(4)
+    let own = belongings(mut batch, marrow.given([row.id.clone() for row in rows]), brief)
+    thaw_all(move rows, batch.run()?, own)?
 }
 
 /// [[query]] for a condition that finds few users by an index. It takes one round trip, whoever is found.
-fn look_up(tail: sql.Query) -> Vec<plasma.User> needs { sql.Db } fails { sql.Error } {
-    let batch = sql.Batch.with_capacity(3)
-    let rows = batch.query_all<UserRow>(heads(sql"user_account u $tail"))
-    let given = batch.query_all<ActionRow>(actions_of(sql"(SELECT u.id AS value FROM user_account u $tail) w"))
-    let said = batch.query_all<AttributeRow>(attributes_of(sql"(SELECT u.id AS value FROM user_account u $tail) w"))
+fn look_up(tail: sql.Query) -> Vec<plasma.User> needs { sql.Db } fails { sql.Error } { look_up_from(sql"user_account u $tail")? }
+
+/// [[look_up]] with everything after `FROM`.
+fn look_up_from(source: sql.Query) -> Vec<plasma.User> needs { sql.Db } fails { sql.Error } {
+    let batch = sql.Batch.with_capacity(5)
+    let rows = batch.query_all<UserRow>(heads(source))
+    let own = belongings(mut batch, sql"(SELECT u.id AS value FROM $source) w", false)
     let done = batch.run()?
-    thaw_all(done.rows(rows)?, done.rows(given)?, done.rows(said)?)?
+    thaw_all(done.rows(rows)?, done, own)?
 }
 
 /// The name of a user. A copy of somebody in a directory keeps the case that the name has there, in Keycloak's id
@@ -394,39 +434,50 @@ fn name_of(id: str, username: str) -> str {
     if plasma.java.lower(id[end + 1..]) == username { id[end + 1..].clone() } else { username.clone() }
 }
 
-/// Whether the user may log in, for `user_account u`: nobody from a store that is switched off may, nobody whom the
-/// directory no longer has, and nobody whom an organization manages that is switched off.
-fn admitted() -> sql.Query needs { sql.Db } {
-    sql"""
-        (u.enabled = TRUE AND u.is_absent = FALSE AND NOT EXISTS (SELECT 1 FROM component s WHERE s.id = u.federation_id AND s.is_open = FALSE)
-        AND NOT ${marrow.organization.shuts_out()})
-        """
-}
+/// Whether the user may log in, for `user_account u`: nobody from a store that is switched off may, and nobody whom the
+/// directory no longer has. Whoever asks this also has to ask [[marrow.organization.managed_among]].
+fn admitted() -> sql.Query { sql.frag("(u.enabled = TRUE AND u.is_absent = FALSE AND NOT EXISTS (SELECT 1 FROM component s WHERE s.id = u.federation_id AND s.is_open = FALSE))") }
 
-priv fn heads(source: sql.Query) -> sql.Query needs { sql.Db } {
+priv fn heads(source: sql.Query) -> sql.Query {
     sql"""
         SELECT u.id, u.username, u.email, u.first_name, u.last_name, ${admitted()} AS enabled, u.email_verified, u.created_at, u.not_before,
-        u.federation_id, u.service_client_id,
-        (SELECT count(*) FROM credential c WHERE c.user_id = u.id AND c.type = 'otp') AS otp_count
-        FROM $source
+        u.federation_id, u.service_client_id FROM $source
     """
 }
 
-/// `ids` is a table `w`, as [[marrow.given]] makes it.
-priv fn actions_of(ids: sql.Query) -> sql.Query { sql"SELECT a.user_id, a.action FROM $ids CROSS JOIN user_required_action a WHERE a.user_id = w.value ORDER BY a.action" }
-
-priv fn attributes_of(ids: sql.Query) -> sql.Query {
-    sql"SELECT a.user_id, a.name, a.value FROM $ids CROSS JOIN user_attribute a WHERE a.user_id = w.value ORDER BY a.user_id, a.name, a.position"
+/// What [[thaw_all]] needs besides the rows of the users.
+priv struct Belongings {
+    actions: sql.RowsSlot<ActionRow>,
+    managed: sql.RowsSlot<marrow.organization.Managed>,
+    with_otp: sql.RowsSlot<IdRow>,
+    attributes: Option<sql.RowsSlot<AttributeRow>>,
 }
 
-priv fn thaw_all(move rows: Vec<UserRow>, move given: Vec<ActionRow>, move said: Vec<AttributeRow>) -> Vec<plasma.User> needs { sql.Db } fails { sql.Error } {
+/// `ids` is a table `w`, as [[marrow.given]] makes it.
+priv fn belongings(mut batch: sql.Batch, ids: sql.Query, brief: bool) -> Belongings needs { sql.Db } {
+    Belongings {
+        actions: batch.query_all<ActionRow>(sql"SELECT a.user_id, a.action FROM $ids CROSS JOIN user_required_action a WHERE a.user_id = w.value ORDER BY a.action"),
+        managed: batch.query_all<marrow.organization.Managed>(marrow.organization.managed_among(ids)),
+        with_otp: batch.query_all<IdRow>(sql"SELECT c.user_id AS id FROM $ids CROSS JOIN credential c WHERE c.user_id = w.value AND c.type = 'otp'"),
+        attributes: if brief { .None } else {
+            .Some(batch.query_all<AttributeRow>(sql"SELECT a.user_id, a.name, a.value FROM $ids CROSS JOIN user_attribute a WHERE a.user_id = w.value ORDER BY a.user_id, a.name, a.position"))
+        },
+    }
+}
+
+priv fn thaw_all(move rows: Vec<UserRow>, done: sql.BatchResults, own: Belongings) -> Vec<plasma.User> needs { sql.Db } fails { sql.Error } {
     let attributes = std.BTreeMap.new<str, std.BTreeMap<str, Vec<str>>>()
     let actions = std.BTreeMap.new<str, Vec<str>>()
-    for row in move given { marrow.gather(mut actions, row.user_id, row.action) }
+    let shut_out = std.BTreeSet.new<str>()
+    let with_otp = std.BTreeSet.new<str>()
+    for row in move done.rows(own.actions)? { marrow.gather(mut actions, row.user_id, row.action) }
+    for row in move done.rows(own.managed)? { if row.is_out { let _ = shut_out.insert(row.id) } }
+    for row in move done.rows(own.with_otp)? { let _ = with_otp.insert(row.id) }
+    let said = if own.attributes is .Some(slot) { done.rows(slot)? } else { [] }
     for row in move said {
-        let own = attributes.remove(row.user_id) ?? std.BTreeMap.new()
-        marrow.gather(mut own, row.name, row.value)
-        attributes.insert(row.user_id, move own)
+        let values = attributes.remove(row.user_id) ?? std.BTreeMap.new()
+        marrow.gather(mut values, row.name, row.value)
+        attributes.insert(row.user_id, move values)
     }
     let clients = std.BTreeMap.new<str, str>()
     let service_ids: Vec<str> = []
@@ -436,23 +487,24 @@ priv fn thaw_all(move rows: Vec<UserRow>, move given: Vec<ActionRow>, move said:
     }
     let users: Vec<plasma.User> = Vec.with_capacity(rows.len())
     for row in move rows {
+        let id = row.id
         let service: Option<str> = if row.service_client_id is .Some(client) { clients.get_cloned(client) } else { .None }
         users.push(plasma.User {
-            attributes: attributes.remove(row.id),
-            required_actions: .Some(actions.remove(row.id) ?? []),
+            attributes: attributes.remove(id),
+            required_actions: .Some(actions.remove(id) ?? []),
             service_account_client_id: service,
             origin: row.federation_id.clone(),
             federation_link: row.federation_id,
-            username: .Some(name_of(row.id, row.username)),
-            id: .Some(row.id),
+            username: .Some(name_of(id, row.username)),
+            id: .Some(id.clone()),
             email: row.email,
             first_name: row.first_name,
             last_name: row.last_name,
-            enabled: .Some(row.enabled),
+            enabled: .Some(row.enabled && !shut_out.contains(id)),
             email_verified: .Some(row.email_verified),
             created_timestamp: .Some(row.created_at),
             not_before: .Some(std.num.clamp(row.not_before, 0, std.i32.MAX.to_i64()).to_i32()),
-            totp: .Some(row.otp_count > 0),
+            totp: .Some(with_otp.contains(id)),
         })
     }
     users
