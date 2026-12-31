@@ -15,7 +15,7 @@ enum Reach {
 pub struct Granted {
     /// Places in [[vein.plan.Plan.scopes]].
     places: Vec<u64>,
-    /// How the request named each of them. Only organization scopes differ from their own name.
+    /// The full name of each grant, including any parameter.
     names: Vec<str>,
     /// The `scope` of the answer and the access token.
     pub text: str,
@@ -37,13 +37,14 @@ pub struct Circle {
     /// The names of the scopes of the client that asks about a token, or `.None` for the token's own
     /// client. As in Keycloak, a client sees only the organizations behind scopes that it has too.
     known: Option<Vec<str>> = .None,
+    details: Vec<Detail> = [],
 }
 
 fn organizations_on(plan: vein.plan.Plan) -> bool { plan.realm.organizations_enabled ?? false }
 
 /// Reads the user's organizations, unless nothing asks for them. `chosen` is as in [[Circle]], and
 /// `asker` is the client that asks about a token.
-fn circle(plan: vein.plan.Plan, user_id: str, chosen: str, asked: str, asker: Option<view plasma.Client>) -> Circle needs { sql.Db } fails { sql.Error } {
+fn circle(plan: vein.plan.Plan, user_id: str, chosen: str, asked: str, asker: Option<view plasma.Client>, notes: Option<view std.BTreeMap<str, str>> = .None) -> Circle needs { sql.Db } fails { sql.Error } {
     let is_wanted = organizations_on(plan) && vein.words(asked).any(|name: str| -> bool { reach_of(plan, name).is_some() })
     let own: Vec<plasma.Organization> = []
     if is_wanted { for organization in move marrow.organization.of_user(plan.realm_id, user_id)? { if organization.enabled { own.push(move organization) } } }
@@ -53,7 +54,8 @@ fn circle(plan: vein.plan.Plan, user_id: str, chosen: str, asked: str, asker: Op
         std.Vec.append_move(mut names, (client.optional_client_scopes ?? []).clone())
         known = .Some(move names)
     }
-    Circle { own, chosen: chosen.clone(), is_wanted, known }
+    let resolved = if plan.parameters { details(plan, user_id, asked, notes)? } else { [] }
+    Circle { own, chosen: chosen.clone(), is_wanted, known, details: resolved }
 }
 
 /// Whether the client that asks has the organization scope behind this name.
@@ -116,9 +118,21 @@ pub fn check(plan: vein.plan.Plan, asked: Option<str>) needs { sql.Db } fails { 
 }
 
 priv fn is_valid(plan: vein.plan.Plan, text: str) -> bool needs { sql.Db } fails { sql.Error } {
+    if plan.parameters && text.len() > 16_384 { return false }
     let names = vein.words(text)
     let kind: Option<Reach> = .None
+    let seen: Vec<u64> = []
     for name in names {
+        if plan.parameters {
+            if parameter(plan, name) is .Some((i, value)) {
+                let scope = plan.scopes[i].scope
+                if !accepts(scope, value) || (always_asks(scope) && !(plan.client.consent_required ?? false)) { return false }
+                if seen.len() >= 128 || (seen.contains(i) && !repeats(scope)) { return false }
+                seen.push(i)
+                continue
+            }
+            if place_of(plan, name) is .Some(i) && is_parameterized(plan.scopes[i].scope) { return false }
+        }
         let found = reach_of(plan, name)
         if found is .Some(own) {
             // With organizations off, the scope is left out without a word, so that clients that
@@ -149,12 +163,20 @@ priv fn requested(plan: vein.plan.Plan, circle: Circle, asked: str) -> Vec<(u64,
     let found: Vec<(u64, str)> = []
     for i in 0..plan.scopes.len() {
         let own = plan.scopes[i]
+        if plan.parameters && is_parameterized(own.scope) { continue }
         let name = own.scope.name.clone() ?? ""
         // `organization:acme` takes the place of the plain scope.
         if own.is_default && !(own.is_about_organizations && asked.contains("$name:")) { found.push((i, name)) }
     }
     let has_organizations = on && !organizations(plan, names, circle).is_empty()
     for name in names {
+        if plan.parameters {
+            if parameter(plan, name) is .Some((i, value)) {
+                if circle.details.any({ detail => detail.place == i && detail.value == value }) { found.push((i, name.clone())) }
+                continue
+            }
+            if place_of(plan, name) is .Some(i) && is_parameterized(plan.scopes[i].scope) { continue }
+        }
         if place_of(plan, name) is .Some(i) {
             if !plan.scopes[i].is_default && (on || !plan.scopes[i].is_about_organizations) { found.push((i, name.clone())) }
             continue
@@ -221,14 +243,16 @@ fn narrow(plan: vein.plan.Plan, old: str, asked: Option<str>) -> str fails { vei
 /// does not ask for consent has none. A client can ask for consent to itself, and then it is in the
 /// list like a scope until the user has agreed to anything. `chosen` is as in [[Circle]].
 pub fn to_consent(plan: vein.plan.Plan, user_id: str, chosen: str, asked: str) -> Vec<plasma.ClientScope> needs { sql.Db } fails { sql.Error } {
-    to_ask(plan, user_id, chosen, asked, .New)?.missing
+    let question = to_ask(plan, user_id, chosen, asked, .New)?
+    [own.scope.clone() for own in question.missing]
 }
+
+struct Prompt { scope: plasma.ClientScope, value: str = "" }
 
 /// What the consent page asks.
 struct Question {
-    missing: Vec<plasma.ClientScope> = [],
-    /// The ids of the scopes that the user has agreed to, or `.None` if there was never anything.
-    known: Option<Vec<str>> = .None,
+    missing: Vec<Prompt> = [],
+    known: Option<Vec<(str, str)>> = .None,
 }
 
 /// What a consent page is about.
@@ -248,13 +272,16 @@ fn to_ask(plan: vein.plan.Plan, user_id: str, chosen: str, asked: str, extent: E
     if !(extent is .Always) && !(plan.client.consent_required ?? false) { return q }
     let itself = plasma.ClientScope { id: .Some(plan.key()), name: .Some(plan.client_id()), attributes: plan.client.attributes.clone() }
     if extent is .New { q.known = marrow.credential.consented_scopes(plan.realm_id, user_id, plan.key())? }
-    if q.known.is_none() && vein.has_flag(plan.client, "display.on.consent.screen") { q.missing.push(itself.clone()) }
-    let agreed = q.known.clone() ?? []
+    if q.known.is_none() && vein.has_flag(plan.client, "display.on.consent.screen") { q.missing.push(Prompt { scope: itself.clone() }) }
     for own in requested(plan, circle(plan, user_id, chosen, asked, .None)?, asked) {
         let scope = plan.scopes[own.0].scope
-        if shows_consent(scope) && !agreed.contains(scope.id ?? "") { q.missing.push(scope.clone()) }
+        if !shows_consent(scope) { continue }
+        let value = if parameter(plan, own.1) is .Some(pair) { pair.1.clone() } else { "" }
+        let key = (scope.id.clone() ?? "", value.clone())
+        if (value.is_empty() || !always_asks(scope)) && q.known is .Some(known) && known.contains(key) { continue }
+        q.missing.push(Prompt { scope: scope.clone(), value })
     }
-    if extent is .Always && q.missing.is_empty() { q.missing.push(itself) }
+    if extent is .Always && q.missing.is_empty() { q.missing.push(Prompt { scope: itself }) }
     q
 }
 
@@ -263,17 +290,23 @@ fn to_ask(plan: vein.plan.Plan, user_id: str, chosen: str, asked: str, extent: E
 fn agree(plan: vein.plan.Plan, user_id: str, chosen: str, asked: str, now: i64, always: bool = false) needs { sql.Db } fails { sql.Error } {
     let ids = marrow.credential.consented_scopes(plan.realm_id, user_id, plan.key())? ?? []
     for own in to_ask(plan, user_id, chosen, asked, if always { .Always } else { .All })?.missing {
-        let id = own.id.clone() ?? ""
-        // The client itself is no scope.
-        if id != plan.key() && !ids.contains(id) { ids.push(id) }
+        if !own.value.is_empty() && always_asks(own.scope) { continue }
+        let key = (own.scope.id.clone() ?? "", own.value.clone())
+        if key.0 != plan.key() && !ids.contains(key) { ids.push(key) }
     }
     marrow.credential.grant_consent(plan.realm_id, user_id, plan.key(), ids, now)?
 }
 
 /// Whether the user still agrees to every scope of a token. `event` is as in [[vein.Refusal]].
 fn check_consent(plan: vein.plan.Plan, login: vein.mapper.Login, asked: str, event: str) needs { sql.Db } fails { vein.Refusal, sql.Error } {
-    if to_consent(plan, login.session.user_id, vein.note(login.client_session.notes, "kc.org"), asked)?.is_empty() { return }
-    fail vein.refuse("invalid_scope", "Client no longer has requested consent from user", event)
+    let q = to_ask(plan, login.session.user_id, vein.note(login.client_session.notes, "kc.org"), asked, .New)?
+    for own in q.missing {
+        if !own.value.is_empty() && always_asks(own.scope) {
+            let name = marrow.credential.scope_name(own.scope.name ?? "", own.value)
+            if vein.words(vein.note(login.client_session.notes, "scope")).contains(name) { continue }
+        }
+        fail vein.refuse("invalid_scope", "Client no longer has requested consent from user", event)
+    }
 }
 
 fn shows_consent(scope: plasma.ClientScope) -> bool {

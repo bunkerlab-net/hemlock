@@ -90,7 +90,7 @@ Public clients send `client_id` only (`none`). `client_secret_basic_unencoded` a
 | OIDC-REQ-17 | Extra parameters | Unknown parameters are kept as `client_request_param_*` notes for authenticators and for forwarding to brokers | `services/src/main/java/org/keycloak/protocol/oidc/endpoints/request/AuthzEndpointRequestParser.java` | default | vein | done |
 | OIDC-REQ-18 | Client id metadata document | `client_id` is a URL and the client metadata is read from it | `services/src/main/java/org/keycloak/protocol/oauth2/cimd/provider/ClientIdMetadataDocumentProviderFactory.java`, `services/src/main/java/org/keycloak/protocol/oauth2/cimd/provider/PersistentClientIdMetadataDocumentProviderFactory.java` | experimental | vein | missing |
 | OIDC-REQ-19 | OID4VCI request check | Refuses credential scopes that were not offered, if the client policy requires an offer | `services/src/main/java/org/keycloak/protocol/oid4vc/issuance/OID4VCAuthorizationCheckProviderFactory.java` | preview | capillary | missing |
-| OIDC-REQ-20 | Scopes as request details | Turns requested client scopes and their parameters into authorization request details | `services/src/main/java/org/keycloak/protocol/oidc/rar/parsers/ClientScopeAuthorizationRequestParserProviderFactory.java` | preview | vein | missing |
+| OIDC-REQ-20 | Scopes as request details | Turns requested client scopes and their parameters into authorization request details | `services/src/main/java/org/keycloak/protocol/oidc/rar/parsers/ClientScopeAuthorizationRequestParserProviderFactory.java` | preview | vein | done |
 
 ## Tokens and claims
 
@@ -158,13 +158,15 @@ Public clients send `client_id` only (`none`). `client_secret_basic_unencoded` a
 | OIDC-SCOPE-01 | Client scopes | Default and optional scopes; mappers and roles are active if the scope is | `services/src/main/java/org/keycloak/protocol/oidc/TokenManager.java` | default | vein | done |
 | OIDC-SCOPE-02 | Consent page | `consentRequired`, `display.on.consent.screen`, `consent.screen.text`; stored until revoked | `services/src/main/java/org/keycloak/services/managers/AuthenticationManager.java` | default | vein | done |
 | OIDC-SCOPE-03 | Full scope | With `fullScopeAllowed` off, tokens hold only roles in the scope mappings | `services/src/main/java/org/keycloak/protocol/oidc/TokenManager.java` | default | vein | done |
-| OIDC-SCOPE-04 | Parameterized scope `string` | `scope:value` with any text | `services/src/main/java/org/keycloak/protocol/oidc/scope/StringScopeType.java` | preview | vein | missing |
-| OIDC-SCOPE-05 | Parameterized scope `integer` | A number | `services/src/main/java/org/keycloak/protocol/oidc/scope/IntegerScopeType.java` | preview | vein | missing |
-| OIDC-SCOPE-06 | Parameterized scope `boolean` | `true` or `false` | `services/src/main/java/org/keycloak/protocol/oidc/scope/BooleanScopeType.java` | preview | vein | missing |
-| OIDC-SCOPE-07 | Parameterized scope `username` | An existing user | `services/src/main/java/org/keycloak/protocol/oidc/scope/UsernameScopeType.java` | preview | vein | missing |
-| OIDC-SCOPE-08 | Parameterized scope `user-delegation` | User who may act for the subject | `services/src/main/java/org/keycloak/protocol/oidc/scope/DelegationScopeType.java` | preview | vein | missing |
-| OIDC-SCOPE-09 | Parameterized scope `client-delegation` | Client that may act for the subject | `services/src/main/java/org/keycloak/protocol/oidc/scope/ClientDelegationScopeType.java` | preview | vein | missing |
-| OIDC-SCOPE-10 | Parameterized scope `custom` | A regular expression | `services/src/main/java/org/keycloak/protocol/oidc/scope/CustomRegexScopeType.java` | preview | vein | missing |
+| OIDC-SCOPE-04 | Parameterized scope `string` | `scope:value` with any text | `services/src/main/java/org/keycloak/protocol/oidc/scope/StringScopeType.java` | preview | vein | done |
+| OIDC-SCOPE-05 | Parameterized scope `integer` | A number | `services/src/main/java/org/keycloak/protocol/oidc/scope/IntegerScopeType.java` | preview | vein | done |
+| OIDC-SCOPE-06 | Parameterized scope `boolean` | `true` or `false` | `services/src/main/java/org/keycloak/protocol/oidc/scope/BooleanScopeType.java` | preview | vein | done |
+| OIDC-SCOPE-07 | Parameterized scope `username` | An existing user | `services/src/main/java/org/keycloak/protocol/oidc/scope/UsernameScopeType.java` | preview | vein | done |
+| OIDC-SCOPE-08 | Parameterized scope `user-delegation` | User who may act for the subject | `services/src/main/java/org/keycloak/protocol/oidc/scope/DelegationScopeType.java` | preview | vein | done |
+| OIDC-SCOPE-09 | Parameterized scope `client-delegation` | Client that may act for the subject | `services/src/main/java/org/keycloak/protocol/oidc/scope/ClientDelegationScopeType.java` | preview | vein | done |
+| OIDC-SCOPE-10 | Parameterized scope `custom` | A regular expression | `services/src/main/java/org/keycloak/protocol/oidc/scope/CustomRegexScopeType.java` | preview | vein | done |
+
+The `parameterized scopes` comparison covers the request details, all seven types and the four token mappers. The `parameterized scopes` tests in `vein` check that consent follows each value and cannot move to a new owner of the same username.
 
 ## Discovery fields
 
@@ -329,10 +331,10 @@ Mapper ids and their `config` keys are in realm JSON. Common keys: `claim.name`,
 | OIDC-MAP-23 | `oidc-nonce-backwards-compatible-mapper` | `nonce` in all tokens | `services/src/main/java/org/keycloak/protocol/oidc/mappers/NonceBackwardsCompatibleMapper.java` | default | vein | done |
 | OIDC-MAP-24 | `oidc-claims-param-token-mapper` | Claims that the `claims` parameter asked for | `services/src/main/java/org/keycloak/protocol/oidc/mappers/ClaimsParameterTokenMapper.java` | default | vein | done |
 | OIDC-MAP-25 | `oidc-claims-param-value-idtoken-mapper` | Claims with fixed values from the `claims` parameter | `services/src/main/java/org/keycloak/protocol/oidc/mappers/ClaimsParameterWithValueIdTokenMapper.java` | default | vein | done |
-| OIDC-MAP-26 | `oidc-parameterized-scope-mapper` | Scope parameter to a claim | `services/src/main/java/org/keycloak/protocol/oidc/mappers/ParameterizedScopeMapper.java` | preview | vein | missing |
-| OIDC-MAP-27 | `oidc-parameterized-scope-user-property-mapper` | Property of the user named in the scope | `services/src/main/java/org/keycloak/protocol/oidc/mappers/ParameterizedScopeUserPropertyMapper.java` | preview | vein | missing |
-| OIDC-MAP-28 | `oidc-parameterized-scope-client-sub-mapper` | Service account id of the client named in the scope | `services/src/main/java/org/keycloak/protocol/oidc/mappers/ParameterizedScopeClientSubMapper.java` | preview | vein | missing |
-| OIDC-MAP-29 | `oidc-parameterized-scope-audience-mapper` | Scope parameter as audience | `services/src/main/java/org/keycloak/protocol/oidc/mappers/ParameterizedScopeAudienceMapper.java` | preview | vein | missing |
+| OIDC-MAP-26 | `oidc-parameterized-scope-mapper` | Scope parameter to a claim | `services/src/main/java/org/keycloak/protocol/oidc/mappers/ParameterizedScopeMapper.java` | preview | vein | done |
+| OIDC-MAP-27 | `oidc-parameterized-scope-user-property-mapper` | Property of the user named in the scope | `services/src/main/java/org/keycloak/protocol/oidc/mappers/ParameterizedScopeUserPropertyMapper.java` | preview | vein | done |
+| OIDC-MAP-28 | `oidc-parameterized-scope-client-sub-mapper` | Service account id of the client named in the scope | `services/src/main/java/org/keycloak/protocol/oidc/mappers/ParameterizedScopeClientSubMapper.java` | preview | vein | done |
+| OIDC-MAP-29 | `oidc-parameterized-scope-audience-mapper` | Scope parameter as audience | `services/src/main/java/org/keycloak/protocol/oidc/mappers/ParameterizedScopeAudienceMapper.java` | preview | vein | done |
 
 The mapper ids that start with `script-` come from JAR files and need the `scripts` feature.
 

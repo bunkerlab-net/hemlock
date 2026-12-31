@@ -1,0 +1,184 @@
+/// ClientScopeAuthorizationRequestParser and the parameterized scope type providers.
+namespace vein.scope
+
+/// Type and default repeatability, also shown by serverinfo.
+pub const PARAMETERS: [(str, bool); 7] = [
+    ("boolean", false), ("user-delegation", false), ("string", true), ("custom", true), ("client-delegation", false), ("integer", true), ("username", true),
+]
+
+priv fn setting(scope: plasma.ClientScope, key: str) -> str { if plasma.entry(scope.attributes, key) is .Some(value) { value.to_owned() } else { "" } }
+
+pub fn is_parameterized(scope: plasma.ClientScope) -> bool { vein.is_true(setting(scope, "is.parameterized.scope")) }
+
+fn always_asks(scope: plasma.ClientScope) -> bool { shows_consent(scope) && vein.is_true(setting(scope, "always.display.consent")) }
+
+fn type_of(scope: plasma.ClientScope) -> str {
+    let type = setting(scope, "parameterized.scope.type")
+    if type.is_empty() { "string" } else { type }
+}
+
+fn repeats(scope: plasma.ClientScope) -> bool {
+    if plasma.entry(scope.attributes, "parameterized.scope.repeatable") is .Some(value) { return value.eq_ignore_ascii_case("true") }
+    let type = type_of(scope)
+    PARAMETERS.any({ pair => pair.0 == type && pair.1 })
+}
+
+/// As in RegexUtils, groups are not allowed. The pattern matches the whole parameter.
+pub fn expression(pattern: str) -> Option<phenotype.pattern.Pattern> {
+    if pattern.is_empty() || pattern.len() > 2048 || plasma.java.length(pattern) > 512 || pattern.contains("(") || pattern.contains(")") { return .None }
+    (try phenotype.pattern.compile(pattern)).ok()
+}
+
+pub fn accepts(scope: plasma.ClientScope, value: str) -> bool {
+    if value.is_empty() || value.len() > 1020 || plasma.java.length(value) > 255 { return false }
+    match type_of(scope) {
+        "string" => true,
+        "integer" => phenotype.number.parse_long(value).is_some(),
+        "boolean" => value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("false"),
+        "custom" => {
+            let .Some(pattern) = expression(setting(scope, "parameterized.scope.regexp")) else { return false }
+            pattern.work(value) <= 10_000_000 && pattern.matches(value) is .Yes
+        },
+        "username" | "user-delegation" | "client-delegation" => !plasma.java.is_blank(value),
+        _ => false,
+    }
+}
+
+/// An exact static name wins. Among parameterized names, `delegation:client` wins over `delegation`.
+fn parameter(plan: vein.plan.Plan, name: str) -> Option<(u64, str)> {
+    if !plan.parameters || !name.contains(":") { return .None }
+    let best: Option<u64> = .None
+    let length: u64 = 0
+    for i in 0..plan.scopes.len() {
+        let own = plan.scopes[i]
+        if own.is_default { continue }
+        let base = own.scope.name ?? ""
+        if base.len() <= length || !name.starts_with(base) { continue }
+        if name == base && !is_parameterized(own.scope) { return .None }
+        if name.len() > base.len() && name[base.len()..].starts_with(":") && is_parameterized(own.scope) {
+            best = .Some(i)
+            length = base.len()
+        }
+    }
+    .Some((best?, name[length + 1..].trim().clone()))
+}
+
+/// A detail belongs to one client scope. A mapper never sees values from another scope.
+struct Detail {
+    place: u64,
+    value: str,
+    target: Option<marrow.bearer.Bearer> = .None,
+    service: Option<str> = .None,
+}
+
+const PIN: str = "kc.scope.pinned."
+
+priv fn service_account(plan: vein.plan.Plan, value: str, active: bool) -> Option<plasma.User> needs { sql.Db } fails { sql.Error } {
+    let .Some(client) = marrow.client.glance(plan.realm_id, value)? else { return .None }
+    if active && (!(client.enabled ?? false) || !(client.service_accounts_enabled ?? false)) { return .None }
+    marrow.user.find_service_account(plan.realm_id, client.id ?? "")?
+}
+
+priv fn rights(plan: vein.plan.Plan, actor: str, subject: str, client: str) -> lymph.ward.UserRights needs { sql.Db } fails { sql.Error } {
+    let name = plan.realm.realm ?? ""
+    let claims = std.json.object()
+    if !client.is_empty() { claims.push("azp", .Str { value: client.clone() }) }
+    let ward = lymph.ward.open(plan.realm, lymph.ward.Administrator {
+        realm_id: plan.realm_id.clone(), realm_name: name.clone(), user_id: actor.clone(), claims: claims.finish(), client: .Some(plasma.Client {}),
+        request: lymph.Request { realm: name.clone(), address: "", now: marrow.database_time()? },
+    })?
+    let found = ward.users([subject.clone()]) catch { lymph.Undecided { .. } => return lymph.ward.UserRights {}, problem => fail problem }
+    found.get_cloned(0) ?? lymph.ward.UserRights {}
+}
+
+priv fn target(plan: vein.plan.Plan, type: str, value: str) -> Option<plasma.User> needs { sql.Db } fails { sql.Error } {
+    if type == "client-delegation" { return service_account(plan, value, true)? }
+    if type != "username" && type != "user-delegation" { return .None }
+    phenotype.kin.stored_login(plan.realm_id, value, plan.realm.login_with_email_allowed ?? true)?
+}
+
+/// Refresh users of directories before a transaction checks permissions and pins identities.
+fn clues(plan: vein.plan.Plan, asked: str) -> Vec<phenotype.kin.Clue> {
+    let found: Vec<phenotype.kin.Clue> = []
+    if !plan.parameters || !asked.contains(":") { return found }
+    for name in vein.words(asked) {
+        let .Some((place, value)) = parameter(plan, name) else { continue }
+        let type = type_of(plan.scopes[place].scope)
+        if type != "username" && type != "user-delegation" { continue }
+        found.push(.Username(value.clone()))
+        if (plan.realm.login_with_email_allowed ?? true) && value.contains("@") { found.push(.Email(value.clone())) }
+    }
+    found
+}
+
+fn prepare(plan: vein.plan.Plan, asked: str) needs { sql.Db, phenotype.kin.Kin, std.sys.Clock } fails { sql.Error, aorta.Fault } {
+    if plan.parameters { vein.protection.fetch(plan.realm_id, clues(plan, asked))? }
+}
+
+/// Save the identity, not only the name, in the same transaction as a fresh client session.
+fn pin(plan: vein.plan.Plan, asked: str, mut notes: std.BTreeMap<str, str>) needs { sql.Db } fails { sql.Error } {
+    for key in notes.keys_cloned() { if key.starts_with(PIN) { let _ = notes.remove(key) } }
+    for name in vein.words(asked) {
+        let .Some((i, value)) = parameter(plan, name) else { continue }
+        let scope = plan.scopes[i].scope
+        if !accepts(scope, value) { continue }
+        let type = type_of(scope)
+        if target(plan, type, value)? is .Some(user) { notes.insert("$PIN$type.$value", user.id.clone() ?? "") }
+    }
+}
+
+/// Invalid identities disappear from the consent page and from later tokens. In particular a
+/// refresh cannot transfer the rights of an account to a new owner of the same name.
+fn details(plan: vein.plan.Plan, user: str, asked: str, notes: Option<view std.BTreeMap<str, str>>) -> Vec<Detail> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<Detail> = []
+    for name in vein.words(asked) {
+        let .Some((place, value)) = parameter(plan, name) else { continue }
+        let scope = plan.scopes[place].scope
+        if !accepts(scope, value) { continue }
+        let type = type_of(scope)
+        let detail = Detail { place, value: value.clone() }
+        if type == "username" || type == "user-delegation" || type == "client-delegation" {
+            let .Some(own) = target(plan, type, value)? else { continue }
+            let id = own.id ?? ""
+            let client = type == "client-delegation"
+            if !client && (!(own.enabled ?? false) || id == user) { continue }
+            if notes is .Some(kept) && kept.get_cloned("$PIN$type.$value") is .Some(before) && before != id { continue }
+            if type != "username" {
+                if !client && own.service_account_client_id.is_some() { continue }
+                if !rights(plan, id, user, if client { value.clone() } else { "" })?.delegate { continue }
+            }
+            if client { detail.service = .Some(id.clone()) }
+            else if plan.steps.any({ step => step.place == place && step.mapper.protocol_mapper == .Some("oidc-parameterized-scope-user-property-mapper") }) &&
+                (type != "username" || vein.is_true(setting(scope, "parameterized.scope.allow.user.data")) || rights(plan, user, id, "")?.view) {
+                detail.target = plan.bearer(id)?
+            }
+        }
+        if detail.service.is_none() && plan.steps.any({ step => step.place == place && step.mapper.protocol_mapper == .Some("oidc-parameterized-scope-client-sub-mapper") }) {
+            if service_account(plan, value, false)? is .Some(account) { detail.service = account.id.clone() }
+        }
+        out.push(move detail)
+    }
+    out
+}
+
+fn consent_text(scope: plasma.ClientScope, has_parameter: bool) -> str {
+    let text = setting(scope, "consent.screen.text")
+    if !plasma.java.is_blank(text) { return text }
+    let name = scope.name ?? ""
+    if has_parameter { "$name: {0}" } else { name.clone() }
+}
+
+/// A stored grant in a realm file or the account API. Scope names can themselves contain colons.
+pub fn stored_scope(scopes: Vec<plasma.ClientScope>, name: str) -> Option<(u64, str)> {
+    let best: Option<u64> = .None
+    let length: u64 = 0
+    for i in 0..scopes.len() {
+        let base = scopes[i].name ?? ""
+        if name == base { return .Some((i, "")) }
+        if base.len() > length && name.starts_with("$base:") && is_parameterized(scopes[i]) {
+            best = .Some(i)
+            length = base.len()
+        }
+    }
+    .Some((best?, name[length + 1..].clone()))
+}

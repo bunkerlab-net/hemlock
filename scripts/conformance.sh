@@ -31,6 +31,7 @@ case " $* " in
     *" --only AuthZEN "*) features=authzen ;;
     *" --only client admin v2 "* | *" --only=client admin v2 "*) features=client-admin-api:v2 ;;
     *" --only credential issuer "* | *" --only=credential issuer "*) features=oid4vc-vci ;;
+    *" --only parameterized scopes "* | *" --only=parameterized scopes "*) features=parameterized-scopes ;;
     *" --only Docker registry "*) features=docker ;;
 esac
 feature_flags=()
