@@ -9,6 +9,9 @@ set -euo pipefail
 if [ -n "${HEAVY_LOCK_HELD:-}" ] || ! command -v flock > /dev/null; then exec "$@"; fi
 export HEAVY_LOCK_HELD=1
 
+# Test databases can be large, and /tmp is often a part of the memory with a limit for each user.
+export TMPDIR="${TMPDIR:-/var/tmp}"
+
 # With a memory limit of its own, a run that needs too much ends alone and leaves the terminal alive.
 limit=()
 scope=(systemd-run --user --scope --quiet --collect --property MemoryMax=12G)
