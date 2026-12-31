@@ -795,7 +795,7 @@ The API accepts the current version without a prefix or with `/v1alpha1`. Organi
 
 | ID | Method | Path | Does | Parameters | Permission | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|---|
-| HTTP-VC-01 | POST | `/realms/{realm}/protocol/oid4vc/nonce` | Issue a `c_nonce`, and a DPoP nonce header |  | public | `services/src/main/java/org/keycloak/protocol/oid4vc/issuance/OID4VCIssuerEndpoint.java` `getCNonce` | preview | capillary | missing |
+| HTTP-VC-01 | POST | `/realms/{realm}/protocol/oid4vc/nonce` | Issue a `c_nonce`, and a DPoP nonce header |  | public | `services/src/main/java/org/keycloak/protocol/oid4vc/issuance/OID4VCIssuerEndpoint.java` `getCNonce` | preview | vein | done |
 | HTTP-VC-02 | OPTIONS | `/realms/{realm}/protocol/oid4vc/create-credential-offer` | CORS preflight |  | public | `services/src/main/java/org/keycloak/protocol/oid4vc/issuance/OID4VCIssuerEndpoint.java` `createCredentialOfferPreflight` | experimental | capillary | missing |
 | HTTP-VC-03 | GET | `/realms/{realm}/protocol/oid4vc/create-credential-offer` | Create a credential offer; needs feature `oid4vc-vci-rest-credential-offer` | `credential_configuration_id`, `pre_authorized`, `target_user`, `expire`, `type`, `width`, `height` | access token; role credential-offer-create for another user | `services/src/main/java/org/keycloak/protocol/oid4vc/issuance/OID4VCIssuerEndpoint.java` `createCredentialOffer` | experimental | capillary | missing |
 | HTTP-VC-04 | OPTIONS | `/realms/{realm}/protocol/oid4vc/credential-offer/{nonce}` | CORS preflight |  | public | `services/src/main/java/org/keycloak/protocol/oid4vc/issuance/OID4VCIssuerEndpoint.java` `getCredentialOfferPreflight` | preview | capillary | missing |
