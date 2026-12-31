@@ -1,0 +1,97 @@
+namespace vein.badge
+
+pub const ATTESTATION: str = "attestation-based"
+pub const ATTEST_METHOD: str = "attest_jwt_client_auth"
+const ATTEST_HEADER: str = "OAuth-Client-Attestation"
+const POP_HEADER: str = "OAuth-Client-Attestation-PoP"
+const ATTEST_TYPE: str = "oauth-client-attestation+jwt"
+const POP_TYPE: str = "oauth-client-attestation-pop+jwt"
+priv const POP_LIFE: i64 = 300
+
+struct Attestation { signed: clot.Jws, payload: vein.claim.Claim }
+
+fn invalid_attestation(reason: str) -> vein.Refusal { vein.refuse("invalid_client_attestation", reason, plasma.error.INVALID_CLIENT_CREDENTIALS) }
+
+fn attestation(raw: Option<str>, header: str, typ: str) -> Attestation fails { vein.Refusal } {
+    let .Some(text) = raw else { fail invalid_attestation("Required header $header is missing") }
+    let signed = clot.Jws.parse(text) catch { _ => fail invalid_attestation("Invalid token signature") }
+    if signed.header.seal.is_symmetric() { fail invalid_attestation("Invalid token signature") }
+    if signed.header.typ != .Some(typ.clone()) { fail invalid_attestation("The JWS type MUST be $typ instead of ${signed.header.typ ?? "null"}") }
+    let payload = vein.credential.presentation_json(signed.unverified_payload()) catch { _ => fail invalid_attestation("Invalid JWT payload") }
+    Attestation { signed, payload }
+}
+
+priv fn timestamp(payload: vein.claim.Claim, name: str) -> Option<i64> fails { vein.Refusal } {
+    let value = payload.field(name)
+    if value is .Null { return .None }
+    let .Number(text) = value else { fail invalid_attestation("Invalid $name") }
+    .Some(phenotype.number.parse_long(text) ?? fail invalid_attestation("Invalid $name"))
+}
+
+priv fn active(payload: vein.claim.Claim, now: i64) fails { vein.Refusal } {
+    if timestamp(payload, "exp")? is .Some(exp) && exp <= now { fail invalid_attestation("Token is not active") }
+    if timestamp(payload, "nbf")? is .Some(start) && start > now { fail invalid_attestation("Token is not active") }
+}
+
+priv fn attester(realm: str, client: plasma.Client, assertion: Attestation, now: i64) -> clot.Jwk
+    needs { sql.Db, Ward, cannula.Cannula, std.Log, aorta.Genome } fails { sql.Error, vein.Refusal }
+{
+    let header = assertion.signed.header
+    let kid = header.kid.clone() ?? ""
+    if kid.is_empty() { fail invalid_attestation("Invalid attester kid: ${header.kid ?? "null"}") }
+    let aliases = vein.attribute(client, "attester_trust_idps")
+    if aliases.is_empty() { fail invalid_attestation("Cannot load attester keys: attester_trust_idps") }
+    let material = vein.witness.Material {}
+    if material.collect(realm, aliases, assertion.payload.field("iss").word(), aorta.Genome.is_on(.Oid4vcVp))? {
+        for provider in material.registries {
+            for key in vein.witness.material_keys(realm, provider, header.kid, now)? {
+                if key.kid == header.kid && (key.usage ?? "sig") == "sig" && (key.alg ?? header.seal.name()) == header.seal.name() { return key.clone() }
+            }
+        }
+    }
+    fail invalid_attestation("No matching key found for kid: $kid")
+}
+
+priv fn verify_signature(token: Attestation, key: clot.Jwk) fails { vein.Refusal } {
+    let _ = token.signed.verify(key.key, [token.signed.header.seal]) catch { _ => fail invalid_attestation("Invalid token signature") }
+}
+
+/// A reusable attestation names the client instance key. Only the instance's
+/// fresh proof is spent. Invalid signatures never reserve an identifier.
+fn attest(realm: str, audience: str, client: plasma.Client, assertion: Attestation, raw: Option<str>, now: i64) -> str
+    needs { sql.Db, Ward, cannula.Cannula, std.Log, aorta.Genome } fails { sql.Error, vein.Refusal }
+{
+    let trusted = attester(realm, client, assertion, now)?
+    let claims = assertion.payload
+    let name = client.client_id ?? ""
+    if claims.field("sub").word() != name { fail invalid_attestation("The sub claim (subject) MUST match the client_id parameter") }
+    if claims.field("iss").word().is_empty() { fail invalid_attestation("The iss (issuer) claim MUST contain a unique identifier for the entity that issued the JWT") }
+    let jwk = claims.field("cnf").field("jwk")
+    let .Map(fields) = jwk else { fail invalid_attestation("The cnf (confirmation) claim MUST specify a key that is used by the Client Instance to generate the Client Attestation PoP JWT") }
+    let seconds = vein.to_seconds(now)
+    active(claims, seconds)?
+    verify_signature(assertion, trusted)?
+    for member in ["d", "p", "q", "dp", "dq", "qi", "oth", "k", "priv"] {
+        if fields.contains(member) { fail invalid_attestation("The confirmation key must be public") }
+    }
+    let key = clot.Jwk.from_json(jwk.json()) catch { _ => fail invalid_attestation("Invalid confirmation key") }
+    let proof = attestation(raw, POP_HEADER, POP_TYPE)?
+    let body = proof.payload
+    let id = body.field("jti").word()
+    if id.is_empty() { fail invalid_attestation("The jti (JWT identifier) claim MUST specify a unique identifier for the Client Attestation PoP.") }
+    let iat = timestamp(body, "iat")? ?? 0
+    if iat == 0 { fail invalid_attestation("The iat (issued at) claim MUST specify the time at which the Client Attestation PoP was issued.") }
+    if body.field("iss").word() != name { fail invalid_attestation("The value of the iss (issuer) claim, representing the client_id MUST match the value of the sub (subject) claim in the Client Attestation") }
+    let aud = body.field("aud")
+    if aud.word() != audience && !(aud is .List(all) && all.contains(.Text(audience.clone()))) {
+        fail invalid_attestation("The aud (audience) claim MUST specify a value that identifies the authorization server as an intended audience.")
+    }
+    active(body, seconds)?
+    if iat < seconds - POP_LIFE - SKEW || iat > seconds + SKEW { fail invalid_attestation("Client attestation proof is not fresh") }
+    verify_signature(proof, key)?
+    let signer = key.key.thumbprint()
+    let digest = std.enc.base64_str(std.crypto.sha256(id), .UrlNoPad)
+    let used = plasma.SingleUseObject { key: "attestation:$signer:$digest", notes: std.BTreeMap.new(), expires_at: (iat + POP_LIFE + 2 * SKEW).saturating_mul(1_000) }
+    if !marrow.once.put(realm, used)? { fail invalid_attestation("Client attestation proof has already been used") }
+    signer
+}
