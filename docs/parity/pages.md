@@ -47,7 +47,7 @@ Everything Keycloak shows to people. Templates are FreeMarker files in `themes/s
 | PAGE-LOGIN-39 | `code.ftl` | Shows the code for `urn:ietf:wg:oauth:2.0:oob` | `themes/src/main/resources/theme/base/login/code.ftl` | default | skin | done |
 | PAGE-LOGIN-40 | `cli_splash.ftl` | Text page for command-line logins | `themes/src/main/resources/theme/base/login/cli_splash.ftl` | default | skin | done |
 | PAGE-LOGIN-41 | `saml-post-form.ftl` | Form that posts a SAML message | `themes/src/main/resources/theme/base/login/saml-post-form.ftl` | default | skin | done |
-| PAGE-LOGIN-42 | `login-oid4vp.ftl` | QR code or link to a wallet | `themes/src/main/resources/theme/keycloak.v2/login/login-oid4vp.ftl` | experimental | skin | missing |
+| PAGE-LOGIN-42 | `login-oid4vp.ftl` | `scripts/wallet-browser.sh` decodes the QR code with ZBar and checks the wallet link without JavaScript, keyboard focus, accessible names and live expiry status, phone layout, 400% zoom, dark mode and right-to-left text. | `themes/src/main/resources/theme/keycloak.v2/login/login-oid4vp.ftl` | experimental | skin | done |
 | PAGE-LOGIN-43 | `oid4vc-credential-offer.ftl` | QR code or link with a credential offer | `themes/src/main/resources/theme/keycloak.v2/login/oid4vc-credential-offer.ftl` | preview | skin | done |
 | PAGE-LOGIN-44 | `qr-code.ftl` | Shared part: QR code | `themes/src/main/resources/theme/keycloak.v2/login/qr-code.ftl` | default | skin | done |
 | PAGE-LOGIN-45 | `footer.ftl` | Shared part: footer | `themes/src/main/resources/theme/base/login/footer.ftl` | default | skin | n/a |
@@ -175,7 +175,7 @@ A React application in Keycloak. It uses the admin REST API. One row for each `r
 | PAGE-ADMIN-15 | Permissions | Fine-grained admin permissions, policies and evaluation. `scripts/admin-rights-browser.sh` gives an administrator access to members of one group. | `js/apps/admin-ui/src/permissions-configuration/routes.ts` | default | skin | done |
 | PAGE-ADMIN-16 | Workflows | Search, create, edit, copy and delete workflows. `scripts/admin-orgs-browser.sh` | `js/apps/admin-ui/src/workflows/routes.ts` | default | skin | done |
 | PAGE-ADMIN-17 | Extension pages | Pages from Java extensions, feature `declarative-ui` | `js/apps/admin-ui/src/page/routes.tsx` | experimental | skin | missing |
-| PAGE-ADMIN-18 | Console addresses | Admin and account bookmarks, role checks, sign-in return and browser history. `scripts/admin-routes-browser.sh` walks both native route tables. Excludes `page-section` and custom storage (Java extensions), SSF and OID4VC (unsupported protocols), `default-trust` and `oid4vp` (unavailable providers), Quick Theme and custom themes (Hemlock appearance), and version 1 permissions (off by default). | `js/apps/admin-ui/src/routes.tsx`, `js/apps/account-ui/src/routes.tsx` | default | skin | done |
+| PAGE-ADMIN-18 | Console addresses | Admin and account bookmarks, role checks, sign-in return and browser history. `scripts/admin-routes-browser.sh` walks both native route tables. Excludes `page-section` and custom storage (Java extensions), SSF, Quick Theme and custom themes (Hemlock appearance), OID4VC, `default-trust`, `oid4vp` and version 1 permissions (off by default). The console tests cover a disabled `oid4vp` bookmark. | `js/apps/admin-ui/src/routes.tsx`, `js/apps/account-ui/src/routes.tsx` | default | skin | done |
 
 ## Count
 

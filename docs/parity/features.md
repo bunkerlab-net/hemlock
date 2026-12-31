@@ -10,6 +10,7 @@ How Keycloak decides what is on:
 - A versioned name in `features-disabled` is an error. So is a feature whose dependency is off.
 - `GET /admin/serverinfo` lists all features with name, label, type, dependencies and whether they are on.
 - The `legacy exchange` comparison covers FEAT-17 with a UserInfo and JWKS provider, client and provider permissions, impersonation and SAML assertions.
+- The `wallet presentation` and `client attestation` comparisons cover FEAT-51 and FEAT-29. `scripts/admin-attestation-browser.sh --off` checks the default console and wallet routes. `heart/src/cost_tests.blood` compares the database round trips for sign-in and refresh with both switches off and on.
 
 "Update" says if a running cluster can change the feature with a rolling update.
 A change to `client-admin-api:v2` permits a rolling update. Wait until every node has it on before using v2. Stop sending v2 requests before switching it off. Both versions use the same clients.
@@ -44,7 +45,7 @@ A change to `client-admin-api:v2` permits a rolling update. Wait until every nod
 | FEAT-26 | `step-up-authentication:v1` | `STEP_UP_AUTHENTICATION` | Step-up Authentication. | DEFAULT | 1 | on |  | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | default | antigen | done |
 | FEAT-27 | `step-up-authentication-saml:v1` | `STEP_UP_AUTHENTICATION_SAML` | Step-up Authentication Saml. | DEFAULT | 1 | on | `step-up-authentication` | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | default | vein | done |
 | FEAT-28 | `client-auth-federated:v1` | `CLIENT_AUTH_FEDERATED` | Authenticates client based on assertions issued by identity provider. | DEFAULT | 1 | on |  | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | default | vein | done |
-| FEAT-29 | `client-auth-abca:v1` | `CLIENT_AUTH_ABCA` | Attestation-Based Client Authentication. | EXPERIMENTAL | 1 | off |  | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | experimental | vein | missing |
+| FEAT-29 | `client-auth-abca:v1` | `CLIENT_AUTH_ABCA` | Attestation-Based Client Authentication. | EXPERIMENTAL | 1 | off |  | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | experimental | vein | done |
 | FEAT-30 | `spiffe:v1` | `SPIFFE` | SPIFFE trust relationship provider. | PREVIEW | 1 | off; on with `features=preview` |  | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | preview | graft | done |
 | FEAT-31 | `kubernetes-service-accounts:v1` | `KUBERNETES_SERVICE_ACCOUNTS` | Kubernetes service accounts trust relationship provider. | DEFAULT | 1 | on |  | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | default | graft | done |
 | FEAT-32 | `kerberos:v1` | `KERBEROS` | Kerberos. | DEFAULT | 1 | on if the Java runtime has Kerberos, and always on in Hemlock |  | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | default | graft | done |
@@ -66,7 +67,7 @@ A change to `client-admin-api:v2` permits a rolling update. Wait until every nod
 | FEAT-48 | `oid4vc-vci-preauth-code:v1` | `OID4VC_VCI_PREAUTH_CODE` | Support for credential offers with `pre-authorized_code` grant.. | EXPERIMENTAL | 1 | off | `oid4vc-vci` | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | experimental | capillary | done |
 | FEAT-49 | `oid4vc-vci-rest-credential-offer:v1` | `OID4VC_VCI_REST_CREDENTIAL_OFFER` | Support for the REST endpoint to create credential offers.. | EXPERIMENTAL | 1 | off | `oid4vc-vci` | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | experimental | capillary | done |
 | FEAT-50 | `oid4vc-mdoc:v1` | `OID4VC_MDOC` | Support for OID4VC `mso_mdoc` credential type.. | EXPERIMENTAL | 1 | off |  | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | experimental | capillary | done |
-| FEAT-51 | `oid4vc-vp:v1` | `OID4VC_VP` | Support for the OID4VP protocol as part of OID4VC.. | EXPERIMENTAL | 1 | off |  | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | experimental | graft | missing |
+| FEAT-51 | `oid4vc-vp:v1` | `OID4VC_VP` | Support for the OID4VP protocol as part of OID4VC.. | EXPERIMENTAL | 1 | off |  | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | experimental | graft | done |
 | FEAT-52 | `opentelemetry:v1` | `OPENTELEMETRY` | OpenTelemetry support. | DEFAULT | 1 | on |  | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | default | pulse | done |
 | FEAT-53 | `opentelemetry-logs:v1` | `OPENTELEMETRY_LOGS` | OpenTelemetry Logs support. | PREVIEW | 1 | off; on with `features=preview` | `opentelemetry` | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | preview | pulse | done |
 | FEAT-54 | `opentelemetry-metrics:v1` | `OPENTELEMETRY_METRICS` | Micrometer to OpenTelemetry bridge support for metrics. | EXPERIMENTAL | 1 | off | `opentelemetry` | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | experimental | pulse | done |
