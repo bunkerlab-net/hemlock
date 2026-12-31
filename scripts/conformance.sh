@@ -30,6 +30,7 @@ features=${ASSAY_FEATURES:-}
 case " $* " in
     *" --only AuthZEN "*) features=authzen ;;
     *" --only client admin v2 "* | *" --only=client admin v2 "*) features=client-admin-api:v2 ;;
+    *" --only credential issuer "* | *" --only=credential issuer "*) features=oid4vc-vci ;;
     *" --only Docker registry "*) features=docker ;;
 esac
 feature_flags=()

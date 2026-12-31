@@ -81,7 +81,7 @@ Public clients send `client_id` only (`none`). `client_secret_basic_unencoded` a
 | OIDC-REQ-08 | PKCE | `code_challenge` with `S256` or `plain`; the client can require a method | `services/src/main/java/org/keycloak/protocol/oidc/utils/PkceUtils.java` | default | vein | done |
 | OIDC-REQ-09 | Redirect URI match | Exact match, `*` only at the end, relative to the root URL; loopback addresses ignore the port; a URI with user info or `..` matches only as a whole; refuses parameters that the server uses in answers, and schemes that the client did not register | `services/src/main/java/org/keycloak/protocol/oidc/utils/RedirectUtils.java` | default | vein | done |
 | OIDC-REQ-10 | `iss` in the response | RFC 9207; a client can turn it off | `services/src/main/java/org/keycloak/protocol/oidc/utils/OIDCRedirectUriBuilder.java` | default | vein | done |
-| OIDC-REQ-11 | `authorization_details` | RFC 9396, used by OID4VCI | `services/src/main/java/org/keycloak/protocol/oid4vc/issuance/OID4VCAuthorizationDetailsProcessorFactory.java` | preview | capillary | missing |
+| OIDC-REQ-11 | `authorization_details` | RFC 9396, used by OID4VCI | `services/src/main/java/org/keycloak/protocol/oid4vc/issuance/OID4VCAuthorizationDetailsProcessorFactory.java` | preview | vein | done |
 | OIDC-REQ-12 | `resource` | Resource indicators, RFC 8707 | `services/src/main/java/org/keycloak/protocol/oidc/resourceindicators/ResourceIndicatorsPostProcessorFactory.java` | experimental | vein | missing |
 | OIDC-REQ-13 | `dpop_jkt` and the `DPoP` header | DPoP, RFC 9449: `htm`, `htu`, `iat`, `jti` replay check, `ath`, binding of access and refresh tokens | `services/src/main/java/org/keycloak/services/util/DPoPUtil.java` | default | vein | done |
 | OIDC-REQ-14 | Certificate-bound tokens | RFC 8705: `cnf` with `x5t#S256` | `services/src/main/java/org/keycloak/services/util/MtlsHoKTokenUtil.java` | default | vein | done |
@@ -119,7 +119,7 @@ Public clients send `client_id` only (`none`). `client_secret_basic_unencoded` a
 | OIDC-CLAIM-20 | `cnf` | access, refresh | `x5t#S256` or `jkt` | `core/src/main/java/org/keycloak/representations/AccessToken.java` | default | vein | done |
 | OIDC-CLAIM-21 | `act`, `may_act` | access | Actor of a delegated token | `services/src/main/java/org/keycloak/protocol/oidc/tokenexchange/TokenExchangeDelegationProviderFactory.java` | preview | vein | missing |
 | OIDC-CLAIM-22 | `trusted-certs` | access | Optional field of the token class; the server never sets it | `core/src/main/java/org/keycloak/representations/AccessToken.java` | default | vein | n/a |
-| OIDC-CLAIM-23 | `authorization_details` | access, token response | Granted details | `core/src/main/java/org/keycloak/representations/AccessToken.java` | preview | capillary | missing |
+| OIDC-CLAIM-23 | `authorization_details` | access, token response | Granted details | `core/src/main/java/org/keycloak/representations/AccessToken.java` | preview | vein | done |
 | OIDC-CLAIM-24 | Profile claims | ID, access, UserInfo | `name`, `given_name`, `family_name`, `middle_name`, `nickname`, `preferred_username`, `profile`, `picture`, `website`, `gender`, `birthdate`, `zoneinfo`, `locale`, `updated_at` | `core/src/main/java/org/keycloak/representations/IDToken.java` | default | vein | done |
 | OIDC-CLAIM-25 | Email claims | ID, access, UserInfo | `email`, `email_verified` | `core/src/main/java/org/keycloak/representations/IDToken.java` | default | vein | done |
 | OIDC-CLAIM-26 | Phone claims | ID, access, UserInfo | `phone_number`, `phone_number_verified` | `core/src/main/java/org/keycloak/representations/IDToken.java` | default | vein | done |
@@ -231,7 +231,7 @@ Fields of `/.well-known/openid-configuration` in the order of the Java class. UR
 | OIDC-DISC-56 | `pushed_authorization_request_endpoint` | `/protocol/openid-connect/ext/par/request` | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | done |
 | OIDC-DISC-57 | `mtls_endpoint_aliases` | Token, revocation, introspection, device, registration, UserInfo, PAR and CIBA endpoints | `core/src/main/java/org/keycloak/protocol/oidc/representations/MTLSEndpointAliases.java` | default | vein | done |
 | OIDC-DISC-58 | `authorization_response_iss_parameter_supported` | `true` | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | default | vein | done |
-| OIDC-DISC-59 | `authorization_details_types_supported` | Types of the enabled processors | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | preview | vein | missing |
+| OIDC-DISC-59 | `authorization_details_types_supported` | Types of the enabled processors | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | preview | vein | done |
 | OIDC-DISC-60 | `client_id_metadata_document_supported` | `true` with feature `cimd` | `services/src/main/java/org/keycloak/protocol/oidc/OIDCWellKnownProvider.java` | experimental | vein | missing |
 
 A file named by the provider option `openid-configuration-override` can replace any field.

@@ -1,0 +1,128 @@
+/// `OID4VCIssuerWellKnownProvider` and `JWTVCIssuerWellKnownProvider`.
+namespace vein.signboard
+
+const CREDENTIAL_ISSUER: str = "openid-credential-issuer"
+const JWT_ISSUER: str = "jwt-vc-issuer"
+
+priv fn issuer_document(stay: hilum.Stay, name: str, signed: bool, legacy: bool) -> aorta.Reply
+    needs { sql.Db, hilum.Memory, std.Log, std.sys.Clock, std.sys.Random } fails { aorta.Fault }
+{
+    if move stay.refuse_http(hilum.everybody()) is .Some(refusal) { return move refusal }
+    let body = if name == JWT_ISSUER {
+        let keys = clot.jwks_to_json(vein.realm.public_keys(stay, false)?)
+        let result = aorta.Reply.text(200, "{\"issuer\":${std.json.encode(stay.issuer())},\"jwks\":$keys}")
+        result.media = "application/json"
+        move result
+    } else {
+        if !(stay.realm().verifiable_credentials_enabled ?? false) {
+            fail aorta.Fault { status: 404, error: "OID4VCI functionality is disabled for this realm" }
+        }
+        issuer_metadata(stay, signed)?
+    }
+    if legacy {
+        let segment = ""
+        std.url.encode_component(mut segment, stay.estate.name)
+        let successor = stay.frontend().join(".well-known/$name/realms/$segment")
+        body = body.with_header("Warning", "299 - \"Deprecated endpoint; use $successor\"")
+            .with_header("Deprecation", "true").with_header("Link", "<$successor>; rel=\"successor-version\"")
+    }
+    let reply = stay.visit.with_cors(stay.guarded(move body), hilum.everybody())
+    reply.with_header("Cache-Control", "no-cache, must-revalidate, no-transform, no-store")
+}
+
+priv fn issuer_metadata(stay: hilum.Stay, signed: bool) -> aorta.Reply
+    needs { sql.Db, hilum.Memory, std.Log, std.sys.Clock, std.sys.Random } fails { aorta.Fault }
+{
+    let issuer = stay.issuer()
+    let fields = std.BTreeMap.new<str, vein.claim.Claim>()
+    fields.insert("credential_issuer", .Text(issuer.clone()))
+    fields.insert("credential_endpoint", .Text("$issuer/protocol/oid4vc/credential"))
+    fields.insert("nonce_endpoint", .Text("$issuer/protocol/oid4vc/nonce"))
+    fields.insert("authorization_servers", .List([.Text(issuer.clone())]))
+    if stay.attribute("oid4vci.issuer_info") is .Some(raw) && move issuer_info(raw) is .Some(info) {
+        fields.insert("issuer_info", move info)
+    }
+    if stay.attribute("oid4vci.batch_credential_issuance.batch_size") is .Some(text) && phenotype.number.parse_int(text) is .Some(size) && size >= 2 {
+        let batch = std.BTreeMap.new<str, vein.claim.Claim>()
+        batch.insert("batch_size", vein.claim.Claim.number(size.to_i64()))
+        fields.insert("batch_credential_issuance", .Map(move batch))
+    }
+    let encryption = vein.realm.public_keys(stay, true)?
+    fields.insert("credential_response_encryption", encryption_metadata(stay, encryption, false)?)
+    if !encryption.is_empty() {
+        fields.insert("credential_request_encryption", encryption_metadata(stay, encryption, true)?)
+    } else if vein.is_true(stay.attribute("oid4vci.request.encryption.required") ?? "false") {
+        fail aorta.Fault.bad_request("Missing encryption keys for required credential_request_encryption.")
+    }
+    let scopes = marrow.scope.list(stay.estate.id) catch { problem => fail hilum.trouble(stay.visit, problem) }
+    let algorithms = [name.clone() for name in signatures(stay)? if !name.starts_with("HS")]
+    let ring = stay.ring()?
+    defer ring.release()
+    let result = ring.with { keys => vein.credential.configurations(scopes, keys, algorithms) }
+    fields.insert("credential_configurations_supported", move result)
+    if signed {
+        let token = ring.with { keys => sign_metadata(stay, keys, algorithms, mut fields) }
+        if move token is .Some(jwt) {
+            let reply = aorta.Reply.text(200, jwt)
+            reply.media = "application/jwt"
+            return move reply
+        }
+    }
+    let reply = aorta.Reply.text(200, vein.claim.encode(fields))
+    reply.media = "application/json"
+    move reply
+}
+
+fn issuer_info(raw: str) -> Option<vein.claim.Claim> {
+    let .Some(info) = move vein.credential.metadata_array(raw) else { return .None }
+    if info is .List(items) {
+        for item in items {
+            if item.field("format").word().trim().is_empty() || item.field("data") is .Null { return .None }
+        }
+    }
+    .Some(move info)
+}
+
+priv fn encryption_metadata(stay: hilum.Stay, keys: Vec<clot.Jwk>, request: bool) -> vein.claim.Claim fails { aorta.Fault } {
+    let result = std.BTreeMap.new<str, vein.claim.Claim>()
+    let direction = if request { "request" } else { "response" }
+    result.insert("encryption_required", .Bool(vein.is_true(stay.attribute("oid4vci.$direction.encryption.required") ?? "false")))
+    result.insert("enc_values_supported", .List([.Text("A256GCM")]))
+    if stay.attribute("oid4vci.request.zip.algorithms") is .Some(list) {
+        result.insert("zip_values_supported", .List([vein.claim.Claim.Text("DEF") for name in list.split(",") if name.trim() == "DEF"]))
+    }
+    if request {
+        let .Some(jwks) = move vein.claim.Claim.parse(clot.jwks_to_json(keys)) else { fail aorta.Fault.internal() }
+        result.insert("jwks", move jwks)
+    } else {
+        let names: Vec<str> = []
+        for key in keys { if key.alg is .Some(name) && !names.contains(name) { names.push(name.clone()) } }
+        if names.is_empty() { names = ["RSA-OAEP", "RSA-OAEP-256"] }
+        result.insert("alg_values_supported", vein.claim.Claim.texts(names))
+    }
+    .Map(move result)
+}
+
+/// A missing signer or an invalid lifespan leaves the normal JSON document intact.
+priv fn sign_metadata(stay: hilum.Stay, keys: stem.key.Keyring, algorithms: Vec<str>, mut fields: std.BTreeMap<str, vein.claim.Claim>) -> Option<str>
+    needs { std.sys.Clock, std.sys.Random }
+{
+    let algorithm = stay.attribute("oid4vci.signed_metadata.alg") ?? "RS256"
+    if !algorithms.contains(algorithm) { return .None }
+    let now = stem.key.wall_ms()
+    let .Some(key) = keys.active(.Sig, algorithm, now) else { return .None }
+    let .Some(seal) = key.seal() else { return .None }
+    let .Some(lifetime) = phenotype.number.parse_long(stay.attribute("oid4vci.signed_metadata.lifespan") ?? "3600") else { return .None }
+    let .Ok(end) = try (now / 1_000).checked_add(lifetime) else { return .None }
+    fields.insert("iss", .Text(stay.issuer()))
+    fields.insert("sub", .Text(stay.issuer()))
+    fields.insert("iat", vein.claim.Claim.number(now / 1_000))
+    fields.insert("exp", vein.claim.Claim.number(end))
+    let header = clot.JwsHeader {
+        seal, typ: .Some("openidvci-issuer-metadata+jwt"),
+        x5c: if key.certificate is .Some(cert) { [cert.to_base64()] } else { [] },
+    }
+    let token = try key.sign(move header, vein.claim.encode(fields))
+    if token.is_err() { for name in ["iss", "sub", "iat", "exp"] { let _ = fields.remove(name) } }
+    token.ok()
+}
