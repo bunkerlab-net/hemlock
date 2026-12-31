@@ -267,9 +267,22 @@ The following settings have the prefix `HEMLOCK_SPI_SSF_TRANSMITTER__DEFAULT__`:
 | `SUBJECT_MANAGEMENT_ENABLED` | `true` | Let receivers add and remove subjects. |
 | `DEFAULT_SUBJECTS` | `NONE` | Notify a receiver only about subjects it subscribes to. Use `ALL` to include subjects by default. |
 | `CRITICAL_SUBJECT_MEMBERS` | `user` | List the required members of a complex subject, separated by commas. |
+| `SUBJECT_REMOVAL_GRACE_SECONDS` | `0` | Keep sending events for this many seconds after a subscription ends. |
+| `USER_SUBJECT_FORMAT` | `iss_sub` | Identify the user by issuer and subject. |
+| `SIGNATURE_ALGORITHM` | `RS256` | Sign security event tokens with this algorithm. |
 | `SUPPORTED_EVENTS` | All five account and session events | List supported event aliases or URIs, separated by commas. |
 | `MIN_VERIFICATION_INTERVAL_SECONDS` | `60` | Minimum time between verification requests. |
 | `ALLOW_INSECURE_PUSH_TARGETS` | `false` | Permit HTTP and private addresses for closed networks. The receiver's `ssf.validPushUrls` list still applies. |
+| `TRANSMITTER_INITIATED_VERIFICATION_DELAY_MILLIS` | `1500` | Delay automatic verification of a new stream by this many milliseconds. |
+| `PUSH_ENDPOINT_CONNECT_TIMEOUT_MILLIS` | `1000` | Limit the time to connect to a receiver. |
+| `PUSH_ENDPOINT_SOCKET_TIMEOUT_MILLIS` | `1000` | Limit the wait for the receiver's answer. |
+| `OUTBOX_DRAINER_INTERVAL` | `30s` | Wait this long between batches. Set to `0` to stop push delivery and retention on this replica. |
+| `OUTBOX_DRAINER_BATCH_SIZE` | `50` | Limit each worker to this many events per batch. |
+| `OUTBOX_DRAINER_MAX_ATTEMPTS` | `8` | Move a failed push to dead letters after this many attempts. |
+| `OUTBOX_PENDING_MAX_AGE` | `2d` | Move pending and held events older than this to dead letters. Set to `0` to disable expiry. |
+| `OUTBOX_DELIVERED_RETENTION` | `24h` | Keep delivered events for this long. |
+| `OUTBOX_DEAD_LETTER_RETENTION` | `30d` | Keep dead letters for this long. |
+| `METRICS_ENABLED` | `true` | Count events lost when a receiver exceeds 100,000 pending and held events in `hemlock_ssf_events_lost_total`. |
 
 Set `ssf.enabled` to `true` on the client. Use its service account to request `ssf.read` for reading streams or `ssf.manage` for creating, changing and deleting streams and subscriptions. You can require an additional realm role or `client.role` with `ssf.requiredRole`. To accept user tokens too, set `ssf.requireServiceAccount` to `false`. For push, set `ssf.validPushUrls` to permitted HTTPS URLs separated by `##`. An entry ending in `/*` covers paths below it.
 

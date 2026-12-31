@@ -98,7 +98,7 @@ A client without explicit values gets: enabled, protocol `openid-connect`, publi
 | DEF-SCOPE-17 | `saml_organization` | default (SAML) |  | no | `organization` | `services/src/main/java/org/keycloak/protocol/saml/SamlProtocolFactory.java` | default | stem | done |
 | DEF-SCOPE-18 | `AuthnContextClassRef` | default (SAML), with feature `step-up-authentication-saml` |  | no | `AuthnContextClassRef` | `services/src/main/java/org/keycloak/protocol/saml/SamlProtocolFactory.java` | default | stem | done |
 | DEF-SCOPE-19 | `oid4vc_natural_person_jwt`, `oid4vc_natural_person_sd`, `oid4vc_natural_person_mdoc` | not assigned; `mdoc` only with feature `oid4vc-mdoc` |  | yes | `subject-id`, `email`, `first-name`, `last-name` | `services/src/main/java/org/keycloak/protocol/oid4vc/OID4VCLoginProtocolFactory.java` | preview | stem | done |
-| DEF-SCOPE-20 | `ssf.read`, `ssf.manage` | optional for new clients, but not for the built-in ones; with feature `ssf`. They have no protocol | yes | no | none | `ssf/transmitter/src/main/java/org/keycloak/ssf/transmitter/SsfScopes.java` | experimental | stem | done |
+| DEF-SCOPE-20 | `ssf.read`, `ssf.manage` | optional for new clients, but not for the built-in ones; with feature `ssf`. They have no protocol. Comparison: `shared signals` | yes | no | none | `ssf/transmitter/src/main/java/org/keycloak/ssf/transmitter/SsfScopes.java` | experimental | stem | done |
 
 ## Mappers of the default scopes
 
