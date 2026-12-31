@@ -1,0 +1,386 @@
+/// Clients that describe themselves at the address that is their id (OAuth Client ID Metadata Document).
+///
+/// Anybody can send a browser with such an id, so anybody can make this server ask another one. The profile names the
+/// domains, and `cannula` never reaches a private address. All replicas together ask for one document at most once in
+/// [[Pace.rest_ms]], also after a failure, and for unknown ones only as often as [[MOST_IN_REALM]] and [[MOST_AT_HOST]]
+/// say. Whoever needs the same document at the same moment waits for the first answer.
+namespace vein.document
+
+pub const EXECUTOR: str = "client-id-metadata-document"
+pub const CONDITION: str = "client-id-uri"
+/// The attribute of a client from a document: until when the document counts, in seconds.
+pub const EXPIRES: str = marrow.client.DOCUMENT_UNTIL
+
+/// How many documents of unknown clients the replicas read in a minute, for one realm and from one of its hosts.
+const MOST_IN_REALM: i64 = 120
+const MOST_AT_HOST: i64 = 30
+priv const MINUTE_MS: i64 = 60_000
+/// The time that a server has to show a document. It is less than others wait for it ([[marrow.turn.longest_ms]]).
+priv const FETCH_LIMIT_MS: u64 = 5_000
+
+/// What this package cannot do itself.
+pub service Registrar {
+    /// Takes a place among the logins that wait for another server. `false` if there is none.
+    fn enter(host: str) -> bool
+    fn leave(host: str)
+    /// Stores the client of a document, or what changed about it. `metadata` has the members of [[MEMBERS]] only, as JSON,
+    /// and `expires` goes into [[EXPIRES]]. It does nothing if another request was faster.
+    fn admit(stay: hilum.Stay, client_id: str, metadata: str, expires: i64, now: i64) fails { vein.Refusal, sql.Error, aorta.Fault }
+}
+
+/// Whether the settings of a client come from a stranger's document.
+fn is_from_document(client: plasma.Client) -> bool { plasma.entry(client.attributes, EXPIRES).is_some() }
+
+fn bad(why: str) -> vein.Refusal { vein.refuse("invalid_request", why, vein.policy.MISTAKE) }
+
+/// The id belongs to a client that somebody registered. No document may change it.
+pub fn in_use() -> vein.Refusal { vein.refuse("invalid_client_metadata", "Client Identifier in use", vein.policy.MISTAKE) }
+
+/// The document cannot become a client.
+pub fn unfit() -> vein.Refusal { bad("invalid request") }
+
+/// The realm has as many of these clients as it can have, and all are in use.
+pub fn crowded() -> vein.Refusal { bad("Too many clients") }
+
+const NO_REDIRECT: str = "Invalid Authorization Request: it does not include redirect_uri parameter"
+const NO_DOMAIN: str = "Invalid Client ID: domain not allowed."
+const UNREACHED: str = "Client Metadata fetch failed"
+const UNREADABLE: str = "Invalid Client Metadata: cannot be parsed as a client metadata document."
+
+/// The values of a setting that say something, each once.
+priv fn filled(config: std.json.Value, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for own in vein.policy.strings(config, name) { if !plasma.java.is_blank(own) && !out.contains(own) { out.push(own.clone()) } }
+    out
+}
+
+/// Runs the profiles over the id of the client that a browser names, before anybody looks for the client. Returns
+/// whether the client is new or has changed.
+///
+/// It can call the server of the client, so never use it in a transaction.
+fn enter(stay: hilum.Stay, client_id: str, pairs: Vec<(str, str)>, now: i64) -> bool
+    needs { sql.Db, aorta.Genome, vein.badge.Ward, Registrar, cannula.Cannula, std.Log, std.sys.Random } fails { vein.Refusal, sql.Error, clot.Error, aorta.Fault }
+{
+    let realm = stay.realm()
+    if !aorta.Genome.is_on(.Cimd) || !vein.policy.has_any(realm) || !vein.policy.mentions(realm, EXECUTOR) { return false }
+    let known = marrow.client.find_by_client_id(stay.estate.id, client_id)?
+    let has_changed = false
+    let steps = vein.policy.select(realm, known ?? plasma.Client { client_id: .Some(client_id.clone()) }, vein.policy.Context { event: .Arrival })?
+    for step in steps {
+        if step.id == "reject-request" { fail vein.policy.closed() }
+        if step.id != EXECUTOR { continue }
+        if has_changed { known = marrow.client.find_by_client_id(stay.estate.id, client_id)? }
+        if settle(stay, step.config, client_id, known, pairs, now)? { has_changed = true }
+    }
+    has_changed
+}
+
+priv fn settle(stay: hilum.Stay, config: std.json.Value, client_id: str, known: Option<plasma.Client>, pairs: Vec<(str, str)>, now: i64) -> bool
+    needs { sql.Db, aorta.Genome, vein.badge.Ward, Registrar, cannula.Cannula, std.Log, std.sys.Random } fails { vein.Refusal, sql.Error, clot.Error, aorta.Fault }
+{
+    let .Some(redirect_uri) = vein.badge.first(pairs, "redirect_uri") else { fail bad(NO_REDIRECT) }
+    let redirect = phenotype.uri.parse(redirect_uri) catch { phenotype.uri.Bad { .. } => fail bad(NO_REDIRECT) }
+    let domains = filled(config, "cimd-allow-permitted-domains")
+    let host = check_id(client_id, vein.policy.on(config, "cimd-allow-http-scheme"), domains)?
+    let has_changed = false
+    let is_due = if known is .Some(own) { needs_document(own, now)? } else { true }
+    if is_due {
+        let found = read(stay, client_id, host, known.is_some(), now)?
+        let expires = vein.to_seconds(now) + lasts(vein.note(found, "cache"), stay.visit.providers().documents)
+        if known is .Some(own) && vein.note(found, "status") == "304" { postpone(stay, own, expires)? }
+        else {
+            if vein.note(found, "status") != "200" { fail bad(UNREACHED) }
+            let sheet = members(vein.note(found, "text"))?
+            verify(stay, sheet, client_id, redirect_uri, domains)?
+            weigh(config, mut sheet, host, redirect.host ?? "", domains)?
+            Registrar.admit(stay, client_id, vein.claim.encode(sheet), expires, now)?
+        }
+        has_changed = true
+    }
+    if aorta.Genome.is_on(.ResourceIndicators) && vein.badge.first(pairs, vein.target.RESOURCE) is .Some(resource) {
+        if allow(stay, client_id, resource, filled(config, "cimd-resource-indicator-allow-list").contains(resource))? { has_changed = true }
+    }
+    has_changed
+}
+
+/// Whether the document of a stored client has to be read again.
+priv fn needs_document(client: plasma.Client, now: i64) -> bool fails { vein.Refusal } {
+    if !is_from_document(client) { fail in_use() }
+    // Nobody can log in there anyway.
+    if !(client.enabled ?? false) { return false }
+    vein.to_seconds(now) > vein.seconds(client, EXPIRES)
+}
+
+priv fn postpone(stay: hilum.Stay, client: plasma.Client, expires: i64) needs { sql.Db } fails { sql.Error, vein.Refusal } {
+    let attributes = std.BTreeMap.new<str, Option<str>>()
+    attributes.insert(EXPIRES.clone(), .Some("$expires"))
+    marrow.client.update(stay.estate.id, client.id ?? "", plasma.Client { attributes: .Some(move attributes) }) catch {
+        marrow.client.Unsupported { .. } => fail unfit(),
+        problem => fail problem,
+    }
+}
+
+// ---------------------------------------------------------------- the id
+
+/// Whether a path leads up or stays where it is, however that is written.
+fn is_winding(path: str) -> bool {
+    let plain = std.text.ascii_lower_str(path).replace("%2f", "/").replace("%5c", "/").replace("\\", "/").replace("%2e", ".")
+    let parts = std.text.split(plain, "/")
+    for i in 1..parts.len() { if parts[i] == "." || parts[i] == ".." { return true } }
+    false
+}
+
+/// Checks the id of a client and returns its host.
+fn check_id(client_id: str, allows_http: bool, domains: Vec<str>) -> str fails { vein.Refusal } {
+    let uri = phenotype.uri.parse(client_id) catch { phenotype.uri.Bad { .. } => fail bad("Invalid Client ID: malformed URL.") }
+    if uri.scheme != .Some("https") && !(allows_http && uri.scheme == .Some("http")) { fail bad("Invalid Client ID: invalid scheme.") }
+    let path = uri.path ?? ""
+    if path.is_empty() { fail bad("Invalid Client ID: empty path.") }
+    if is_winding(path) { fail bad("Invalid Client ID: path traverse segment included.") }
+    if uri.fragment.is_some() { fail bad("Invalid Client ID: fragment included.") }
+    if uri.user_info.is_some() { fail bad("Invalid Client ID: userinfo included.") }
+    if uri.query.is_some() { fail bad("Invalid Client ID: query included.") }
+    // The column has no more room.
+    if plasma.java.length(client_id) > 255 { fail unfit() }
+    check_domain(client_id, domains)?
+}
+
+/// Whether an address is at one of the domains. Returns its host.
+priv fn check_domain(address: str, domains: Vec<str>) -> str fails { vein.Refusal } {
+    if domains.is_empty() { fail bad(NO_DOMAIN) }
+    let uri = phenotype.uri.parse(address) catch { phenotype.uri.Bad { .. } => fail bad("Invalid Client Metadata: malformed URL.") }
+    let .Some(host) = uri.host else { fail bad("Invalid Client ID / Metadata: host unresolved.") }
+    if !domains.any({ own => vein.sender.is_within(host, own) }) { fail bad(NO_DOMAIN) }
+    host.clone()
+}
+
+// ---------------------------------------------------------------- reading
+
+/// The answer of the server of a client: `status`, and for a document its `text` and `cache`, the header `Cache-Control`.
+priv fn read(stay: hilum.Stay, client_id: str, host: str, is_known: bool, now: i64) -> std.BTreeMap<str, str>
+    needs { sql.Db, vein.badge.Ward, Registrar, cannula.Cannula, std.Log } fails { vein.Refusal, sql.Error }
+{
+    let (realm_id, turn) = (stay.estate.id.clone(), "cimd:$client_id")
+    if marrow.once.peek(realm_id, turn)? is .Some(row) && row.notes.contains("done") { return row.notes.clone() }
+    // Whoever waits holds a worker, so only some may.
+    if !Registrar.enter(host) { fail bad(UNREACHED) }
+    defer Registrar.leave(host)
+    if marrow.turn.result(realm_id, turn)? is .Some(found) { return found }
+    // A known client asks seldom enough by itself, so a flood of strangers cannot shut it out.
+    if !is_known && !(marrow.turn.spend(realm_id, "cimd-realm", MOST_IN_REALM, MINUTE_MS, now)? && marrow.turn.spend(realm_id, "cimd-host:$host", MOST_AT_HOST, MINUTE_MS, now)?) {
+        std.Log.warn("too many unknown clients name a metadata document", [.Str("server.address", host), .Str("http.request.id", stay.visit.request_id)])
+        fail bad(UNREACHED)
+    }
+    if !marrow.turn.take(realm_id, turn, now + vein.badge.Ward.desk().pace.rest_ms)? { return marrow.turn.result(realm_id, turn)? ?? std.BTreeMap.new() }
+    let found = std.BTreeMap.new<str, str>()
+    let why = fetch(client_id, stay.visit.providers().documents.bytes, mut found)
+    if !why.is_empty() {
+        std.Log.warn("the metadata document of a client could not be read", [.Str("error.message", why), .Str("server.address", host), .Str("http.request.id", stay.visit.request_id)])
+    }
+    marrow.turn.finish(realm_id, turn, found)?
+    found
+}
+
+/// Asks the server. Returns why there is no document, or an empty text.
+priv fn fetch(url: str, most: u64, mut found: std.BTreeMap<str, str>) -> str needs { cannula.Cannula } {
+    let request = cannula.Request.get(url)
+    request.allow_redirects = false
+    let answer = cannula.Cannula.send(request.at_most(most).within(FETCH_LIMIT_MS)) catch { fault => return fault.name() }
+    found.insert("status", "${answer.status}")
+    if answer.header("Cache-Control") is .Some(own) { found.insert("cache", own) }
+    if answer.status == 304 { return "" }
+    if answer.status != 200 { return "the server answered with ${answer.status}" }
+    let text = answer.text() catch { std.Malformed { .. } => { found.insert("status", "0"); return "the answer is not text" } }
+    // An attribute of the client cannot hold it, in whatever way it is written.
+    if text.contains("\0") { found.insert("status", "0"); return "the answer has a zero byte" }
+    found.insert("text", text)
+    ""
+}
+
+/// How long a document counts, in seconds, by the header `Cache-Control` of its answer.
+fn lasts(header: str, limits: aorta.DocumentLimits) -> i64 {
+    let (own, shared): (Option<i64>, Option<i64>) = (.None, .None)
+    for part in std.text.split(std.text.ascii_lower_str(header), ",") {
+        let word = ""
+        for c in part.chars() { if !plasma.java.is_whitespace(c) { word.push_scalar(c) } }
+        if word == "no-cache" || word == "no-store" { return limits.least }
+        if word.starts_with("max-age=") { own = age(word["max-age=".len()..], limits) }
+        if word.starts_with("s-maxage=") { shared = age(word["s-maxage=".len()..], limits) }
+    }
+    shared ?? own ?? limits.least
+}
+
+priv fn age(text: str, limits: aorta.DocumentLimits) -> Option<i64> {
+    let .Some(own) = phenotype.number.parse_int(text) else { return .None }
+    let seconds = own.to_i64()
+    .Some(if seconds < limits.least { limits.least } else if seconds > limits.most { limits.most } else { seconds })
+}
+
+// ---------------------------------------------------------------- the document
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Text, List, Flag, Number, Keys }
+
+/// What a client can say about itself (OpenID Connect Dynamic Client Registration), and as what.
+pub const MEMBERS: [(str, Kind); 55] = [
+    ("client_id", .Text), ("client_secret", .Text), ("client_name", .Text), ("client_uri", .Text), ("scope", .Text), ("application_type", .Text), ("contacts", .List),
+    ("subject_type", .Text), ("request_object_encryption_alg", .Text), ("request_object_encryption_enc", .Text), ("default_max_age", .Number), ("require_auth_time", .Flag),
+    ("initiate_login_uri", .Text), ("software_id", .Text), ("software_version", .Text), ("client_id_issued_at", .Number), ("client_secret_expires_at", .Number),
+    ("registration_client_uri", .Text), ("registration_access_token", .Text), ("redirect_uris", .List), ("grant_types", .List), ("response_types", .List),
+    ("token_endpoint_auth_method", .Text), ("jwks", .Keys), ("jwks_uri", .Text), ("userinfo_signed_response_alg", .Text), ("userinfo_encrypted_response_alg", .Text),
+    ("userinfo_encrypted_response_enc", .Text), ("request_object_signing_alg", .Text), ("id_token_signed_response_alg", .Text), ("id_token_encrypted_response_alg", .Text),
+    ("id_token_encrypted_response_enc", .Text), ("authorization_signed_response_alg", .Text), ("authorization_encrypted_response_alg", .Text),
+    ("authorization_encrypted_response_enc", .Text), ("token_endpoint_auth_signing_alg", .Text), ("backchannel_logout_uri", .Text), ("logo_uri", .Text), ("policy_uri", .Text),
+    ("tos_uri", .Text), ("sector_identifier_uri", .Text), ("frontchannel_logout_uri", .Text), ("backchannel_token_delivery_mode", .Text),
+    ("backchannel_client_notification_endpoint", .Text), ("backchannel_authentication_request_signing_alg", .Text), ("tls_client_auth_subject_dn", .Text),
+    ("request_uris", .List), ("post_logout_redirect_uris", .List), ("default_acr_values", .List), ("tls_client_certificate_bound_access_tokens", .Flag),
+    ("dpop_bound_access_tokens", .Flag), ("require_pushed_authorization_requests", .Flag), ("backchannel_logout_session_required", .Flag),
+    ("backchannel_logout_revoke_offline_tokens", .Flag), ("frontchannel_logout_session_required", .Flag),
+]
+
+pub fn kind_of(name: str) -> Option<Kind> {
+    for own in MEMBERS { if own.0 == name { return .Some(own.1) } }
+    .None
+}
+
+priv fn text_from(value: vein.claim.Claim) -> str fails { vein.Refusal } {
+    let text = match value { .Text(own) => own.clone(), .Number(own) => own.clone(), .Bool(own) => "$own", _ => fail bad(UNREADABLE) }
+    // No database column takes it.
+    if text.contains("\0") { fail bad(UNREADABLE) }
+    text
+}
+
+/// A member as its kind wants it, or `.None` if it says nothing.
+priv fn shaped(value: vein.claim.Claim, kind: Kind) -> Option<vein.claim.Claim> fails { vein.Refusal } {
+    if value is .Null { return .None }
+    match kind {
+        .Text => .Some(.Text(text_from(value)?)),
+        .List => {
+            let .List(items) = value else { fail bad(UNREADABLE) }
+            let out: Vec<vein.claim.Claim> = []
+            for own in items { if !(own is .Null) { out.push(.Text(text_from(own)?)) } }
+            .Some(.List(move out))
+        }
+        .Flag => match std.text.ascii_lower_str(text_from(value)?) { "" => .None, "true" => .Some(.Bool(true)), "false" => .Some(.Bool(false)), _ => fail bad(UNREADABLE) },
+        .Number => {
+            let text = text_from(value)?
+            if text.is_empty() { return .None }
+            let .Some(number) = phenotype.number.parse_long(text) else { fail bad(UNREADABLE) }
+            .Some(vein.claim.Claim.number(number))
+        }
+        .Keys => if value is .Map(_) { .Some(value.clone()) } else { fail bad(UNREADABLE) },
+    }
+}
+
+/// The members of a document that mean something. Others are ignored, as the draft says.
+fn members(text: str) -> std.BTreeMap<str, vein.claim.Claim> fails { vein.Refusal } {
+    let .Some(document) = vein.claim.Claim.parse(text) else { fail bad(UNREADABLE) }
+    if !vein.claim.bounded(document, 24) { fail bad(UNREADABLE) }
+    let .Map(all) = move document else { fail bad(UNREADABLE) }
+    let out = std.BTreeMap.new<str, vein.claim.Claim>()
+    for (name, kind) in MEMBERS {
+        let .Some(value) = all.get_cloned(name) else { continue }
+        if shaped(value, kind)? is .Some(own) { out.insert(name.clone(), own.clone()) }
+    }
+    // Who proves nothing does not have to say so.
+    if !out.contains("token_endpoint_auth_method") { out.insert("token_endpoint_auth_method", .Text("none")) }
+    out
+}
+
+priv fn word(sheet: std.BTreeMap<str, vein.claim.Claim>, name: str) -> Option<str> { if sheet.get_cloned(name) is .Some(.Text(text)) { .Some(text) } else { .None } }
+
+priv fn words(sheet: std.BTreeMap<str, vein.claim.Claim>, name: str) -> Vec<str> { vein.claim.texts_of(sheet.get_cloned(name)) }
+
+/// Checks what every document must have and must not have.
+priv fn verify(stay: hilum.Stay, sheet: std.BTreeMap<str, vein.claim.Claim>, client_id: str, redirect_uri: str, domains: Vec<str>) fails { vein.Refusal } {
+    let .Some(own) = word(sheet, "client_id") else { fail bad("Invalid Client Metadata: no client_id.") }
+    if own != client_id { fail bad("Invalid Client Metadata: client_id property does not exactly match client_id parameter.") }
+    let method = word(sheet, "token_endpoint_auth_method") ?? ""
+    if method is "client_secret_basic" | "client_secret_post" | "client_secret_jwt" {
+        fail bad("Invalid Client Metadata: token_endpoint_auth_method property in client metadata is not-allowed authentication method..")
+    }
+    if sheet.contains("client_secret") || sheet.contains("client_secret_expires_at") {
+        fail bad("Invalid Client Metadata: client_secret or client_secret_expires_at property in client metadata is must not included.")
+    }
+    let registered = words(sheet, "redirect_uris")
+    let draft = plasma.Client { root_url: word(sheet, "client_uri"), redirect_uris: .Some(registered.clone()) }
+    if vein.redirect.resolve(vein.realm.address_of(stay), draft, .Some(redirect_uri.clone()), true).is_none() {
+        fail bad("Invalid Client Metadata: redirect_uri parameter does not exactly match the one of redirect_uris property in client metadata.")
+    }
+    for address in registered { let _ = check_domain(address, domains)? }
+    for name in ["logo_uri", "client_uri", "tos_uri", "policy_uri", "jwks_uri"] { if word(sheet, name) is .Some(address) { let _ = check_domain(address, domains)? } }
+}
+
+/// The grants of a client that proves who it is.
+priv const GUARDED: [str; 4] = [
+    "client_credentials", "urn:ietf:params:oauth:grant-type:jwt-bearer", "urn:ietf:params:oauth:grant-type:token-exchange", "urn:openid:params:grant-type:ciba",
+]
+
+/// Applies the settings of the profile. A public client can lose grants here.
+priv fn weigh(config: std.json.Value, mut sheet: std.BTreeMap<str, vein.claim.Claim>, host: str, answer_host: str, domains: Vec<str>) fails { vein.Refusal } {
+    if vein.policy.on(config, "cimd-restrict-same-domain") {
+        let shared = [own.clone() for own in domains if vein.sender.is_within(answer_host, own)]
+        if !shared.any({ own => vein.sender.is_within(host, own) }) {
+            fail bad("Invalid Client Metadata: client_id parameter, redirect_uri parameter and at least one of redirect_uris properties in client metadata should be under the same domain.")
+        }
+        for name in ["client_uri", "logo_uri", "tos_uri", "policy_uri", "jwks_uri"] {
+            let .Some(address) = word(sheet, name) else { continue }
+            let _ = check_domain(address, shared) catch { vein.Refusal { .. } => fail bad("Invalid Client Metadata: some uri property is not under the same permitted domain") }
+        }
+    }
+    if filled(config, "cimd-required-properties").any({ name => !sheet.contains(name) }) { fail bad("Invalid Client Metadata: it does not include all required properties.") }
+    let method = word(sheet, "token_endpoint_auth_method") ?? ""
+    if vein.policy.on(config, "only-allow-confidential-client") {
+        if !(method is "private_key_jwt" | "tls_client_auth") { fail bad("Invalid Client Metadata: confidential client is only allowed.") }
+        if sheet.contains("jwks_uri") == sheet.contains("jwks") { fail bad("Invalid Client Metadata: ether jwks or jwks_uri property is required.") }
+    }
+    if vein.policy.on(config, "accept-public-client-with-confidential-client-only-grant") && method == "none" && sheet.contains("grant_types") {
+        sheet.insert("grant_types", vein.claim.Claim.texts([own.clone() for own in words(sheet, "grant_types") if !GUARDED.any({ grant => grant == own })]))
+    }
+}
+
+// ---------------------------------------------------------------- resources
+
+priv const MAPPER: str = "cimd-resource-indicator-"
+priv const AUDIENCE: str = "included.custom.audience"
+
+/// Lets the client have tokens for a resource, or takes that away and refuses the request. Returns whether something
+/// has changed.
+priv fn allow(stay: hilum.Stay, client_id: str, resource: str, is_allowed: bool) -> bool needs { sql.Db, std.sys.Random } fails { vein.Refusal, sql.Error, clot.Error } {
+    let realm_id = stay.estate.id.clone()
+    let first = marrow.client.find_by_client_id(realm_id, client_id)? ?? return false
+    let has_changed = false
+    if has_mapper(first, resource).is_some() != is_allowed {
+        has_changed = sql.tx_write(|mut tx: sql.Tx| -> bool {
+            provide { sql.InTx(tx.id()) } {
+                // Another request can have done it by now.
+                marrow.realm.touch(realm_id)?
+                let client = marrow.client.find_by_client_id(realm_id, client_id)? ?? return false
+                let known = has_mapper(client, resource)
+                let owner: marrow.mapper.Owner = .Client(client.id.clone() ?? "")
+                if known is .Some(old) && !is_allowed { let _ = marrow.mapper.delete(realm_id, owner, old)? }
+                if known.is_none() && is_allowed { marrow.mapper.create(realm_id, owner, mapper(resource)?)? }
+            }
+            true
+        })?
+    }
+    if !is_allowed { fail vein.Refusal { event: vein.policy.MISTAKE.clone(), ..vein.target.unknown() } }
+    has_changed
+}
+
+/// The id of the mapper for a resource.
+priv fn has_mapper(client: plasma.Client, resource: str) -> Option<str> {
+    for own in client.protocol_mappers ?? [] {
+        if (own.name ?? "").starts_with(MAPPER) && own.protocol_mapper == .Some("oidc-audience-mapper") && plasma.entry(own.config, AUDIENCE) is .Some(value) && value == resource { return own.id.clone() }
+    }
+    .None
+}
+
+priv fn mapper(resource: str) -> plasma.ProtocolMapper needs { std.sys.Random } fails { clot.Error } {
+    let config = std.BTreeMap.new<str, Option<str>>()
+    config.insert(AUDIENCE.clone(), .Some(resource.clone()))
+    for name in ["access.token.claim", "introspection.token.claim"] { config.insert(name.clone(), .Some("true")) }
+    plasma.ProtocolMapper {
+        id: .Some(clot.random_uuid()?), name: .Some("$MAPPER${clot.random_uuid()?}"), protocol: .Some(vein.PROTOCOL.clone()), protocol_mapper: .Some("oidc-audience-mapper"), config: .Some(move config),
+    }
+}

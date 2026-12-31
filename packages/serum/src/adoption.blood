@@ -1,0 +1,84 @@
+/// Clients from the metadata documents at their ids. `vein.document` reads and checks a document, and this stores what it
+/// says in the way of a client registration.
+namespace serum
+
+/// Admission never evicts another client's registration. Only the scheduled sweep frees idle slots.
+priv const MOST_DOCUMENTED: i64 = 1_000
+
+pub layer Adoption: vein.document.Registrar needs { Tools, trocar.Clamp } {
+    fn enter(host: str) -> bool {
+        trocar.Clamp.enter(host) catch { trocar.Busy {} => return false }
+        true
+    }
+
+    fn leave(host: str) { trocar.Clamp.leave(host) }
+
+    fn admit(stay: hilum.Stay, client_id: str, metadata: str, expires: i64, now: i64) fails { vein.Refusal, sql.Error, aorta.Fault } {
+        let hosts = vein.sender.hosts_at(stay.visit.caller.address, vein.policy.hosts_of(stay.realm()))
+        stay.transact({ mut diary =>
+            let report = provide { sql.InTx(diary.tx()) } { adopt(stay, client_id, metadata, expires, hosts, now)? }
+            if report is .Some(own) { diary.record(stay, own) }
+        }) catch {
+            vein.Refusal { status, error, description, event } => fail vein.Refusal { status, error, description, event },
+            aorta.Fault { status, error, description } => {
+                if status < 500 { fail vein.document.unfit() }
+                fail aorta.Fault { status, error, description }
+            }
+            Refusal.Thrown(fault) => {
+                if fault.status < 500 { fail vein.document.unfit() }
+                fail fault
+            }
+            Refusal.Told { .. } => fail vein.document.unfit(),
+            std.os.Errno { .. } | clot.Error.NoEntropy | clot.Error.Fault | clot.Error.BadKey { .. } | clot.Error.BadSignature | clot.Error.BadToken { .. }
+                | clot.Error.Undecryptable | clot.Error.Unsupported { .. } | clot.Error.BadCredential { .. } => fail aorta.Fault.internal(),
+            problem => fail problem,
+        }
+    }
+}
+
+/// Makes or changes the client in a transaction, and returns what the event says. `.None` if there is nothing to do.
+priv fn adopt(stay: hilum.Stay, client_id: str, metadata: str, expires: i64, sent_from: Vec<str>, now: i64) -> Option<hilum.Report>
+    needs { Tools } fails { vein.Refusal, sql.Error, Refusal, aorta.Fault, clot.Error, std.os.Errno }
+{
+    let realm_id = stay.estate.id.clone()
+    marrow.realm.touch(realm_id)?
+    let found = marrow.client.find_by_client_id(realm_id, client_id)?
+    let (is_new, old) = (found.is_none(), found ?? plasma.Client {})
+    if !is_new {
+        if !vein.document.is_from_document(old) { fail vein.document.in_use() }
+        // Another request was faster, or somebody has switched the client off.
+        if !(old.enabled ?? false) || now / 1_000 <= (phenotype.number.parse_long(setting(old.attributes, vein.document.EXPIRES)) ?? 0) { return .None }
+    } else if marrow.client.count_documented(realm_id)? >= MOST_DOCUMENTED { fail vein.document.crowded() }
+
+    let client = client_of_metadata(metadata)?
+    client.protocol_mappers = subject_mappers(old.protocol_mappers ?? [], is_pairwise(metadata), setting(client.attributes, "sectorIdentifierUri"))?
+    if client.optional_client_scopes is .Some(names) {
+        client.default_client_scopes = if is_new { .Some(["basic"]) } else { old.default_client_scopes.clone() }
+        client.optional_client_scopes = .Some([name.clone() for name in names if !(client.default_client_scopes ?? []).contains(name)])
+    }
+    // The user decides, and sees whose client it is.
+    client.consent_required = .Some(true)
+    client.full_scope_allowed = .Some(false)
+    sanitize(mut client, old, Applicant {})?
+    let host = if (try phenotype.uri.parse(client_id)).ok() is .Some(uri) { uri.host ?? "" } else { "" }
+    for (name, value) in [("display.on.consent.screen", "true"), ("consent.screen.text", "The client's hostname is $host"), (vein.document.EXPIRES, "$expires")] { vein.policy.configure(mut client, name, value) }
+
+    let context = vein.policy.Context { event: if is_new { .Create } else { .Update }, source: "anonymous", hosts: sent_from.clone() }
+    let _ = propose(stay, context.clone(), old, mut client, [])?
+    context.event = if is_new { .Created } else { .Updated }
+    let _ = confirm(stay, context, old, mut client, [])?
+    client.authorization_settings = .None
+    if is_new { client.authentication_flow_binding_overrides = .Some(std.BTreeMap.new()) }
+    let id = if is_new { plasma.new_id()? } else { old.id.clone() ?? "" }
+    if is_new {
+        enable_protection(mut client)?
+        plant_registered(realm_id, id, client)?
+    } else {
+        client.authorization_services_enabled = old.authorization_services_enabled
+        alter_registered(realm_id, old, move client)?
+    }
+    if !unfitness(stay.realm(), marrow.client.find(realm_id, id)? ?? fail broken()).is_empty() { fail vein.document.unfit() }
+    let report = stay.event(if is_new { .ClientRegister } else { .ClientUpdate })
+    report.client(client_id)
+    .Some(report)
+}

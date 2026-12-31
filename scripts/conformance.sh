@@ -38,6 +38,7 @@ case " $* " in
     *" --only delegation "* | *" --only=delegation "*) features=parameterized-scopes,token-exchange-delegation ;;
     *" --only legacy exchange "* | *" --only=legacy exchange "*) features=token-exchange:v1,admin-fine-grained-authz:v1 ;;
     *" --only resource indicators"* | *" --only=resource indicators"*) features=resource-indicators ;;
+    *" --only metadata documents"* | *" --only=metadata documents"*) features=cimd,resource-indicators ;;
     *" --only Docker registry "*) features=docker ;;
 esac
 feature_flags=()
@@ -52,6 +53,13 @@ for option in "$@"; do
     if [[ $option == --only=* ]]; then only=${option#--only=}; fi
     previous=$option
 done
+# Documents count for a moment only, so that a comparison can wait for their end. They are on loopback.
+document_flags=()
+if [[ $only == *'metadata documents'* ]]; then
+    document_flags=(-e KC_SPI_CLIENT_POLICY_EXECUTOR__CLIENT_ID_METADATA_DOCUMENT__MIN_CACHE_TIME=2)
+    export HEMLOCK_SPI_CLIENT_POLICY_EXECUTOR__CLIENT_ID_METADATA_DOCUMENT__MIN_CACHE_TIME=2
+    export HEMLOCK_SPI_CONNECTIONS_HTTP_CLIENT__DEFAULT__ALLOWED_PRIVATE_ADDRESSES=127.0.0.1
+fi
 mail_ports=()
 IFS=, read -ra texts <<< "$only"
 for text in "${texts[@]:-}"; do
@@ -74,7 +82,7 @@ trap cleanup EXIT
 trap 'exit 130' INT TERM
 
 start_keycloak() {
-    containers+=("$(docker run -d --rm --memory 1g -p 127.0.0.1::8080 "${mail_ports[@]}" \
+    containers+=("$(docker run -d --rm --name "assay-keycloak-$$-${#containers[@]}" --memory 1g -p 127.0.0.1::8080 "${mail_ports[@]}" "${document_flags[@]}" \
         -v "$work/people/root.crt:/opt/people.crt:ro" -v "$work/people/lists:/opt/keycloak/conf/lists:ro" -e KC_TRUSTSTORE_PATHS=/opt/people.crt \
         -e KC_SPI_X509CERT_LOOKUP__PROVIDER=rfc9440 -e KC_BOOTSTRAP_ADMIN_USERNAME="$ASSAY_ADMIN_USER" -e KC_BOOTSTRAP_ADMIN_PASSWORD="$ASSAY_ADMIN_PASSWORD" \
         "$image" start --db=dev-file --http-enabled=true --hostname-strict=false --hostname-debug=true "${feature_flags[@]}")")
@@ -82,7 +90,7 @@ start_keycloak() {
 
 # The mail server shares Keycloak's loopback address. Hemlock reaches it on the published port.
 mailbox() {
-    containers+=("$(docker run -d --rm --init --memory 128m --no-healthcheck --network "container:$1" \
+    containers+=("$(docker run -d --rm --name "assay-mail-$$-${#containers[@]}" --init --memory 128m --no-healthcheck --network "container:$1" \
         --entrypoint timeout docker.io/axllent/mailpit:v1.35.1@sha256:1f1a10999bb1ff72519f4d2693b1e08d878dd90f3beeb6abb5ecf1889f960721 \
         900 /mailpit --smtp 0.0.0.0:1025 --listen 0.0.0.0:8025 --smtp-disable-rdns)")
 }
@@ -111,7 +119,7 @@ while (: < "/dev/tcp/127.0.0.1/$directory_port") 2> /dev/null; do directory_port
 start_directory() {
     local ldap place=(--publish "127.0.0.1:$directory_port:$directory_port")
     if [ $# -gt 0 ]; then place=(--network "container:$1"); fi
-    ldap=$(docker run -d --rm --memory 512m "${place[@]}" --entrypoint sleep "$ldap_image" 7200)
+    ldap=$(docker run -d --rm --name "assay-ldap-$$-${#containers[@]}" --memory 512m "${place[@]}" --entrypoint sleep "$ldap_image" 7200)
     containers+=("$ldap")
     docker cp --quiet scripts/openldap-people.sh "$ldap:/people.sh"
     docker exec -d "$ldap" sh -c "sh /people.sh 30 $directory_port > /people.log 2>&1"
@@ -168,11 +176,11 @@ start_keycloak
 if [ "$candidate" = keycloak ]; then start_keycloak; fi
 servers=("${containers[@]}")
 for own in "${servers[@]}"; do start_directory "$own"; done
-if [[ $only == 'legacy exchange' ]]; then
+if [[ $only == 'legacy exchange' || $only == *'metadata documents'* || $only == *'identity assertions'* ]]; then
     # The fixture needs a current glibc. Share Keycloak's loopback, not its older runtime.
     provider_image=docker.io/debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
     for own in "${servers[@]}"; do
-        provider=$(docker run -d --rm --memory 128m --network "container:$own" "$provider_image" sleep 900)
+        provider=$(docker run -d --rm --name "assay-provider-$$-${#containers[@]}" --memory 128m --network "container:$own" "$provider_image" sleep 900)
         containers+=("$provider")
         docker cp --quiet target/assay "$provider:/tmp/assay"
         docker exec -d "$provider" bash -c '/tmp/assay --serve-provider > /tmp/provider.log 2>&1'
