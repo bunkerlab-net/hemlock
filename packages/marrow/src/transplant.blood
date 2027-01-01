@@ -1,0 +1,194 @@
+/// What `hemlock migrate` needs beyond an import: sessions, rows that are copied as they are, and a memory of what each
+/// realm had when it came.
+///
+/// **Sessions that end here stay ended.** The next copy brings the sessions of Keycloak again, also those that a user has
+/// ended here meanwhile. So [[remember_sessions]] notes which ones are still there before the old realm goes, and
+/// [[survivors]] tells. Whatever ends a session deletes its row, and a row that is missing counts as an end. The sweep
+/// deletes a session that is merely too old here, where nobody uses it, and that Keycloak may still have. So it
+/// notes those ([[Ward]]).
+namespace marrow.transplant
+
+/// What a realm had when it came.
+pub struct Memory {
+    /// The moment in the database of Keycloak, in milliseconds since 1970.
+    pub taken_at: i64,
+    /// A digest of each part of the realm, by its name in an export.
+    pub parts: std.BTreeMap<str, str>,
+}
+
+@derive(sql.Row)
+priv struct MemoryRow { taken_at: i64, parts: str }
+
+/// The memory of a realm, unless it came from somewhere else.
+pub fn recall(realm_id: str) -> Option<Memory> needs { sql.Db } fails { sql.Error } {
+    let .Some(row) = sql"SELECT taken_at, parts FROM migrated_realm WHERE realm_id = $realm_id".query_opt<MemoryRow>()? else { return .None }
+    .Some(Memory { taken_at: row.taken_at, parts: marrow.thaw(row.parts)? })
+}
+
+pub fn remember(realm_id: str, memory: Memory) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO migrated_realm (realm_id, taken_at, parts) VALUES ($realm_id, ${memory.taken_at}, ${plasma.encode(memory.parts)})".exec()?
+}
+
+/// Puts other digests of its parts in the memory of a realm.
+pub fn revise(realm_id: str, parts: std.BTreeMap<str, str>) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE migrated_realm SET parts = ${plasma.encode(parts)} WHERE realm_id = $realm_id".exec()?
+}
+
+/// Remembers users, as pairs of the id and a digest.
+pub fn remember_users(realm_id: str, users: Vec<(str, str)>) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.insert_many_chunked("migrated_user", ["realm_id", "user_id", "digest"], users, marrow.MAX_BINDS, |own: (str, str), mut out: Vec<sql.Val>| -> () {
+        out.push(sql.text(realm_id))
+        out.push(sql.text(own.0))
+        out.push(sql.text(own.1))
+    })?
+}
+
+/// The digests of those of these users whom a copy brought.
+pub fn recall_users(realm_id: str, ids: [str]) -> std.BTreeMap<str, str> needs { sql.Db } fails { sql.Error } {
+    let out = std.BTreeMap.new<str, str>()
+    if ids.len == 0 { return out }
+    for own in move sql"SELECT m.user_id AS source, m.digest AS target FROM ${marrow.given_in(realm_id, ids)} CROSS JOIN migrated_user m WHERE m.realm_id = w.owner AND m.user_id = w.value".query_as<marrow.authorization.Link>()? { out.insert(own.source, own.target) }
+    out
+}
+
+/// How many users a copy brought whose digest does not begin with `mark`.
+pub fn users_brought(realm_id: str, mark: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    let pattern = "$mark%"
+    sql"SELECT count(*) FROM migrated_user WHERE realm_id = $realm_id AND digest NOT LIKE $pattern".scalar<i64>()?
+}
+
+/// The roles and groups of these users that somebody gave them here, and no mapper of a directory.
+pub fn given_here(ids: [str]) -> std.BTreeMap<str, Vec<str>> needs { sql.Db } fails { sql.Error } {
+    let out = std.BTreeMap.new<str, Vec<str>>()
+    if ids.len == 0 { return out }
+    for own in move sql"SELECT l.user_id AS source, l.role_id AS target FROM ${marrow.given(ids)} CROSS JOIN user_role l WHERE l.user_id = w.value AND l.is_own".query_as<marrow.authorization.Link>()? { marrow.gather(mut out, own.source, own.target) }
+    for own in move sql"SELECT l.user_id AS source, l.group_id AS target FROM ${marrow.given(ids)} CROSS JOIN user_group_member l WHERE l.user_id = w.value AND l.is_own".query_as<marrow.authorization.Link>()? { marrow.gather(mut out, own.source, own.target) }
+    out
+}
+
+/// Something about rows that no export has, and that somebody may have added here: one text for each.
+pub fn beside(realm_id: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    sql.column<str>(sql"""
+        SELECT id FROM client_initial_access WHERE realm_id = $realm_id
+        UNION ALL SELECT i.id FROM organization_invitation i JOIN organization o ON o.id = i.organization_id WHERE o.realm_id = $realm_id
+        UNION ALL SELECT t.id || CASE WHEN t.granted_at IS NULL THEN '' ELSE ' granted' END FROM permission_ticket t JOIN resource r ON r.id = t.resource_id JOIN client c ON c.id = r.server_id WHERE c.realm_id = $realm_id
+        UNION ALL SELECT p.id FROM policy p JOIN client c ON c.id = p.server_id WHERE c.realm_id = $realm_id AND p.owner_id IS NOT NULL
+        """)?
+}
+
+// Sessions
+
+/// Notes which sessions from Keycloak are still there, and the clients in them. Call it before the realm is deleted.
+pub fn remember_sessions(realm_id: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO surviving_session (id, offline, client_id) SELECT id, offline, '' FROM user_session WHERE realm_id = $realm_id AND is_brought AND state = 'LOGGED_IN'".exec()?
+    let _ = sql"""
+        INSERT INTO surviving_session (id, offline, client_id) SELECT s.id, s.offline, c.client_id FROM user_session s JOIN client_session c ON c.user_session_id = s.id AND c.offline = s.offline
+        WHERE s.realm_id = $realm_id AND s.is_brought AND s.state = 'LOGGED_IN'
+        """.exec()?
+    let _ = sql"INSERT INTO surviving_session (id, offline, client_id) SELECT id, offline, client_id FROM swept_session WHERE realm_id = $realm_id ON CONFLICT DO NOTHING".exec()?
+}
+
+/// What the sweep tells about the sessions of a realm that are too old.
+pub struct Ward { pub realm_id: str, pub offline: bool }
+
+/// The sessions from Keycloak among those that `search` finds, once for each client in them.
+fn Ward.leaving(w: Ward, search: sql.Query) -> Vec<marrow.authorization.Link> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<marrow.authorization.Link> = []
+    for which in marrow.each_found(sql.frag("s.id"), search)? {
+        out.append_move(sql"""
+            SELECT s.id AS source, coalesce(c.client_id, '') AS target FROM user_session s LEFT JOIN client_session c ON c.user_session_id = s.id AND c.offline = s.offline
+            WHERE s.is_brought AND s.offline = ${w.offline} AND $which
+            """.query_as<marrow.authorization.Link>()?)
+    }
+    out
+}
+
+/// Notes those of `leaving` that are gone. One that somebody used at the last moment is still there, and can end in
+/// another way later.
+fn Ward.note(w: Ward, leaving: Vec<marrow.authorization.Link>) needs { sql.Db } fails { sql.Error } {
+    if leaving.is_empty() { return () }
+    let ids = std.BTreeSet.new<str>()
+    for own in leaving { let _ = ids.insert(own.source.clone()) }
+    for id in sql.column<str>(sql"SELECT s.id FROM ${marrow.given(ids.to_vec_cloned())} CROSS JOIN user_session s WHERE s.id = w.value AND s.offline = ${w.offline}")? { let _ = ids.remove(id) }
+    let gone = [(id.clone(), "") for id in ids.to_vec_cloned()]
+    for own in leaving { if !own.target.is_empty() && ids.contains(own.source) { gone.push((own.source.clone(), own.target.clone())) } }
+    let _ = sql.insert_many_chunked("swept_session", ["realm_id", "id", "offline", "client_id"], gone, marrow.MAX_BINDS, |own: (str, str), mut out: Vec<sql.Val>| -> () {
+        out.push(sql.text(w.realm_id))
+        out.push(sql.text(own.0))
+        out.push(sql.bool(w.offline))
+        out.push(sql.text(own.1))
+    })?
+}
+
+@derive(sql.Row)
+priv struct SurvivorRow { id: str, offline: bool, client_id: str }
+
+/// Which of these sessions were still there: [[survivor]] makes the name of each, and of each client in it.
+pub fn survivors(ids: [str]) -> std.BTreeSet<str> needs { sql.Db } fails { sql.Error } {
+    let out = std.BTreeSet.new<str>()
+    if ids.len == 0 { return out }
+    for own in move sql"SELECT s.id, s.offline, s.client_id FROM ${marrow.given(ids)} CROSS JOIN surviving_session s WHERE s.id = w.value".query_as<SurvivorRow>()? { let _ = out.insert(survivor(own.id, own.offline, own.client_id)) }
+    out
+}
+
+/// The name of a session, or of a client in it.
+pub fn survivor(id: str, offline: bool, client_id: str = "") -> str { "$id/$offline/$client_id" }
+
+/// Call it after the sessions of a realm.
+pub fn forget_sessions() needs { sql.Db } fails { sql.Error } { let _ = sql"DELETE FROM surviving_session".exec()? }
+
+/// Stores sessions of users whom the realm has, with the clients in them. Each client session needs an id.
+pub fn settle_sessions(sessions: Vec<plasma.UserSession>, visits: Vec<plasma.ClientSession>) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.insert_many_chunked("user_session", [
+        "id", "offline", "realm_id", "user_id", "login_username", "ip_address", "auth_method", "remember_me", "started_at", "last_seen_at", "state", "broker_session_id", "broker_user_id", "notes", "version", "is_brought",
+    ], sessions, marrow.MAX_BINDS, |own: plasma.UserSession, mut out: Vec<sql.Val>| -> () {
+        out.push(sql.text(own.id))
+        out.push(sql.bool(own.offline))
+        out.push(sql.text(own.realm_id))
+        out.push(sql.text(own.user_id))
+        out.push(sql.text(own.login_username))
+        out.push(sql.text(own.ip_address))
+        out.push(sql.text(own.auth_method))
+        out.push(sql.bool(own.remember_me))
+        out.push(sql.int(own.started_at))
+        out.push(sql.int(own.last_seen_at))
+        out.push(sql.text("LOGGED_IN"))
+        out.push(maybe(own.broker_session_id))
+        out.push(maybe(own.broker_user_id))
+        out.push(sql.text(plasma.encode(own.notes)))
+        out.push(sql.int(0))
+        out.push(sql.bool(true))
+    })?
+    let _ = sql.insert_many_chunked("client_session", [
+        "user_session_id", "offline", "client_id", "id", "started_at", "last_seen_at", "protocol", "redirect_uri", "action", "notes", "version",
+    ], visits, marrow.MAX_BINDS, |own: plasma.ClientSession, mut out: Vec<sql.Val>| -> () {
+        out.push(sql.text(own.user_session_id))
+        out.push(sql.bool(own.offline))
+        out.push(sql.text(own.client_id))
+        out.push(sql.text(own.id))
+        out.push(sql.int(own.started_at))
+        out.push(sql.int(own.last_seen_at))
+        out.push(sql.text(own.protocol))
+        out.push(maybe(own.redirect_uri))
+        out.push(maybe(own.action))
+        out.push(sql.text(plasma.encode(own.notes)))
+        out.push(sql.int(0))
+    })?
+}
+
+priv fn maybe(text: Option<str>) -> sql.Val { if text is .Some(own) { sql.text(own) } else { .Null } }
+
+/// Stores the tokens that identity providers gave for accounts: the user, the alias of the provider and the token.
+pub fn settle_tokens(realm_id: str, tokens: Vec<(str, str, str)>) needs { sql.Db } fails { sql.Error } {
+    let _ = marrow.run_all([sql"""
+        UPDATE federated_identity SET token = ${own.2} WHERE user_id = ${own.0} AND identity_provider_id = (SELECT id FROM identity_provider WHERE realm_id = $realm_id AND alias = ${own.1})
+        """ for own in tokens])?
+}
+
+/// Adds rows to one of our tables, which `columns` and the rows describe from their second value on. The first one says
+/// where a row is in its source.
+pub fn settle_rows(table: str, rows: sql.Rows) needs { sql.Db } fails { sql.Error } {
+    if rows.is_empty() { return }
+    let columns = [rows.columns[i].clone() for i in 1..rows.columns.len()]
+    let _ = sql.insert_many_chunked(table, columns, rows.items, marrow.MAX_BINDS, |own: sql.Record, mut out: Vec<sql.Val>| -> () { for i in 1..own.vals.len() { out.push(own.vals[i].clone()) } })?
+}

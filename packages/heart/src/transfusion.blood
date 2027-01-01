@@ -1,5 +1,5 @@
-/// The commands that need a database and no server: `hemlock import`, `hemlock export`, `hemlock bootstrap-admin` and
-/// `hemlock build-password-denylist`.
+/// The commands that need a database and no server: `hemlock import`, `hemlock export`, `hemlock migrate`,
+/// `hemlock bootstrap-admin` and `hemlock build-password-denylist`.
 ///
 /// They read `HEMLOCK_DB_URL` and what else a first start needs, and nothing about addresses or listeners.
 namespace heart
@@ -8,6 +8,8 @@ namespace heart
 priv enum Transfusion {
     In { shelf: serum.Shelf, existing: serum.Existing, founding: Founding },
     Out { shelf: serum.Shelf, only: Option<str>, users: serum.UsersGo, per_file: u64 },
+    /// From the database of a Keycloak, whose URL the command line can have.
+    Across { from: Option<str>, order: serum.Transplant, founding: Founding },
     Heir { heir: Heir, founding: Founding },
     /// `share` is how many other passwords a list may refuse by mistake.
     Denylist { path: str, name: str, share: f64 },
@@ -81,6 +83,7 @@ priv fn transfuse(own: Transfusion, setup: marrow.Setup) needs { sql.Db, aorta.G
                 provide { std.sys.Env.Fixed(std.sys.Env.snapshot()) } { serum.import_realms(shelf, existing, started is .Created { .. }, setup)? }
             }
             .Out { shelf, only, users, per_file } => serum.export_realms(shelf, only, users, per_file, setup, aorta.Providers { escape_slashes: aorta.Genome.escape_slashes(), client_types: aorta.Genome.is_on(.ClientTypes) })?,
+            .Across { .. } => fail sql.Error.Usage,
             .Heir { heir, founding } => enthrone(heir, founding)?,
             .Denylist { path, name, share } => list_passwords(path, name, share)?,
         }
@@ -88,6 +91,48 @@ priv fn transfuse(own: Transfusion, setup: marrow.Setup) needs { sql.Db, aorta.G
         stem.Refused { message } => fail Arrest { message },
         serum.Contaminated { message } => fail Arrest { message },
         problem => fail problem,
+    }
+}
+
+/// What is in our database before a copy. It must not be the one of Keycloak itself, where our tables would get among its own.
+priv fn survey(is_rehearsal: bool) -> serum.Bed needs { sql.Db } fails { Arrest, sql.Error } {
+    let names = if sql.Db.dialect() is .Postgres {
+        sql.column<str>(sql"SELECT CAST(relname AS text) FROM pg_class WHERE relnamespace = to_regnamespace(current_schema()) AND relname IN ('databasechangelog', 'realm', 'migrated_realm')")?
+    } else { sql.column<str>(sql"SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('realm', 'migrated_realm')")? }
+    if names.any({ name => name == "databasechangelog" }) {
+        fail Arrest { message: "HEMLOCK_DB_* lead to the tables of a Keycloak. Give Hemlock a database or a schema of its own. Nothing was written" }
+    }
+    if names.is_empty() { return .Bare }
+    if is_rehearsal && !names.any({ name => name == "migrated_realm" }) {
+        fail Arrest { message: "the tables of Hemlock are from an older version, and --dry-run changes nothing. Start this version of Hemlock once, and then try again" }
+    }
+    .Used
+}
+
+/// No question to the database of Keycloak takes longer. One is for at most 1,000 rows.
+priv const ORIGIN_LIMIT_MS: u64 = 300_000
+
+/// Copies realms from the database of a Keycloak.
+priv fn move_across(own: Origin, order: serum.Transplant, founding: Founding, bed: serum.Bed, setup: marrow.Setup)
+    needs { sql.Db, Inflow, std.sys.Fs, aorta.Genome, antigen.Hemostat } fails { Arrest, sql.Error, clot.Error }
+{
+    let authorities = own.postgres.read_authorities()?
+    provide { DatabaseRoots(authorities), marrow.Tourniquet.Net(ORIGIN_LIMIT_MS), marrow.Tourniquet.Poll(ORIGIN_LIMIT_MS) } {
+        let pool = own.postgres.open_origin()?
+        defer pool.close()
+        try {
+            provide { donor.Live(pool, own.schema) } {
+                // Whatever is wrong with the database of Keycloak shows before ours gets its master realm.
+                let _ = donor.examine()?
+                let there: serum.Bed = if order.is_rehearsal { bed } else if stem.start(founding.bootstrap, founding.features, founding.argon)? is .Created { .. } { .Fresh } else { .Used }
+                serum.migrate(order, there, setup)?
+            }
+        } catch {
+            donor.Unsuited { message } => fail Arrest { message },
+            serum.Contaminated { message } => fail Arrest { message },
+            sql.Error.Connection => fail Arrest { message: "the connection to Keycloak's database or to that of Hemlock broke. Each realm is there completely or as it was before. Run the command again" },
+            problem => fail problem,
+        }
     }
 }
 
@@ -99,7 +144,7 @@ priv const COMMAND_CONNECTIONS: u64 = 2
 priv struct Pace { read_timeout_ms: u64, slow_ms: u64 }
 
 /// Nothing is ever written on `blank`, because no request asked for the work.
-priv fn transfuse_on(database: Database, pace: Pace, own: Transfusion, blank: pulse.Sheet)
+priv fn transfuse_on(database: Database, pace: Pace, own: Transfusion, origin: Option<Origin>, blank: pulse.Sheet)
     needs {
         Inflow, aorta.Genome, antigen.Hemostat, pulse.Tracer, std.sys.Fs, std.sys.Env, std.tasks.Tasks,
     }
@@ -107,7 +152,7 @@ priv fn transfuse_on(database: Database, pace: Pace, own: Transfusion, blank: pu
 {
     if database is .Sqlite(path) {
         if own is .Out { .. } && !(std.sys.Fs.exists(path) ?? false) { fail Arrest { message: "there is no SQLite file $path" } }
-        let _ = open_or_create(path)?
+        if !(own is .Across { order, .. } && order.is_rehearsal && !(std.sys.Fs.exists(path) ?? false)) { let _ = open_or_create(path)? }
     }
     let setup = read_transactions()?.setup
     let source = database.open(pace.read_timeout_ms, COMMAND_CONNECTIONS, setup.ms)?
@@ -116,9 +161,14 @@ priv fn transfuse_on(database: Database, pace: Pace, own: Transfusion, blank: pu
         let running = fork { source.run() }
         defer { source.close(); running.join_ok() }
         // The same layers as in `Chamber.Live`.
-        provide { pulse.Chart.On(blank), pulse.Charted(""), Cava(source, pace.slow_ms, setup.migration()) } { let _ = source.migrate(setup)? }
+        let is_rehearsal = own is .Across { order, .. } && order.is_rehearsal
+        let bed: serum.Bed = .Used
+        provide { pulse.Chart.On(blank), pulse.Charted(""), Cava(source, pace.slow_ms, setup.migration()) } {
+            if own is .Across { .. } { bed = if database is .Sqlite(path) && !(std.sys.Fs.exists(path) ?? false) { .Bare } else { survey(is_rehearsal)? } }
+            if !is_rehearsal { let _ = source.migrate(setup)? }
+        }
         provide { pulse.Chart.On(blank), pulse.Charted(""), Cava(source, pace.slow_ms, setup.budget()) } {
-            transfuse(own, setup)?
+            if own is .Across { order, founding, .. } && origin is .Some(there) { move_across(there, order, founding, bed, setup)? } else { transfuse(own, setup)? }
         }
     }
 }
@@ -151,8 +201,11 @@ priv fn run_transfusion(draw: |Founding| -> Transfusion) -> u8 needs { std.sys.H
             let blank = pulse.Sheet.blank()
             defer blank.close()
             // Only a connection to a server needs certificates.
-            let own = if database is .Postgres(_) { database.trusting(load_roots(outbound)?.extra) } else { database }
-            transfuse_on(own, pace, draw(founding), blank)?
+            let work = draw(founding)
+            let origin: Option<Origin> = if work is .Across { from, .. } { .Some(read_origin(from)?) } else { .None }
+            let extra: Vec<Vec<u8>> = if database is .Postgres(_) || origin.is_some() { load_roots(outbound)?.extra } else { [] }
+            if origin.take() is .Some(there) { origin = .Some(Origin { postgres: Postgres { extra: extra.clone(), ..there.postgres.clone() }, schema: there.schema.clone() }) }
+            transfuse_on(database.trusting(extra), pace, work, origin, blank)?
         }
         0
     } catch {
@@ -168,6 +221,11 @@ priv fn run_transfusion(draw: |Founding| -> Transfusion) -> u8 needs { std.sys.H
 /// Reads realms from files into the database.
 pub fn import_realms(shelf: serum.Shelf, existing: serum.Existing) -> u8 needs { std.sys.Host, std.tasks.Tasks, std.os.Libc, marrow.SocketOptions, crypto.Crypto, tls.Tls } {
     run_transfusion({ founding => Transfusion.In { shelf: shelf.clone(), existing, founding: founding.clone() } })
+}
+
+/// Copies realms from the database of a Keycloak. `from` is its URL, unless the settings have it.
+pub fn migrate_realms(from: Option<str>, order: serum.Transplant) -> u8 needs { std.sys.Host, std.tasks.Tasks, std.os.Libc, marrow.SocketOptions, crypto.Crypto, tls.Tls } {
+    run_transfusion({ founding => Transfusion.Across { from: from.clone(), order: order.clone(), founding: founding.clone() } })
 }
 
 /// Adds an administrator, also while servers use the database.
