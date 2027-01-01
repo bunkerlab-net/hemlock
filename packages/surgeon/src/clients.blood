@@ -1,0 +1,138 @@
+/// Client resources drive PUT on a change of input, not on drift in the admin console.
+namespace surgeon
+
+const CLIENT_API: str = "client-admin-api:v2"
+const NOT_READY: str = "A replica of the server is not yet ready. The operation will be retried"
+struct ClientProblem { why: str }
+struct Applied { uuid: str = "", fingerprint: str = "" }
+
+fn client_api(spec: suture.Tissue) -> bool {
+    let features = spec.part("features").strings_of("enabled")
+    features.contains(CLIENT_API) || features == ["preview"]
+}
+fn guard(parent: suture.Tissue) -> suture.Tissue {
+    object([("uid", text(metadata(parent, "uid"))), ("resourceVersion", text(version(parent)))])
+}
+fn finalizer(kind: str) -> str { "${std.text.ascii_lower_str(kind)}s.k8s.keycloak.org/finalizer" }
+priv fn protect(s: Scope, parent: suture.Tissue, add: bool) needs { Api, std.sys.Clock } fails { Failure } {
+    let kind = parent.str_of("kind")
+    let ours = finalizer(kind)
+    let entries = [text(f) for f in parent.part("metadata").strings_of("finalizers") if f != ours]
+    if add { entries.push(text(ours)) }
+    let meta = guard(parent)
+    meta.put("finalizers", list(move entries))
+    let _ = s.change(.Patch, s.path(kind, name_of(parent))?, object([("metadata", move meta)]))?
+}
+
+fn secret_bytes(secret: suture.Tissue, key: str) -> Option<Vec<u8>> {
+    let .Some(data) = secret.get("data") else { return .None }
+    let .Some(value) = data.get(key) else { return .None }
+    if value.kind != .Text { return .None }
+    (try std.enc.base64_decode_vec(value.text, .Standard)).ok()
+}
+fn secret_text(secret: suture.Tissue, key: str) -> Option<str> {
+    let bytes = secret_bytes(secret, key) ?? return .None
+    (try std.text.from_utf8_slice(bytes)).ok()
+}
+
+/// Keep the Secret entirely out of the digest, even for a short, guessable value.
+priv fn resolve(s: Scope, selector: suture.Tissue) -> (str, Option<str>) needs { Api } fails { Failure, ClientProblem } {
+    let name = selector.str_of("name")
+    let key = selector.str_of("key")
+    let secret = s.get("Secret", name, true)?
+    let label = "${PREFIX}kind"
+    if secret.part("metadata").part("labels").str_of(label) != OIDC {
+        if selector.is_set("optional") { return ("", .None) }
+        fail ClientProblem { why: "Secret ${s.space}/$name not found with $label=$OIDC label" }
+    }
+    if !secret.part("data").has(key) {
+        if selector.is_set("optional") { return ("", .None) }
+        fail ClientProblem { why: "Secret key $key in ${s.space}/$name not found" }
+    }
+    let value = secret_text(secret, key) ?? fail ClientProblem { why: "Invalid OIDC client Secret" }
+    ("${metadata(secret, "uid")}:${version(secret)}", .Some(value))
+}
+
+priv fn apply_client(s: Scope, parent: suture.Tissue, server: suture.Tissue) -> Applied needs { Api, std.sys.Clock } fails { Failure, ClientProblem } {
+    let oidc = parent.str_of("kind") == OIDC
+    let model = parent.part("spec").part("client")
+    let _ = model.cut("uuid")
+    model.put("protocol", text(if oidc { "openid-connect" } else { "saml" }))
+    model.put("clientId", text(name_of(parent)))
+    let auth = model.cut("auth")
+    let _ = auth.cut("secret")
+    let selector = auth.cut("secretRef")
+    let absent: Option<str> = .None
+    let (revision, secret) = if oidc && !selector.is_null() { resolve(s, selector)? } else { ("", absent) }
+    if oidc && auth.is_object() { model.put("auth", move auth) }
+    let fingerprint = if selector.is_null() { hash(model.encode()) }
+        else { hash("${model.encode()}\n${selector.encode()}\n$revision") }
+    let old = parent.part("status")
+    if old.str_of("hash") == fingerprint { return Applied { fingerprint, uuid: old.str_of("uuid") } }
+    if secret is .Some(value) {
+        let target = model.cut("auth")
+        target.put("secret", text(value))
+        model.put("auth", move target)
+    }
+    let answer = invoke(s, server, parent, model)?
+    if answer.code != 200 && answer.code != 201 { fail ClientProblem { why: refusal(answer, secret.is_some()) } }
+    let uuid = answer.value.str_of("uuid")
+    if (try std.Uuid.parse(uuid)) is .Err(_) { fail ClientProblem { why: "Invalid client UUID from the admin API" } }
+    Applied { uuid, fingerprint }
+}
+
+priv fn client_status(s: Scope, parent: suture.Tissue, applied: Applied, message: str) needs { Api, std.sys.Clock } fails { Failure } {
+    let old = parent.part("status")
+    let previous = condition(old, "HasErrors")
+    let generation = parent.part("metadata").int_of("generation") ?? 1
+    let row = object([("type", text("HasErrors")), ("status", text(truth(!message.is_empty()))), ("observedGeneration", number(generation))])
+    if message != "" { row.put("message", text(message)) }
+    if previous.str_of("status") == row.str_of("status") && previous.str_of("message") == message && previous.has("lastTransitionTime") {
+        row.graft(previous, "lastTransitionTime")
+    } else { row.put("lastTransitionTime", text(instant())) }
+    let status = object([("observedGeneration", number(generation)), ("conditions", list([move row]))])
+    if applied.fingerprint != "" {
+        status.put("hash", text(applied.fingerprint))
+        status.put("uuid", text(applied.uuid))
+    }
+    if old.same(status) { return }
+    // Merge patch removes old success fields only with explicit nulls.
+    for key in ["hash", "uuid"] { if old.has(key) && !status.has(key) { status.put(key, suture.Tissue {}) } }
+    let path = s.path(parent.str_of("kind"), name_of(parent))?
+    let _ = s.change(.Patch, "$path/status", object([("metadata", guard(parent)), ("status", move status)]))?
+}
+
+fn reconcile_client(s: Scope, parent: suture.Tissue) needs { Api, std.sys.Clock } fails { Failure } {
+    let deleting = metadata(parent, "deletionTimestamp") != ""
+    let ours = finalizer(parent.str_of("kind"))
+    if !parent.part("metadata").strings_of("finalizers").contains(ours) {
+        if !deleting { protect(s, parent, true)? }
+        return
+    }
+    let server = s.get(SERVER, parent.part("spec").str_of("keycloakCRName"))?
+    if !client_api(server.part("spec")) {
+        if deleting { return protect(s, parent, false)? }
+        let message = if server.is_null() { "Error performing operations:\nKeycloak resource not found" }
+            else { "Cannot create/update because the server does not have $CLIENT_API enabled" }
+        return client_status(s, parent, Applied {}, message)?
+    }
+    let applied = Applied {}
+    let message = ""
+    try {
+        if deleting {
+            let reply = invoke(s, server, parent, suture.Tissue {})?
+            if reply.code != 404 && (reply.code < 200 || reply.code >= 300) { fail ClientProblem { why: "Client deletion failed (HTTP ${reply.code})" } }
+            return protect(s, parent, false)?
+        }
+        applied = apply_client(s, parent, server)?
+    } catch {
+        ClientProblem { why } => message = "Error performing operations:\n$why",
+        Failure.Lost => fail Failure.Lost,
+        Failure.Conflict => fail Failure.Conflict,
+        Failure.Transport => message = "Error performing operations:\nCannot read client inputs or contact the server",
+        Failure.Invalid => message = "Error performing operations:\nInvalid client or server configuration",
+        Failure.Refused(code) => message = "Error performing operations:\nKubernetes refused a request (HTTP $code)",
+        failure => fail failure,
+    }
+    client_status(s, parent, applied, message)?
+}

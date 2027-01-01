@@ -17,7 +17,7 @@ op() { k -n "$space" "$@"; }
 leader() { op get lease/hemlock-operator -o jsonpath='{.spec.holderIdentity}'; }
 install_operator() {
     k create -f deploy/operator/crds
-    k wait --for=condition=Established crd/keycloaks.k8s.keycloak.org crd/keycloakrealmimports.k8s.keycloak.org --timeout=60s
+    k wait --for=condition=Established -f deploy/operator/crds --timeout=60s
     helm template operator deploy/operator -n "$space" --set-string "image=$image" | op create -f -
     op rollout status deploy/hemlock-operator --timeout=120s
     op wait --for=jsonpath='{.spec.holderIdentity}' lease/hemlock-operator --timeout=60s

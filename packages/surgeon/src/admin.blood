@@ -1,0 +1,112 @@
+/// The projected Kubernetes token never goes through this transport.
+namespace surgeon
+
+priv struct Endpoint { base: str, pin: Option<cannula.Pinned> }
+priv fn Endpoint.request(site: Endpoint, method: http.Method, path: str) -> cannula.Request {
+    cannula.Request { method, url: "${site.base}$path", source: .Administrator, direct: true, allow_redirects: false,
+        pinned: site.pin.clone(), limit_ms: 5000, max_bytes: 1_048_576 }
+}
+
+priv fn relative_path(s: Scope, spec: suture.Tissue) -> str needs { Api } fails { Failure, ClientProblem } {
+    let env = suture.Tissue.object()
+    let state = State {}
+    options(spec, mut env, mut state)?
+    let entry = env.part("HEMLOCK_HTTP_RELATIVE_PATH")
+    let path = entry.str_of("value")
+    if entry.has("valueFrom") {
+        let ref = entry.part("valueFrom").part("secretKeyRef")
+        let secret = s.get("Secret", ref.str_of("name"), true)?
+        path = secret_text(secret, ref.str_of("key")) ?? fail ClientProblem { why: "Missing HTTP relative path Secret" }
+    }
+    let result = ""
+    for part in path.split("/") {
+        if part.is_empty() { continue }
+        if part == "." || part == ".." { fail Failure.Invalid }
+        result.push("/")
+        std.enc.push_percent(mut result, part, .Component)
+    }
+    result
+}
+
+priv fn endpoint(s: Scope, server: suture.Tissue) -> Endpoint needs { Api } fails { Failure, ClientProblem } {
+    let name = name_of(server)
+    let spec = server.part("spec")
+    let web = spec.part("http")
+    let service = web.opt_str("serviceName") ?? "$name-service"
+    if !safe_name(service) || service.contains(".") { fail Failure.Invalid }
+    if !owned(server, s.get("Service", service)?) { fail ClientProblem { why: "Waiting for the server Service" } }
+    let host = "$service.${s.space}.svc"
+    let tls = web.str_of("tlsSecret")
+    let scheme = if tls.is_empty() { "http" } else { "https" }
+    let pin: Option<cannula.Pinned> = .None
+    if !tls.is_empty() {
+        let secret = s.get("Secret", tls, true)?
+        let certificate = secret_bytes(secret, "tls.crt") ?? fail ClientProblem { why: "Missing TLS certificate in the server Secret" }
+        pin = .Some(cannula.Pinned.server(host, certificate) catch { cannula.Misfit { why } => fail ClientProblem { why } })
+    }
+    for port in ports(spec) {
+        if port.name == scheme { return Endpoint { base: "$scheme://$host:${port.service}${relative_path(s, spec)?}", pin } }
+    }
+    fail Failure.Invalid
+}
+
+priv fn send_admin(s: Scope, request: cannula.Request) -> Reply needs { Api, std.sys.Clock } fails { Failure } {
+    if std.sys.Clock.now() >= s.deadline { fail Failure.Lost }
+    Api.admin(request, s.deadline)?
+}
+priv fn login(s: Scope, site: Endpoint, name: str) -> str needs { Api, std.sys.Clock } fails { Failure, ClientProblem } {
+    let admin = s.get("Secret", "$name-admin", true)?
+    let id = secret_text(admin, "client-id") ?? ""
+    let password = secret_text(admin, "client-secret") ?? ""
+    if id.is_empty() || password.is_empty() { fail ClientProblem { why: "Secret $name-admin needs client-id and client-secret" } }
+    let request = site.request(.Post, "/realms/master/protocol/openid-connect/token")
+    request.headers.set("Content-Type", "application/x-www-form-urlencoded") catch { _ => fail Failure.Invalid }
+    let form = "grant_type=client_credentials&client_id="
+    std.enc.push_percent(mut form, id, .Form)
+    form.push("&client_secret=")
+    std.enc.push_percent(mut form, password, .Form)
+    request.body = std.bytes.of_str(form)
+    let reply = send_admin(s, request)?
+    let token = reply.value.str_of("access_token")
+    if reply.code != 200 || token.is_empty() { fail ClientProblem { why: "Cannot sign in with the admin service account (HTTP ${reply.code})" } }
+    token
+}
+
+fn invoke(s: Scope, server: suture.Tissue, parent: suture.Tissue, model: suture.Tissue) -> Reply needs { Api, std.sys.Clock } fails { Failure, ClientProblem } {
+    let deployment = s.get(SET, name_of(server))?
+    if !owned(server, deployment) || (deployment.part("status").int_of("readyReplicas") ?? 0) < 1 { fail ClientProblem { why: NOT_READY } }
+    let site = endpoint(s, server)?
+    let realm = parent.part("spec").str_of("realm")
+    if realm == "" || realm == "." || realm == ".." || realm.contains("/") { fail ClientProblem { why: "Invalid realm name" } }
+    let path = "/admin/api/"
+    std.enc.push_percent(mut path, realm, .Component)
+    path.push("/clients/v2/${name_of(parent)}")
+    let token = login(s, site, name_of(server))?
+    let request = site.request(if model.is_null() { .Delete } else { .Put }, path)
+    request.headers.set("Authorization", "Bearer $token") catch { _ => fail Failure.Invalid }
+    if !model.is_null() {
+        request.headers.set("Content-Type", "application/json") catch { _ => fail Failure.Invalid }
+        request.body = std.bytes.of_str(model.encode())
+    }
+    // A LIST snapshot may already have been superseded by an edit or deletion.
+    let current = s.get(parent.str_of("kind"), name_of(parent))?
+    if version(current) != version(parent) || metadata(current, "uid") != metadata(parent, "uid") { fail Failure.Conflict }
+    send_admin(s, request)?
+}
+
+/// A validation failure can contain the payload. Only repeat known, fixed diagnostics,
+/// and none at all after sending a client secret.
+fn refusal(answer: Reply, confidential: bool) -> str {
+    let message = "Client update failed (HTTP ${answer.code})"
+    if confidential || answer.code != 400 { return message }
+    let error = answer.value.str_of("error")
+    if error == "protocol cannot be changed for an existing client" { return "$message: $error" }
+    if error != "Provided data is invalid" { return message }
+    for violation in answer.value.items_of("violations") {
+        if suture.has_text(["appUrl: must be a valid URL", "auth.method: must not be blank", "auth.method: valid client authenticator type is required",
+            "auth.secret: must not be blank when authentication method requires a secret", "redirectUris: STANDARD requires at least one redirect URI",
+            "redirectUris: IMPLICIT requires at least one redirect URI", "serviceAccountRoles: serviceAccountRoles can only be set when SERVICE_ACCOUNT flow is enabled",
+            "loginFlows: SERVICE_ACCOUNT requires a confidential client (auth must be specified)"], violation.text) { return "$message: ${violation.text}" }
+    }
+    "$message: $error"
+}

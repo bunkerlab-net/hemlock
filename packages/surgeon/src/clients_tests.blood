@@ -1,0 +1,232 @@
+namespace surgeon
+
+const TEST_UUID: str = "00000000-0000-4000-a000-000000000123"
+const TEST_API: str = "http://inside.lab.svc:8081/id/admin/api/shop/clients/v2/"
+
+fn admin_exchange(mut r: Registry, method: http.Method, url: str, sent: suture.Tissue) -> Reply {
+    let wire = sent.str_of("body")
+    if method == .Post && url == "http://inside.lab.svc:8081/id/realms/master/protocol/openid-connect/token" {
+        if wire == "grant_type=client_credentials&client_id=service&client_secret=private%26value" && sent.str_of("authorization") == "" {
+            return Reply { code: 200, value: object([("access_token", text("local-token"))]) }
+        }
+        return Reply { code: 401, value: text("private&value") }
+    }
+    if !url.starts_with(TEST_API) || sent.str_of("authorization") != "Bearer local-token" { return Reply { code: 403 } }
+    let name = url[TEST_API.len()..].clone()
+    if method == .Delete {
+        if name == "busy" { return Reply { code: 503, value: text("local-token") } }
+        if !r.clients.has(name) { return Reply { code: 404 } }
+        let _ = r.clients.cut(name)
+        return Reply { code: 204 }
+    }
+    let model = suture.Tissue.parse(wire) ?? return Reply { code: 400 }
+    if method != .Put || name != model.str_of("clientId") { return Reply { code: 405 } }
+    if name == "refused" {
+        return Reply { code: 400, value: object([("error", text("Provided data is invalid")), ("violations", list([text("appUrl: must be a valid URL"), text(wire)])), ("raw", text("local-token"))]) }
+    }
+    let code: u16 = if r.clients.has(name) { 200 } else { 201 }
+    r.clients.put(name, move model)
+    Reply { code, value: object([("uuid", text(TEST_UUID)), ("secret", text("not-for-status"))]) }
+}
+
+priv fn setup_clients() needs { Api, std.sys.Clock, std.sys.Random } fails { Failure } {
+    let spec = suture.Tissue.parse(r#"{"features":{"enabled":["client-admin-api:v2"]},"http":{"serviceName":"inside","serviceHttpPort":8081},"additionalOptions":[{"name":"http-relative-path","value":"/id/"}]}"#) ?? fail Failure.Invalid
+    let _ = seed(SERVER, "sample", spec)?
+    running()?
+    let fields = object([("client-id", text(std.enc.base64_str("service", .Standard))), ("client-secret", text(std.enc.base64_str("private&value", .Standard)))])
+    let _ = lab().create(object([("kind", text("Secret")), ("metadata", named("sample-admin")), ("data", move fields)]))?
+}
+priv fn rotate(value: str, labelled: bool = true) needs { Api, std.sys.Clock } fails { Failure } {
+    let current = lab().get("Secret", "credentials")?
+    let meta = if current.is_null() { named("credentials") } else { current.part("metadata") }
+    if labelled { meta.put("labels", object([("${PREFIX}kind", text(OIDC))])) }
+    let data = object([("password", text(std.enc.base64_str(value, .Standard)))])
+    let secret = object([("kind", text("Secret")), ("metadata", move meta), ("data", move data)])
+    if current.is_null() { let _ = lab().create(secret)? }
+    else { let _ = lab().change(.Put, lab().path("Secret", "credentials")?, secret)? }
+}
+priv fn start_client(kind: str, name: str, optional: bool = false) needs { Api, std.sys.Clock, std.sys.Random } fails { Failure } {
+    let client = object([("enabled", flag(true))])
+    if kind == OIDC {
+        let selector = object([("key", text("password")), ("name", text("credentials")), ("optional", flag(optional))])
+        client.put("auth", object([("method", text("client-secret")), ("secretRef", move selector)]))
+    }
+    let _ = seed(kind, name, object([("realm", text("shop")), ("keycloakCRName", text("sample")), ("client", move client)]))?
+    cycle(kind, name)?
+    cycle(kind, name)?
+}
+priv fn begin_delete(kind: str, name: str) needs { Api, std.sys.Clock } fails { Failure } {
+    let resource = lab().get(kind, name)?
+    let meta = resource.cut("metadata")
+    meta.put("deletionTimestamp", text("2027-01-01T00:00:00Z"))
+    meta.put("finalizers", list([text("example.org/other"), text(finalizer(kind))]))
+    resource.put("metadata", move meta)
+    let _ = lab().change(.Put, lab().path(kind, name)?, resource)?
+}
+priv fn message_of(kind: str, name: str) -> str needs { Api } fails { Failure } {
+    condition(lab().get(kind, name)?.part("status"), "HasErrors").str_of("message")
+}
+
+test "client PUT follows labelled Secret changes but never polls the server for drift or exposes credentials" {
+    provide { Cluster, Local, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        setup_clients()?
+        start_client(OIDC, "app")?
+        assert message_of(OIDC, "app")?.contains("credentials")
+        rotate("123456", false)?
+        cycle(OIDC, "app")?
+        assert status_of(OIDC, "app", "HasErrors")? == "True" && !Fixture.snapshot().clients.has("app")
+        rotate("123456")?
+        cycle(OIDC, "app")?
+        let saved = Fixture.snapshot().clients.part("app")
+        assert saved.str_of("protocol") == "openid-connect" && saved.part("auth").str_of("secret") == "123456"
+        assert !saved.part("auth").has("secretRef")
+        let status = lab().get(OIDC, "app")?.part("status")
+        assert status.str_of("uuid") == TEST_UUID && !status.str_of("hash").is_empty()
+        assert status.int_of("observedGeneration") == .Some(1) && condition(status, "HasErrors").str_of("status") == "False"
+        for value in ["local-token", "not-for-status", "private&value", "123456"] { assert !status.encode().contains(value) }
+        let writes = Fixture.snapshot().writes
+        let calls = Fixture.snapshot().calls.len()
+        cycle(OIDC, "app")?
+        let after = Fixture.snapshot()
+        assert after.writes == writes
+        for index in calls..after.calls.len() { assert after.calls[index].starts_with("GET /") }
+        rotate("second-value")?
+        cycle(OIDC, "app")?
+        assert lab().get(OIDC, "app")?.part("status").str_of("hash") != status.str_of("hash")
+        assert Fixture.snapshot().clients.part("app").part("auth").str_of("secret") == "second-value"
+        begin_delete(OIDC, "app")?
+        cycle(OIDC, "app")?
+        assert !Fixture.snapshot().clients.has("app")
+        assert lab().get(OIDC, "app")?.part("metadata").strings_of("finalizers") == ["example.org/other"]
+    }
+}
+
+test "the feature gate and server readiness defer writes and preview alone also allows SAML" {
+    provide { Cluster, Local, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        setup_clients()?
+        let spec = lab().get(SERVER, "sample")?.part("spec")
+        spec.put("features", object([("enabled", list([text("preview"), text("docker")]))]))
+        edit_server(spec.clone())?
+        start_client(SAML, "browser")?
+        assert message_of(SAML, "browser")? == "Cannot create/update because the server does not have client-admin-api:v2 enabled"
+        spec.put("features", object([("enabled", list([text("preview")]))]))
+        edit_server(move spec)?
+        set_status(SET, "sample", object([("readyReplicas", number(0))]))?
+        cycle(SAML, "browser")?
+        assert message_of(SAML, "browser")?.contains(NOT_READY) && !Fixture.snapshot().clients.has("browser")
+        set_status(SET, "sample", object([("readyReplicas", number(1))]))?
+        cycle(SAML, "browser")?
+        assert Fixture.snapshot().clients.part("browser").str_of("protocol") == "saml"
+        assert status_of(SAML, "browser", "HasErrors")? == "False"
+    }
+}
+
+test "only a known validation message may pass and never alongside a sent secret" {
+    provide { Cluster, Local, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        setup_clients()?
+        start_client(SAML, "refused")?
+        assert message_of(SAML, "refused")?.ends_with("appUrl: must be a valid URL")
+        rotate("kept-secret")?
+        start_client(OIDC, "refused")?
+        let status = lab().get(OIDC, "refused")?.part("status")
+        assert condition(status, "HasErrors").str_of("message") == "Error performing operations:\nClient update failed (HTTP 400)"
+        assert !status.has("hash") && !status.has("uuid") && !status.encode().contains("kept-secret") && !status.encode().contains("local-token")
+    }
+}
+
+test "deletion retries failure and releases on 404, absent server or disabled feature even without the client Secret" {
+    provide { Cluster, Local, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        setup_clients()?
+        start_client(SAML, "busy")?
+        begin_delete(SAML, "busy")?
+        cycle(SAML, "busy")?
+        assert lab().get(SAML, "busy")?.part("metadata").strings_of("finalizers").contains(finalizer(SAML))
+        assert message_of(SAML, "busy")?.contains("503")
+        start_client(OIDC, "gone")?
+        begin_delete(OIDC, "gone")?
+        cycle(OIDC, "gone")?
+        assert Fixture.snapshot().calls.contains("DELETE ${TEST_API}gone")
+        assert lab().get(OIDC, "gone")?.part("metadata").strings_of("finalizers") == ["example.org/other"]
+        edit_server(suture.Tissue.object())?
+        cycle(SAML, "busy")?
+        assert lab().get(SAML, "busy")?.part("metadata").strings_of("finalizers") == ["example.org/other"]
+        start_client(SAML, "orphan")?
+        begin_delete(SAML, "orphan")?
+        let parent = lab().get(SERVER, "sample")?
+        let _ = lab().change(.Delete, lab().path(SERVER, "sample")?, object([("preconditions", guard(parent))]))?
+        cycle(SAML, "orphan")?
+        assert lab().get(SAML, "orphan")?.part("metadata").strings_of("finalizers") == ["example.org/other"]
+        assert !Fixture.snapshot().calls.contains("DELETE ${TEST_API}orphan")
+    }
+}
+
+test "a stale snapshot or expired leader cannot mutate a client or release its finalizer" {
+    provide { Cluster, Local, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        setup_clients()?
+        start_client(OIDC, "waiting")?
+        rotate("changed")?
+        let old = lab().get(OIDC, "waiting")?
+        let lost = lab()
+        lost.deadline = std.sys.Clock.now()
+        assert (try reconcile(lost, old)) is .Err(.Lost)
+        begin_delete(OIDC, "waiting")?
+        assert (try reconcile(lab(), old)) is .Err(.Conflict)
+        assert (try reconcile(lost, lab().get(OIDC, "waiting")?)) is .Err(.Lost)
+        assert !Fixture.snapshot().clients.has("waiting") && !Fixture.snapshot().calls.contains("DELETE ${TEST_API}waiting")
+        assert lab().get(OIDC, "waiting")?.part("metadata").strings_of("finalizers").contains(finalizer(OIDC))
+    }
+}
+
+priv fn puts() -> u64 needs { Fixture } {
+    let count: u64 = 0
+    for call in Fixture.snapshot().calls { if call.starts_with("PUT $TEST_API") { count += 1 } }
+    count
+}
+
+test "a Secret metadata change or replacement causes one PUT, not one per poll" {
+    provide { Cluster, Local, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        setup_clients()?
+        rotate("same-bytes")?
+        start_client(OIDC, "app")?
+        assert puts() == 1
+        let s = lab()
+        let path = s.path("Secret", "credentials")?
+        let secret = s.get("Secret", "credentials")?
+        annotate(mut secret, "changed", "once")
+        let updated = s.change(.Put, path, secret)?
+        for _ in 0..3 { cycle(OIDC, "app")? }
+        assert puts() == 2
+        let _ = s.change(.Delete, path, object([("preconditions", guard(updated))]))?
+        rotate("same-bytes")?
+        for _ in 0..3 { cycle(OIDC, "app")? }
+        assert puts() == 3
+    }
+}
+
+test "a client without a selector hashes only the public model and an optional missing value is omitted" {
+    provide { Cluster, Local, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        setup_clients()?
+        start_client(SAML, "browser")?
+        let public = Fixture.snapshot().clients.part("browser")
+        assert lab().get(SAML, "browser")?.part("status").str_of("hash") == hash(public.encode())
+        start_client(OIDC, "optional", true)?
+        let auth = Fixture.snapshot().clients.part("optional").part("auth")
+        assert auth.str_of("method") == "client-secret" && !auth.has("secret") && !auth.has("secretRef")
+        rotate("now-available")?
+        cycle(OIDC, "optional")?
+        assert Fixture.snapshot().clients.part("optional").part("auth").str_of("secret") == "now-available"
+    }
+}
+
+@tag("fuzz")
+test "damaged Secret data and server diagnostics are never copied to client status" (seed: u64, mut t: std.Tape) {
+    for _ in 0..vial.venom.ROUNDS {
+        let wire = vial.venom.json(mut t, [r#"{"data":{"password":"Y29mZmVl"},"error":"Provided data is invalid","violations":["appUrl: must be a valid URL"]}"#])
+        let value = suture.Tissue.parse(wire) ?? suture.Tissue {}
+        if secret_text(value, "password") is .Some(decoded) { assert secret_bytes(value, "password") == .Some(std.bytes.of_str(decoded)) }
+        let answer = Reply { code: if seed % 2 == 0 { 400 } else { 500 }, value }
+        assert refusal(answer, true) == "Client update failed (HTTP ${answer.code})"
+        let public = refusal(answer, false)
+        assert public.len() < 160 && !public.contains("coffee") && !public.contains("Y29mZmVl")
+    }
+}

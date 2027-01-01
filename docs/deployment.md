@@ -84,13 +84,15 @@ See the [chart parameters](../deploy/helm/hemlock/README.md).
 
 Use the operator **instead of** the server chart to run existing `Keycloak` and `KeycloakRealmImport` manifests. Give it a namespace of its own and PostgreSQL 19. Grant permission to edit these resources only to people you trust to run pods and read Secrets in that namespace. A custom image or pod template can mount any Secret there.
 
+**Anyone who can create or change `KeycloakOIDCClient` or `KeycloakSAMLClient` resources can manage any client in any realm of the referenced server, including `master`.** The operator acts as an administrator.
+
 Set `IMAGE` to the full Hemlock release image with its digest and `NAMESPACE` to the namespace for the servers. Install one pair of controllers per namespace:
 
 ```sh
 helm install hemlock-operator deploy/operator --namespace "$NAMESPACE" --set-string image="$IMAGE"
 ```
 
-The chart installs both CRDs. On upgrade, update the CRDs in `deploy/operator/crds` first. Don't run another operator for the same resources. If you use Operator Lifecycle Manager, run `scripts/operator-bundle.sh "$IMAGE"` instead to generate an own-namespace bundle in `.tmp/operator-bundle`.
+The chart installs all four CRDs. On upgrade, update the CRDs in `deploy/operator/crds` first. Don't run another operator for the same resources. If you use Operator Lifecycle Manager, run `scripts/operator-bundle.sh "$IMAGE"` instead to generate an own-namespace bundle in `.tmp/operator-bundle`.
 
 1. Adapt [the server example](../deploy/operator/examples/server.yaml). Set the public hostname and reference the database username and password by Secret and key. Don't put passwords in the URL. Set `http.tlsSecret` for TLS or use a gateway.
 2. Create the resource and wait for `Ready`. Read `HasErrors.message` for warnings even when `HasErrors` is false. The Secret `NAME-initial-admin` holds the generated username and password unless `bootstrapAdmin.user.secret` names your own.
@@ -117,6 +119,27 @@ spec:
 Scale through `spec.instances` or the scale subresource. Changed Secrets and ConfigMaps restart replicas. `RecreateOnImageChange` stops all replicas on an image change. `Explicit` does the same for a changed revision. `Auto` runs the two [compatibility commands](#find-out-if-an-update-can-roll) in a Job and rolls only if the check succeeds. Custom images need the Hemlock entrypoint and `/bin/sh` for Jobs. To suspend changes, set `operator.keycloak.org/pause` to `"true"` and wait for `operator.keycloak.org/paused`.
 
 Run `mise exec -- scripts/operator-e2e.sh` for the lifecycle without Istio, or `mise exec -- scripts/cluster-e2e.sh operator` for the mesh with Prometheus. With [strict mutual TLS](https://istio.io/latest/docs/tasks/security/authentication/mtls-migration/), enable injection in the server namespace. Import Jobs need the same access to PostgreSQL as the server. Use [native sidecars](https://istio.io/latest/blog/2023/native-sidecars/) so the Jobs can finish.
+
+### Manage clients (experimental)
+
+1. Set `spec.features.enabled: [client-admin-api:v2]` on the `Keycloak`. Allow the operator to reach its Service. For HTTPS, the certificate in `spec.http.tlsSecret` must have a DNS subject alternative name. The operator trusts that certificate and does not present a client certificate.
+2. For a server named `example`, put the ID and secret of a `master` admin service account in Secret `example-admin`, keys `client-id` and `client-secret`. On an empty database, set `spec.bootstrapAdmin.service.secret: example-admin` before first start to create that account. On an existing database, provision it yourself. The initial admin user is separate.
+3. Create the client in the same namespace. For an OIDC secret, label the referenced Secret `operator.keycloak.org/kind=KeycloakOIDCClient`.
+
+```yaml
+apiVersion: k8s.keycloak.org/v2alpha1
+kind: KeycloakOIDCClient
+metadata: {name: till}
+spec:
+  keycloakCRName: example
+  realm: shop
+  client:
+    enabled: true
+    loginFlows: [SERVICE_ACCOUNT]
+    auth: {method: client-secret, secretRef: {name: till-login, key: password}}
+```
+
+For `KeycloakSAMLClient`, use SAML client fields instead of `auth` and `loginFlows`. The resource name is the client ID. Check `status.uuid` and `HasErrors`. The operator writes on changes to the client or its Secret, not on changes in the admin console. Deleting the resource deletes the client unless the server resource is gone or the feature is off. To move to another server or realm, delete and recreate the resource.
 
 ## Create the first administrator
 

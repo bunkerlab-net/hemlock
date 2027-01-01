@@ -48,9 +48,14 @@ The operator accepts these fields and reports their lack of effect in `HasErrors
 
 - `OPER-SPEC-11`: no XA transactions. All replicas use one database.
 - `OPER-SPEC-12`: no Infinispan (CONF-21). Keep the discovery service for callers that use its DNS name.
-- `OPER-SPEC-16`: no admin API client certificate. The default controllers don't call the admin API.
+- `OPER-SPEC-16`: the operator does not present a client certificate.
 
 The management listener uses HTTP. On each application and management port the operator admits all sources unless the resource names one or more peers for that port. The compatibility Job and realm import Job expose exit status only. Conditions and events don't contain API error bodies, pod logs, Secret data or realm contents.
+
+- Client status hashes the public model and the selector, UID and version of its Secret, never its contents. A metadata change to the Secret writes the client once more.
+- The operator connects to the Service and verifies a DNS name from the pinned TLS certificate. It never turns off name checks.
+- Client conditions include only fixed validation messages and none from a request that sent a client secret.
+- The operator publishes `status.uuid` only when the admin API returns a UUID, not arbitrary response text.
 
 ## Logging in
 
