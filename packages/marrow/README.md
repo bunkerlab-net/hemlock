@@ -114,7 +114,9 @@ subquery in `VALUES`.
 
 ### A few rows of a large realm
 
-Find them by an index, on both databases. `src/lookup_tests.blood` counts what the lookups read.
+Find them by an index, on both databases. `src/lookup_tests.blood` counts what the lookups read. `src/crowd_tests.blood` asks
+everything that the other tests ask of SQLite again in a large realm, and fails if a statement reads more than a few pages. Add
+each new check to its list `CHECKS`. A statement that has to read much goes into `READERS`, with the reason.
 
 | You have | Use |
 |---|---|
@@ -123,17 +125,23 @@ Find them by an index, on both databases. `src/lookup_tests.blood` counts what t
 | A list of keys of a realm or another owner | `FROM ${marrow.given_in(realm_id, names)} CROSS JOIN user_account u WHERE u.realm_id = w.owner AND u.username = w.value` |
 | A query that finds the keys | `marrow.given_from(realm_id, sql"SELECT role_id AS value ...")`, with the same conditions |
 | A list of rows to change | One statement for each condition of `marrow.each_among(column, ids)` |
+| A query that finds the rows to change | One statement for each condition of `marrow.each_found(column, sql"SELECT id ...")` |
+| One row that belongs to one of the realm | `x.client_id = $id AND ${marrow.in_realm(sql.frag("client"), id, realm_id)}` |
+| The realm as a condition on rows that are found already | `c.id = a.client_id AND ${marrow.also(sql.frag("c.realm_id"), realm_id)}` |
 
 With 100,000 users in a realm, two names take 0.05 ms this way, and 50 to 200 ms in others:
 
 - In a join, SQLite looks up an index only by columns that equal other columns. A realm that is a parameter ends the lookup
-  before it gets to the name. `IN (...)` and `IN (SELECT ...)` read the whole realm.
+  before it gets to the name. `IN (...)` and `IN (SELECT ...)` read the whole table, also if the subquery finds one row.
+- If a statement has a key that finds one row and also the realm or an `ORDER BY`, SQLite can choose the index for the realm or
+  for the order, and read all of it. `marrow.also` keeps a column away from every index, so that the key is left.
 - A join uses no index at all if its condition can fail, as `LIKE`, `instr` and JSON functions can. Put the join into a
   subquery and such a condition outside of it, or return the value as a column.
 - `EXISTS (...)` and `(SELECT count(*) ...)` for each row use an index only with one table, with nothing nested, and if the
   statement finds one row or has a `LIMIT`. Ask for all rows at once in a statement of the same batch instead.
 - PostgreSQL keeps a plan after five calls, and that plan expects a realm of average size. A realm that is a parameter then
-  makes it read the whole realm, even to find users by id. `w.owner` hides the realm from it.
+  makes it read the whole realm, even to find users by id. `w.owner` hides the realm from it. Put a fixed name that few rows have,
+  such as that of an attribute, into the text and not into a parameter.
 
 ## Sharing resources
 
