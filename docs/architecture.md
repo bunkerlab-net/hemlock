@@ -242,6 +242,7 @@ There is one binary and one image, `hemlock`. It is the server and the admin too
 | `start` | Runs the server. This is the default command of the image | Database |
 | `operator` | Reconciles `Keycloak` and `KeycloakRealmImport` in its namespace | Kubernetes API |
 | `import`, `export` | Reads and writes realm files, with the options of `kc.sh` | Database |
+| `migrate` | Copies realms from the PostgreSQL database of a Keycloak 26.8.4, as often as needed | Both databases |
 | `apply` | Configuration as code: brings a server to the state of the given files, with the options of keycloak-config-cli | Admin API |
 | `bootstrap-admin` | Creates a temporary administrator | Database |
 | `build-password-denylist` | Stores a list of passwords that nobody may use | Database |
@@ -307,7 +308,8 @@ Each package is laid out like a Rust crate: `packages/<name>/package.blood`, `sr
 | `serum` | Admin REST API, realm import and export | It is what you test and inject |
 | `skin` | Login, account and admin pages, and the text and look of mails | It is what people see |
 | `syringe` | Sending mails: SMTP client, mail format, settings of the mail server and their test | It gives one dose to one person |
-| `scalpel` | Admin commands: import, export, first administrator, `kcadm` and `kcreg` equivalents, and the copy of a Keycloak database | It operates |
+| `scalpel` | Admin commands: import, export, first administrator, and `kcadm` and `kcreg` equivalents | It operates |
+| `donor` | Reads the PostgreSQL database of a Keycloak 26.8.4, for `hemlock migrate` | It gives what the new body needs |
 | `suture` | Configuration as code behind `hemlock apply`, compatible with keycloak-config-cli 6.6.0 | It closes the gap between a file and a realm |
 | `surgeon` | Kubernetes operator | It holds the scalpel |
 | `cannula` | Calls to other servers: HTTP client, proxies, trusted certificates, and the sender of traces | It is a thin tube into another body |

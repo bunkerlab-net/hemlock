@@ -1,0 +1,160 @@
+/// Users, page by page and by name, each with everything that an export has about them (`ExportUtils.exportUser`).
+namespace donor
+
+@derive(sql.Row)
+priv struct UserRow {
+    id: str, username: str, email: Option<str>, email_verified: bool, enabled: bool, federation_link: Option<str>, first_name: Option<str>, last_name: Option<str>,
+    created_timestamp: Option<i64>, service_client: Option<str>, not_before: i64,
+}
+
+@derive(sql.Row)
+priv struct CredentialRow {
+    owner: str, id: str, type: Option<str>, label: Option<str>, created_date: Option<i64>, secret_data: Option<str>, credential_data: Option<str>, salt: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct LinkRow { owner: str, provider: str, external_id: Option<str>, external_name: Option<str> }
+
+@derive(sql.Row)
+priv struct ConsentRow { id: str, owner: str, client: str, created: Option<i64>, updated: Option<i64> }
+
+@derive(sql.Row)
+priv struct GrantRow { owner: str, scope: str, parameter: str }
+
+@derive(sql.Row)
+priv struct WalletRow { id: str, owner: str, scope: str, revision: str, created: Option<i64>, updated: Option<i64>, attributes: Option<str> }
+
+@derive(sql.Row)
+priv struct IssueRow { id: str, owner: str, scope: str, revision: str, issued_at: i64, expires_at: Option<i64>, client_id: Option<str> }
+
+/// The names that the table of a user has in a column of its own.
+priv const OWN_FIELDS: [str; 4] = ["username", "email", "firstName", "lastName"]
+
+priv fn people_of(realm_id: str, names: Names, after: str, count: i64) -> Vec<plasma.User> needs { sql.Db } fails { sql.Error, Unsuited } {
+    let rows = sql"""
+        SELECT id, username, email, email_verified, enabled, federation_link, first_name, last_name, created_timestamp, service_account_client_link AS service_client, not_before
+        FROM user_entity WHERE realm_id = $realm_id AND username > $after ORDER BY username LIMIT $count
+        """.query_as<UserRow>()?
+    if rows.is_empty() { return [] }
+    let ids = [row.id.clone() for row in rows]
+    let attributes = manifold(sql"SELECT user_id AS owner, name, coalesce(value, long_value) AS value FROM user_attribute WHERE ${among("user_id", ids)}")?
+    let actions = lists(sql"SELECT user_id AS owner, required_action AS value FROM user_required_action WHERE ${among("user_id", ids)} ORDER BY required_action")?
+    let roles = lists(sql"SELECT user_id AS owner, role_id AS value FROM user_role_mapping WHERE ${among("user_id", ids)}")?
+    let groups = lists(sql"SELECT user_id AS owner, group_id AS value FROM user_group_membership WHERE ${among("user_id", ids)}")?
+    let credentials = credentials_of(sql.frag("credential"), ids)?
+    let links = std.BTreeMap.new<str, Vec<plasma.FederatedIdentity>>()
+    for own in move sql"""
+        SELECT user_id AS owner, identity_provider AS provider, federated_user_id AS external_id, federated_username AS external_name FROM federated_identity
+        WHERE ${among("user_id", ids)} ORDER BY identity_provider
+        """.query_as<LinkRow>()? { gather(mut links, own.owner, plasma.FederatedIdentity { identity_provider: .Some(own.provider), user_id: own.external_id, user_name: own.external_name }) }
+    let consents = consents_of("user_consent", "user_consent_client_scope", ids, names)?
+    let (wallets, issued) = wallets_of(ids, names)?
+    let out: Vec<plasma.User> = Vec.with_capacity(rows.len())
+    for row in move rows {
+        let id = row.id.clone()
+        let given = names.of_roles(roles.remove(id) ?? [])
+        let held = credentials.remove(id) ?? []
+        let more = attributes.remove(id) ?? std.BTreeMap.new()
+        for name in OWN_FIELDS { let _ = more.remove(name) }
+        out.push(plasma.User {
+            id: .Some(id.clone()), username: .Some(row.username), email: row.email, email_verified: .Some(row.email_verified), enabled: .Some(row.enabled), first_name: row.first_name,
+            last_name: row.last_name, created_timestamp: row.created_timestamp, not_before: some(row.not_before), origin: row.federation_link.clone(), federation_link: row.federation_link,
+            service_account_client_id: names.clients.get_cloned(row.service_client ?? ""), attributes: if more.is_empty() { .None } else { .Some(move more) },
+            totp: .Some(held.any({ own => own.type == .Some("otp") })), disableable_credential_types: .Some([]), credentials: .Some(move held), required_actions: .Some(actions.remove(id) ?? []),
+            realm_roles: given.remove(""), client_roles: if given.is_empty() { .None } else { .Some(move given) }, groups: .Some(named(names.groups, groups.remove(id) ?? [])),
+            federated_identities: links.remove(id), client_consents: consents.remove(id), verifiable_credentials: wallets.remove(id), issued_verifiable_credentials: issued.remove(id),
+        })
+    }
+    out
+}
+
+/// Passwords and other credentials, the first choice of a user first, and the oldest of those that are equal. A column of
+/// old versions has the salt of some.
+priv fn credentials_of(table: sql.Query, ids: [str]) -> std.BTreeMap<str, Vec<plasma.Credential>> needs { sql.Db } fails { sql.Error } {
+    let out = std.BTreeMap.new<str, Vec<plasma.Credential>>()
+    for own in move sql"""
+        SELECT user_id AS owner, id, type, user_label AS label, created_date, secret_data, credential_data, translate(encode(salt, 'base64'), E'\n', '') AS salt FROM $table
+        WHERE ${among("user_id", ids)} ORDER BY priority, ctid
+        """.query_as<CredentialRow>()? {
+        let secret: Option<str> = if own.salt is .Some(salt) && own.secret_data is .Some(text) { .Some(text.replace("__SALT__", salt)) } else { own.secret_data.clone() }
+        gather(mut out, own.owner, plasma.Credential { id: .Some(own.id), type: own.type, user_label: own.label, created_date: own.created_date, secret_data: move secret, credential_data: own.credential_data })
+    }
+    out
+}
+
+/// What Keycloak stores for a scope without a parameter.
+priv const NO_PARAMETER: str = "#N A#"
+
+/// What users let clients do. A client can stand in the place of a scope, for itself.
+priv fn consents_of(table: str, details: str, ids: [str], names: Names) -> std.BTreeMap<str, Vec<plasma.UserConsent>> needs { sql.Db } fails { sql.Error } {
+    let out = std.BTreeMap.new<str, Vec<plasma.UserConsent>>()
+    let heads = sql"SELECT id, user_id AS owner, client_id AS client, created_date AS created, last_updated_date AS updated FROM ${sql.frag(table)} WHERE client_id IS NOT NULL AND ${among("user_id", ids)} ORDER BY id".query_as<ConsentRow>()?
+    if heads.is_empty() { return out }
+    let grants = std.BTreeMap.new<str, Vec<str>>()
+    for own in move sql"SELECT user_consent_id AS owner, scope_id AS scope, parameter FROM ${sql.frag(details)} WHERE ${among("user_consent_id", [own.id.clone() for own in heads])} ORDER BY scope_id, parameter".query_as<GrantRow>()? {
+        if names.scopes.get_cloned(own.scope) is .Some(scope) {
+            gather(mut grants, own.owner, if scope.is_parameterized && own.parameter != NO_PARAMETER { "${scope.name}:${own.parameter}" } else { scope.name.clone() })
+        } else if names.clients.get_cloned(own.scope) is .Some(client) { gather(mut grants, own.owner, client) }
+    }
+    for own in move heads {
+        let .Some(client) = names.clients.get_cloned(own.client) else { continue }
+        gather(mut out, own.owner, plasma.UserConsent { client_id: .Some(client), granted_client_scopes: .Some(grants.remove(own.id) ?? []), created_date: own.created, last_updated_date: own.updated })
+    }
+    out
+}
+
+/// The verifiable credentials that users may get, and those that they got.
+priv fn wallets_of(ids: [str], names: Names) -> (std.BTreeMap<str, Vec<plasma.UserVerifiableCredential>>, std.BTreeMap<str, Vec<plasma.IssuedVerifiableCredential>>) needs { sql.Db } fails { sql.Error, Unsuited } {
+    let wallets = std.BTreeMap.new<str, Vec<plasma.UserVerifiableCredential>>()
+    let issued = std.BTreeMap.new<str, Vec<plasma.IssuedVerifiableCredential>>()
+    for own in move sql"""
+        SELECT id, user_id AS owner, client_scope_id AS scope, revision, created_date AS created, updated_date AS updated, user_attributes AS attributes FROM user_ver_credential
+        WHERE ${among("user_id", ids)} ORDER BY client_scope_id
+        """.query_as<WalletRow>()? {
+        let scope = names.scopes.get_cloned(own.scope)
+        gather(mut wallets, own.owner, plasma.UserVerifiableCredential {
+            credential_scope_name: if scope is .Some(s) { .Some(s.name.clone()) } else { .None }, credential_configuration_id: if scope is .Some(s) { s.configuration.clone() } else { .None },
+            revision: .Some(own.revision), created_date: own.created, updated_date: own.updated,
+            user_attributes: if own.attributes is .Some(text) { .Some(decoded(text, "user_ver_credential.user_attributes")?) } else { .None },
+        })
+    }
+    if wallets.is_empty() { return (wallets, issued) }
+    for own in move sql"""
+        SELECT i.id, i.user_id AS owner, v.client_scope_id AS scope, i.revision, i.issued_at, i.expires_at, i.client_id FROM issued_ver_credential i JOIN user_ver_credential v ON v.id = i.ver_credential_id
+        WHERE ${among("i.user_id", ids)} ORDER BY i.issued_at, i.id
+        """.query_as<IssueRow>()? {
+        gather(mut issued, own.owner.clone(), plasma.IssuedVerifiableCredential {
+            id: .Some(own.id), user_id: .Some(own.owner), credential_type: if names.scopes.get_cloned(own.scope) is .Some(s) { .Some(s.name.clone()) } else { .None }, revision: .Some(own.revision),
+            issued_at: .Some(own.issued_at), expires_at: own.expires_at, client_id: own.client_id,
+        })
+    }
+    (wallets, issued)
+}
+
+/// What Keycloak keeps about users of stores (`ExportUtils.exportFederatedUser`).
+priv fn strangers_of(realm_id: str, names: Names, after: str, count: i64) -> Vec<plasma.User> needs { sql.Db } fails { sql.Error } {
+    let ids = sql.column<str>(sql"SELECT id FROM federated_user WHERE realm_id = $realm_id AND id > $after ORDER BY id LIMIT $count")?
+    if ids.is_empty() { return [] }
+    let attributes = manifold(sql"SELECT user_id AS owner, name, coalesce(value, long_value) AS value FROM fed_user_attribute WHERE realm_id = $realm_id AND ${among("user_id", ids)}")?
+    let actions = lists(sql"SELECT user_id AS owner, required_action AS value FROM fed_user_required_action WHERE ${among("user_id", ids)} ORDER BY required_action")?
+    let roles = lists(sql"SELECT user_id AS owner, role_id AS value FROM fed_user_role_mapping WHERE ${among("user_id", ids)}")?
+    let groups = lists(sql"SELECT user_id AS owner, group_id AS value FROM fed_user_group_membership WHERE ${among("user_id", ids)}")?
+    let credentials = credentials_of(sql.frag("fed_user_credential"), ids)?
+    let consents = consents_of("fed_user_consent", "fed_user_consent_cl_scope", ids, names)?
+    let links = std.BTreeMap.new<str, Vec<plasma.FederatedIdentity>>()
+    for own in move sql"""
+        SELECT user_id AS owner, identity_provider AS provider, broker_user_id AS external_id, broker_username AS external_name FROM broker_link WHERE ${among("user_id", ids)} ORDER BY identity_provider
+        """.query_as<LinkRow>()? { gather(mut links, own.owner, plasma.FederatedIdentity { identity_provider: .Some(own.provider), user_id: own.external_id, user_name: own.external_name }) }
+    let out: Vec<plasma.User> = []
+    for id in ids {
+        let given = names.of_roles(roles.remove(id) ?? [])
+        let more = attributes.remove(id) ?? std.BTreeMap.new()
+        let since = more.get_cloned("fedNotBefore") ?? []
+        out.push(plasma.User {
+            id: .Some(id.clone()), required_actions: actions.remove(id), federated_identities: links.remove(id), realm_roles: given.remove(""), client_roles: if given.is_empty() { .None } else { .Some(move given) },
+            credentials: .Some(credentials.remove(id) ?? []), groups: .Some(named(names.groups, groups.remove(id) ?? [])), not_before: some(if since.is_empty() { 0 } else { std.num.parse_i64(since[0]) ?? 0 }),
+            attributes: if more.is_empty() { .None } else { .Some(move more) }, client_consents: consents.remove(id),
+        })
+    }
+    out
+}

@@ -1,0 +1,470 @@
+/// What belongs to a realm: clients, roles, groups, flows, providers, components and organizations. Each function asks
+/// for everything of its kind at once, so the number of queries does not grow with the realm.
+namespace donor
+
+/// Names of what a realm has, by id. An export has names where the database has ids.
+pub struct Names {
+    /// `clientId`s by internal id.
+    clients: std.BTreeMap<str, str> = std.BTreeMap.new(),
+    /// The `clientId` of the owner, empty for a role of the realm, and the name.
+    roles: std.BTreeMap<str, (str, str)> = std.BTreeMap.new(),
+    scopes: std.BTreeMap<str, Scope> = std.BTreeMap.new(),
+    /// Paths of the groups of the realm.
+    groups: std.BTreeMap<str, str> = std.BTreeMap.new(),
+    is_exact: bool = false,
+}
+
+/// What a grant or a credential has to know about a client scope.
+struct Scope { name: str, is_parameterized: bool, configuration: Option<str> }
+
+@derive(sql.Row)
+priv struct RoleName { id: str, client: Option<str>, name: str }
+
+@derive(sql.Row)
+priv struct ScopeName { id: str, name: str, protocol: Option<str>, parameterized: Option<str>, configuration: Option<str> }
+
+@derive(sql.Row)
+priv struct GroupRow { id: str, name: str, parent: str, description: Option<str>, kind: i64 }
+
+priv fn names_of(realm_id: str, is_exact: bool) -> Names needs { sql.Db } fails { sql.Error } {
+    let out = Names { is_exact }
+    for own in move sql"SELECT id AS owner, client_id AS value FROM client WHERE realm_id = $realm_id AND client_id IS NOT NULL".query_as<Pair>()? { out.clients.insert(own.owner, own.value) }
+    for own in move sql"SELECT r.id, c.client_id AS client, r.name FROM keycloak_role r LEFT JOIN client c ON c.id = r.client WHERE r.realm_id = $realm_id AND r.name IS NOT NULL".query_as<RoleName>()? {
+        out.roles.insert(own.id, (own.client ?? "", own.name))
+    }
+    for own in move sql"""
+        SELECT s.id, s.name, s.protocol, p.value AS parameterized, c.value AS configuration FROM client_scope s
+        LEFT JOIN client_scope_attributes p ON p.scope_id = s.id AND p.name = 'is.parameterized.scope'
+        LEFT JOIN client_scope_attributes c ON c.scope_id = s.id AND c.name = 'vc.credential_configuration_id'
+        WHERE s.realm_id = $realm_id AND s.name IS NOT NULL
+        """.query_as<ScopeName>()? {
+        out.scopes.insert(own.id, Scope {
+            name: own.name, is_parameterized: std.text.lower(own.parameterized ?? "") == "true",
+            configuration: if own.protocol == .Some("oid4vc") { own.configuration } else { .None },
+        })
+    }
+    let all = group_rows(realm_id)?
+    let places = std.BTreeMap.new<str, u64>()
+    for i in 0..all.len() { places.insert(all[i].id.clone(), i) }
+    for own in all { if own.kind == OF_REALM { out.groups.insert(own.id.clone(), path_of(own, all, places, is_exact)) } }
+    out
+}
+
+priv const OF_REALM: i64 = 0
+
+priv fn group_rows(realm_id: str) -> Vec<GroupRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, coalesce(name, '') AS name, trim(parent_group) AS parent, description, type AS kind FROM keycloak_group WHERE realm_id = $realm_id ORDER BY name, id".query_as<GroupRow>()?
+}
+
+/// The names from the top down to this group. A circle of groups ends after as many steps as there are groups.
+priv fn path_of(own: GroupRow, all: Vec<GroupRow>, places: std.BTreeMap<str, u64>, escape: bool) -> str {
+    let steps: Vec<str> = [name_in_path(own.name, escape)]
+    let parent = own.parent.clone()
+    for _ in 0..all.len() {
+        let at = places.get_cloned(parent) ?? break
+        steps.push(name_in_path(all[at].name, escape))
+        parent = all[at].parent.clone()
+    }
+    steps.reverse()
+    "/${std.text.join(steps, "/")}"
+}
+
+priv fn name_in_path(name: str, escape: bool) -> str { if escape { name.replace("/", "~/") } else { name.clone() } }
+
+/// The names of the things with these ids. An id without a name is left out, as in Keycloak.
+priv fn named(names: std.BTreeMap<str, str>, ids: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for id in ids { if names.get_cloned(id) is .Some(name) { out.push(name) } }
+    out
+}
+
+/// Names of roles by the `clientId` of their owner. Those of the realm are under the empty name.
+fn Names.of_roles(n: Names, ids: Vec<str>) -> std.BTreeMap<str, Vec<str>> {
+    let out = std.BTreeMap.new<str, Vec<str>>()
+    for id in ids { if n.roles.get_cloned(id) is .Some((owner, name)) { gather(mut out, owner, name) } }
+    out
+}
+
+// Clients
+
+@derive(sql.Row)
+priv struct ClientRow {
+    id: str, client_id: str, name: Option<str>, description: Option<str>, enabled: bool, always_display_in_console: bool, management_url: Option<str>, public_client: bool,
+    frontchannel_logout: bool, protocol: Option<str>, full_scope_allowed: bool, bearer_only: bool, consent_required: bool, standard_flow_enabled: bool, implicit_flow_enabled: bool,
+    direct_access_grants_enabled: bool, service_accounts_enabled: bool, surrogate_auth_required: bool, root_url: Option<str>, base_url: Option<str>, not_before: i64,
+    node_rereg_timeout: i64, client_authenticator_type: Option<str>, secret: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct NodeRow { owner: str, name: str, seen: Option<i64> }
+
+@derive(sql.Row)
+priv struct MapperRow { id: str, owner: str, name: str, protocol: str, kind: str }
+
+@derive(sql.Row)
+priv struct ScopeLink { owner: str, value: str, is_default: bool, protocol: Option<str> }
+
+priv const TYPE: str = "type"
+priv const OIDC: str = "openid-connect"
+
+/// The mappers of clients, or of client scopes, by their owner.
+priv fn mappers_by(column: str, table: str, realm_id: str) -> std.BTreeMap<str, Vec<plasma.ProtocolMapper>> needs { sql.Db } fails { sql.Error } {
+    let (owner, home) = (sql.ident(column), sql.ident(table))
+    let configs = settings(sql"""
+        SELECT k.protocol_mapper_id AS owner, k.name, k.value FROM protocol_mapper_config k JOIN protocol_mapper m ON m.id = k.protocol_mapper_id JOIN $home o ON o.id = m.$owner
+        WHERE o.realm_id = $realm_id
+        """)?
+    let out = std.BTreeMap.new<str, Vec<plasma.ProtocolMapper>>()
+    for own in move sql"""
+        SELECT m.id, m.$owner AS owner, m.name, m.protocol, m.protocol_mapper_name AS kind FROM protocol_mapper m JOIN $home o ON o.id = m.$owner WHERE o.realm_id = $realm_id ORDER BY m.name, m.id
+        """.query_as<MapperRow>()? {
+        gather(mut out, own.owner, plasma.ProtocolMapper {
+            id: .Some(own.id.clone()), name: .Some(own.name), protocol: .Some(own.protocol), protocol_mapper: .Some(own.kind), config: .Some(configs.remove(own.id) ?? std.BTreeMap.new()),
+        })
+    }
+    out
+}
+
+priv fn clients_of(realm_id: str, realm: str, names: Names) -> Vec<plasma.Client> needs { sql.Db } fails { sql.Error } {
+    let attributes = settings(sql"SELECT a.client_id AS owner, a.name, a.value FROM client_attributes a JOIN client c ON c.id = a.client_id WHERE c.realm_id = $realm_id")?
+    let bindings = settings(sql"SELECT b.client_id AS owner, b.binding_name AS name, b.flow_id AS value FROM client_auth_flow_bindings b JOIN client c ON c.id = b.client_id WHERE c.realm_id = $realm_id")?
+    let redirects = lists(sql"SELECT u.client_id AS owner, u.value FROM redirect_uris u JOIN client c ON c.id = u.client_id WHERE c.realm_id = $realm_id ORDER BY u.value")?
+    let origins = lists(sql"SELECT u.client_id AS owner, u.value FROM web_origins u JOIN client c ON c.id = u.client_id WHERE c.realm_id = $realm_id ORDER BY u.value")?
+    let mappers = mappers_by("client_id", "client", realm_id)?
+    let nodes = std.BTreeMap.new<str, std.BTreeMap<str, Option<i32>>>()
+    for own in move sql"SELECT n.client_id AS owner, n.name, n.value AS seen FROM client_node_registrations n JOIN client c ON c.id = n.client_id WHERE c.realm_id = $realm_id".query_as<NodeRow>()? {
+        let all = nodes.remove(own.owner) ?? std.BTreeMap.new()
+        all.insert(own.name, if own.seen is .Some(at) { some(at) } else { .None })
+        nodes.insert(own.owner, move all)
+    }
+    let scopes = std.BTreeMap.new<str, Vec<ScopeLink>>()
+    for own in move sql"""
+        SELECT l.client_id AS owner, s.name AS value, l.default_scope AS is_default, s.protocol FROM client_scope_client l JOIN client c ON c.id = l.client_id JOIN client_scope s ON s.id = l.scope_id
+        WHERE c.realm_id = $realm_id ORDER BY s.name
+        """.query_as<ScopeLink>()? { gather(mut scopes, own.owner.clone(), own) }
+    let servers = servers_of(realm_id, names)?
+    // The client of the master realm for each realm belongs to Keycloak itself.
+    let realms = if realm == "master" { [own.name.clone() for own in realms_there()?] } else { [] }
+    let out: Vec<plasma.Client> = []
+    for row in move sql"""
+        SELECT id, client_id, name, description, enabled, always_display_in_console, management_url, public_client, frontchannel_logout, protocol, full_scope_allowed, bearer_only,
+            consent_required, standard_flow_enabled, implicit_flow_enabled, direct_access_grants_enabled, service_accounts_enabled, surrogate_auth_required, root_url, base_url,
+            coalesce(not_before, 0) AS not_before, coalesce(node_rereg_timeout, 0) AS node_rereg_timeout, client_authenticator_type, secret
+        FROM client WHERE realm_id = $realm_id AND client_id IS NOT NULL ORDER BY client_id
+        """.query_as<ClientRow>()? {
+        let id = row.id.clone()
+        let own = attributes.remove(id) ?? std.BTreeMap.new()
+        let kind = own.remove(TYPE) ?? .None
+        own.insert("realm_client", .Some("${is_of_realm(row.client_id, realm, realms)}"))
+        // A scope of another protocol stays in the database and has no effect.
+        let wanted = row.protocol.clone() ?? OIDC
+        let links = [link.clone() for link in scopes.remove(id) ?? [] if link.protocol == .Some(wanted.clone()) || (wanted == OIDC && link.protocol == .Some("oid4vc"))]
+        let server = servers.remove(id)
+        out.push(plasma.Client {
+            id: .Some(id.clone()), client_id: .Some(row.client_id), name: row.name, description: row.description, type: kind, enabled: .Some(row.enabled),
+            always_display_in_console: .Some(row.always_display_in_console), admin_url: row.management_url, public_client: .Some(row.public_client),
+            frontchannel_logout: .Some(row.frontchannel_logout), protocol: row.protocol, attributes: .Some(move own), authentication_flow_binding_overrides: .Some(bindings.remove(id) ?? std.BTreeMap.new()),
+            full_scope_allowed: .Some(row.full_scope_allowed), bearer_only: .Some(row.bearer_only), consent_required: .Some(row.consent_required),
+            standard_flow_enabled: .Some(row.standard_flow_enabled), implicit_flow_enabled: .Some(row.implicit_flow_enabled),
+            direct_access_grants_enabled: .Some(row.direct_access_grants_enabled), service_accounts_enabled: .Some(row.service_accounts_enabled),
+            surrogate_auth_required: .Some(row.surrogate_auth_required), root_url: row.root_url, base_url: row.base_url, not_before: some(row.not_before),
+            node_re_registration_timeout: some(row.node_rereg_timeout), client_authenticator_type: row.client_authenticator_type, secret: row.secret,
+            default_client_scopes: .Some([link.value.clone() for link in links if link.is_default]), optional_client_scopes: .Some([link.value.clone() for link in links if !link.is_default]),
+            redirect_uris: .Some(redirects.remove(id) ?? []), web_origins: .Some(origins.remove(id) ?? []), registered_nodes: nodes.remove(id), protocol_mappers: mappers.remove(id),
+            authorization_services_enabled: if server.is_some() { .Some(true) } else { .None }, authorization_settings: move server,
+        })
+    }
+    out
+}
+
+/// Whether Keycloak made the client for the realm, and not an administrator.
+priv fn is_of_realm(client_id: str, realm: str, realms: Vec<str>) -> bool {
+    if client_id == "broker" { return true }
+    if realm != "master" { return client_id == "realm-management" }
+    let name = client_id.strip_suffix("-realm") ?? return false
+    realms.any({ own => own == name })
+}
+
+@derive(sql.Row)
+priv struct ScopeRow { id: str, name: Option<str>, description: Option<str>, protocol: Option<str> }
+
+priv fn scopes_of(realm_id: str) -> Vec<plasma.ClientScope> needs { sql.Db } fails { sql.Error } {
+    let attributes = settings(sql"SELECT a.scope_id AS owner, a.name, a.value FROM client_scope_attributes a JOIN client_scope s ON s.id = a.scope_id WHERE s.realm_id = $realm_id")?
+    let mappers = mappers_by("client_scope_id", "client_scope", realm_id)?
+    let out: Vec<plasma.ClientScope> = []
+    for own in move sql"SELECT id, name, description, protocol FROM client_scope WHERE realm_id = $realm_id ORDER BY name".query_as<ScopeRow>()? {
+        out.push(plasma.ClientScope {
+            attributes: .Some(attributes.remove(own.id) ?? std.BTreeMap.new()), protocol_mappers: mappers.remove(own.id), id: .Some(own.id), name: own.name, description: own.description, protocol: own.protocol,
+        })
+    }
+    out
+}
+
+// Roles and groups
+
+@derive(sql.Row)
+priv struct RoleRow { id: str, name: Option<str>, description: Option<str>, client_role: bool, client: Option<str> }
+
+priv fn roles_of(realm_id: str, names: Names) -> plasma.Roles needs { sql.Db } fails { sql.Error } {
+    let parts = lists(sql"SELECT c.composite AS owner, c.child_role AS value FROM composite_role c JOIN keycloak_role r ON r.id = c.composite WHERE r.realm_id = $realm_id")?
+    let attributes = manifold(sql"SELECT a.role_id AS owner, a.name, a.value FROM role_attribute a JOIN keycloak_role r ON r.id = a.role_id WHERE r.realm_id = $realm_id")?
+    let realm: Vec<plasma.Role> = []
+    let clients = std.BTreeMap.new<str, Vec<plasma.Role>>()
+    // A client without roles has an empty list.
+    names.clients.for_each { _id, name => clients.insert(name.clone(), []) }
+    for row in move sql"SELECT id, name, description, client_role, client FROM keycloak_role WHERE realm_id = $realm_id ORDER BY name, id".query_as<RoleRow>()? {
+        let inner = parts.remove(row.id)
+        let role = plasma.Role {
+            composite: inner.is_some(), attributes: .Some(attributes.remove(row.id) ?? std.BTreeMap.new()), id: .Some(row.id), name: row.name, description: row.description,
+            client_role: .Some(row.client_role), container_id: .Some(if row.client_role { row.client.clone() ?? "" } else { realm_id.clone() }),
+        }
+        let below = names.of_roles(inner ?? [])
+        if !below.is_empty() {
+            let own = below.remove("")
+            role.composites = .Some(plasma.Composites { realm: own, client: if below.is_empty() { .None } else { .Some(move below) } })
+        }
+        if !row.client_role { realm.push(role); continue }
+        if names.clients.get_cloned(row.client ?? "") is .Some(owner) { gather(mut clients, owner, role) }
+    }
+    plasma.Roles { realm: unless_empty(move realm), client: if clients.is_empty() { .None } else { .Some(move clients) } }
+}
+
+/// Adds which roles a client or a client scope may put into tokens.
+priv fn add_reach(realm_id: str, names: Names, mut realm: plasma.Realm) needs { sql.Db } fails { sql.Error } {
+    let clients = lists(sql"SELECT l.client_id AS owner, l.role_id AS value FROM scope_mapping l JOIN client c ON c.id = l.client_id WHERE c.realm_id = $realm_id ORDER BY c.client_id")?
+    let scopes = lists(sql"SELECT l.scope_id AS owner, l.role_id AS value FROM client_scope_role_mapping l JOIN client_scope s ON s.id = l.scope_id WHERE s.realm_id = $realm_id ORDER BY s.name")?
+    let sources: Vec<(plasma.ScopeMapping, Vec<str>)> = []
+    clients.for_each { id, ids => sources.push((plasma.ScopeMapping { client: names.clients.get_cloned(id) }, ids.clone())) }
+    scopes.for_each { id, ids => if names.scopes.get_cloned(id) is .Some(scope) { sources.push((plasma.ScopeMapping { client_scope: .Some(scope.name.clone()) }, ids.clone())) } }
+    let own: Vec<plasma.ScopeMapping> = []
+    let others = std.BTreeMap.new<str, Vec<plasma.ScopeMapping>>()
+    for source in sources {
+        names.of_roles(source.1).for_each { owner, given =>
+            let mapping = plasma.ScopeMapping { roles: .Some(given.clone()), ..source.0.clone() }
+            if owner.is_empty() { own.push(move mapping) } else { gather(mut others, owner, move mapping) }
+        }
+    }
+    realm.scope_mappings = unless_empty(move own)
+    realm.client_scope_mappings = if others.is_empty() { .None } else { .Some(move others) }
+}
+
+/// Groups with their roles and attributes, by parent. Below one of an organization, paths start there.
+priv struct Forest { below: std.BTreeMap<str, Vec<plasma.Group>> }
+
+/// The groups below `parent`. Each leaves the forest, so a circle of groups ends.
+fn Forest.take_below(mut f: Forest, parent: str) -> Vec<plasma.Group> {
+    let out = f.below.remove(parent) ?? []
+    for own in mut out { own.sub_groups = f.take_below(own.id ?? "") }
+    out
+}
+
+priv fn forest(realm_id: str, names: Names, kind: i64, paths: std.BTreeMap<str, str>) -> Forest needs { sql.Db } fails { sql.Error } {
+    let roles = lists(sql"SELECT l.group_id AS owner, l.role_id AS value FROM group_role_mapping l JOIN keycloak_group g ON g.id = l.group_id WHERE g.realm_id = $realm_id AND g.type = $kind")?
+    let attributes = manifold(sql"SELECT a.group_id AS owner, a.name, a.value FROM group_attribute a JOIN keycloak_group g ON g.id = a.group_id WHERE g.realm_id = $realm_id AND g.type = $kind")?
+    let below = std.BTreeMap.new<str, Vec<plasma.Group>>()
+    for row in move group_rows(realm_id)? {
+        if row.kind != kind { continue }
+        let given = names.of_roles(roles.remove(row.id) ?? [])
+        gather(mut below, row.parent, plasma.Group {
+            path: paths.get_cloned(row.id), parent_id: if row.parent.is_empty() { .None } else { .Some(row.parent.clone()) }, attributes: .Some(attributes.remove(row.id) ?? std.BTreeMap.new()),
+            realm_roles: .Some(given.remove("") ?? []), client_roles: .Some(move given), id: .Some(row.id), name: .Some(row.name), description: row.description,
+        })
+    }
+    Forest { below }
+}
+
+priv fn groups_of(realm_id: str, names: Names) -> Vec<plasma.Group> needs { sql.Db } fails { sql.Error } {
+    let all = forest(realm_id, names, OF_REALM, names.groups)?
+    all.take_below("")
+}
+
+// Logins
+
+@derive(sql.Row)
+priv struct FlowRow { id: str, alias: Option<str>, description: Option<str>, provider_id: str, top_level: bool, built_in: bool }
+
+@derive(sql.Row)
+priv struct StepRow { flow: str, authenticator: Option<str>, requirement: i64, priority: i64, authenticator_flow: bool, below: Option<str>, config: Option<str> }
+
+priv fn flows_of(realm_id: str) -> Vec<plasma.AuthenticationFlow> needs { sql.Db } fails { sql.Error } {
+    let steps = std.BTreeMap.new<str, Vec<plasma.ExportedExecution>>()
+    for own in move sql"""
+        SELECT e.flow_id AS flow, e.authenticator, coalesce(e.requirement, 0) AS requirement, coalesce(e.priority, 0) AS priority, e.authenticator_flow, f.alias AS below, k.alias AS config
+        FROM authentication_execution e LEFT JOIN authentication_flow f ON f.id = e.auth_flow_id LEFT JOIN authenticator_config k ON k.id = e.auth_config
+        WHERE e.realm_id = $realm_id AND e.flow_id IS NOT NULL ORDER BY e.priority, e.id
+        """.query_as<StepRow>()? {
+        gather(mut steps, own.flow, plasma.ExportedExecution {
+            authenticator: own.authenticator, authenticator_config: own.config, authenticator_flow: own.authenticator_flow, flow_alias: own.below, priority: some(own.priority),
+            requirement: .Some(match own.requirement { 0 => "REQUIRED", 1 => "CONDITIONAL", 2 => "ALTERNATIVE", _ => "DISABLED" }),
+        })
+    }
+    let out: Vec<plasma.AuthenticationFlow> = []
+    for own in move sql"SELECT id, alias, description, provider_id, top_level, built_in FROM authentication_flow WHERE realm_id = $realm_id ORDER BY alias".query_as<FlowRow>()? {
+        out.push(plasma.AuthenticationFlow {
+            authentication_executions: .Some(steps.remove(own.id) ?? []), id: .Some(own.id), alias: own.alias, description: own.description, provider_id: .Some(own.provider_id),
+            top_level: own.top_level, built_in: own.built_in,
+        })
+    }
+    out
+}
+
+@derive(sql.Row)
+priv struct AliasRow { id: str, alias: Option<str> }
+
+priv fn flow_settings(realm_id: str) -> Vec<plasma.AuthenticatorConfig> needs { sql.Db } fails { sql.Error } {
+    let configs = settings(sql"SELECT e.authenticator_id AS owner, e.name, e.value FROM authenticator_config_entry e JOIN authenticator_config k ON k.id = e.authenticator_id WHERE k.realm_id = $realm_id")?
+    let out: Vec<plasma.AuthenticatorConfig> = []
+    for own in move sql"SELECT id, alias FROM authenticator_config WHERE realm_id = $realm_id ORDER BY alias, id".query_as<AliasRow>()? {
+        out.push(plasma.AuthenticatorConfig { config: .Some(configs.remove(own.id) ?? std.BTreeMap.new()), id: .Some(own.id), alias: own.alias })
+    }
+    out
+}
+
+@derive(sql.Row)
+priv struct ActionRow { id: str, alias: Option<str>, name: Option<str>, provider_id: Option<str>, enabled: bool, default_action: bool, priority: i64 }
+
+priv fn actions_of(realm_id: str) -> Vec<plasma.RequiredAction> needs { sql.Db } fails { sql.Error } {
+    let configs = settings(sql"SELECT k.required_action_id AS owner, k.name, k.value FROM required_action_config k JOIN required_action_provider a ON a.id = k.required_action_id WHERE a.realm_id = $realm_id")?
+    let out: Vec<plasma.RequiredAction> = []
+    for own in move sql"SELECT id, alias, name, provider_id, enabled, default_action, coalesce(priority, 0) AS priority FROM required_action_provider WHERE realm_id = $realm_id ORDER BY priority, name".query_as<ActionRow>()? {
+        out.push(plasma.RequiredAction {
+            config: .Some(configs.remove(own.id) ?? std.BTreeMap.new()), alias: own.alias, name: own.name, provider_id: own.provider_id, enabled: own.enabled, default_action: own.default_action, priority: short(own.priority),
+        })
+    }
+    out
+}
+
+@derive(sql.Row)
+priv struct ProviderRow {
+    id: str, alias: Option<str>, name: Option<str>, kind: Option<str>, enabled: bool, store_token: Option<bool>, authenticate_by_default: Option<bool>, add_token_role: Option<bool>,
+    trust_email: Option<bool>, link_only: Option<bool>, hide_on_login: Option<bool>, first_flow: Option<str>, post_flow: Option<str>,
+}
+
+priv fn providers_of(realm_id: str, flows: std.BTreeMap<str, str>) -> Vec<plasma.IdentityProvider> needs { sql.Db } fails { sql.Error } {
+    let configs = settings(sql"SELECT k.identity_provider_id AS owner, k.name, k.value FROM identity_provider_config k JOIN identity_provider p ON p.internal_id = k.identity_provider_id WHERE p.realm_id = $realm_id")?
+    let out: Vec<plasma.IdentityProvider> = []
+    for own in move sql"""
+        SELECT internal_id AS id, provider_alias AS alias, provider_display_name AS name, provider_id AS kind, enabled, store_token, authenticate_by_default, add_token_role, trust_email, link_only,
+            hide_on_login, first_broker_login_flow_id AS first_flow, post_broker_login_flow_id AS post_flow
+        FROM identity_provider WHERE realm_id = $realm_id ORDER BY provider_alias
+        """.query_as<ProviderRow>()? {
+        out.push(plasma.IdentityProvider {
+            config: .Some(configs.remove(own.id) ?? std.BTreeMap.new()), internal_id: .Some(own.id), alias: own.alias, display_name: own.name, provider_id: own.kind, enabled: own.enabled,
+            store_token: own.store_token, authenticate_by_default: own.authenticate_by_default, add_read_token_role_on_create: own.add_token_role,
+            trust_email: own.trust_email, link_only: own.link_only, hide_on_login: own.hide_on_login,
+            first_broker_login_flow_alias: flows.get_cloned(own.first_flow ?? ""), post_broker_login_flow_alias: flows.get_cloned(own.post_flow ?? ""),
+        })
+    }
+    out
+}
+
+@derive(sql.Row)
+priv struct ProviderMapperRow { id: str, name: str, alias: str, kind: str }
+
+priv fn provider_mappers_of(realm_id: str) -> Vec<plasma.IdentityProviderMapper> needs { sql.Db } fails { sql.Error } {
+    let configs = settings(sql"SELECT k.idp_mapper_id AS owner, k.name, k.value FROM idp_mapper_config k JOIN identity_provider_mapper m ON m.id = k.idp_mapper_id WHERE m.realm_id = $realm_id")?
+    let out: Vec<plasma.IdentityProviderMapper> = []
+    for own in move sql"SELECT id, name, idp_alias AS alias, idp_mapper_name AS kind FROM identity_provider_mapper WHERE realm_id = $realm_id ORDER BY idp_alias, name".query_as<ProviderMapperRow>()? {
+        out.push(plasma.IdentityProviderMapper { config: .Some(configs.remove(own.id) ?? std.BTreeMap.new()), id: .Some(own.id), name: .Some(own.name), identity_provider_alias: .Some(own.alias), identity_provider_mapper: .Some(own.kind) })
+    }
+    out
+}
+
+@derive(sql.Row)
+priv struct ComponentRow { id: str, name: Option<str>, parent: str, provider_id: Option<str>, provider_type: str, sub_type: Option<str> }
+
+priv struct Parts { below: std.BTreeMap<str, Vec<(str, plasma.ComponentExport)>> }
+
+/// The components below `parent` by type. Each is taken once, so a circle ends.
+priv fn Parts.take_below(mut p: Parts, parent: str) -> std.BTreeMap<str, Vec<plasma.ComponentExport>> {
+    let out = std.BTreeMap.new<str, Vec<plasma.ComponentExport>>()
+    let here = p.below.remove(parent) ?? []
+    for own in move here {
+        let (type, one) = own
+        one.sub_components = .Some(p.take_below(one.id ?? ""))
+        gather(mut out, type, move one)
+    }
+    out
+}
+
+priv fn components_of(realm_id: str) -> std.BTreeMap<str, Vec<plasma.ComponentExport>> needs { sql.Db } fails { sql.Error } {
+    let configs = manifold(sql"SELECT k.component_id AS owner, k.name, k.value FROM component_config k JOIN component c ON c.id = k.component_id WHERE c.realm_id = $realm_id")?
+    let parts = Parts { below: std.BTreeMap.new() }
+    for own in move sql"""
+        SELECT id, name, coalesce(parent_id, '') AS parent, provider_id, coalesce(provider_type, '') AS provider_type, sub_type FROM component WHERE realm_id = $realm_id ORDER BY provider_type, name, id
+        """.query_as<ComponentRow>()? {
+        gather(mut parts.below, own.parent, (own.provider_type, plasma.ComponentExport {
+            config: .Some(configs.remove(own.id) ?? std.BTreeMap.new()), id: .Some(own.id), name: own.name, provider_id: own.provider_id, sub_type: own.sub_type,
+        }))
+    }
+    parts.take_below(realm_id)
+}
+
+// Organizations
+
+@derive(sql.Row)
+priv struct OrganizationRow { id: str, group: str, name: str, alias: str, enabled: bool, description: Option<str>, redirect_url: Option<str> }
+
+@derive(sql.Row)
+priv struct DomainRow { owner: str, name: str, verified: bool, alias: Option<str>, auto_redirect: bool }
+
+@derive(sql.Row)
+priv struct JoinRow { owner: str, alias: Option<str>, auto_membership: bool, membership_type: Option<str> }
+
+@derive(sql.Row)
+priv struct MemberRow { owner: str, id: str, username: Option<str>, kind: str }
+
+priv fn organizations_of(realm_id: str, names: Names) -> Vec<plasma.Organization> needs { sql.Db } fails { sql.Error } {
+    let all = sql"SELECT id, group_id AS group, name, alias, enabled, description, redirect_url FROM org WHERE realm_id = $realm_id ORDER BY name".query_as<OrganizationRow>()?
+    if all.is_empty() { return [] }
+    let domains = std.BTreeMap.new<str, Vec<plasma.OrganizationDomain>>()
+    for own in move sql"""
+        SELECT d.org_id AS owner, d.name, d.verified, p.provider_alias AS alias, d.auto_redirect FROM org_domain d JOIN org o ON o.id = d.org_id LEFT JOIN identity_provider p ON p.internal_id = d.idp_id
+        WHERE o.realm_id = $realm_id ORDER BY d.name
+        """.query_as<DomainRow>()? { gather(mut domains, own.owner, plasma.OrganizationDomain { name: .Some(own.name), verified: own.verified, identity_provider_alias: own.alias, auto_redirect: own.auto_redirect }) }
+    let providers = std.BTreeMap.new<str, Vec<plasma.IdentityProvider>>()
+    for own in move sql"""
+        SELECT l.organization_id AS owner, p.provider_alias AS alias, l.auto_membership, l.membership_type FROM org_identity_provider l
+        JOIN org o ON o.id = l.organization_id JOIN identity_provider p ON p.internal_id = l.identity_provider_id WHERE o.realm_id = $realm_id ORDER BY p.provider_alias
+        """.query_as<JoinRow>()? {
+        gather(mut providers, own.owner, plasma.IdentityProvider {
+            alias: own.alias, organization_links: .Some([plasma.OrganizationLink { organization_id: .Some(own.owner.clone()), auto_membership: .Some(own.auto_membership), membership_type: own.membership_type }]),
+        })
+    }
+    let attributes = manifold(sql"SELECT a.group_id AS owner, a.name, a.value FROM group_attribute a JOIN org o ON o.group_id = a.group_id WHERE o.realm_id = $realm_id")?
+    let groups = forest(realm_id, names, OF_ORGANIZATION, organization_paths(realm_id)?)?
+    // Each group of an organization that somebody is in, besides the one that stands for the organization.
+    let joined = lists(sql"""
+        SELECT o.id || '/' || m.user_id AS owner, m.group_id AS value FROM org o JOIN keycloak_group g ON g.org_id = o.id AND g.id <> o.group_id JOIN user_group_membership m ON m.group_id = g.id
+        WHERE o.realm_id = $realm_id ORDER BY g.name
+        """)?
+    let members = std.BTreeMap.new<str, Vec<plasma.User>>()
+    for own in move sql"""
+        SELECT o.id AS owner, u.id, u.username, m.membership_type AS kind FROM org o JOIN user_group_membership m ON m.group_id = o.group_id JOIN user_entity u ON u.id = m.user_id
+        WHERE o.realm_id = $realm_id ORDER BY u.username
+        """.query_as<MemberRow>()? {
+        gather(mut members, own.owner, plasma.User { username: own.username, membership_type: .Some(if own.kind == "MANAGED" { .Managed } else { .Unmanaged }), groups: joined.remove("${own.owner}/${own.id}") })
+    }
+    let out: Vec<plasma.Organization> = []
+    for own in move all {
+        out.push(plasma.Organization {
+            domains: domains.remove(own.id), members: members.remove(own.id), identity_providers: providers.remove(own.id), groups: unless_empty(groups.take_below(own.group)),
+            attributes: .Some(attributes.remove(own.group) ?? std.BTreeMap.new()), id: .Some(own.id), name: .Some(own.name), alias: .Some(own.alias), enabled: own.enabled,
+            description: own.description, redirect_url: own.redirect_url,
+        })
+    }
+    out
+}
+
+priv const OF_ORGANIZATION: i64 = 1
+
+/// The paths of the groups of organizations. They start below the group that stands for the organization.
+priv fn organization_paths(realm_id: str) -> std.BTreeMap<str, str> needs { sql.Db } fails { sql.Error } {
+    let roots = sql.column<str>(sql"SELECT group_id FROM org WHERE realm_id = $realm_id")?
+    let all = [own.clone() for own in group_rows(realm_id)? if own.kind == OF_ORGANIZATION && !roots.contains(own.id)]
+    let places = std.BTreeMap.new<str, u64>()
+    for i in 0..all.len() { places.insert(all[i].id.clone(), i) }
+    let out = std.BTreeMap.new<str, str>()
+    for own in all { out.insert(own.id.clone(), path_of(own, all, places, false)) }
+    out
+}

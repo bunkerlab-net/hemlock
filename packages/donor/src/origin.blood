@@ -1,0 +1,70 @@
+/// The way to the database of Keycloak. Nobody can write through it.
+///
+/// [[Origin]] can only ask. [[Live]] answers from one transaction that is `REPEATABLE READ READ ONLY`, so everything that a
+/// command reads is from the same moment while Keycloak goes on, and PostgreSQL itself refuses to change anything.
+namespace donor
+
+/// The database of a Keycloak.
+pub service Origin { fn ask(text: str, params: [sql.Val]) -> sql.Rows fails { sql.Error } }
+
+/// Gives [[Origin]] to code that knows only `sql.Db`. Whatever is not a question fails.
+priv layer Drawn: sql.Db needs { Origin } {
+    fn dialect() -> sql.Dialect { .Postgres }
+    fn run(_tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], _stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        if !(kind is .Query) { fail sql.Error.Usage }
+        .Rows { rows: Origin.ask(s, params)? }
+    }
+    fn run_batch(_tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } {
+        let out: Vec<sql.BatchOut> = []
+        for op in ops {
+            if !(op.kind is .Query) { fail sql.Error.Usage }
+            out.push(.Rows { rows: Origin.ask(op.sql, op.params)? })
+        }
+        out
+    }
+    fn exec_script(_s: str) fails { sql.Error } { fail sql.Error.Usage }
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } { fail sql.Error.Usage }
+    fn commit(_tx_id: u64) fails { sql.Error } { fail sql.Error.Usage }
+    fn rollback(_tx_id: u64) fails { sql.Error } { fail sql.Error.Usage }
+    fn run_savepoint(_tx_id: u64, _op: sql.SavepointOp, _seq: u64) fails { sql.Error } { fail sql.Error.Usage }
+}
+
+/// What a connection to PostgreSQL needs.
+pub bundle Lifeline = { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+
+@derive(sql.Row)
+priv struct Footing { read_only: str, isolation: str }
+
+/// One transaction of `pool`. It ends with the layer, and nothing is left behind.
+pub layer Live(pool: sql.pg.Pool, schema: str): Origin needs { Lifeline } fails { sql.Error, Unsuited } {
+    let tx: u64 = open(pool, schema)?
+    defer close(pool, tx)
+    fn ask(text: str, params: [sql.Val]) -> sql.Rows fails { sql.Error } {
+        match provide { sql.pg.Pooled(pool) } { sql.Db.run(.In(tx), .Query, text, params, 0)? } { .Rows { rows } => rows, .Exec { .. } => fail sql.Error.Usage }
+    }
+}
+
+priv fn close(pool: sql.pg.Pool, tx: u64) needs { Lifeline } { provide { sql.pg.Pooled(pool) } { sql.Db.rollback(tx) ?? () } }
+
+priv fn open(pool: sql.pg.Pool, schema: str) -> u64 needs { Lifeline } fails { sql.Error, Unsuited } {
+    provide { sql.pg.Pooled(pool) } {
+        let tx = sql.pg.Pg.begin_with(pg.TxOptions { isolation: .RepeatableRead, read_only: true }) catch {
+            problem => fail Unsuited { message: "the database of Keycloak cannot be opened ($problem). Check its address, the user and the password, and whether the certificate of the server has its name" }
+        }
+        provide { sql.InTx(tx) } { prepare(schema) catch { problem => { close(pool, tx); fail problem } } }
+        tx
+    }
+}
+
+/// Nothing ends the transaction but its owner, however long a realm takes to store and however long Keycloak's tables are.
+priv fn prepare(schema: str) needs { sql.Db } fails { sql.Error, Unsuited } {
+    let footing = sql"SELECT current_setting('transaction_read_only') AS read_only, current_setting('transaction_isolation') AS isolation".query_one<Footing>()?
+    if footing.read_only != "on" || footing.isolation != "repeatable read" { fail Unsuited { message: "the database of Keycloak does not offer a transaction that only reads" } }
+    // Older versions do not have all of them.
+    let _ = sql.column<str>(sql"""
+        SELECT set_config(name, '0', TRUE) FROM pg_settings WHERE name IN ('idle_in_transaction_session_timeout', 'statement_timeout', 'transaction_timeout')
+        """)?
+    if sql"SELECT count(*) FROM pg_namespace WHERE nspname = $schema".scalar<i64>()? == 0 { fail Unsuited { message: "the database of Keycloak has no schema '$schema'" } }
+    if !sql"SELECT has_schema_privilege($schema, 'USAGE')".scalar<bool>()? { fail Unsuited { message: "the user may not use the schema '$schema' of Keycloak. Give it USAGE on the schema and SELECT on all tables in it" } }
+    let _ = sql"SELECT set_config('search_path', quote_ident($schema), TRUE)".scalar<str>()?
+}

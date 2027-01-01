@@ -1,0 +1,125 @@
+/// Sessions (`PersistentUserSessionAdapter`, `PersistentAuthenticatedClientSessionAdapter`). With persistent sessions, which
+/// are the default of Keycloak 26.8.4, a table has the online ones too.
+namespace donor
+
+@derive(sql.Row)
+priv struct SessionRow { id: str, offline: bool, user_id: str, created_on: i64, last_seen: i64, broker_session_id: Option<str>, remember_me: Option<bool>, data: str }
+
+@derive(sql.Row)
+priv struct VisitRow { session: str, offline: bool, client_id: str, seen: i64, data: str }
+
+/// The JSON of a session.
+@derive(plasma.Transfuse)
+priv struct SessionData {
+    broker_session_id: Option<str> = .None,
+    broker_user_id: Option<str> = .None,
+    ip_address: Option<str> = .None,
+    auth_method: Option<str> = .None,
+    remember_me: bool = false,
+    notes: Option<std.BTreeMap<str, Option<str>>> = .None,
+    state: Option<str> = .None,
+    login_username: Option<str> = .None,
+}
+
+/// The JSON of what a client has in a session.
+@derive(plasma.Transfuse)
+priv struct VisitData {
+    auth_method: Option<str> = .None,
+    redirect_uri: Option<str> = .None,
+    notes: Option<std.BTreeMap<str, Option<str>>> = .None,
+    action: Option<str> = .None,
+}
+
+/// A session and the clients in it.
+pub struct Stay { pub session: plasma.UserSession, pub visits: Vec<plasma.ClientSession> }
+
+/// Where the next page of sessions goes on.
+pub struct Mark { id: str = "", offline: bool = false }
+
+/// The next `count` sessions of users with these ids. An empty page is the last. Sessions that somebody ends at this moment
+/// are left out, and so is what a client has that the realm no longer knows.
+pub fn sessions(realm_id: str, users: [str], names: Names, mut mark: Mark, count: i64) -> Vec<Stay> needs { Origin } fails { sql.Error, Unsuited } { provide { Drawn } { sessions_of(realm_id, users, names, mut mark, count)? } }
+
+priv fn sessions_of(realm_id: str, users: [str], names: Names, mut mark: Mark, count: i64) -> Vec<Stay> needs { sql.Db } fails { sql.Error, Unsuited } {
+    let out: Vec<Stay> = []
+    loop {
+        let rows = sql"""
+            SELECT user_session_id AS id, offline_flag = '1' AS offline, user_id, created_on, last_session_refresh AS last_seen, broker_session_id, remember_me, coalesce(data, '{}') AS data FROM offline_user_session
+            WHERE ${among("user_id", users)} AND realm_id = $realm_id AND (user_session_id, offline_flag) > (${mark.id}, ${if mark.offline { "1" } else { "0" }}) ORDER BY user_session_id, offline_flag LIMIT $count
+            """.query_as<SessionRow>()?
+        if rows.is_empty() { return out }
+        let last = rows[rows.len() - 1].clone()
+        mark = Mark { id: last.id, offline: last.offline }
+        let visits = visits_of([row.id.clone() for row in rows], names)?
+        for row in move rows {
+            let own: SessionData = decoded(row.data, "offline_user_session.data")?
+            // Nothing says that the user is logged in.
+            if (own.state ?? "LOGGED_IN") != "LOGGED_IN" { continue }
+            out.push(Stay {
+                visits: visits.remove("${row.id}/${row.offline}") ?? [],
+                session: plasma.UserSession {
+                    id: row.id, realm_id: realm_id.clone(), user_id: row.user_id, offline: row.offline, login_username: own.login_username ?? "", ip_address: own.ip_address ?? "", auth_method: own.auth_method ?? "",
+                    remember_me: row.remember_me ?? own.remember_me, started_at: row.created_on.saturating_mul(1_000), last_seen_at: row.last_seen.saturating_mul(1_000),
+                    broker_session_id: if row.broker_session_id.is_some() { row.broker_session_id } else { own.broker_session_id.clone() }, broker_user_id: own.broker_user_id, notes: noted(own.notes),
+                },
+            })
+        }
+        if !out.is_empty() { return out }
+    }
+}
+
+priv fn noted(notes: Option<std.BTreeMap<str, Option<str>>>) -> std.BTreeMap<str, str> {
+    let out = std.BTreeMap.new<str, str>()
+    (notes ?? std.BTreeMap.new()).for_each { name, value => if value is .Some(text) { out.insert(name.clone(), text.clone()) } }
+    out
+}
+
+/// By session.
+priv fn visits_of(ids: [str], names: Names) -> std.BTreeMap<str, Vec<plasma.ClientSession>> needs { sql.Db } fails { sql.Error, Unsuited } {
+    let out = std.BTreeMap.new<str, Vec<plasma.ClientSession>>()
+    for row in move sql"""
+        SELECT user_session_id AS session, offline_flag = '1' AS offline, client_id, coalesce(timestamp, 0) AS seen, coalesce(data, '{}') AS data FROM offline_client_session
+        WHERE ${among("user_session_id", ids)} ORDER BY user_session_id, client_id
+        """.query_as<VisitRow>()? {
+        if names.clients.get_view(row.client_id).is_none() { continue }
+        let own: VisitData = decoded(row.data, "offline_client_session.data")?
+        let notes = noted(own.notes)
+        let started = std.num.parse_i64(notes.get_cloned("startedAt") ?? "") ?? row.seen
+        gather(mut out, "${row.session}/${row.offline}", plasma.ClientSession {
+            id: "", user_session_id: row.session, client_id: row.client_id, offline: row.offline, started_at: started.saturating_mul(1_000), last_seen_at: row.seen.saturating_mul(1_000),
+            protocol: own.auth_method ?? OIDC, redirect_uri: own.redirect_uri, action: own.action, notes: move notes,
+        })
+    }
+    out
+}
+
+@derive(sql.Row)
+priv struct TokenRow { user_id: str, alias: str, token: str }
+
+/// The token of an identity provider that a user's account there has.
+pub struct StoredToken { pub user_id: str, pub alias: str, pub token: str }
+
+/// The stored tokens of users with these ids.
+pub fn broker_tokens(users: [str]) -> Vec<StoredToken> needs { Origin } fails { sql.Error } {
+    provide { Drawn } {
+        [StoredToken { user_id: row.user_id.clone(), alias: row.alias.clone(), token: row.token.clone() } for row in sql"""
+            SELECT user_id, identity_provider AS alias, token FROM federated_identity WHERE token IS NOT NULL AND token <> '' AND ${among("user_id", users)}
+            UNION ALL SELECT user_id, identity_provider, token FROM broker_link WHERE token IS NOT NULL AND token <> '' AND ${among("user_id", users)}
+            """.query_as<TokenRow>()?]
+    }
+}
+
+@derive(sql.Row)
+priv struct RevokedRow { id: str, expire: i64 }
+
+/// A token that somebody took back, by its id, and until when it would be good, in milliseconds since 1970.
+pub struct Revoked { pub id: str, pub until: i64 }
+
+/// The next `count` tokens that were taken back, after the one with the id `after`. Keycloak doesn't say which realm a token
+/// is from.
+pub fn revoked(after: str, count: i64) -> Vec<Revoked> needs { Origin } fails { sql.Error } {
+    provide { Drawn } { [Revoked { id: row.id.clone(), until: row.expire.saturating_mul(1_000) } for row in sql"SELECT id, expire FROM revoked_token WHERE id > $after ORDER BY id LIMIT $count".query_as<RevokedRow>()?] }
+}
+
+/// The time at which everything was read, in milliseconds since 1970, by the clock of Keycloak's database.
+pub fn moment() -> i64 needs { Origin } fails { sql.Error } { provide { Drawn } { sql"SELECT CAST(extract(epoch FROM now()) * 1000 AS bigint)".scalar<i64>()? } }

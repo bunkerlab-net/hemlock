@@ -1,0 +1,103 @@
+/// Whether a database is one that this package knows, before anything is read.
+namespace donor
+
+/// A table of Keycloak, and what becomes of its columns.
+pub struct Table { pub name: str, pub read: Vec<str> = [], pub left: Vec<(str, str)> = [] }
+
+/// The tables in [[ATLAS]].
+pub fn atlas() -> Vec<Table> {
+    let out: Vec<Table> = []
+    for line in ATLAS.trim().split("\n") {
+        let parts = line.split(" | ")
+        let own = Table { name: parts[0].clone() }
+        if parts.len() > 1 { own.read = [column.clone() for column in parts[1].split(" ") if !column.is_empty()] }
+        for i in 2..parts.len() {
+            let .Ok(at) = try parts[i].find(": ") else { continue }
+            let reason = parts[i][at + 2..].clone()
+            let columns = parts[i][..at].clone()
+            for column in columns.split(" ") { own.left.push((column.clone(), reason.clone())) }
+        }
+        out.push(move own)
+    }
+    out
+}
+
+/// What a check found out besides that all is well.
+pub struct Findings {
+    /// Tables that Keycloak itself does not have, such as those of an extension.
+    pub foreign: Vec<str> = [],
+    /// Columns in tables of Keycloak that it does not have either.
+    pub extra: Vec<str> = [],
+}
+
+@derive(sql.Row)
+priv struct ChangeRow { id: str, author: str, filename: str }
+
+@derive(sql.Row)
+priv struct ColumnRow { owner: str, name: str }
+
+@derive(sql.Row)
+priv struct RightRow { name: str, can_read: bool }
+
+priv const ADVICE: str = "Hemlock reads only the tables of Keycloak $VERSION. Update Keycloak to that version first, or move the realms with files: kc.sh export, and then hemlock import"
+
+priv fn unsuited(why: str) -> Unsuited { Unsuited { message: "$why. $ADVICE" } }
+
+/// The first few names of a list, for a sentence.
+priv fn some_of(all: Vec<str>) -> str {
+    let shown = std.text.join([all[i].clone() for i in 0..std.num.min(all.len(), 5)], ", ")
+    if all.len() > 5 { "$shown and ${all.len() - 5} more" } else { shown }
+}
+
+/// Fails unless the database has the tables of exactly this version, no update is at work, and the user may read what is
+/// needed.
+pub fn examine() -> Findings needs { Origin } fails { sql.Error, Unsuited } { provide { Drawn } { examined()? } }
+
+priv fn examined() -> Findings needs { sql.Db } fails { sql.Error, Unsuited } {
+    let there = std.BTreeMap.new<str, std.BTreeSet<str>>()
+    for own in move sql"""
+        SELECT c.relname AS owner, a.attname AS name FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid
+        WHERE c.relnamespace = to_regnamespace(current_schema()) AND c.relkind IN ('r', 'p') AND a.attnum > 0 AND NOT a.attisdropped
+        """.query_as<ColumnRow>()? {
+        let all = there.remove(own.owner) ?? std.BTreeSet.new<str>()
+        let _ = all.insert(own.name)
+        there.insert(own.owner, move all)
+    }
+    let schema = sql"SELECT coalesce(current_schema(), '')".scalar<str>()?
+    if there.get_view("databasechangelog").is_none() || there.get_view("databasechangeloglock").is_none() || there.get_view("realm").is_none() {
+        fail unsuited("The schema '$schema' has no tables of a Keycloak")
+    }
+    // The rights come first, because every question below needs them.
+    let tables = atlas()
+    let denied = [own.name.clone() for own in sql"""
+        SELECT c.relname AS name, has_table_privilege(c.oid, 'SELECT') AS can_read FROM pg_class c WHERE c.relnamespace = to_regnamespace(current_schema()) AND ${among("c.relname", [own.name.clone() for own in tables if !own.read.is_empty()])}
+        """.query_as<RightRow>()? if !own.can_read]
+    if !denied.is_empty() { fail Unsuited { message: "The user '${sql"SELECT current_user::text".scalar<str>()?}' may not read ${some_of(denied)}. Give it SELECT on all tables in the schema '$schema'" } }
+    if sql"SELECT count(*) FROM databasechangeloglock WHERE locked".scalar<i64>()? > 0 { fail Unsuited { message: "Keycloak is updating its database, or an update was broken off. Try again when Keycloak runs" } }
+
+    let wanted = std.BTreeSet.new<str>()
+    for line in CHANGES.trim().split("\n") {
+        let parts = line.split(" ")
+        for i in 2..parts.len() { let _ = wanted.insert("${parts[0]} ${parts[1]} ${parts[i]}") }
+    }
+    let unknown: Vec<str> = []
+    let last = ""
+    for own in sql"SELECT id, author, filename FROM databasechangelog ORDER BY orderexecuted".query_as<ChangeRow>()? {
+        if !wanted.remove("${own.filename} ${own.author} ${own.id}") { unknown.push(own.id.clone()) }
+        last = own.id.clone()
+    }
+    if !unknown.is_empty() { fail unsuited("The database belongs to another version of Keycloak: $VERSION does not have the changes ${some_of(unknown)}") }
+    if !wanted.is_empty() { fail unsuited("The database belongs to an older Keycloak: ${wanted.len()} changes of $VERSION are missing, and the last one is $last") }
+
+    let findings = Findings {}
+    let missing: Vec<str> = []
+    for own in tables {
+        let .Some(columns) = there.remove(own.name) else { missing.push(own.name.clone()); continue }
+        for name in own.read { if !columns.remove(name) { missing.push("${own.name}.$name") } }
+        for pair in own.left { let _ = columns.remove(pair.0) }
+        for name in columns.to_vec_cloned() { findings.extra.push("${own.name}.$name") }
+    }
+    if !missing.is_empty() { fail unsuited("The database lacks ${some_of(missing)}") }
+    findings.foreign = there.keys_cloned()
+    findings
+}
