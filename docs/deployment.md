@@ -122,21 +122,7 @@ Run `mise exec -- scripts/operator-e2e.sh` for the lifecycle without Istio, or `
 
 ### Upgrade the operator
 
-If this chart manages the CRDs, update them before `helm upgrade`. Helm installs CRDs on first install but never updates them. All namespaces share the CRDs, so apply them once per cluster, before upgrading the first operator. Run this as someone who can change CRDs:
-
-```sh
-helm show crds deploy/operator | kubectl apply --server-side --force-conflicts -f -
-```
-
-`--force-conflicts` lets `kubectl` take over fields Helm owned at installation. Existing resources stay in place.
-
-If you installed with `--skip-crds`, omit that command and give the new files in `deploy/operator/crds` to whoever manages the CRDs. Missing client CRDs turn off only their client resources. If the operator cannot list them (HTTP 403), update its Role.
-
-Upgrade each operator. `--reuse-values` keeps the previous release's values except for the image you override:
-
-```sh
-helm upgrade hemlock-operator deploy/operator --namespace "$NAMESPACE" --reuse-values --set-string image="$IMAGE"
-```
+Update the CRDs first if this chart manages them, because `helm upgrade` doesn't. The [chart's readme](../deploy/operator/README.md#update-the-crds) has the commands for both steps.
 
 ### Manage clients (experimental)
 
