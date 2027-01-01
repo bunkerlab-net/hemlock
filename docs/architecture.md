@@ -117,6 +117,8 @@ A password is only checked at the entry that has the id of the user at that mome
 
 **Kerberos.** A browser's ticket names a *principal*, such as `john@EXAMPLE.ORG`. `valve` checks the ticket once with the key table of the first store that takes it, and then each store is asked whose principal it is, if it allows that realm. An LDAP store asks its directory every time, by `krbPrincipalAttribute` or by the name, so the row here never decides who comes in. A store of the kind `kerberos` has no directory. The first ticket or password of a principal makes a row with the attribute `KERBEROS_PRINCIPAL`, and that row is all there is. A typed password goes to the Kerberos server if the store says so, with the same places and limits as a search in a directory.
 
+**IPA-Tuura.** With the feature `ipa-tuura-federation`, a store of the kind `ipatuura` asks a bridge over SCIM and HTTPS. `graft.pons` does that with `cannula` and never follows a redirect. The bridge knows people by their username alone, so there is no id that could tell a new person with an old name apart. Names, address and whether the account is active come from the bridge at the first login, names and address at each later one, and groups only at the first. New passwords are stored here and then count alone. The bridge reads tickets itself, so `valve` has no part in it. Each login, search or change logs in at the bridge anew, and its cookies end with it. That is two requests more, but nothing is left that another store or realm could use. There is no sync. Whoever is gone from the bridge stays here and cannot log in until they are back.
+
 **Changes** go to the directory first and to the database after it, never inside of a transaction. `phenotype.echo` has the only way to do it, in three steps:
 
 1. The transaction runs as a rehearsal and is rolled back. Every check of rights, names and the user profile has its say here, before a directory hears of anything.
@@ -315,7 +317,7 @@ Each package is laid out like a Rust crate: `packages/<name>/package.blood`, `sr
 | `treadmill` | HTTP load tester behind `scripts/bench.sh`, and the measurement of large authorization services behind `scripts/bench-lymph.sh` | It puts the heart under stress |
 | `assay` | Comparison with a real Keycloak, behind `scripts/conformance.sh`, and damaged requests to every endpoint, behind `scripts/challenge.sh` | It tests a sample against a known one |
 | `mirror` | Developer tools for `skin` and `antigen`: a preview of every page and mail, pages for trying security keys, and the generators of the tables | It shows the skin |
-| `vial` | Prepared databases and requests for tests, used in `test_deps` only | It holds a sample ready to use |
+| `vial` | Prepared databases, requests and other servers in memory for tests, used in `test_deps` and by `assay` only | It holds a sample ready to use |
 
 ## Cryptography
 

@@ -118,7 +118,7 @@ Two ways to use users from elsewhere. An identity provider sends the user to ano
 | FED-UST-01 | `ldap` | LDAP v3 directories, Active Directory included | `federation/ldap/src/main/java/org/keycloak/storage/ldap/LDAPStorageProviderFactory.java` | default | graft | done |
 | FED-UST-02 | `kerberos` | Kerberos tickets without a directory | `federation/kerberos/src/main/java/org/keycloak/federation/kerberos/KerberosFederationProviderFactory.java` | default | graft | done |
 | FED-UST-03 | `sssd` | Users of the host's SSSD, over D-Bus and PAM | `federation/sssd/src/main/java/org/keycloak/federation/sssd/SSSDFederationProviderFactory.java` | default | graft | n/a |
-| FED-UST-04 | `ipatuura` | Needs a user store that checks the bridge settings, finds, creates and removes users over SCIM, and delegates password and Kerberos checks to IPA-Tuura. Hemlock's SCIM API serves requests instead of making them. | `federation/ipatuura/src/main/java/org/keycloak/ipatuura_user_spi/IpatuuraUserStorageProviderFactory.java` | experimental | graft | missing |
+| FED-UST-04 | `ipatuura` | Users of FreeIPA, Active Directory or LDAP behind an IPA-Tuura bridge: settings, search, creation, changes, removal, passwords and Kerberos tickets. Compared with Keycloak in the scenarios `bridge settings`, `bridge users`, `bridge writes` and `bridge tickets`, both against a bridge of our own. Nobody has tried it with a real one. | `federation/ipatuura/src/main/java/org/keycloak/ipatuura_user_spi/IpatuuraUserStorageProviderFactory.java` | experimental | graft | done |
 
 
 | ID | Feature | Does | Java source | Level | Package | Status |
