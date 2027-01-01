@@ -1,0 +1,122 @@
+namespace surgeon
+
+priv fn previous(parent: suture.Tissue, kind: str, name: str) -> suture.Tissue {
+    let item = child(parent, kind, name, suture.Tissue {})
+    let meta = item.cut("metadata")
+    meta.put("ownerReferences", list([reference(parent)]))
+    item.put("metadata", move meta)
+    item
+}
+
+test "adoption needs the expected name, both labels and a matching non-controller owner" {
+    provide { Cluster, Local, std.sys.Clock.Test } {
+        let s = lab()
+        let parent = seed(SERVER, "sample", suture.Tissue.object())?
+        let desired = child(parent, "Service", "sample-service", suture.Tissue {})
+        let old = s.create(previous(parent, "Service", "sample-service"))?
+        assert (try s.apply(parent, old, desired.clone())) is .Err(.Occupied)
+        annotate(mut parent, "adopt", "true")
+        for field in ["uid", "name", "kind", "apiVersion", "controller", "other controller", "instance", "managed-by", "resource name"] {
+            let candidate = old.clone()
+            let meta = candidate.cut("metadata")
+            let tags = meta.cut("labels")
+            let owner = reference(parent)
+            let owners: Vec<suture.Tissue> = []
+            match field {
+                "controller" => owners.push(object([("controller", flag(true)), ("uid", text("different"))])),
+                "other controller" => { owner.put("controller", flag(true)); owner.put("uid", text("different")) },
+                "instance" | "managed-by" => tags.put("app.kubernetes.io/$field", text("different")),
+                "resource name" => meta.put("name", text("different")),
+                _ => owner.put(field, text("different")),
+            }
+            owners.push(move owner)
+            meta.put("labels", move tags)
+            meta.put("ownerReferences", list(move owners))
+            candidate.put("metadata", move meta)
+            assert (try s.apply(parent, candidate, desired.clone())) is .Err(.Occupied)
+        }
+        let next = s.apply(parent, old, desired.clone())?
+        assert owned(parent, next) && metadata(old, "uid") == metadata(next, "uid")
+        assert (try s.apply(parent, old, desired.clone())) is .Err(.Conflict)
+        assert s.get("Service", "sample-service")?.same(next)
+    }
+}
+
+test "the generated admin Secret keeps its password and its original owner reference" {
+    provide { Cluster, Local, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let s = lab()
+        let parent = seed(SERVER, "sample", suture.Tissue.object())?
+        let secret = previous(parent, "Secret", "sample-initial-admin")
+        secret.put("data", object([("password", text("cHJpdmF0ZQ=="))]))
+        let before = s.create(secret)?
+        running()?
+        assert status_of(SERVER, "sample", "Ready")? == "True"
+        assert s.get("Secret", "sample-initial-admin")?.same(before)
+    }
+}
+
+test "a completed adoption consumes the annotation and keeps the StatefulSet" {
+    provide { Cluster, Local, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let s = lab()
+        let _ = seed(SERVER, "sample", suture.Tissue.object())?
+        running()?
+        let parent = s.get(SERVER, "sample")?
+        let old = s.get(SET, "sample")?
+        let meta = old.cut("metadata")
+        let owner = reference(parent)
+        owner.put("controller", flag(false))
+        meta.put("ownerReferences", list([move owner]))
+        old.put("metadata", move meta)
+        let _ = s.change(.Put, s.path(SET, "sample")?, old)?
+        annotate(mut parent, "adopt", "true")
+        let _ = s.change(.Put, s.path(SERVER, "sample")?, parent)?
+        cycle(SERVER, "sample")?
+        cycle(SERVER, "sample")?
+        let next = s.get(SET, "sample")?
+        assert metadata(next, "uid") == metadata(old, "uid") && owned(parent, next)
+        assert annotation(s.get(SERVER, "sample")?, "adopt") == ""
+    }
+}
+
+test "immutable differences stop adoption before any child changes" {
+    provide { Cluster, Local, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let s = lab()
+        let parent = seed(SERVER, "sample", suture.Tissue.object())?
+        annotate(mut parent, "adopt", "true")
+        let _ = s.change(.Put, s.path(SERVER, "sample")?, parent)?
+        let set = previous(parent, SET, "sample")
+        set.put("spec", object([("serviceName", text("different")), ("selector", object([("matchLabels", labels("sample"))]))]))
+        let before = s.create(set)?
+        cycle(SERVER, "sample")?
+        assert condition(s.get(SERVER, "sample")?.part("status"), "HasErrors").str_of("message").contains("immutable")
+        assert s.get(SET, "sample")?.same(before) && s.get("Secret", "sample-initial-admin")?.is_null()
+    }
+}
+
+test "a Keycloak server image never starts under the Hemlock operator" {
+    for suffix in ["", ":26.8.4", "@sha256:abc", ":26.8.4@sha256:abc"] {
+        provide { Cluster, Local, std.sys.Clock.Test, std.sys.Random.Fixed } {
+            let _ = seed(SERVER, "sample", object([("image", text("quay.io/keycloak/keycloak$suffix"))]))?
+            cycle(SERVER, "sample")?
+            assert condition(lab().get(SERVER, "sample")?.part("status"), "HasErrors").str_of("message").contains("Remove spec.image")
+            assert lab().get(SET, "sample")?.is_null()
+        }
+    }
+}
+
+test "a crash loop tells the operator where to read the error without copying diagnostics" {
+    provide { Cluster, Local, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let s = lab()
+        let _ = seed(SERVER, "sample", suture.Tissue.object())?
+        cycle(SERVER, "sample")?
+        let pod = child(s.get(SET, "sample")?, "Pod", "sample-0", suture.Tissue {})
+        let _ = s.create(pod)?
+        let status = suture.Tissue.parse(r#"{"containerStatuses":[{"name":"keycloak","state":{"waiting":{"reason":"CrashLoopBackOff","message":"private"}}}]}"#)?
+        set_status("Pod", "sample-0", status)?
+        cycle(SERVER, "sample")?
+        let errors = condition(s.get(SERVER, "sample")?.part("status"), "HasErrors")
+        assert errors.str_of("status") == "True"
+        assert errors.str_of("message").contains("kubectl -n lab logs sample-0 -c keycloak --previous")
+        assert !errors.encode().contains("private")
+    }
+}
