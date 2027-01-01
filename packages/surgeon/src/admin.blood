@@ -50,11 +50,25 @@ priv fn endpoint(s: Scope, server: suture.Tissue) -> Endpoint needs { Api } fail
     fail Failure.Invalid
 }
 
-priv fn send_admin(s: Scope, request: cannula.Request) -> Reply needs { Api, std.sys.Clock } fails { Failure } {
-    if std.sys.Clock.now() >= s.deadline { fail Failure.Lost }
-    Api.admin(request, s.deadline)?
+/// One entry per server, shared by both client kinds until the next LIST round.
+enum Access { Token { value: str, renewed: bool }, Failed(str) }
+struct AdminRound { servers: Map<str, Access> = Map.new<str, Access>() }
+
+priv fn send_admin(s: Scope, request: cannula.Request, mut admins: AdminRound, id: str) -> Reply needs { Api, std.sys.Clock } fails { Failure, ClientProblem } {
+    // Allow a write to start only if the full request fits in the lease window.
+    let reserve = if request.method == .Post { 0u64 } else { request.limit_ms.saturating_mul(1_000_000) }
+    let until = s.deadline.saturating_sub(reserve)
+    if std.sys.Clock.now() >= until { fail Failure.Lost }
+    Api.admin(request, until) catch {
+        Failure.Transport => {
+            let why = "Cannot contact the server admin API"
+            admins.servers.insert(id.clone(), .Failed(why.clone()))
+            fail ClientProblem { why }
+        }
+        failure => fail failure,
+    }
 }
-priv fn login(s: Scope, site: Endpoint, name: str) -> str needs { Api, std.sys.Clock } fails { Failure, ClientProblem } {
+priv fn login(s: Scope, site: Endpoint, name: str, mut admins: AdminRound, server_id: str, renew: bool) needs { Api, std.sys.Clock } fails { Failure, ClientProblem } {
     let admin = s.get("Secret", "$name-admin", true)?
     let id = secret_text(admin, "client-id") ?? ""
     let password = secret_text(admin, "client-secret") ?? ""
@@ -66,13 +80,20 @@ priv fn login(s: Scope, site: Endpoint, name: str) -> str needs { Api, std.sys.C
     form.push("&client_secret=")
     std.enc.push_percent(mut form, password, .Form)
     request.body = std.bytes.of_str(form)
-    let reply = send_admin(s, request)?
+    let reply = send_admin(s, request, mut admins, server_id)?
     let token = reply.value.str_of("access_token")
-    if reply.code != 200 || token.is_empty() { fail ClientProblem { why: "Cannot sign in with the admin service account (HTTP ${reply.code})" } }
-    token
+    if reply.code != 200 || token.is_empty() {
+        let why = "Cannot sign in with the admin service account (HTTP ${reply.code})"
+        admins.servers.insert(server_id.clone(), .Failed(why.clone()))
+        fail ClientProblem { why }
+    }
+    admins.servers.insert(server_id.clone(), .Token { value: token, renewed: renew })
 }
 
-fn invoke(s: Scope, server: suture.Tissue, parent: suture.Tissue, model: suture.Tissue) -> Reply needs { Api, std.sys.Clock } fails { Failure, ClientProblem } {
+fn invoke(s: Scope, server: suture.Tissue, parent: suture.Tissue, model: suture.Tissue, mut admins: AdminRound) -> Reply needs { Api, std.sys.Clock } fails { Failure, ClientProblem } {
+    // A different server or changed configuration must not receive a cached token.
+    let id = "${metadata(server, "uid")}:${metadata(server, "generation")}"
+    if admins.servers.get_view(id) is .Some(.Failed(why)) { fail ClientProblem { why: why.clone() } }
     let deployment = s.get(SET, name_of(server))?
     if !owned(server, deployment) || (deployment.part("status").int_of("readyReplicas") ?? 0) < 1 { fail ClientProblem { why: NOT_READY } }
     let site = endpoint(s, server)?
@@ -81,17 +102,28 @@ fn invoke(s: Scope, server: suture.Tissue, parent: suture.Tissue, model: suture.
     let path = "/admin/api/"
     std.enc.push_percent(mut path, realm, .Component)
     path.push("/clients/v2/${name_of(parent)}")
-    let token = login(s, site, name_of(server))?
     let request = site.request(if model.is_null() { .Delete } else { .Put }, path)
-    request.headers.set("Authorization", "Bearer $token") catch { _ => fail Failure.Invalid }
     if !model.is_null() {
         request.headers.set("Content-Type", "application/json") catch { _ => fail Failure.Invalid }
         request.body = std.bytes.of_str(model.encode())
     }
-    // A LIST snapshot may already have been superseded by an edit or deletion.
-    let current = s.get(parent.str_of("kind"), name_of(parent))?
-    if version(current) != version(parent) || metadata(current, "uid") != metadata(parent, "uid") { fail Failure.Conflict }
-    send_admin(s, request)?
+    if !admins.servers.contains(id) { login(s, site, name_of(server), mut admins, id, false)? }
+    loop {
+        let .Some(.Token { value, renewed }) = admins.servers.get_view(id) else { fail Failure.Invalid }
+        request.headers.set("Authorization", "Bearer $value") catch { _ => fail Failure.Invalid }
+        let retry = !renewed
+        // Check the LIST snapshot again, including after refreshing a token.
+        let current = s.get(parent.str_of("kind"), name_of(parent))?
+        if version(current) != version(parent) || metadata(current, "uid") != metadata(parent, "uid") { fail Failure.Conflict }
+        let reply = send_admin(s, request, mut admins, id)?
+        if reply.code != 401 { return reply }
+        if !retry {
+            let why = "The server refused the admin service account (HTTP 401)"
+            admins.servers.insert(id, .Failed(why.clone()))
+            fail ClientProblem { why }
+        }
+        login(s, site, name_of(server), mut admins, id, true)?
+    }
 }
 
 /// A validation failure can contain the payload. Only repeat known, fixed diagnostics,

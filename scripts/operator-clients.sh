@@ -11,7 +11,7 @@ sample=${KEYCLOAK_SRC:-.tmp/ref/keycloak}/operator/src/test/resources/test-seria
 . scripts/kind-context.sh "hemlock-clients-$$"
 # shellcheck source=/dev/null
 . scripts/operator-kind.sh
-declare context cluster
+declare context cluster first
 export space=default
 image=ghcr.io/bunkerlab-net/hemlock:$cluster
 next=$image-next
@@ -23,6 +23,8 @@ cleanup() {
     if [[ $created == yes ]]; then delete_cluster; fi
     docker image rm "$image" "$next" >/dev/null 2>&1 || true
     rm -f "$scratch/hemlock" "$scratch/forward" "$scratch/private" "$scratch/public"
+    rm -f "$scratch/old/"{Chart,values}.yaml "$scratch/old/templates/operator.yaml" "$scratch/old/crds/"{keycloaks,keycloakrealmimports}.yaml
+    if [[ -d $scratch/old ]]; then rmdir "$scratch/old/templates" "$scratch/old/crds" "$scratch/old"; fi
     rmdir "$scratch"
 }
 trap cleanup EXIT
@@ -30,14 +32,63 @@ build_image
 new_cluster
 created=yes
 load_image
-install_operator
-k apply --server-side -f "$sample"
-k get keycloakoidcclient/test-serialization-oidc-client -o json | jq -e '.spec.client.auth.secretRef == {name:"my-secret",key:"secret-key"}' >/dev/null
-k delete -f "$sample" --timeout=90s
+# Install through Helm so it owns the two original CRDs, not the client CRDs.
+mkdir -p "$scratch/old/"{templates,crds}
+cp deploy/operator/{Chart,values}.yaml "$scratch/old/"
+cp deploy/operator/templates/operator.yaml "$scratch/old/templates/"
+cp deploy/operator/crds/{keycloaks,keycloakrealmimports}.yaml "$scratch/old/crds/"
+release() {
+    local_cluster
+    helm --kubeconfig "$KUBECONFIG" --kube-context "$context" "$@" --namespace "$space"
+}
+release install hemlock-operator "$scratch/old" --set-string image="$image"
+prepare_operator
 admin=$(openssl rand -hex 24)
 printf %s "$admin" | k create secret generic example-admin --from-literal=client-id=admin-service --from-file=client-secret=/dev/stdin
-yq '.spec.features.enabled = ["client-admin-api:v2"] | .spec.bootstrapAdmin.service.secret = "example-admin"' deploy/operator/examples/server.yaml | k create -f -
+IMAGE=$image yq '.spec.image = strenv(IMAGE) | .spec.features.enabled = ["client-admin-api:v2"] | .spec.bootstrapAdmin.service.secret = "example-admin"' deploy/operator/examples/server.yaml | k create -f -
 operator_ready
+identity() { op get kc/example -o jsonpath='{.metadata.uid}:{.metadata.generation}'; }
+check_optional() {
+    local lines
+    lines=$(op logs "$(leader)")
+    [[ $(grep -Fc 'KeycloakOIDCClient, KeycloakSAMLClient not installed' <<<"$lines") == 1 ]]
+    grep -Fq 'helm show crds deploy/operator | kubectl apply --server-side --force-conflicts -f -' <<<"$lines"
+    op get kc/example -o json | jq -e '.status.conditions[] | select(.type=="HasErrors").status == "False"' >/dev/null
+}
+(
+    # The two CRDs come from a different release. This installation owns none.
+    space=external
+    k create namespace "$space"
+    release install hemlock-operator deploy/operator --skip-crds --set-string image="$image"
+    prepare_operator
+    op create -f deploy/operator/examples/server.yaml
+    operator_ready
+    check_optional
+    release uninstall hemlock-operator
+    k delete namespace "$space" --wait=false
+)
+original=$(identity)
+release upgrade hemlock-operator deploy/operator --reuse-values --set-string image="$next"
+op rollout status deploy/hemlock-operator --timeout=120s
+for _ in {1..40}; do
+    current=$(leader)
+    [[ -n $current && $current != "$first" ]] && break
+    sleep 2
+done
+[[ -n $current && $current != "$first" ]]
+op delete service/example-service
+op wait --for=create service/example-service --timeout=90s
+import_shop
+check_optional
+local_cluster
+helm show crds deploy/operator | kubectl apply --server-side --force-conflicts -f -
+k wait --for=condition=Established -f deploy/operator/crds --timeout=60s
+[[ $(identity) == "$original" ]]
+k apply --server-side -f "$sample"
+k get keycloakoidcclient/test-serialization-oidc-client -o json | jq -e '.spec.client.auth.secretRef == {name:"my-secret",key:"secret-key"}' >/dev/null
+k wait --for=condition=HasErrors keycloakoidcclient/test-serialization-oidc-client --timeout=90s
+[[ $(leader) == "$current" && $(identity) == "$original" ]]
+k delete -f "$sample" --timeout=90s
 
 token() {
     printf %s "$2" | curl "${options[@]}" --data "grant_type=client_credentials&client_id=$1" --data-urlencode client_secret@- \

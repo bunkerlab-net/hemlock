@@ -5,12 +5,17 @@ struct Registry {
     resources: suture.Tissue = suture.Tissue.object(),
     writes: u64 = 0,
     calls: Vec<str> = [],
-    expired: bool = false,
+    expire_watch: bool = false,
     clients: suture.Tissue = suture.Tissue.object(),
+    lists: Map<str, u16> = Map.new<str, u16>(),
+    login_ms: u64 = 0,
 }
 service Fixture {
     fn serve(method: http.Method, path: str, body: suture.Tissue) -> Reply
     fn snapshot() -> Registry
+    fn list_status(kind: str, code: u16)
+    fn login_delay(ms: u64)
+    fn expire()
 }
 layer Cluster: Fixture {
     let store: std.sync.Mutex<Registry> = std.sync.Mutex.new<Registry>(Registry {})
@@ -18,13 +23,21 @@ layer Cluster: Fixture {
         std.sync.Mutex.with<Registry, Reply>(store, |mut r: Registry| -> Reply { exchange(mut r, method, path, body) })
     }
     fn snapshot() -> Registry { std.sync.Mutex.with<Registry, Registry>(store, |mut r: Registry| -> Registry { r.clone() }) }
+    fn list_status(kind: str, code: u16) {
+        store.with { mut r => r.lists.insert(collection("lab", kind), code) }
+    }
+    fn login_delay(ms: u64) { store.with { mut r => r.login_ms = ms } }
+    fn expire() { store.with { mut r => r.expire_watch = true } }
 }
-layer Local: Api needs { Fixture } {
+layer Local: Api needs { Fixture, std.sys.Clock } {
     fn send(method: http.Method, path: str, body: suture.Tissue, _deadline: u64, _data: bool) -> Reply fails { Failure } { Fixture.serve(method, path, body) }
     fn admin(request: cannula.Request, _deadline: u64) -> Reply fails { Failure } {
         let wire = std.text.from_utf8_slice(request.body) catch { _ => fail Failure.Invalid }
         let sent = object([("body", text(wire)), ("authorization", text(request.headers.get("Authorization") ?? ""))])
-        Fixture.serve(request.method, request.url, sent)
+        let reply = Fixture.serve(request.method, request.url, sent)
+        if reply.code == 0 { std.sys.Clock.sleep(std.time.millis(request.limit_ms.to_i64())); fail Failure.Transport }
+        if request.method == .Post { std.sys.Clock.sleep(std.time.millis(Fixture.snapshot().login_ms.to_i64())) }
+        reply
     }
 }
 fn exchange(mut r: Registry, method: http.Method, uri: str, body: suture.Tissue) -> Reply {
@@ -32,11 +45,12 @@ fn exchange(mut r: Registry, method: http.Method, uri: str, body: suture.Tissue)
     if uri.starts_with("http://") || uri.starts_with("https://") { return admin_exchange(mut r, method, uri, body) }
     if uri == "/apis/monitoring.coreos.com/v1" { return Reply { code: 200, value: object([("resources", list([named("servicemonitors")]))]) } }
     if uri.contains("?watch=") {
-        if !r.expired { r.expired = true; return Reply { code: 410 } }
+        if r.expire_watch { r.expire_watch = false; return Reply { code: 410 } }
         return Reply { code: 200, value: flag(false) }
     }
     let path = uri[..uri.find("?") ?? uri.len()].clone()
     if method == .Get && uri.contains("?") {
+        if r.lists.lookup(path) is .Some(code) && code != 200 { return Reply { code } }
         let items = [r.resources.part(key) for key in r.resources.keys if key.starts_with("$path/")]
         let meta = object([("resourceVersion", text("${r.writes}"))])
         return Reply { code: 200, value: object([("items", list(move items)), ("metadata", move meta)]) }
@@ -112,7 +126,8 @@ fn set_status(kind: str, name: str, status: suture.Tissue) needs { Api, std.sys.
 }
 fn cycle(kind: str, name: str) needs { Api, std.sys.Clock, std.sys.Random } fails { Failure } {
     let s = lab()
-    reconcile(s, s.get(kind, name)?)?
+    let admins = AdminRound {}
+    reconcile(s, s.get(kind, name)?, mut admins)?
 }
 
 test "a suspended leader cannot write after the other replica takes over, even before it next reads the Lease" {
@@ -145,7 +160,8 @@ test "a resource whose status cannot be written does not keep the others waiting
         let _ = seed("Lease", LEASE, suture.Tissue.object())?
         for name in ["cursed", "well"] { let _ = seed(SERVER, name, suture.Tissue.object())? }
         assert elect(mut vote, mut s)?
-        let _ = scan(mut vote, mut s, SERVER)?
+        let admins = AdminRound {}
+        let _ = scan(mut vote, mut s, SERVER, mut admins)?
         let calls = Fixture.snapshot().calls
         assert calls.any({ call => call.starts_with("PATCH ") && call.contains("/cursed/status") })
         assert calls.any({ call => call.starts_with("PATCH ") && call.contains("/well/status") })
@@ -157,6 +173,7 @@ test "an expired watch relists all kinds and starts fresh watches" {
         let s = lab()
         let vote = Election { identity: "pod-a" }
         let _ = seed("Lease", LEASE, suture.Tissue.object())?
+        Fixture.expire()
         assert (try round(mut vote, mut s)) is .Err(.Refused(410))
         round(mut vote, mut s)?
         let paths = Fixture.snapshot().calls

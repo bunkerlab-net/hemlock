@@ -4,6 +4,8 @@ const TEST_UUID: str = "00000000-0000-4000-a000-000000000123"
 const TEST_API: str = "http://inside.lab.svc:8081/id/admin/api/shop/clients/v2/"
 
 fn admin_exchange(mut r: Registry, method: http.Method, url: str, sent: suture.Tissue) -> Reply {
+    if url.starts_with("http://down.lab.svc:") { return Reply { code: 0 } }
+    if url == "${TEST_API}renew" && r.calls.filter({ call => call == "PUT $url" }).len() == 1 { return Reply { code: 401 } }
     let wire = sent.str_of("body")
     if method == .Post && url == "http://inside.lab.svc:8081/id/realms/master/protocol/openid-connect/token" {
         if wire == "grant_type=client_credentials&client_id=service&client_secret=private%26value" && sent.str_of("authorization") == "" {
@@ -168,10 +170,11 @@ test "a stale snapshot or expired leader cannot mutate a client or release its f
         let old = lab().get(OIDC, "waiting")?
         let lost = lab()
         lost.deadline = std.sys.Clock.now()
-        assert (try reconcile(lost, old)) is .Err(.Lost)
+        let admins = AdminRound {}
+        assert (try reconcile(lost, old, mut admins)) is .Err(.Lost)
         begin_delete(OIDC, "waiting")?
-        assert (try reconcile(lab(), old)) is .Err(.Conflict)
-        assert (try reconcile(lost, lab().get(OIDC, "waiting")?)) is .Err(.Lost)
+        assert (try reconcile(lab(), old, mut admins)) is .Err(.Conflict)
+        assert (try reconcile(lost, lab().get(OIDC, "waiting")?, mut admins)) is .Err(.Lost)
         assert !Fixture.snapshot().clients.has("waiting") && !Fixture.snapshot().calls.contains("DELETE ${TEST_API}waiting")
         assert lab().get(OIDC, "waiting")?.part("metadata").strings_of("finalizers").contains(finalizer(OIDC))
     }
@@ -228,5 +231,77 @@ test "damaged Secret data and server diagnostics are never copied to client stat
         assert refusal(answer, true) == "Client update failed (HTTP ${answer.code})"
         let public = refusal(answer, false)
         assert public.len() < 160 && !public.contains("coffee") && !public.contains("Y29mZmVl")
+    }
+}
+
+priv fn pending(kind: str, name: str, server: str) needs { Api, std.sys.Clock, std.sys.Random } fails { Failure } {
+    let _ = seed(kind, name, object([("keycloakCRName", text(server)), ("realm", text("shop")), ("client", object([("enabled", flag(true))]))]))?
+    cycle(kind, name)?
+}
+priv fn logins(host: str) -> u64 needs { Fixture } {
+    let calls = Fixture.snapshot().calls
+    [c.clone() for c in calls if c.starts_with("POST http://$host.lab.svc:")].len()
+}
+
+test "thirty clients across both kinds cost one timeout per round and another server shares one token" {
+    provide { Cluster, Local, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Capture } {
+        setup_clients()?
+        let s = lab()
+        let spec = s.get(SERVER, "sample")?.part("spec")
+        spec.put("http", object([("serviceName", text("down"))]))
+        let _ = seed(SERVER, "offline", spec)?
+        cycle(SERVER, "offline")?
+        set_status(SET, "offline", object([("readyReplicas", number(1))]))?
+        let credentials = s.get("Secret", "sample-admin", true)?
+        let _ = s.create(object([("kind", text("Secret")), ("metadata", named("offline-admin")), ("data", credentials.part("data"))]))?
+        let vote = Election { identity: "first" }
+        let _ = seed("Lease", LEASE, suture.Tissue.object())?
+        for i in 0..30 { pending(if i < 15 { OIDC } else { SAML }, "blocked-$i", "offline")? }
+        pending(OIDC, "one", "sample")?
+        pending(SAML, "two", "sample")?
+        let start = std.sys.Clock.now()
+        round(mut vote, mut s)?
+        assert logins("down") == 1 && std.sys.Clock.now() - start == 5_000_000_000
+        assert logins("inside") == 1 && puts() == 2
+        for i in 0..30 {
+            assert message_of(if i < 15 { OIDC } else { SAML }, "blocked-$i")?.ends_with("Cannot contact the server admin API")
+        }
+        pending(SAML, "three", "sample")?
+        round(mut vote, mut s)?
+        assert logins("down") == 2 && std.sys.Clock.now() - start == 10_000_000_000
+        assert logins("inside") == 2 && puts() == 3
+    }
+}
+
+test "one 401 refreshes the token and retries the write for this round" {
+    provide { Cluster, Local, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Capture } {
+        setup_clients()?
+        let s = lab()
+        let vote = Election { identity: "first" }
+        let _ = seed("Lease", LEASE, suture.Tissue.object())?
+        pending(OIDC, "renew", "sample")?
+        pending(SAML, "other", "sample")?
+        round(mut vote, mut s)?
+        assert logins("inside") == 2 && puts() == 3
+        assert status_of(OIDC, "renew", "HasErrors")? == "False" && status_of(SAML, "other", "HasErrors")? == "False"
+    }
+}
+
+test "neither PUT nor DELETE can start when the login consumes the remaining lease margin" {
+    provide { Cluster, Local, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        setup_clients()?
+        pending(SAML, "guarded", "sample")?
+        Fixture.login_delay(4000)
+        for deleting in [false, true] {
+            if deleting { begin_delete(SAML, "guarded")? }
+            let s = lab()
+            let admins = AdminRound {}
+            s.deadline = std.sys.Clock.now() + 8_000_000_000
+            assert (try reconcile(s, s.get(SAML, "guarded")?, mut admins)) is .Err(.Lost)
+            assert std.sys.Clock.now() < s.deadline
+        }
+        assert logins("inside") == 2 && puts() == 0
+        assert !Fixture.snapshot().calls.contains("DELETE ${TEST_API}guarded")
+        assert lab().get(SAML, "guarded")?.part("metadata").strings_of("finalizers").contains(finalizer(SAML))
     }
 }

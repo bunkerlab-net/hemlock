@@ -86,13 +86,13 @@ Use the operator **instead of** the server chart to run existing `Keycloak` and 
 
 **Anyone who can create or change `KeycloakOIDCClient` or `KeycloakSAMLClient` resources can manage any client in any realm of the referenced server, including `master`.** The operator acts as an administrator.
 
-Set `IMAGE` to the full Hemlock release image with its digest and `NAMESPACE` to the namespace for the servers. Install one pair of controllers per namespace:
+Set `IMAGE` to the full Hemlock release image with its digest and `NAMESPACE` to the namespace for the servers. Install one pair of controllers per namespace. Add `--skip-crds` if another tool or team manages the CRDs:
 
 ```sh
 helm install hemlock-operator deploy/operator --namespace "$NAMESPACE" --set-string image="$IMAGE"
 ```
 
-The chart installs all four CRDs. On upgrade, update the CRDs in `deploy/operator/crds` first. Don't run another operator for the same resources. If you use Operator Lifecycle Manager, run `scripts/operator-bundle.sh "$IMAGE"` instead to generate an own-namespace bundle in `.tmp/operator-bundle`.
+The chart installs all four CRDs by default. Only `Keycloak` and `KeycloakRealmImport` are required. Don't run another operator for the same resources. If you use Operator Lifecycle Manager, run `scripts/operator-bundle.sh "$IMAGE"` instead to generate an own-namespace bundle in `.tmp/operator-bundle`.
 
 1. Adapt [the server example](../deploy/operator/examples/server.yaml). Set the public hostname and reference the database username and password by Secret and key. Don't put passwords in the URL. Set `http.tlsSecret` for TLS or use a gateway.
 2. Create the resource and wait for `Ready`. Read `HasErrors.message` for warnings even when `HasErrors` is false. The Secret `NAME-initial-admin` holds the generated username and password unless `bootstrapAdmin.user.secret` names your own.
@@ -119,6 +119,24 @@ spec:
 Scale through `spec.instances` or the scale subresource. Changed Secrets and ConfigMaps restart replicas. `RecreateOnImageChange` stops all replicas on an image change. `Explicit` does the same for a changed revision. `Auto` runs the two [compatibility commands](#find-out-if-an-update-can-roll) in a Job and rolls only if the check succeeds. Custom images need the Hemlock entrypoint and `/bin/sh` for Jobs. To suspend changes, set `operator.keycloak.org/pause` to `"true"` and wait for `operator.keycloak.org/paused`.
 
 Run `mise exec -- scripts/operator-e2e.sh` for the lifecycle without Istio, or `mise exec -- scripts/cluster-e2e.sh operator` for the mesh with Prometheus. With [strict mutual TLS](https://istio.io/latest/docs/tasks/security/authentication/mtls-migration/), enable injection in the server namespace. Import Jobs need the same access to PostgreSQL as the server. Use [native sidecars](https://istio.io/latest/blog/2023/native-sidecars/) so the Jobs can finish.
+
+### Upgrade the operator
+
+If this chart manages the CRDs, update them before `helm upgrade`. Helm installs CRDs on first install but never updates them. All namespaces share the CRDs, so apply them once per cluster, before upgrading the first operator. Run this as someone who can change CRDs:
+
+```sh
+helm show crds deploy/operator | kubectl apply --server-side --force-conflicts -f -
+```
+
+`--force-conflicts` lets `kubectl` take over fields Helm owned at installation. Existing resources stay in place.
+
+If you installed with `--skip-crds`, omit that command and give the new files in `deploy/operator/crds` to whoever manages the CRDs. Missing client CRDs turn off only their client resources. If the operator cannot list them (HTTP 403), update its Role.
+
+Upgrade each operator. `--reuse-values` keeps the previous release's values except for the image you override:
+
+```sh
+helm upgrade hemlock-operator deploy/operator --namespace "$NAMESPACE" --reuse-values --set-string image="$IMAGE"
+```
 
 ### Manage clients (experimental)
 

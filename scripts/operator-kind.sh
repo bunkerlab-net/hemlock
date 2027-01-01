@@ -19,6 +19,9 @@ install_operator() {
     k create -f deploy/operator/crds
     k wait --for=condition=Established -f deploy/operator/crds --timeout=60s
     helm template operator deploy/operator -n "$space" --set-string "image=$image" | op create -f -
+    prepare_operator
+}
+prepare_operator() {
     op rollout status deploy/hemlock-operator --timeout=120s
     op wait --for=jsonpath='{.spec.holderIdentity}' lease/hemlock-operator --timeout=60s
     first=$(leader)
