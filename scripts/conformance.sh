@@ -45,6 +45,7 @@ case " $* " in
     *" --only identity assertions"* | *" --only=identity assertions"*) features=${ASSAY_FEATURES:-identity-assertion-jwt} ;;
     *" --only external tokens"* | *" --only=external tokens"*) features=${ASSAY_FEATURES:-identity-brokering-api:v2} ;;
     *" --only transient users"* | *" --only=transient users"*) features=${ASSAY_FEATURES:-transient-users} ;;
+    *" --only bridge"* | *" --only=bridge"*) features=ipa-tuura-federation ;;
     *" --only Docker registry "*) features=docker ;;
 esac
 feature_flags=()
@@ -96,10 +97,12 @@ export ASSAY_ADMIN_USER=${ASSAY_ADMIN_USER:-admin} ASSAY_ADMIN_PASSWORD=${ASSAY_
 work=$(mktemp -d)
 containers=()
 server=
+bridge=
 
 # shellcheck disable=SC2329 # The trap below calls it.
 cleanup() {
     if [ -n "$server" ]; then kill -KILL "$server" 2>/dev/null || true; fi
+    if [ -n "$bridge" ]; then kill -KILL "$bridge" 2>/dev/null || true; fi
     if [ ${#containers[@]} -gt 0 ]; then docker rm -f "${containers[@]}" >/dev/null 2>&1 || true; fi
     rm -rf "$work"
 }
@@ -108,7 +111,7 @@ trap 'exit 130' INT TERM
 
 start_keycloak() {
     containers+=("$(docker run -d --rm --name "assay-keycloak-$$-${#containers[@]}" --memory 1g -p 127.0.0.1::8080 "${mail_ports[@]}" "${metric_ports[@]}" "${document_flags[@]}" "${habit_flags[@]}" \
-        -v "$work/people/root.crt:/opt/people.crt:ro" -v "$work/people/lists:/opt/keycloak/conf/lists:ro" -e KC_TRUSTSTORE_PATHS=/opt/people.crt \
+        -v "$work/people:/opt/people:ro" -v "$work/people/lists:/opt/keycloak/conf/lists:ro" -e KC_TRUSTSTORE_PATHS="/opt/people/root.crt${bridge_flags[*]:+,/opt/people/bridge.crt}" \
         -e KC_SPI_X509CERT_LOOKUP__PROVIDER=rfc9440 -e KC_BOOTSTRAP_ADMIN_USERNAME="$ASSAY_ADMIN_USER" -e KC_BOOTSTRAP_ADMIN_PASSWORD="$ASSAY_ADMIN_PASSWORD" \
         "$image" start --db=dev-file --http-enabled=true --hostname-strict=false --hostname-debug=true "${feature_flags[@]}")")
 }
@@ -160,7 +163,7 @@ start_directory() {
 start_hemlock() {
     # The port is not known yet, so the server takes its URL from the request, as Keycloak does here.
     # Both servers take certificates from the header Client-Cert, and trust the same root for those of people.
-    HEMLOCK_TRUSTSTORE_PATHS=$work/people/root.crt HEMLOCK_CRL_DIR=$work/people \
+    HEMLOCK_TRUSTSTORE_PATHS="$work/people/root.crt${bridge_flags[*]:+,$work/people/bridge.crt}" HEMLOCK_CRL_DIR=$work/people \
         HEMLOCK_SPI_X509CERT_LOOKUP__PROVIDER=rfc9440 HEMLOCK_PROXY_HEADERS=xforwarded HEMLOCK_PROXY_TRUSTED_ADDRESSES=127.0.0.1 \
         HEMLOCK_DB_URL="sqlite:$work/hemlock.db" HEMLOCK_HOSTNAME_STRICT=false HEMLOCK_HTTP_PORT=0 HEMLOCK_HTTP_MANAGEMENT_PORT=0 HEMLOCK_HOSTNAME_DEBUG=true \
         HEMLOCK_BOOTSTRAP_ADMIN_USERNAME=$ASSAY_ADMIN_USER HEMLOCK_BOOTSTRAP_ADMIN_PASSWORD=$ASSAY_ADMIN_PASSWORD \
@@ -195,6 +198,12 @@ mkdir -p "$work/people/lists"
     echo '-----END CERTIFICATE-----'
 } > "$work/people/root.crt"
 for list in $(jq -r '.lists | keys[]' "$people"); do jq -r --arg name "$list" '.lists[$name]' "$people" | base64 -d > "$work/people/lists/$list.crl"; done
+# An IPA-Tuura bridge for each server, at the same address on its own loopback.
+bridge_flags=()
+if [[ $only == bridge* ]]; then
+    bridge_flags=(--bridge localhost:19443)
+    target/assay --bridge-authority > "$work/people/bridge.crt"
+fi
 chmod -R a+rX "$work/people"
 
 start_keycloak
@@ -223,6 +232,19 @@ if [[ $only == 'legacy exchange' || $only == *'metadata documents'* || $only == 
     done
     export ASSAY_REFERENCE_PROVIDER=http://127.0.0.1:19683
     if [[ $candidate == keycloak ]]; then export ASSAY_CANDIDATE_PROVIDER=$ASSAY_REFERENCE_PROVIDER; fi
+fi
+if (( ${#bridge_flags[@]} )); then
+    for own in "${servers[@]}"; do
+        tunnel=$(docker run -d --rm --name "assay-bridge-$$-${#containers[@]}" --memory 256m --network "container:$own" \
+            docker.io/debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 sleep 1800)
+        containers+=("$tunnel")
+        docker cp --quiet target/assay "$tunnel:/tmp/assay"
+        docker exec -d "$tunnel" /tmp/assay --serve-bridge 19443
+    done
+    if [ "$candidate" != keycloak ] && [ "$candidate" != none ]; then
+        target/assay --serve-bridge 19443 &
+        bridge=$!
+    fi
 fi
 if (( ${#mail_ports[@]} )); then
     mailbox "${containers[0]}"
@@ -261,7 +283,7 @@ if (( ${#metric_ports[@]} )); then
     fi
 fi
 status=0
-target/assay --reference "$reference" --candidate "$candidate" --directory "ldap://127.0.0.1:$directory_port" --json target/assay-report.json "$@" || status=$?
+target/assay --reference "$reference" --candidate "$candidate" --directory "ldap://127.0.0.1:$directory_port" "${bridge_flags[@]}" --json target/assay-report.json "$@" || status=$?
 if [ -n "$server" ] && ! kill -0 "$server" 2>/dev/null; then
     echo "Hemlock stopped during the run:" >&2
     tail -n 30 "$work/hemlock.log" >&2

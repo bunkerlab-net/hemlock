@@ -1,0 +1,130 @@
+/// The bridge of [[vial.pons]] behind HTTPS at `localhost`. It takes one question for each connection.
+namespace assay.pons
+
+pub bundle Moat = { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+
+/// These keys protect nothing: the certificates are only for tests on this machine.
+priv const AUTHORITY_KEY: [u8; 32] = [11; 32]
+priv const OWN_KEY: [u8; 32] = [12; 32]
+
+/// The most that the bridge reads of one question.
+priv const QUESTION_LIMIT: u64 = 1_000_000
+/// How long one client may take, in steps of a millisecond.
+priv const PATIENCE: u64 = 10_000
+
+/// 2020 to 2050.
+priv fn validity() -> tls.CertValidity {
+    tls.CertValidity { not_before: std.time.Timestamp { ns: 1_577_836_800i64 * 1_000_000_000 }, not_after: std.time.Timestamp { ns: 2_524_608_000i64 * 1_000_000_000 } }
+}
+
+/// The authority that a server has to trust. It is the same at every start.
+pub fn authority() -> Vec<u8> fails { tls.CertWriteError } {
+    tls.cert_ca_p256(tls.CertAuthority { common_name: "Assay bridge authority", key: AUTHORITY_KEY, serial: [13; 16], validity: validity() })?
+}
+
+pub struct Toll { listener: std.os.Fd, pub port: u16, over: std.sync.Atomic<bool>, bridge: std.sync.Mutex<vial.pons.Bridge> }
+
+pub fn Toll.open(port: u16) -> Toll needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
+    errdefer std.sys.Net.close_quiet(move listener)
+    let chosen = std.sys.Net.local_port(listener)?
+    Toll { listener: move listener, port: chosen, over: std.sync.Atomic.new(false), bridge: std.sync.Mutex.new(vial.pons.Bridge.new()) }
+}
+
+pub fn Toll.close(move t: Toll) needs { std.sys.Net } {
+    let Toll { listener, bridge, .. } = move t
+    std.sys.Net.close_quiet(move listener)
+    let _ = std.sync.Mutex.into_inner(move bridge)
+}
+
+pub fn Toll.stop(t: Toll) { t.over.store(true, .Release) }
+
+priv fn Toll.accept(t: Toll) -> Option<std.os.Fd> needs { Moat } {
+    let poller = std.sys.Poll.open() ?? return .None
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register_fd(mut poller, t.listener.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) ?? return .None
+    let events: Vec<std.sys.PollEvent> = []
+    while !t.over.load(.Acquire) {
+        if (std.sys.Poll.wait(mut poller, mut events, .Some(50_000_000)) ?? 0) > 0 {
+            return match move try std.sys.Net.accept(t.listener) { .Ok(fd) => .Some(move fd), .Err(_) => .None }
+        }
+    }
+    .None
+}
+
+/// The question in these bytes, or nothing while something is missing.
+priv fn read_question(heard: [u8]) -> Option<vial.pons.Question> {
+    let end = std.bytes.find(heard, 0, heard.len, "\r\n\r\n")
+    if end == heard.len { return .None }
+    let lines = std.text.split(std.text.from_utf8_lossy(heard[..end]), "\r\n")
+    let words = std.text.split(lines[0], " ")
+    if words.len() < 2 { return .None }
+    let headers: Vec<(str, str)> = []
+    let length: u64 = 0
+    for line in lines[1..] {
+        let colon = line.find(":") ?? continue
+        let value = std.text.trim(line[colon + 1..]).clone()
+        if std.text.eq_ignore_ascii_case(line[..colon], "content-length") { length = std.num.parse_u64(value) ?? 0 }
+        headers.push((line[..colon].clone(), value))
+    }
+    if length > QUESTION_LIMIT || heard.len < end + 4 + length { return .None }
+    .Some(vial.pons.Question { method: words[0].clone(), path: std.text.split(words[1], "?")[0].clone(), headers, body: std.text.from_utf8_lossy(heard[end + 4..end + 4 + length]) })
+}
+
+priv fn write_answer(a: vial.pons.Answer) -> str {
+    let out = "HTTP/1.1 ${a.status} Assay\r\n"
+    for (name, value) in a.headers { out.push("$name: $value\r\n") }
+    out.push("Content-Length: ${a.body.len()}\r\nConnection: close\r\n\r\n${a.body}")
+    out
+}
+
+/// Answers one question of one client.
+priv fn Toll.attend(t: Toll, server: tls.Server, move fd: std.os.Fd) needs { Moat } fails { tls.Error } {
+    std.sys.Net.set_nonblocking(fd, true) ?? ()
+    let seed = [0u8; 32]
+    let random = std.sys.Random.bytes(32) ?? []
+    for i in 0..random.len() { seed[i] = random[i] }
+    let waited: u64 = 0
+    let opened: Option<tls.io.Stream> = loop (hs: tls.io.Handshake = tls.io.Handshake.server_manual(server, move fd, seed)?) {
+        match move try hs.advance() {
+            .Err(_) => break .None,
+            .Ok(.Open { stream }) => break .Some(move stream),
+            .Ok(.Waiting { hs: next }) => {
+                waited += 1
+                if t.over.load(.Acquire) || waited > PATIENCE { next.close(); break .None }
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue(move next)
+            }
+        }
+    }
+    let .Some(stream) = move opened else { return }
+    let heard = std.bytes.Bytes.new()
+    loop (stream: tls.io.Stream = move stream) {
+        let (next, flow) = stream.read(mut heard)
+        waited += 1
+        if t.over.load(.Acquire) || waited > PATIENCE || heard.len() > QUESTION_LIMIT || flow is .Ended | .Failed { .. } { next.close(); break }
+        let .Some(question) = read_question(heard.view_of()) else { std.sys.Clock.sleep(std.time.millis(1)); continue(move next) }
+        let answer = write_answer(t.bridge.with { mut b => b.answer(question) })
+        let (after, _) = next.write(std.bytes.of_str(answer))
+        while after.pending_write() > 0 && after.is_alive() && waited < PATIENCE {
+            let _ = after.flush()
+            waited += 1
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        after.close()
+        break
+    }
+}
+
+/// Answers one client after the other until it is told to stop.
+pub fn Toll.serve(t: Toll) needs { Moat, std.sys.Stdio } fails { tls.CertWriteError, tls.Error, tls.ServerConfigError } {
+    let root = authority()?
+    let certificate = tls.cert_leaf_p256("localhost", validity(), root.view_of(), AUTHORITY_KEY, OWN_KEY, [14; 16])?
+    let identity = tls.ServerIdentity { chain: [certificate], key: tls.ServerKey.p256(OWN_KEY)?, names: [] }
+    let server = tls.Tls.open_server(tls.ServerConfig { identities: [identity], fallback: .Some(0) })?
+    defer tls.Tls.close_server(move server)
+    while !t.over.load(.Acquire) {
+        let .Some(fd) = move t.accept() else { continue }
+        t.attend(server, move fd) catch { _ => std.sys.Stdio.eprintln("assay: a question to the bridge broke off") }
+    }
+}
