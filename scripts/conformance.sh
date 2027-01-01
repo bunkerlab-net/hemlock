@@ -33,6 +33,7 @@ case " $* " in
     *" --only client attestation "* | *" --only=client attestation "*) features=client-auth-abca ;;
     *" --only shared signals "* | *" --only=shared signals "*) features=ssf ;;
     *" --only client admin v2 "* | *" --only=client admin v2 "*) features=client-admin-api:v2 ;;
+    *" --only client types "* | *" --only=client types "*) features=client-types,client-admin-api:v2 ;;
     *" --only credential issuer "* | *" --only=credential issuer "*) features=oid4vc-vci,oid4vc-vci-rest-credential-offer,oid4vc-vci-preauth-code,oid4vc-mdoc ;;
     *" --only parameterized scopes "* | *" --only=parameterized scopes "*) features=parameterized-scopes ;;
     *" --only delegation "* | *" --only=delegation "*) features=parameterized-scopes,token-exchange-delegation ;;

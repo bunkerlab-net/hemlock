@@ -22,6 +22,7 @@ PASSWORD="$password" jq -n '
             map({enabled:true,email:(.username+"@example.org"),emailVerified:true,firstName:(.username|ascii_upcase),lastName:"Gardner",
                  credentials:[{type:"password",value:env.PASSWORD,temporary:false}]} + .))
     }' >"$run/import/campus-realm.json"
+if [[ ${AREA:-} == types ]]; then export HEMLOCK_FEATURES=client-types; fi
 BROWSER_TIMEOUT=720 SERVER_TIMEOUT=800 START_TIMEOUT=120 launch campus
 page=${url%/realms}/admin/campus/console/
 shots() {
@@ -103,6 +104,25 @@ attach
 tall
 sign_in "${page}#/campus/clients" wilson
 await_text '^button.*Create client'
+if [[ ${AREA:-} == types ]]; then
+    press 'Create client'
+    await_text '^button.*Client type:'
+    fill 'Client ID' dispatch
+    node "#access button[aria-label^='Client type:']"
+    key Enter 13
+    press service-account
+    press Next
+    await_text 'Service account roles'
+    press Next
+    await_text '^textbox.*Root URL'
+    saved
+    client dispatch
+    await_text 'Client type: service-account'
+    fill Name Delivery
+    saved
+    printf 'Client type selection and update passed\n'
+    exit 0
+fi
 shots clients 165
 press Next
 await_text '^button.*Previous'
@@ -153,6 +173,7 @@ if [[ ${AREA:-all} == all || ${AREA:-} == create ]]; then
 clients
 press 'Create client'
 await_text '^textbox.*Client ID'
+if grep -Eq '^button.*Client type:' "$run/tree"; then shot failure; exit 1; fi
 shots general 150
 fill 'Client ID' circulation
 press Next
