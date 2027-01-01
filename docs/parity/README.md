@@ -12,15 +12,15 @@ Everything Keycloak 26.8.4 does, one row for each item, with the place in its so
 | [admin.md](admin.md) | Realm settings, client policies, authorization, events, organizations, workflows, import | 211 |
 | [configuration.md](configuration.md) | Server options and commands, with Hemlock names | 331 |
 | [features.md](features.md) | Feature flags | 80 |
-| [defaults.md](defaults.md) | Contents of a new realm and the master realm | 143 |
+| [defaults.md](defaults.md) | Contents of a new realm and the master realm | 145 |
 | [providers.md](providers.md) | Storage, crypto, small protocols, all other providers | 106 |
-| [pages.md](pages.md) | Pages, emails, themes, consoles | 127 |
+| [pages.md](pages.md) | Pages, emails, themes, consoles | 132 |
 | [operator.md](operator.md) | Kubernetes operator | 43 |
-| Total | | 2336 |
+| Total | | 2343 |
 
 Three more files plan the work:
 
-- [conflicts.md](conflicts.md): 27 features that do not fit the rules of this project, with options for the customer.
+- [conflicts.md](conflicts.md): 28 features that do not fit the rules of this project, with options for the customer.
 - [decisions.md](decisions.md): what the customer decided about them.
 - [order.md](order.md): 63 units of work in the order of their dependencies.
 
@@ -34,9 +34,11 @@ Three more files plan the work:
   - `disabled`: supported, but off until someone turns it on.
   - `deprecated`: still works, but Keycloak plans to remove it.
 - **Package** is the owner in Hemlock.
-- **Status** starts as `missing` for every row that Hemlock has to do. It becomes `done` when the item works like Keycloak and has a test. `partial` says that a part works, and the row or the work notes say which. 191 rows have `n/a`, because they have no meaning in Hemlock: 133 options and commands, 24 providers, 16 pages, scripts and themes, 4 features, 3 rows about federation, 3 about SAML, 3 about the operator, 2 about OpenID Connect, 2 endpoints and request rules, and 1 default. Each row gives its reason, or [decisions.md](decisions.md#rows-that-do-not-apply) does. The customer can change that.
+- **Status** is `done` when the item works like Keycloak and has a test. `partial` means that a part works, and the row says which. `missing` means that the item still needs work or a check. `n/a` means that the item does not apply to Hemlock. The row or [decisions.md](decisions.md#rows-that-do-not-apply) explains why.
 
-A row that says `missing` tells nothing about the current code. Someone may have written it already without comparing it with the row. Some rows stay `missing` because Blood cannot do them today. They say why.
+Of the 2,343 rows, 2,128 are `done`, 2 are `partial`, 8 are `missing` and 205 are `n/a`. The 10 open rows cover five features that need changes in Blood, three operator tasks for client resources and two parts of IPA-Tuura federation.
+
+The 205 rows marked `n/a` comprise 134 options and commands, 30 providers, 17 pages, scripts and themes, 11 features, 3 rows about SAML, 3 about the operator, 2 about federation, 2 about OpenID Connect, 2 endpoints and request rules, and 1 default.
 
 ## Packages
 

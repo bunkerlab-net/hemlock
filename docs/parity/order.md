@@ -2,7 +2,7 @@
 
 63 units in an order that respects their dependencies. One engineer can finish and test each unit without waiting for a later one. A unit can start when all units in "Needs" are finished, so many units can run at the same time.
 
-Each of the 2336 rows in the other files belongs to exactly one unit. "Rows" is the number of rows. `HTTP-MGMT-01 to 05` means these five rows, and a name without a number means the whole group.
+Each of the 2343 rows in the other files belongs to exactly one unit. "Rows" is the number of rows. `HTTP-MGMT-01 to 05` means these five rows, and a name without a number means the whole group.
 
 Two rules apply to all units:
 
@@ -31,7 +31,7 @@ Two rules apply to all units:
 | U11 | Realms, clients, roles and groups | `plasma` | U09 | 40 | ADM-REALM, ADM-MODEL-01, ADM-MODEL-03, ADM-MODEL-05, ADM-MODEL-09 to 10, PRV-STORE-01 to 05, PRV-CACHE-01, PRV-CACHE-04, PRV-SRV-17 to 18 | Round trip of every JSON field; composite roles with cycles |
 | U12 | Users and user profile | `phenotype` | U11, U08 | 27 | ADM-MODEL-06 to 08, ADM-MODEL-11, ADM-VAL, DEF-PROF, PRV-STORE-06 | Validators with hostile text; search on both databases |
 | U13 | Realm keys | `stem` | U11, U06 | 12 | DEF-KEY, HTTP-RLM-40, HTTP-RLM-62 | Rotate keys while tokens are checked |
-| U14 | Realm defaults and first start | `stem` | U12, U13 | 130 | DEF-REALM, DEF-ROLE, DEF-CLI, DEF-SCOPE, DEF-MAP, DEF-REQ, DEF-BOOT, AUTH-FLOW, CFG-ADMIN | Compare a new realm with an export of a new Keycloak 26.8.4 realm |
+| U14 | Realm defaults and first start | `stem` | U12, U13 | 132 | DEF-REALM, DEF-ROLE, DEF-CLI, DEF-SCOPE, DEF-MAP, DEF-REQ, DEF-BOOT, AUTH-FLOW, CFG-ADMIN | Compare a new realm with an export of a new Keycloak 26.8.4 realm |
 | U15 | Events | `plasma` | U11, U03 | 10 | ADM-EVT-01 to 09, ADM-EVT-11 | Each login and admin call gives the same event JSON as Keycloak |
 
 ## Login
@@ -86,8 +86,8 @@ Two rules apply to all units:
 | Unit | Name | Package | Needs | Rows | Items | How to test it alone |
 |---|---|---|---|---|---|---|
 | U43 | Broker core and OIDC providers | `graft` | U21, U25 | 93 | FED-IDP-01 to 03, FED-IDP-08 to 09, FED-CFG-01 to 16, FED-CFG-25, FED-MAP-01 to 11, FED-BRK-01 to 03, FED-BRK-05 to 06, AUTH-EXE-07, AUTH-EXE-22 to 29, AUTH-TOK-04, AUTH-REQ-14, OIDC-REQ-15, PAGE-LOGIN-13, PAGE-LOGIN-18 to 21, PAGE-MAIL-07, HTTP-LOGIN-11 to 14, HTTP-BROKER-01 to 09, HTTP-BROKER-16 to 18, HTTP-IDP-01 to 19, PRV-STORE-08, PRV-CACHE-05 | Two Hemlock realms as provider and client; mix-up and replay |
-| U44 | Social and workload providers | `graft` | U43 | 27 | FED-SOC, FED-MAP-20 to 28, FED-IDP-06 to 07, FED-CFG-23 to 24 | A fake server for each provider with recorded answers |
-| U45 | SAML providers | `graft` | U43, U42 | 16 | FED-IDP-04, FED-CFG-17 to 21, FED-MAP-14 to 19, HTTP-BROKER-10 to 15 | Unsigned, wrongly signed and replayed assertions |
+| U44 | Social and workload providers | `graft` | U43 | 25 | FED-SOC, FED-MAP-20 to 28, FED-IDP-06 to 07, FED-CFG-23 to 24 | A fake server for each provider with recorded answers |
+| U45 | SAML providers | `graft` | U43, U42 | 18 | FED-IDP-04, FED-CFG-17 to 21, FED-MAP-14 to 19, HTTP-BROKER-10 to 15 | Unsigned, wrongly signed and replayed assertions |
 | U46 | LDAP | `graft` | U12, U05 | 43 | FED-UST-01, FED-LDAP, FED-LMAP, FED-STOR, PRV-STORE-07, HTTP-IDP-20 to 27, PRV-EXT-05 | A test directory; filter injection; server down during a login |
 | U47 | Kerberos and SSSD | `graft` | U46 | 9 | FED-UST-02 to 04, FED-KRB, AUTH-EXE-06 | Recorded tickets and a keytab; a real KDC, a false one, and one that is down |
 
@@ -112,7 +112,7 @@ Two rules apply to all units:
 | Unit | Name | Package | Needs | Rows | Items | How to test it alone |
 |---|---|---|---|---|---|---|
 | U54 | Account API and console | `skin` | U21, U24 | 49 | HTTP-ACCT, PAGE-ACCT, PRV-SRV-24 | A user reads and changes only their own data; needs a decision on CONF-04 |
-| U55 | Admin console and welcome page | `skin` | U38, U48, U46 | 62 | PAGE-ADMIN, HTTP-ADM-01 to 02, HTTP-ADM-06 to 11, HTTP-UI, PRV-EXT-03, HTTP-REALM-13 to 15, PAGE-OTHER-01 | One browser test for each area; needs a decision on CONF-03 |
+| U55 | Admin console and welcome page | `skin` | U38, U48, U46 | 67 | PAGE-ADMIN, HTTP-ADM-01 to 02, HTTP-ADM-06 to 11, HTTP-UI, PRV-EXT-03, HTTP-REALM-13 to 15, PAGE-OTHER-01 | One browser test for each area; needs a decision on CONF-03 |
 
 ## Small protocols
 

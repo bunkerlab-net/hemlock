@@ -21,14 +21,16 @@ Hemlock is at an early stage and is not ready for production. There is no releas
 | Administration | Admin REST API for realms, users, groups, clients, client scopes, roles, authentication flows and required actions. [Realm search and profile settings](packages/serum/README.md#realm-search-and-profile-settings), [fine-grained admin permissions and impersonation](packages/serum/README.md#fine-grained-admin-permissions), and [admin console sign-in, realm switching, user search, creation and deletion](packages/serum/README.md#admin-console) | Other admin console pages |
 | Realm files | `hemlock import`, `hemlock export` and `start --import-realm` for whole realms, also from older Keycloak versions. `hemlock apply` with files for keycloak-config-cli, for the objects that the admin API covers | Logins with imported social identity providers |
 | Command line | `hemlock admin` and `hemlock registration` for scripts of `kcadm.sh` and `kcreg.sh`, `bootstrap-admin`, `show-config`, `update-compatibility` and [more](packages/scalpel/README.md) | `--v2` of `kcadm.sh` |
-| User directories | Users, groups and roles from LDAP directories, changes that go back to them, and syncs on request and on schedule. Kerberos tickets and passwords | LDAP referrals, SSSD |
+| User directories | Users, groups and roles from LDAP directories, changes that go back to them, and syncs on request and on schedule. Kerberos tickets and passwords | IPA-Tuura federation |
 | [SCIM 2.0](packages/capillary/README.md) | Provision users, groups and memberships through the realm API. Search by profile attributes, request specific fields and apply PATCH operations | |
 | [Docker registry](packages/capillary/registry.md) | Tokens for `docker login`, push and pull, clients with the protocol `docker-v2` and their installation files. The feature is off by default | |
 | Organizations | Realm files, members, groups, roles, providers, invitations, identity-first login, account API and token scopes | Account console |
 | [Workflows](#workflows) | Admin API, realm files, events and scheduled steps for users and clients | Admin console pages |
 | Authorization services | Resources, scopes, policies, permissions, evaluation and settings through the [admin API](packages/serum/README.md#authorization-services) and realm files. [UMA 2.0](packages/vein/README.md#uma-20) tickets, grants and protection API. [AuthZEN](packages/vein/README.md#authzen) evaluation with `HEMLOCK_FEATURES=authzen` | |
 
-At each start, Hemlock logs the features that Keycloak has on by default and Hemlock doesn't have yet. The [parity list](docs/parity/README.md) has the status of every endpoint, option and feature.
+The [parity list](docs/parity/README.md) has 2,343 rows: 2,128 done, 2 partial, 8 missing and 205 that do not apply to Hemlock.
+
+Hemlock enables all 38 default features of Keycloak 26.8.4. `GET /admin/serverinfo` lists all 80 features and shows which are on. If `HEMLOCK_FEATURES` requests an unsupported feature, Hemlock stops at startup and names it. See [feature settings](docs/parity/features.md).
 
 ## Try it
 
