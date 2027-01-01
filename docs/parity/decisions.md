@@ -25,7 +25,7 @@ The customer's answers to [conflicts.md](conflicts.md), given on 2026-12-24.
 |---|---|
 | CONF-08, CONF-09 | No Java extensions and no JavaScript policies, mappers or authenticators. An import that uses one fails with a clear message. |
 | CONF-12 | No SSSD. Use LDAP for the same directory. |
-| CONF-15, CONF-16 | TLS 1.3 and IPv4 only, until Blood supports more. |
+| CONF-15, CONF-16 | TLS 1.3 only, and the server listens on IPv4 only, until Blood supports more. |
 | CONF-18 | No FIPS mode. |
 | CONF-19 | PostgreSQL 19 and SQLite only. |
 | CONF-21 | No Infinispan. |

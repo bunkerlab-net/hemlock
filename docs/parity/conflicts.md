@@ -25,7 +25,7 @@ The build depends on Blood in one place that will change: the `Dockerfile` and t
 | CONF-13 | Client certificates | Official packages only | Works only behind a proxy |
 | CONF-14 | Outbound client certificates | Official packages only | Some providers and databases are out of reach |
 | CONF-15 | TLS 1.2 | Official packages only | Old clients, mail and LDAP servers are out of reach |
-| CONF-16 | IPv6 | Official packages only | IPv4 networks only |
+| CONF-16 | IPv6 | Official packages only | The server listens on IPv4 only |
 | CONF-17 | Missing algorithms | Official packages only | We write them ourselves, without an audit |
 | CONF-18 | FIPS mode | Official packages only | No FIPS certificate |
 | CONF-19 | Other databases | Two databases only | Users of MySQL and others must move |
@@ -234,9 +234,9 @@ Options:
 
 ### CONF-16 IPv6
 
-Affects all inbound and outbound connections.
+Affects inbound connections.
 
-Evidence: `pkg/http/README.md` says that `ClientFetch` "dials IPv4 only", the HTTP/2 dialer "connects to IPv4 only", and the server listens on IPv4 addresses. `pkg/pg/README.md` says the same for `dial_tcp`. The pooled HTTP client, `Client.Reactor`, tries IPv6 addresses after the IPv4 ones, and only `hemlock apply` uses it. Keycloak supports IPv6 and dual-stack clusters.
+Evidence: `pkg/http/README.md` says that the server listens on IPv4 addresses. Since Blood 0.0.29, `http` and `pg` also dial IPv6. Keycloak supports IPv6 and dual-stack clusters.
 
 Options:
 
