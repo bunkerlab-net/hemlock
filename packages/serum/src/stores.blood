@@ -22,14 +22,24 @@ priv const COMMON_SETTINGS: [str; 16] = [
     "importEnabled", "cachePolicy", "maxLifespan", "evictionHour", "evictionMinute", "evictionDay", "cacheInvalidBefore", "removeInvalidUsersEnabled",
 ]
 
+/// Keycloak's description of the store behind an IPA-Tuura bridge. It is there only with the feature.
+const BRIDGE_ROW: str = r#"{"type":"org.keycloak.storage.UserStorageProvider","id":"ipatuura","helpText":"","properties":[{"name":"scimurl","label":"Ipatuura Server URL","helpText":"Backend ipatuura server URL in the format: server.example.com:8080","type":"String","secret":false,"required":false,"readOnly":false},{"name":"loginusername","label":"Login username","helpText":"Username to authenticate through the server","type":"String","secret":false,"required":false,"readOnly":false},{"name":"loginpassword","label":"Login password","helpText":"password to authenticate through the server","type":"Password","secret":true,"required":false,"readOnly":false}],"metadata":{}}"#
+
+/// Whether the component is a store behind a bridge, on a server that has them.
+fn is_bridge_store(component: plasma.Component) -> bool needs { aorta.Genome } {
+    component.provider_type == .Some(marrow.component.USER_STORAGE) && component.provider_id == .Some(phenotype.kin.BRIDGE) && aorta.Genome.is_on(.IpaTuuraFederation)
+}
+
 /// Whether the component is a user store or a mapper of one.
-fn is_store_part(component: plasma.Component) -> bool {
-    (component.provider_type == .Some(marrow.component.USER_STORAGE) && (component.provider_id == .Some("ldap") || component.provider_id == .Some("kerberos"))) || (component.provider_type == .Some(LDAP_MAPPER) && kind_row(component).is_some())
+fn is_store_part(component: plasma.Component) -> bool needs { aorta.Genome } {
+    (component.provider_type == .Some(marrow.component.USER_STORAGE) && (component.provider_id == .Some("ldap") || component.provider_id == .Some("kerberos")))
+        || is_bridge_store(component) || (component.provider_type == .Some(LDAP_MAPPER) && kind_row(component).is_some())
 }
 
 /// Keycloak's description of the type of a component.
 priv fn kind_row(component: plasma.Component) -> Option<str> {
     let start = "{\"type\":\"${component.provider_type ?? ""}\",\"id\":\"${component.provider_id ?? ""}\","
+    if BRIDGE_ROW.starts_with(start) { return .Some(BRIDGE_ROW.clone()) }
     for row in KIND_ROWS { if row.starts_with(start) { return .Some(row.clone()) } }
     .None
 }
@@ -40,10 +50,8 @@ fn is_store_choice(component: plasma.Component, name: str) -> bool {
     (component.provider_type == .Some(marrow.component.USER_STORAGE) && is_one_of(COMMON_SETTINGS, name)) || (!name.contains("\"") && row.contains("\"name\":\"$name\""))
 }
 
-/// Whether this is a directory that Hemlock only reads.
-fn writes_nothing(component: plasma.Component) -> bool {
-    component.provider_type == .Some(marrow.component.USER_STORAGE) && component.provider_id == .Some("ldap") && store_value(component, "editMode") != "WRITABLE"
-}
+/// Whether Hemlock only reads what is behind this store.
+fn writes_nothing(component: plasma.Component) -> bool { component.provider_type == .Some(marrow.component.USER_STORAGE) && store_value(component, "editMode") != "WRITABLE" }
 
 // Checks
 
@@ -230,6 +238,45 @@ fn short_id() -> str needs { std.sys.Random } fails { Refusal } {
     std.enc.base64_str(bytes, .UrlNoPad)
 }
 
+// Bridges
+
+/// The setting of a store that holds its secret.
+fn store_secret(store: plasma.Component) -> str { if store.provider_id == .Some(phenotype.kin.BRIDGE) { "loginpassword" } else { "bindCredential" } }
+
+/// Whether the password of `old` goes to the same bridge, for the same account, with the settings of `new`.
+priv fn goes_to_same_bridge(old: plasma.Component, new: plasma.Component) -> bool {
+    store_value(old, "scimurl") == store_value(new, "scimurl") && store_value(old, "loginusername") == store_value(new, "loginusername")
+}
+
+priv fn check_same_bridge(stored: plasma.Component, next: plasma.Component, keeps_password: bool) fails { Refusal } {
+    if keeps_password && !store_value(stored, "loginpassword").is_empty() && !goes_to_same_bridge(stored, next) {
+        fail wrong("Login password must be re-entered when the server URL or the login username is changed.")
+    }
+}
+
+/// Asks the bridge of a store that somebody wants to keep, before the transaction. Nobody uses one that is switched off, so
+/// that one may be away.
+fn try_bridge(t: Turn, store: plasma.Component) needs { Tools } fails { Refusal } {
+    if store_value(store, "enabled").eq_ignore_ascii_case("false") { return }
+    graft.pons.try_out(store, t.stay.estate.name) catch { graft.store.Misfit { why, .. } => {
+        std.Log.info("a test of a bridge failed", [.Str("hemlock.realm", t.stay.estate.name), .Str("error.message", why)])
+        fail wrong("Cannot connect to provided URL!")
+    } }
+}
+
+/// The same as [[try_bridge]] for changed settings. `stored` has the password if the request does not.
+fn try_changed_bridge(t: Turn, stored: plasma.Component, next: plasma.Component, keeps_password: bool) needs { Tools } fails { Refusal } {
+    check_same_bridge(stored, next, keeps_password)?
+    try_bridge(t, next)?
+}
+
+/// A bridge names the groups of its users, so it can put them into every group at any time.
+priv fn guard_bridge(mut t: Turn) needs { sql.Db } fails { Refusal, sql.Error, lymph.Undecided } {
+    if t.ward.is_realm_admin() { return }
+    let tops = [own.id.clone() ?? "" for own in marrow.group.list(t.realm_id(), .None, "", false, marrow.Page.all())?]
+    if !t.ward.may_hand_out([], marrow.group.with_descendants(t.realm_id(), tops)?, [])? { fail told(403, "This bridge could put its users into groups with admin roles. Only an administrator with every right in the realm can do that.") }
+}
+
 // Kerberos
 
 priv fn is_kerberos_store(component: plasma.Component) -> bool { component.provider_type == .Some(marrow.component.USER_STORAGE) && component.provider_id == .Some("kerberos") }
@@ -255,6 +302,10 @@ fn create_store_part(mut t: Turn, id: str, mut ready: plasma.Component) needs { 
         return ask_for_tickets(realm_id)?
     }
     let config = ready.config.clone() ?? std.BTreeMap.new()
+    if is_bridge_store(ready) {
+        guard_bridge(mut t)?
+        return marrow.component.create(realm_id, id, plasma.Component { parent_id: .Some(realm_id.clone()), ..ready.clone() })?
+    }
     if ready.provider_type == .Some(LDAP_MAPPER) {
         let store = store_of(realm_id, ready)?
         if !imports(store) && store_value(ready, "mode") == "IMPORT" { config.insert("mode", ["READ_ONLY"]) }
@@ -344,14 +395,14 @@ fn update_store_part(mut t: Turn, id: str, stored: plasma.Component, wanted: pla
         marrow.component.update(realm_id, id, next)?
         return marrow.kin.age(realm_id, store.id ?? "")?
     }
-    if !is_kerberos_store(next) { check_store(next)? }
+    if is_bridge_store(next) { check_same_bridge(stored, next, keeps_password)? } else if !is_kerberos_store(next) { check_store(next)? }
     if keeps_password && !store_value(stored, "bindCredential").is_empty() && !goes_to_same_directory(stored, next) {
         fail wrong("Bind credentials must be re-entered when the Connection URL or Bind DN is changed.")
     }
     let goes_off = store_value(next, "enabled").eq_ignore_ascii_case("false")
     if voice(stored, goes_off) != voice(next, goes_off) {
         guard_store(t, id, true)?
-        guard_all_gifts(mut t, id)?
+        if is_bridge_store(next) { guard_bridge(mut t)? } else { guard_all_gifts(mut t, id)? }
     }
     marrow.component.update(realm_id, id, next)?
     marrow.kin.age(realm_id, id)?
@@ -573,13 +624,14 @@ fn unlink_store_users(t: Turn) -> aorta.Reply needs { sql.Db } fails { Refusal, 
     done()
 }
 
-/// Brings users here whom a search is about, before the search looks at the database.
-fn gather_users(t: Turn) needs { Tools } fails { Refusal, sql.Error } {
+/// Brings users here whom a search is about, before the search looks at the database. With `counts` the answer is only a
+/// number, for which Keycloak asks bridges and no directory.
+fn gather_users(t: Turn, counts: bool) needs { Tools } fails { Refusal, sql.Error } {
     let text = t.text("search")
     if text is .Some(own) { if own.starts_with("id:") || own.starts_with("username:") || own.starts_with("email:") { return } }
     let exact = t.flag("exact")
     if text is .Some(own) { if own.len() > 1 && own.starts_with("\"") && own.ends_with("\"") { text = .Some(own[1..own.len() - 1].clone()); exact = true } }
-    let wanted = phenotype.kin.Glimpse { text, username: t.text("username"), email: t.text("email"), first_name: t.text("firstName"), last_name: t.text("lastName"), exact }
+    let wanted = phenotype.kin.Glimpse { text, username: t.text("username"), email: t.text("email"), first_name: t.text("firstName"), last_name: t.text("lastName"), exact, only_bridges: counts }
     if is_blank(wanted.text) && is_blank(wanted.username) && is_blank(wanted.email) && is_blank(wanted.first_name) && is_blank(wanted.last_name) { return }
     if plan_with_stores(t)? is .Some(plan) { phenotype.kin.Kin.gather(plan, wanted)? }
 }

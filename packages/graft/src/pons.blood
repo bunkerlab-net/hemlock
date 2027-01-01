@@ -1,0 +1,497 @@
+/// The user store `ipatuura`: people of a FreeIPA, an Active Directory or an LDAP directory behind an IPA-Tuura bridge. The
+/// server asks the bridge over SCIM 2.0, and the bridge checks passwords and the tickets of browsers. `pons` is Latin for
+/// bridge.
+///
+/// A bridge names people only by their username, so an answer counts only if it is about exactly the one person who was asked
+/// for. A row of somebody who is not from this store is never touched, and never becomes the answer.
+namespace graft.pons
+
+pub bundle Tools = { graft.kinship.Tools, cannula.Cannula, aorta.Genome }
+
+/// How long everything takes that one step of a login asks: as long as one answer of a directory.
+priv const LIMIT_MS: u64 = 5_000
+/// The largest answer. One person with a thousand groups has about 100 kB.
+priv const ANSWER_LIMIT: u64 = 1_048_576
+/// The longest name or address. It is what Keycloak's columns hold.
+priv const TEXT_LIMIT: u64 = 255
+
+/// What the bridge needs for a new user who has no name or address. These values stand for nothing, so they never come back.
+priv const NO_FIRST_NAME: str = "dummyfirstname"
+priv const NO_LAST_NAME: str = "dummylastname"
+priv const NO_EMAIL: str = "dummy@example.com"
+
+pub fn is_pons(store: marrow.kin.Store) -> bool needs { aorta.Genome } { store.component.provider_id == .Some(phenotype.kin.BRIDGE) && aorta.Genome.is_on(.IpaTuuraFederation) }
+
+// At the bridge
+
+/// Questions to one bridge, one after the other. What the bridge hands out at the login lives in here only, so no other
+/// request, store or realm can have it.
+pub struct Crossing {
+    priv place: str,
+    priv account: str,
+    priv password: str,
+    /// What `graft.Conduit` knows the bridge by.
+    priv key: str,
+    priv until: u64,
+    priv token: str = "",
+    priv session: str = "",
+    /// Whether the bridge did not answer.
+    priv is_away: bool = false,
+}
+
+priv fn misfit(why: str) -> graft.store.Misfit { graft.store.Misfit { why: why.clone() } }
+
+/// Whether a text can be in a header or the name of a server without ending it or beginning something else. None of the
+/// characters in `without` may be in it.
+priv fn is_plain(text: str, without: str) -> bool {
+    let banned = std.bytes.of_str(without)
+    for byte in std.bytes.of_str(text) {
+        if byte <= 0x20 || byte >= 0x7f { return false }
+        for own in banned { if byte == own { return false } }
+    }
+    !text.is_empty()
+}
+
+/// Takes a place among those who wait for other servers, and logs in at the bridge unless `logs_in` is off. Whoever gets one
+/// ends with [[Crossing.leave]]. `realm` is the name of the realm, under which its vault has the password.
+pub fn cross(store: plasma.Component, realm: str, logs_in: bool = true) -> Crossing needs { graft.Conduit, spleen.Vault, cannula.Cannula, std.sys.Clock } fails { graft.store.Misfit } {
+    let place = graft.store.setting(store, "scimurl") ?? ""
+    if !is_plain(place, "?#@\\") || place.contains("//") || (try http.parse_url("https://$place/")).is_err() { fail misfit("the server URL of the bridge cannot be used") }
+    let account = graft.store.setting(store, "loginusername") ?? ""
+    let password = spleen.Vault.reveal(realm, graft.store.setting(store, "loginpassword") ?? "")
+    let parts = [store.id.clone() ?? "", place.clone(), account.clone(), password.clone()]
+    let key = std.enc.base64_str(std.crypto.sha512(std.text.join(["${part.len()}:$part" for part in parts], "")), .Standard)
+    graft.Conduit.set_out(key, place) catch {
+        trocar.Busy {} => fail misfit("too many logins wait for other servers")
+        fault => fail misfit("$fault")
+    }
+    let out = Crossing { place, account, password, key, until: lumen.deadline_in(LIMIT_MS) }
+    if logs_in { out.log_in() catch { graft.store.Misfit { why, .. } => { out.leave(); fail misfit(why) } } }
+    out
+}
+
+pub fn Crossing.leave(c: Crossing) needs { graft.Conduit } { graft.Conduit.come_back(c.key, c.place, c.is_away) }
+
+/// Whether the bridge as a whole does not work now, and not only for this question.
+priv fn is_outage(fault: cannula.Fault) -> bool {
+    match fault {
+        .TimedOut { .. } | .Unreachable { .. } | .NoAddress { .. } | .Dropped { .. } | .Untrusted { .. } | .Tls { .. } | .ProxyRefused { .. } => true,
+        .Off | .BadUrl | .Private { .. } | .Garbled { .. } | .TooLarge { .. } | .BadRedirect { .. } | .NoEntropy => false,
+    }
+}
+
+/// Sends one question. A redirect is an answer like any other, so a password never goes anywhere else.
+priv fn Crossing.ask(mut c: Crossing, method: http.Method, path: str, headers: [(str, str)], body: str) -> cannula.Response needs { cannula.Cannula, std.sys.Clock } fails { graft.store.Misfit } {
+    let now = lumen.now_ns()
+    if now >= c.until { c.is_away = true; fail misfit("the bridge takes too long") }
+    let url = "https://${c.place}$path"
+    let request = cannula.Request {
+        method, url: url.clone(), body: std.slice.to_vec(std.bytes.of_str(body)), max_bytes: ANSWER_LIMIT, limit_ms: (c.until - now) / 1_000_000 + 1, allow_redirects: false,
+    }.from_administrator()
+    let all: Vec<(str, str)> = [(own.0.clone(), own.1.clone()) for own in headers]
+    if !c.token.is_empty() { all.push(("X-CSRFToken", c.token.clone())) }
+    let cookies: Vec<str> = []
+    if !c.token.is_empty() { cookies.push("csrftoken=${c.token}") }
+    if !c.session.is_empty() { cookies.push("sessionid=${c.session}"); all.push(("SessionId", "sessionid=${c.session}")) }
+    if !cookies.is_empty() { all.push(("Cookie", std.text.join(cookies, "; "))) }
+    if method != .Get { all.push(("Referer", url)) }
+    for (name, value) in all { request.headers.set(name, value) catch { _ => fail misfit("a header for the bridge cannot be sent") } }
+    cannula.Cannula.send(request) catch { fault => {
+        c.is_away = is_outage(fault)
+        fail misfit("$fault")
+    } }
+}
+
+/// Keeps the two cookies that the bridge knows its guests by.
+priv fn Crossing.take_cookies(mut c: Crossing, answer: cannula.Response) {
+    for (name, value) in cookies_of(answer.headers.get_all("Set-Cookie")) { if name == "csrftoken" { c.token = value.clone() } else { c.session = value.clone() } }
+}
+
+/// The cookies `csrftoken` and `sessionid` among these headers, as far as they can be sent back.
+fn cookies_of(headers: Vec<str>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for header in headers {
+        let first = std.text.trim(header[..header.find(";") ?? header.len()]).clone()
+        for name in ["csrftoken", "sessionid"] {
+            if !first.starts_with("$name=") { continue }
+            let value = first[name.len() + 1..].clone()
+            if value.len() <= 4_096 && is_plain(value, ";,\"\\") { out.push((name.clone(), value)) }
+        }
+    }
+    out
+}
+
+priv const FORM: str = "application/x-www-form-urlencoded"
+
+/// Logs the account of the store in, as its page for administrators does. Only a session says that it worked.
+priv fn Crossing.log_in(mut c: Crossing) needs { cannula.Cannula, std.sys.Clock } fails { graft.store.Misfit } {
+    let page = c.ask(.Get, "/admin/login/", [], "")?
+    c.take_cookies(page)
+    let form = graft.broker.form_of([("username", c.account.clone()), ("password", c.password.clone())])
+    let answer = c.ask(.Post, "/admin/login/", [("Content-Type", FORM)], form)?
+    c.take_cookies(answer)
+    if c.session.is_empty() { fail misfit("the bridge did not let the account of the store in: status ${answer.status}") }
+}
+
+/// Somebody whom the bridge knows.
+pub struct Resident {
+    /// As it was asked for, in small letters.
+    pub name: str,
+    pub id: str,
+    pub first: str,
+    pub last: str,
+    pub email: str,
+    pub is_active: bool,
+    pub groups: Vec<str>,
+    /// The whole answer, for a change that leaves everything else alone.
+    priv whole: std.json.Value,
+}
+
+priv fn quoted(text: str) -> str { std.json.Value.Str { value: text.clone() }.encode() }
+
+/// A text of an answer, or an empty one.
+priv fn text_in(value: std.json.Value, name: str) -> str fails { graft.store.Misfit } {
+    let own = value.get_view(name) ?? return ""
+    if own.is_null() { return "" }
+    let text = own.as_str() ?? fail misfit("the answer of the bridge has no text in $name")
+    if text.len() > TEXT_LIMIT || text.contains("\0") { fail misfit("the answer of the bridge has a text in $name that cannot be stored") }
+    text
+}
+
+priv fn unless(text: str, nothing: str) -> str { if text == nothing { "" } else { text.clone() } }
+
+/// The one person whom an answer names, or nobody. It fails if the answer is about somebody else, or about several.
+fn read_resident(body: [u8], asked: str) -> Option<Resident> fails { graft.store.Misfit } {
+    let .Ok(all) = try std.json.Value.parse_bytes(body) else { fail misfit("the answer of the bridge is no JSON") }
+    let count: Option<i64> = if all.get_view("totalResults") is .Some(own) { own.as_i64() } else { .None }
+    let total = count ?? fail misfit("the bridge did not say whom it found")
+    if total == 0 { return .None }
+    let .Some(found) = all.get_view("Resources") else { fail misfit("the bridge found somebody and did not say whom") }
+    if total != 1 || !found.is_array() || found.len() != 1 { fail misfit("the bridge did not answer with one person") }
+    let .Some(own) = found.at_view(0) else { fail misfit("the bridge did not answer with one person") }
+    let name = plasma.java.lower(text_in(own, "userName")?)
+    if name.is_empty() || name != plasma.java.lower(asked) { fail misfit("the bridge answered with somebody else than who was asked for") }
+    let flag: Option<bool> = if own.get_view("active") is .Some(one) { one.as_bool() } else { .None }
+    let is_active = flag ?? fail misfit("the bridge did not say whether the account is active")
+    let (first, last) = if own.get_view("name") is .Some(parts) { (text_in(parts, "givenName")?, text_in(parts, "familyName")?) } else { ("", "") }
+    let email = if own.get_view("emails") is .Some(emails) { if emails.at_view(0) is .Some(one) { text_in(one, "value")? } else { "" } } else { "" }
+    let groups: Vec<str> = []
+    if own.get_view("groups") is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(group) {
+        let label = text_in(group, "display")?
+        if !plasma.java.is_blank(label) && !groups.contains(label) { groups.push(label) }
+    } } }
+    .Some(Resident {
+        name, id: text_in(own, "id")?, first: unless(first, NO_FIRST_NAME), last: unless(last, NO_LAST_NAME), email: unless(plasma.java.lower(email), NO_EMAIL), is_active, groups: move groups, whole: own.to_owned(),
+    })
+}
+
+/// Asks the bridge for one person. The name is a text in a filter, so it cannot say anything else there.
+priv fn Crossing.find(mut c: Crossing, name: str) -> Option<Resident> needs { cannula.Cannula, std.sys.Clock } fails { graft.store.Misfit } {
+    let question = "{\"schemas\":[\"urn:ietf:params:scim:api:messages:2.0:SearchRequest\"],\"filter\":${quoted("userName eq ${quoted(name)}")}}"
+    let answer = c.ask(.Post, "/scim/v2/Users/.search", [("Content-Type", "application/json")], question)?
+    if !answer.is_ok() { fail misfit("the bridge answered a search with status ${answer.status}") }
+    read_resident(answer.body, name)?
+}
+
+/// Whether the bridge calls a password right. Every form counts that Keycloak's JSON library takes for true, and no other.
+fn read_verdict(body: [u8]) -> bool {
+    let .Ok(all) = try std.json.Value.parse_bytes(body) else { return false }
+    let .Some(result) = all.get_view("result") else { return false }
+    let .Some(own) = result.get_view("validated") else { return false }
+    if own.as_bool() is .Some(flag) { return flag }
+    if own.as_str() is .Some(text) { return std.text.trim(text) == "true" }
+    if own.as_i64() is .Some(number) { number != 0 } else { false }
+}
+
+priv fn Crossing.judge(mut c: Crossing, name: str, password: str) -> bool needs { cannula.Cannula, std.sys.Clock } fails { graft.store.Misfit } {
+    let answer = c.ask(.Post, "/creds/simple_pwd", [("Content-Type", FORM)], graft.broker.form_of([("username", name.clone()), ("password", password.clone())]))?
+    if answer.status >= 500 { fail misfit("the bridge answered a password with status ${answer.status}") }
+    answer.is_ok() && read_verdict(answer.body)
+}
+
+/// The name of somebody whose ticket the bridge took, without the realm of Kerberos.
+fn name_of_bearer(headers: Vec<str>) -> Option<str> {
+    if headers.len() != 1 { return .None }
+    let name = before_at(headers[0])
+    if name.is_empty() || name.len() > TEXT_LIMIT { .None } else { .Some(name) }
+}
+
+/// A username without what is behind its first `@`. Kerberos puts the realm there.
+priv fn before_at(name: str) -> str { std.text.trim(name[..name.find("@") ?? name.len()]).clone() }
+
+/// The path of somebody at the bridge. An id with anything but the usual characters would lead somewhere else.
+priv fn path_of(id: str) -> str fails { phenotype.echo.Unwritten } {
+    for byte in std.bytes.of_str(id) {
+        let is_usual = (byte >= 0x30 && byte <= 0x39) || (byte >= 0x41 && byte <= 0x5a) || (byte >= 0x61 && byte <= 0x7a) || byte == 0x2d || byte == 0x5f
+        if !is_usual { fail phenotype.echo.Unwritten.Refused { why: "the bridge has an id that cannot be part of an address" } }
+    }
+    if id.is_empty() { fail phenotype.echo.Unwritten.Refused { why: "the bridge did not say which id the user has" } }
+    "/scim/v2/Users/$id"
+}
+
+/// Somebody as the bridge showed them, with these fields of our user instead of its own.
+fn with_fields(own: Resident, user: plasma.User) -> str {
+    let out: Vec<str> = []
+    let has_name = false
+    let has_emails = false
+    let (first, last) = (user.first_name.clone() ?? NO_FIRST_NAME, user.last_name.clone() ?? NO_LAST_NAME)
+    if own.whole is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if values[i].is_null() { continue }
+            let text = match keys[i] {
+                "name" => { has_name = true; name_with(values[i], first, last) }
+                "emails" => {
+                    if own.email != plasma.java.lower(user.email ?? "") { continue }
+                    has_emails = true
+                    values[i].encode()
+                }
+                _ => values[i].encode(),
+            }
+            out.push("${quoted(keys[i])}:$text")
+        }
+    }
+    if !has_name { out.push("\"name\":{\"familyName\":${quoted(last)},\"givenName\":${quoted(first)}}") }
+    if !has_emails { out.push("\"emails\":[{\"value\":${quoted(user.email.clone() ?? NO_EMAIL)}}]") }
+    "{${std.text.join(out, ",")}}"
+}
+
+priv fn name_with(old: std.json.Value, first: str, last: str) -> str {
+    let out: Vec<str> = ["\"familyName\":${quoted(last)}", "\"givenName\":${quoted(first)}"]
+    if old is .Object { keys, values } { for i in 0..keys.len() { if keys[i] != "familyName" && keys[i] != "givenName" && !values[i].is_null() { out.push("${quoted(keys[i])}:${values[i].encode()}") } } }
+    "{${std.text.join(out, ",")}}"
+}
+
+/// A new user as the bridge wants one.
+priv fn as_new(user: plasma.User) -> str {
+    "{\"schemas\":[\"urn:ietf:params:scim:schemas:core:2.0:User\"],\"userName\":${quoted(user.username ?? "")},\"active\":true,\"groups\":[],\"name\":{\"familyName\":${quoted(user.last_name.clone() ?? NO_LAST_NAME)},"
+        .concat("\"givenName\":${quoted(user.first_name.clone() ?? NO_FIRST_NAME)},\"middleName\":\"\"},\"emails\":[{\"primary\":true,\"type\":\"work\",\"value\":${quoted(user.email.clone() ?? NO_EMAIL)}}]}")
+}
+
+// Here
+
+priv fn log(plan: phenotype.plan.Plan, store: marrow.kin.Store, message: str, who: str, why: str) needs { std.Log } {
+    std.Log.warn(message, [.Str("hemlock.realm_id", plan.realm_id), .Str("hemlock.store", store.component.name ?? ""), .Str("hemlock.username", who), .Str("error.message", why)])
+}
+
+/// Asks the bridge of a store for one person.
+priv fn look_up(plan: phenotype.plan.Plan, store: marrow.kin.Store, name: str) -> Option<Resident> needs { Tools } fails { graft.store.Misfit } {
+    let c = cross(store.component, plan.realm)?
+    defer c.leave()
+    c.find(name)?
+}
+
+/// The ids of the groups with these names. A group at the top comes first, and one that is not here is made there.
+priv fn groups_of(realm_id: str, names: Vec<str>) -> Vec<str> needs { sql.Db, std.sys.Random } fails { sql.Error, graft.store.Misfit } {
+    let tops = marrow.kin.groups_below(realm_id, .None, names)?
+    let others = marrow.kin.groups_named(realm_id, [name.clone() for name in names if tops.get_view(name).is_none()])?
+    let out: Vec<str> = []
+    for name in names {
+        let known = tops.get_cloned(name)
+        for (other, id) in others { if known.is_none() && other == name { known = .Some(id.clone()) } }
+        out.push(known ?? graft.circles.grow(realm_id, .None, name, std.BTreeMap.new())?)
+    }
+    out
+}
+
+/// Gives somebody a row, unless somebody else has the name or the address.
+priv fn adopt(plan: phenotype.plan.Plan, store: marrow.kin.Store, own: Resident) -> Option<plasma.User> needs { Tools } fails { sql.Error, graft.store.Misfit } {
+    let id = graft.store.new_id()?
+    let user = plasma.User {
+        id: .Some(id.clone()), username: .Some(own.name.clone()), email: filled(own.email), first_name: filled(own.first), last_name: filled(own.last), enabled: .Some(own.is_active), email_verified: .Some(false),
+        federation_link: store.component.id.clone(), required_actions: .Some(plan.default_actions.clone()),
+    }
+    let wanted = graft.kinship.Wanted.none()
+    if plan.default_role is .Some(role) { wanted.given_roles.push(role.clone()) }
+    wanted.given_groups.append_move(groups_of(plan.realm_id, own.groups)?)
+    for group in plan.default_groups { if !wanted.given_groups.contains(group) { wanted.given_groups.push(group.clone()) } }
+    let change = marrow.kin.Change { id: id.clone(), user, is_new: true }
+    graft.kinship.grant(plan.realm_id, wanted, marrow.kin.Bond {}, mut change)?
+    marrow.kin.settle(plan.realm_id, [change], stem.key.wall_ms()) catch {
+        sql.Error.UniqueViolation => {
+            // Another replica may have been faster.
+            if marrow.user.find_by_username(plan.realm_id, own.name)? is .Some(other) { if other.federation_link == store.component.id { return .Some(other.clone()) } }
+            log(plan, store, "a user of a bridge cannot come in", own.name, "somebody else has this name or email address")
+            return .None
+        }
+        e => fail e,
+    }
+    marrow.user.find(plan.realm_id, id)?
+}
+
+priv fn filled(text: str) -> Option<str> { if text.is_empty() { .None } else { .Some(text.clone()) } }
+
+/// The user with this name, who may be new here. Somebody of our own or of another store is nobody for this one, because the
+/// word of a bridge must not open their account.
+priv fn welcome(plan: phenotype.plan.Plan, store: marrow.kin.Store, name: str) -> Option<plasma.User> needs { Tools } fails { sql.Error, graft.store.Misfit } {
+    if name.is_empty() { return .None }
+    if marrow.user.find_by_username(plan.realm_id, name)? is .Some(user) { return if user.federation_link == store.component.id { renew_in(plan, store, user)? } else { .None } }
+    let own = look_up(plan, store, name)? ?? return .None
+    adopt(plan, store, own)?
+}
+
+/// Somebody whom the database does not have. A bridge finds nobody by an address, and a name may have a realm of Kerberos.
+fn seek_in(plan: phenotype.plan.Plan, store: marrow.kin.Store, clue: phenotype.kin.Clue) -> Option<plasma.User> needs { Tools } fails { sql.Error, graft.store.Misfit } {
+    match clue { .Username(name) => welcome(plan, store, before_at(name))?, .Email(_) => .None }
+}
+
+/// How old the note about the last reading may be before a login that changes nothing writes it again.
+priv const NOTE_AGE_MS: i64 = 600_000
+
+/// Reads somebody again. Names and address follow the bridge. Whom it no longer has stays here and cannot log in, until the
+/// bridge has them again or an administrator deletes them.
+fn renew_in(plan: phenotype.plan.Plan, store: marrow.kin.Store, user: plasma.User) -> Option<plasma.User> needs { Tools } fails { sql.Error, graft.store.Misfit } {
+    let (id, name, now) = (user.id.clone() ?? "", user.username.clone() ?? "", stem.key.wall_ms())
+    let .Some(own) = look_up(plan, store, name)? else {
+        marrow.kin.mark_absent(plan.realm_id, id, now)?
+        return .Some(plasma.User { enabled: .Some(false), ..user.clone() })
+    }
+    let patch = plasma.User {}
+    if own.first != (user.first_name ?? "") { patch.first_name = .Some(own.first.clone()) }
+    if own.last != (user.last_name ?? "") { patch.last_name = .Some(own.last.clone()) }
+    if own.email != plasma.java.lower(user.email ?? "") {
+        patch.email = .Some(own.email.clone())
+        // Nobody has proved that the new address is theirs.
+        patch.email_verified = .Some(false)
+    }
+    let change = marrow.kin.Change { id: id.clone(), user: patch }
+    let bonds = marrow.kin.bonds(plan.realm_id, [id.clone()])?
+    let bond = bonds.remove(id) ?? return .None
+    if change.is_unchanged() && !bond.is_absent && now - bond.seen_at < NOTE_AGE_MS { return .Some(user.clone()) }
+    marrow.kin.settle(plan.realm_id, [change], now) catch {
+        sql.Error.UniqueViolation => {
+            log(plan, store, "a user of a bridge keeps an old email address", name, "somebody else has the new one")
+            return .Some(user.clone())
+        }
+        // An administrator deleted them a moment ago.
+        sql.Error.NotFound => return .None,
+        e => fail e,
+    }
+    marrow.user.find(plan.realm_id, id)?
+}
+
+fn prove_in(plan: phenotype.plan.Plan, store: marrow.kin.Store, user: plasma.User, password: str) -> phenotype.kin.Proof needs { Tools } fails { graft.store.Misfit } {
+    let c = cross(store.component, plan.realm)?
+    defer c.leave()
+    if c.judge(user.username ?? "", password)? { .Right } else { .Wrong }
+}
+
+/// Shows the bridge the ticket of a browser, and finds whom it names.
+fn introduce_in(plan: phenotype.plan.Plan, store: marrow.kin.Store, token: str) -> Option<plasma.User> needs { Tools } fails { sql.Error, graft.store.Misfit } {
+    if !is_plain(token, ";,\"\\") { return .None }
+    let answer = present(plan, store, token)?
+    if answer.status >= 500 { fail misfit("the bridge answered a ticket with status ${answer.status}") }
+    // An answer that says no lets nobody in, whatever else is in it.
+    if answer.status >= 400 { return .None }
+    welcome(plan, store, name_of_bearer(answer.headers.get_all("Remote-User")) ?? return .None)?
+}
+
+priv fn present(plan: phenotype.plan.Plan, store: marrow.kin.Store, token: str) -> cannula.Response needs { Tools } fails { graft.store.Misfit } {
+    let c = cross(store.component, plan.realm, false)?
+    defer c.leave()
+    c.ask(.Post, "/bridge/login_kerberos/", [("Authorization", "Negotiate $token"), ("Content-Type", FORM)], "username=")?
+}
+
+/// Brings somebody here whom an administrator looks for. A bridge finds people by their whole name only.
+fn gather_in(plan: phenotype.plan.Plan, store: marrow.kin.Store, wanted: phenotype.kin.Glimpse) needs { Tools } fails { sql.Error, graft.store.Misfit } {
+    let name = std.text.trim(wanted.text ?? "").clone()
+    if name.is_empty() || name.contains("@") || name.contains("*") || marrow.user.find_by_username(plan.realm_id, name)?.is_some() { return }
+    if look_up(plan, store, name)? is .Some(own) { let _ = adopt(plan, store, own)? }
+}
+
+/// Whether a store can be used: the bridge answers, and lets the account in. For settings that somebody is about to store.
+pub fn try_out(store: plasma.Component, realm: str) needs { graft.Conduit, spleen.Vault, cannula.Cannula, std.sys.Clock } fails { graft.store.Misfit } {
+    let c = cross(store, realm)?
+    defer c.leave()
+    let _ = c.ask(.Get, "/scim/v2/", [], "")?
+}
+
+// Changes
+
+priv fn refused(why: str) -> phenotype.echo.Unwritten { phenotype.echo.Unwritten.Refused { why: why.clone() } }
+
+/// What [[phenotype.echo.reflect]] asks. New passwords stay here, because the bridge takes none.
+fn reflect_in(plan: phenotype.plan.Plan, store: marrow.kin.Store, seen: phenotype.echo.Rehearsed) -> Option<phenotype.echo.Root> needs { Tools } fails { sql.Error, graft.store.Misfit, phenotype.echo.Unwritten } {
+    let .Some(before) = seen.before else { return enrol(plan, store, seen.after ?? return .None)? }
+    let old = before.user
+    let is_open = marrow.component.is_open(store.component)
+    let .Some(after) = seen.after else {
+        if is_open { expel(plan, store, old.username ?? "")? }
+        return .None
+    }
+    let new = after.user
+    if old.username != new.username { fail phenotype.echo.Unwritten.ReadOnly }
+    let pairs: Vec<(str, str)> = [
+        (old.first_name.clone() ?? "", new.first_name.clone() ?? ""), (old.last_name.clone() ?? "", new.last_name.clone() ?? ""), (old.email.clone() ?? "", new.email.clone() ?? ""),
+    ]
+    if !pairs.any({ pair => pair.0 != pair.1 }) { return .None }
+    if !is_open { fail phenotype.echo.Unwritten.ReadOnly }
+    // The next reading would bring the old value back.
+    if pairs.any({ pair => pair.0 != pair.1 && pair.1.is_empty() }) { fail refused("the bridge cannot take a name or an address away") }
+    let c = cross(store.component, plan.realm)?
+    defer c.leave()
+    let own = c.find(old.username ?? "")? ?? fail refused("the user is gone from the directory")
+    let path = path_of(own.id)?
+    let token = graft.weave.new_token()?
+    marrow.kin.doubt(plan.realm_id, old.id ?? "", token)?
+    let answer = c.ask(.Put, path, [("Content-Type", "application/json")], with_fields(own, new))?
+    if answer.status != 200 && answer.status != 204 { fail refused("the bridge answered a change with status ${answer.status}") }
+    .Some(phenotype.echo.Root { user_id: old.id.clone() ?? "", store_id: store.component.id.clone() ?? "", token, directory_id: own.id.clone(), dn: "" })
+}
+
+/// Makes somebody new in the directory. If the bridge does not want them, they are a user of our own, as in Keycloak.
+priv fn enrol(plan: phenotype.plan.Plan, store: marrow.kin.Store, own: phenotype.echo.Figure) -> Option<phenotype.echo.Root> needs { Tools } fails { sql.Error, graft.store.Misfit, phenotype.echo.Unwritten } {
+    let name = own.user.username.clone() ?? ""
+    let c = cross(store.component, plan.realm)?
+    defer c.leave()
+    let answer = c.ask(.Post, "/scim/v2/Users", [("Content-Type", "application/json")], as_new(own.user))?
+    if answer.status != 201 {
+        log(plan, store, "a bridge did not take a new user, who is one of our own now", name, "status ${answer.status}")
+        return .None
+    }
+    // From here on they go away again if anything fails.
+    let id = made_id(answer.body)
+    errdefer withdraw(plan, store, mut c, id)
+    let made = c.find(name)? ?? fail refused("the bridge took a new user and does not find them")
+    let groups = [marrow.kin.Link { id: group.clone(), is_own: true } for group in groups_of(plan.realm_id, made.groups)?]
+    .Some(phenotype.echo.Root { user_id: own.user.id.clone() ?? "", store_id: store.component.id.clone() ?? "", token: 0, directory_id: made.id.clone(), dn: "", is_new: true, groups })
+}
+
+/// The id that the bridge gave a new user, or an empty text.
+priv fn made_id(body: [u8]) -> str {
+    let .Ok(all) = try std.json.Value.parse_bytes(body) else { return "" }
+    text_in(all, "id") ?? ""
+}
+
+/// Takes somebody out of the directory. Whoever is gone there already is no failure.
+priv fn expel(plan: phenotype.plan.Plan, store: marrow.kin.Store, name: str) needs { Tools } fails { graft.store.Misfit, phenotype.echo.Unwritten } {
+    let c = cross(store.component, plan.realm)?
+    defer c.leave()
+    let own = c.find(name)? ?? return
+    let answer = c.ask(.Delete, path_of(own.id)?, [], "")?
+    if answer.status != 204 { fail refused("the bridge answered a deletion with status ${answer.status}") }
+}
+
+/// Takes a new user away again whom nobody got to use. If that fails, the log says who is left.
+priv fn withdraw(plan: phenotype.plan.Plan, store: marrow.kin.Store, mut c: Crossing, id: str) needs { Tools } {
+    let why: str = try {
+        let answer = c.ask(.Delete, path_of(id)?, [], "")?
+        if answer.status == 204 { return }
+        "status ${answer.status}"
+    } catch {
+        graft.store.Misfit { why, .. } => why
+        phenotype.echo.Unwritten.Refused { why } | phenotype.echo.Unwritten.BadPassword { why } => why
+        phenotype.echo.Unwritten.ReadOnly | phenotype.echo.Unwritten.Taken => "it may not write"
+    }
+    log_left(plan, store, id, why)
+}
+
+priv fn log_left(plan: phenotype.plan.Plan, store: marrow.kin.Store, id: str, why: str) needs { std.Log } {
+    std.Log.error("a user who was not created is left behind a bridge", [.Str("hemlock.realm_id", plan.realm_id), .Str("hemlock.store", store.component.name ?? ""), .Str("scim.id", id), .Str("error.message", why)])
+}
+
+/// [[withdraw]] after the transaction of the new user failed.
+fn uproot_in(plan: phenotype.plan.Plan, store: marrow.kin.Store, root: phenotype.echo.Root) needs { Tools } {
+    let c = cross(store.component, plan.realm) catch { graft.store.Misfit { why, .. } => { log_left(plan, store, root.directory_id, why); return } }
+    defer c.leave()
+    withdraw(plan, store, mut c, root.directory_id)
+}
