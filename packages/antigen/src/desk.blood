@@ -318,10 +318,31 @@ priv fn known_by(stay: hilum.Stay, volume: antigen.Volume, ring: stem.key.Ring, 
     // A login through a provider that is gone does not count any more.
     if session.notes.get_cloned("identity_provider") is .Some(alias) { if marrow.broker.find_by_alias(realm_id, alias)?.is_none() { return .None } }
     if session.user_id != id.user_id || session.state != .LoggedIn { return .None }
-    let .Some(user) = phenotype.kin.find(volume.profile, session.user_id, now)? else { return .None }
+    let user = if session.transient_user is .Some(guest) {
+        if !volume.transient_users || guest.session_id != session.id || !guest.owns(id.user_id) { return .None }
+        guest.profile.clone()
+    } else {
+        if volume.transient_users && session.user_id.starts_with("lightweight-") { return .None }
+        phenotype.kin.find(volume.profile, session.user_id, now)? ?? return .None
+    }
     if !(user.enabled ?? false) || id.issued_at < (user.not_before ?? 0).to_i64() { return .None }
     let clients = [own.client_id.clone() for own in marrow.session.clients(session)?]
     .Some(antigen.passage.Known { session, user, clients })
+}
+
+/// A logout with a refresh token may also come from the signed-in browser.
+pub fn expire_matching(stay: hilum.Stay, session: plasma.UserSession, now: i64, move reply: aorta.Reply) -> aorta.Reply
+    needs { sql.Db, hilum.Memory, std.Log, std.sys.Clock, std.sys.Random } fails { aorta.Fault }
+{
+    let crumbs = stay.crumbs()
+    let .Some(cookie) = crumbs.get(.Identity) else { return move reply }
+    let ring = ring_of(stay)?
+    defer ring.release()
+    let .Some(id) = antigen.identity.open(ring, stay.issuer(), cookie, now) else { return move reply }
+    if id.session_id != session.id || id.user_id != session.user_id { return move reply }
+    crumbs.expire(.Identity)
+    crumbs.expire(.Session)
+    (move reply).with_crumbs(crumbs)
 }
 
 /// A bearer token alone cannot sign the browser in to the account console.
@@ -758,7 +779,7 @@ priv fn Desk.settle(d: Desk, t: Tray, p: antigen.passage.Passage, user: plasma.U
         let event = t.event.clone()
         event.session = .Some(session.clone())
         event.detail("code_id", session.id)
-        if p.has_agreed { antigen.Protocol.agree(stay, tx, p.tab, p.client, user.id ?? "", d.now)? }
+        if p.has_agreed { antigen.Protocol.agree(stay, tx, p.tab, p.client, mut session, d.now)? }
         let reply = antigen.Protocol.welcome(stay, tx, p.tab, p.client, session, mut event, d.now)?
         for own in t.events { write(mut diary, stay, own) }
         write(mut diary, stay, event)
@@ -783,13 +804,13 @@ priv fn Desk.enter(d: Desk, p: antigen.passage.Passage, user: plasma.User, is_re
             .Others => {}
         }
     }
-    let session = d.session_of(p, user, is_remembered)?
-    antigen.guard.forgive(p, user.id ?? "")?
+    let .Some(session) = d.session_of(p, user, is_remembered)? else { return .None }
+    if session.transient_user.is_none() { antigen.guard.forgive(p, user.id ?? "")? }
     .Some((session, is_last))
 }
 
 /// The session of the user: the one that the browser has, or a new one with a new id.
-priv fn Desk.session_of(d: Desk, p: antigen.passage.Passage, user: plasma.User, is_remembered: bool) -> plasma.UserSession needs { sql.Db, std.sys.Random } fails { sql.Error, clot.Error } {
+priv fn Desk.session_of(d: Desk, p: antigen.passage.Passage, user: plasma.User, is_remembered: bool) -> Option<plasma.UserSession> needs { sql.Db, std.sys.Random } fails { sql.Error, clot.Error } {
     let notes = p.tab.state.user_session_notes.clone()
     // An earlier login is as old as it was, and one at a provider as old as the provider says.
     if p.note(antigen.passage.SSO_AUTH).is_none() { notes.insert("AUTH_TIME", p.note(antigen.guest.AUTH_TIME) ?? "${d.now / 1_000}") }
@@ -802,23 +823,27 @@ priv fn Desk.session_of(d: Desk, p: antigen.passage.Passage, user: plasma.User, 
                 session.broker_user_id = .Some(person)
                 session.broker_session_id = p.note(antigen.guest.SESSION)
             }
-            if marrow.session.save(mut session)? { return session }
+            if marrow.session.save(mut session)? { return .Some(move session) }
             let life = marrow.session.Lifetimes { limits: d.stay.realm().session_limits(), now: d.now }
-            // Somebody logged out in the meantime. This login is a new one.
-            let .Some(again) = marrow.session.find(session.realm_id, session.id, false, life)? else { break }
+            // A stored user may log in again. A guest ended with the old session.
+            let .Some(again) = marrow.session.find(session.realm_id, session.id, false, life)? else {
+                if old.transient_user.is_some() { return .None }
+                break
+            }
             session = again
         }
     }
     let session = d.new_session(p, user, is_remembered, move notes)?
     marrow.session.create(session)?
-    session
+    .Some(move session)
 }
 
 /// A session with a new id, which nobody has stored yet.
 fn Desk.new_session(d: Desk, p: antigen.passage.Passage, user: plasma.User, is_remembered: bool, move notes: std.BTreeMap<str, str>) -> plasma.UserSession needs { std.sys.Random } fails { clot.Error } {
     if d.stay.visit.header("User-Agent") is .Some(agent) { antigen.device.remember(mut notes, agent) }
     plasma.UserSession {
-        id: clot.random_uuid()?, realm_id: p.tab.realm_id.clone(), user_id: user.id.clone() ?? "",
+        id: if p.tab.state.transient_user is .Some(guest) { guest.session_id.clone() } else { clot.random_uuid()? },
+        transient_user: p.tab.state.transient_user.clone(), realm_id: p.tab.realm_id.clone(), user_id: user.id.clone() ?? "",
         login_username: p.note(antigen.passage.ATTEMPTED_USERNAME) ?? user.username.clone() ?? "", ip_address: d.request.address.clone(),
         auth_method: p.tab.state.protocol.clone() ?? "", remember_me: is_remembered, started_at: d.now, last_seen_at: d.now, notes,
         broker_session_id: p.note(antigen.guest.SESSION), broker_user_id: p.note(antigen.guest.PERSON),
