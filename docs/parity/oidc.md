@@ -27,7 +27,7 @@ The implicit flow has no grant type. It is a response type with the client switc
 | OIDC-TX-02 | `delegation` | Exchange with an `actor_token`; adds the `act` claim; uses the `user-delegation` and `client-delegation` scope types | `services/src/main/java/org/keycloak/protocol/oidc/tokenexchange/TokenExchangeDelegationProviderFactory.java` | preview | vein | done |
 | OIDC-TX-03 | `default` (version 1) | Internal and external tokens, SAML assertions and impersonation; permissions come from fine-grained permissions v1 | `services/src/main/java/org/keycloak/protocol/oidc/tokenexchange/V1TokenExchangeProviderFactory.java` | preview | vein | done |
 
-The `legacy exchange` comparison covers OIDC-TX-03, including expired subjects and transient and offline sessions. `legacy exchange attaches offline clients` checks the session on SQLite and PostgreSQL.
+The `legacy exchange` comparison covers OIDC-TX-03, including expired subjects and transient and offline sessions. `legacy exchange into a directory` covers external tokens in a realm with a writable LDAP directory. `legacy exchange attaches offline clients` checks the session on SQLite and PostgreSQL.
 
 In Keycloak 26.8.4, `PreAuthorizedCodeGrantType` checks a transaction code
 only if the offer has one. `CredentialOfferState` exposes `getTxCode()` but
