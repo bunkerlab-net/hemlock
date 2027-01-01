@@ -189,7 +189,7 @@ No wait on a database socket lasts longer than `HEMLOCK_DB_READ_TIMEOUT_MS`, 10 
 
 Logs go to stderr. `HEMLOCK_LOG_FORMAT` chooses the format: `ecs` writes one Elastic Common Schema JSON object per line and is the default, and `pretty` writes plain text for people. The category of a line is the package that answers the request, such as `vein`, and administrators can set a level for each.
 
-Metrics use the Prometheus text format. Route labels are route patterns, never raw paths, so callers cannot create new series.
+`/metrics` serves OpenMetrics 1.0.0 by default and Prometheus 0.0.4 when `Accept` includes `text/plain`. Route labels are route patterns, never raw paths, so callers cannot create new series.
 
 With `HEMLOCK_TRACING_ENABLED=true`, each request that a package answers gets a span, and so does each of its database calls and each call to another server. `HEMLOCK_TRACING_ENDPOINT` names the collector, by default `http://localhost:4317`, and stops the start if traces are off. `pulse` keeps the spans, and `cannula` sends them to an OpenTelemetry collector from a task of its own. A request never waits for the collector. At most 2048 spans wait, and `/metrics` counts the ones that were lost.
 

@@ -15,7 +15,7 @@ Two ways to use users from elsewhere. An identity provider sends the user to ano
 | FED-IDP-06 | `kubernetes` | Trust for Kubernetes service account tokens as client assertions; not a login | `services/src/main/java/org/keycloak/broker/kubernetes/KubernetesIdentityProviderFactory.java` | default | graft | done |
 | FED-IDP-07 | `spiffe` | Trust for SPIFFE JWT-SVIDs as client assertions; not a login | `services/src/main/java/org/keycloak/broker/spiffe/SpiffeIdentityProviderFactory.java` | preview | graft | done |
 | FED-IDP-08 | `jwt-authorization-grant` | Trust for assertions in the JWT bearer grant; not a login | `services/src/main/java/org/keycloak/broker/jwtauthorizationgrant/JWTAuthorizationGrantIdentityProviderFactory.java` | default | graft | done |
-| FED-IDP-09 | `default-trust` | Trust material (JWKS URL, key or X.509 certificates) that others refer to | `services/src/main/java/org/keycloak/broker/trust/DefaultTrustIdentityProviderFactory.java` | preview | graft | missing |
+| FED-IDP-09 | `default-trust` | Supplies trust material when `oid4vc-vci`, `oid4vc-vp` or `client-auth-abca` is on. See the `credential issuer` comparison and `serum/src/broker_tests.blood`. | `services/src/main/java/org/keycloak/broker/trust/DefaultTrustIdentityProviderFactory.java` | preview | graft | done |
 
 ## Social providers
 
@@ -64,7 +64,7 @@ Two ways to use users from elsewhere. An identity provider sends the user to ano
 | FED-CFG-22 | OID4VP: `dcqlQuery`, `responseMode`, `walletScheme`, `principalAttribute`, `trustMaterialIdps`, `trustedIssuerJwks` | The `wallet presentation` comparison uses both response modes, inline keys and a trust provider. The console preserves the query and key set as JSON text. | `services/src/main/java/org/keycloak/broker/oid4vp/OID4VPIdentityProviderConfig.java` | experimental | graft | done |
 | FED-CFG-23 | Kubernetes: `issuer`, `issuerDiscoveryUrl` | Cluster issuer | `services/src/main/java/org/keycloak/broker/kubernetes/KubernetesIdentityProviderConfig.java` | default | graft | done |
 | FED-CFG-24 | SPIFFE: `trustDomain`, `bundleEndpoint` | Trust domain | `services/src/main/java/org/keycloak/broker/spiffe/SpiffeIdentityProviderConfig.java` | preview | graft | done |
-| FED-CFG-25 | Trust material: `useX509`, `trustedCertificates`, `requiredExtendedKeyUsages`, JWKS URL or public key | `default-trust` requires `oid4vc-vci`, `oid4vc-vp` or `client-auth-abca`. Wallet and attestation comparisons use a public key. `vein/src/presentation_trust_tests.blood` checks certificate chains and issuer selection. Remote key rotation and extended key usage haven't been compared live. | `services/src/main/java/org/keycloak/broker/trust/DefaultTrustIdentityProviderConfig.java` | preview | graft | partial |
+| FED-CFG-25 | Trust material: `useX509`, `trustedCertificates`, `requiredExtendedKeyUsages`, JWKS URL or public key | The `credential issuer` comparison checks local and remote keys and certificate chains. `vein/src/presentation_trust_tests.blood` checks the issuer and required extended key usage. | `services/src/main/java/org/keycloak/broker/trust/DefaultTrustIdentityProviderConfig.java` | preview | graft | done |
 
 
 | ID | Feature | Does | Java source | Level | Package | Status |
@@ -118,7 +118,7 @@ Two ways to use users from elsewhere. An identity provider sends the user to ano
 | FED-UST-01 | `ldap` | LDAP v3 directories, Active Directory included | `federation/ldap/src/main/java/org/keycloak/storage/ldap/LDAPStorageProviderFactory.java` | default | graft | done |
 | FED-UST-02 | `kerberos` | Kerberos tickets without a directory | `federation/kerberos/src/main/java/org/keycloak/federation/kerberos/KerberosFederationProviderFactory.java` | default | graft | done |
 | FED-UST-03 | `sssd` | Users of the host's SSSD, over D-Bus and PAM | `federation/sssd/src/main/java/org/keycloak/federation/sssd/SSSDFederationProviderFactory.java` | default | graft | n/a |
-| FED-UST-04 | `ipatuura` | Users of an IPA-Tuura bridge, over SCIM | `federation/ipatuura/src/main/java/org/keycloak/ipatuura_user_spi/IpatuuraUserStorageProviderFactory.java` | experimental | graft | missing |
+| FED-UST-04 | `ipatuura` | Needs a user store that checks the bridge settings, finds, creates and removes users over SCIM, and delegates password and Kerberos checks to IPA-Tuura. Hemlock's SCIM API serves requests instead of making them. | `federation/ipatuura/src/main/java/org/keycloak/ipatuura_user_spi/IpatuuraUserStorageProviderFactory.java` | experimental | graft | missing |
 
 
 | ID | Feature | Does | Java source | Level | Package | Status |

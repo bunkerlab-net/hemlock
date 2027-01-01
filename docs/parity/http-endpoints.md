@@ -848,9 +848,9 @@ Quarkus adds these routes, so they have no JAX-RS annotation. They answer on por
 | HTTP-MGMT-03 | GET | `/health/live` | Liveness checks | `quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/configuration/mappers/HealthPropertyMappers.java` | disabled | heart | done |
 | HTTP-MGMT-04 | GET | `/health/ready` | Readiness: bootstrap done, database connections healthy, cluster healthy | `quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/services/health/KeycloakReadyHealthCheck.java` | disabled | heart | done |
 | HTTP-MGMT-05 | GET | `/health/started` | Startup checks | `quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/configuration/mappers/HealthPropertyMappers.java` | disabled | heart | done |
-| HTTP-MGMT-06 | GET | `/metrics` | Metrics in Prometheus or OpenMetrics text; needs `metrics-enabled` | `quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/configuration/mappers/MetricsPropertyMappers.java` | disabled | pulse | missing |
+| HTTP-MGMT-06 | GET | `/metrics` | With `metrics-enabled`, serves OpenMetrics by default or Prometheus for `text/plain`. See the `LDAP metrics` comparison and `heart/src/circulation_tests.blood`. | `quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/configuration/mappers/MetricsPropertyMappers.java` | disabled | pulse | done |
 | HTTP-MGMT-07 | GET | `/openapi` | OpenAPI document of the v2 admin API, in Hemlock of the whole API; needs `openapi-enabled` | `quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/KeycloakRecorder.java` | experimental | heart | done |
-| HTTP-MGMT-08 | GET | `/openapi/ui` | Swagger UI, in Hemlock Scalar; needs `openapi-ui-enabled` | `quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/KeycloakRecorder.java` | experimental | heart | missing |
+| HTTP-MGMT-08 | GET | `/openapi/ui` | Scalar renders the API reference with `openapi-ui-enabled`. `heart/src/circulation_tests.blood` checks that both the script and the document come from this server. | `quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/KeycloakRecorder.java` | experimental | heart | done |
 
 ## Rules for every request
 
