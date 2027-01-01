@@ -21,6 +21,8 @@ pub struct Transplant {
     pub is_rehearsal: bool = false,
     pub with_sessions: bool = true,
     pub with_events: bool = true,
+    /// How long to wait after telling the servers, in milliseconds.
+    pub notice_ms: i64 = marrow.transplant.NOTICE_MS,
 }
 
 /// What is in our own database before a copy.
@@ -54,7 +56,7 @@ priv struct Tally { users: i64 = 0, guests: i64 = 0, online: i64 = 0, offline: i
 priv fn label(name: str) -> [std.log.Field; 1] { [.Str("keycloak.realm.name", name)] }
 
 /// Copies realms. Nothing changes here unless every realm may be replaced.
-pub fn migrate(order: Transplant, bed: Bed, setup: marrow.Setup = marrow.Setup {}) needs { sql.Db, donor.Origin, aorta.Genome, antigen.Hemostat, std.sys.Clock, std.sys.Random, std.Log } fails { Contaminated, sql.Error } {
+pub fn migrate(order: Transplant, bed: Bed, setup: marrow.Setup = marrow.Setup {}) needs { std.tasks.Tasks, sql.Db, donor.Origin, aorta.Genome, antigen.Hemostat, std.sys.Clock, std.sys.Random, std.Log } fails { Contaminated, sql.Error } {
     try {
         let found = donor.examine()?
         if !found.foreign.is_empty() { std.Log.warn("these tables do not belong to Keycloak itself and stay behind: ${std.text.join(found.foreign, ", ")}") }
@@ -63,8 +65,10 @@ pub fn migrate(order: Transplant, bed: Bed, setup: marrow.Setup = marrow.Setup {
         for name in order.only { if !all.any({ own => own.name == name }) { fail spoiled("Keycloak has no realm '$name'") } }
         let wanted = [own.clone() for own in all if order.only.is_empty() || order.only.contains(own.name)]
         let refusals: Vec<str> = []
+        let old = std.BTreeMap.new<str, Vec<str>>()
         for own in wanted {
             let judgement = weigh(own, bed)?
+            old.insert(own.id.clone(), judgement.old.clone())
             if judgement.reasons.is_empty() { continue }
             let why = "the realm '${own.name}': ${std.text.join(judgement.reasons, "; ")}"
             if order.override { std.Log.warn("replaces $why", label(own.name)) } else { refusals.push(why) }
@@ -75,7 +79,7 @@ pub fn migrate(order: Transplant, bed: Bed, setup: marrow.Setup = marrow.Setup {
             std.Log.warn(text)
         }
         if order.only.is_empty() && !(bed is .Bare) { tell_of_orphans(all)? }
-        for own in wanted { treat(own, order, bed, setup)? }
+        for own in wanted { treat(own, order, bed, setup, old.get_cloned(own.id) ?? [])? }
     } catch {
         donor.Unsuited { message } => fail spoiled(message),
         problem => fail problem,
@@ -227,10 +231,20 @@ priv fn ordered(value: std.json.Value) -> str {
 // The copy
 
 /// Copies or checks one realm, and says in words why that did not work.
-priv fn treat(own: donor.Realm, order: Transplant, bed: Bed, setup: marrow.Setup) needs { sql.Db, donor.Origin, aorta.Genome, antigen.Hemostat, std.sys.Clock, std.sys.Random, std.Log } fails { Contaminated, sql.Error, donor.Unsuited } {
+/// `old` are the realms here that it replaces.
+priv fn treat(own: donor.Realm, order: Transplant, bed: Bed, setup: marrow.Setup, old: Vec<str>) needs { std.tasks.Tasks, sql.Db, donor.Origin, aorta.Genome, antigen.Hemostat, std.sys.Clock, std.sys.Random, std.Log } fails { Contaminated, sql.Error, donor.Unsuited } {
     let failed = "The realm '${own.name}' was not copied"
     try {
-        if order.is_rehearsal { check_only(own, order, bed)? } else { copy(own, order, bed, setup)? }
+        if order.is_rehearsal { check_only(own, order, bed)? } else if old.is_empty() || bed is .Fresh { copy(own, order, bed, setup, { => false })? } else {
+            let hold = Hold.take(old)?
+            defer hold.close()
+            scope {
+                let keeping = fork { hold.keep() }
+                defer { hold.stop(); keeping.join_ok() }
+                std.sys.Clock.sleep(std.time.millis(order.notice_ms))
+                copy(own, order, bed, setup, { => hold.is_lost.load(.Acquire) })?
+            }
+        }
     } catch {
         Refusal.Thrown(fault) => fail spoiled("$failed: ${why(Refusal.Thrown(fault.clone()))}"),
         Refusal.Told { status, body } => fail spoiled("$failed: ${why(Refusal.Told { status, body: body.clone() })}"),
@@ -240,6 +254,64 @@ priv fn treat(own: donor.Realm, order: Transplant, bed: Bed, setup: marrow.Setup
             | clot.Error.Undecryptable | clot.Error.Unsupported { .. } | clot.Error.BadCredential { .. } => fail spoiled("$failed: a key in it cannot be read, or the system has no random numbers"),
         problem => fail problem,
     }
+}
+
+/// The leases of a copy. Servers refuse requests in the realms that it replaces, and none removes old sessions meanwhile.
+/// If the command is killed, they end soon.
+priv struct Hold { leases: Vec<marrow.lease.Lease>, is_over: std.sync.Atomic<bool>, is_lost: std.sync.Atomic<bool>, woken: std.sync.WaitFlag }
+
+priv const HOLD_MS: i64 = 20_000
+/// Nobody can renew a lease in SQLite while the copy writes, so it is long there.
+priv const FILE_HOLD_MS: i64 = 3_600_000
+
+priv fn Hold.take(old: Vec<str>) -> Hold needs { sql.Db, std.sys.Clock, std.sys.Random } fails { Contaminated, sql.Error, std.os.Errno } {
+    let names = [marrow.realm.leaving(id) for id in old]
+    let (holder, ttl) = if sql.Db.dialect() is .Postgres {
+        for id in old { names.push("workflows:$id") }
+        names.push(marrow.sweep.JOB.clone())
+        (plasma.new_id()?, HOLD_MS)
+    } else { ("migrate", FILE_HOLD_MS) }
+    let leases: Vec<marrow.lease.Lease> = []
+    let limit = wall_ms() + 3 * HOLD_MS
+    for name in names {
+        loop {
+            if marrow.lease.acquire(name, holder, ttl)? is .Some(lease) { leases.push(lease); break }
+            if wall_ms() > limit { fail spoiled("Another copy of this realm is going on, or a job of a server takes long. Try again later") }
+            // Those that it has must not end meanwhile.
+            for lease in leases { marrow.lease.renew(lease, ttl) catch { marrow.lease.Lost {} => fail sql.Error.Busy, problem => fail problem } }
+            std.sys.Clock.sleep(std.time.millis(500))
+        }
+    }
+    Hold { leases: move leases, is_over: std.sync.Atomic.new(false), is_lost: std.sync.Atomic.new(false), woken: std.sync.WaitFlag.new() }
+}
+
+/// Renews the leases until [[Hold.stop]].
+priv fn Hold.keep(h: Hold) needs { sql.Db } {
+    if sql.Db.dialect() is .Sqlite { return () }
+    loop {
+        let _ = h.woken.wait_timeout(HOLD_MS.to_u64() / 4 * 1_000_000)
+        if h.is_over.load(.Acquire) { return () }
+        // Whatever is wrong with the database shows in the copy too.
+        let renewed: Option<()> = try h.renew()
+        if renewed.is_none() { h.is_lost.store(true, .Release); return () }
+    }
+}
+
+priv fn Hold.renew(h: Hold) needs { sql.Db } fails { sql.Error, marrow.lease.Lost } { for lease in h.leases { marrow.lease.renew(lease, HOLD_MS)? } }
+
+priv fn Hold.stop(h: Hold) {
+    h.is_over.store(true, .Release)
+    h.woken.notify_all()
+}
+
+/// Opens the realms again.
+priv fn Hold.close(move h: Hold) needs { sql.Db, std.Log } {
+    for lease in h.leases { marrow.lease.release(lease) catch { problem => {
+        let reason = "$problem"
+        std.Log.warn("the realm stays closed for some seconds", [.Str("error.type", reason)])
+    } } }
+    let Hold { woken, .. } = move h
+    std.sync.WaitFlag.close(move woken)
 }
 
 /// Reads and checks a realm, and tells what a copy would do.
@@ -276,7 +348,7 @@ priv fn check_only(own: donor.Realm, order: Transplant, bed: Bed) needs { sql.Db
     std.Log.info("checked in ${span_since(begin)}, and nothing was written. The realm $end: ${tally.text()}", label(own.name))
 }
 
-priv fn copy(own: donor.Realm, order: Transplant, bed: Bed, setup: marrow.Setup) needs { sql.Db, donor.Origin, aorta.Genome, antigen.Hemostat, std.sys.Clock, std.sys.Random, std.Log }
+priv fn copy(own: donor.Realm, order: Transplant, bed: Bed, setup: marrow.Setup, is_lost: || -> bool) needs { sql.Db, donor.Origin, aorta.Genome, antigen.Hemostat, std.sys.Clock, std.sys.Random, std.Log }
     fails { Contaminated, sql.Error, donor.Unsuited, Refusal, clot.Error, std.os.Errno, stem.Refused }
 {
     let begin = wall_ms()
@@ -297,6 +369,7 @@ priv fn copy(own: donor.Realm, order: Transplant, bed: Bed, setup: marrow.Setup)
             if !judgement.old.is_empty() { std.Log.info("removes what was here", label(own.name)) }
             for id in judgement.old {
                 if order.with_sessions { marrow.transplant.remember_sessions(id)? }
+                marrow.transplant.remember_use(id)?
                 // The master realm keeps its client for the realm, and with it the rights of administrators.
                 let _ = marrow.realm.delete(id)?
             }
@@ -308,6 +381,7 @@ priv fn copy(own: donor.Realm, order: Transplant, bed: Bed, setup: marrow.Setup)
                 if users.is_empty() { break }
                 after = users[users.len() - 1].username.clone() ?? ""
                 ready_users(intake.whole, mut users, mut settlement.notes)?
+                keep_used(mut users)?
                 settlement.add(users)?
                 // The database of Keycloak has no two users with one name or address, and ours refuses them too.
                 settlement.names = std.BTreeSet.new()
@@ -324,15 +398,19 @@ priv fn copy(own: donor.Realm, order: Transplant, bed: Bed, setup: marrow.Setup)
                 after = guests[guests.len() - 1].id.clone() ?? ""
                 let users = task.welcome(intake.whole, guests, mut tally)
                 ready_users(intake.whole, mut users, mut settlement.notes)?
+                keep_used(mut users)?
                 settlement.add(users)?
                 task.bring(users, .Some(judgement.known_until), mut tally)?
             }
             tally.notes.append_move(finish_in(move settlement, intake, .None)?)
             if own.name == stem.MASTER { stem.hand_over_all()? }
             task.finish(.Some(judgement.known_until), mut tally)?
-            marrow.transplant.forget_sessions()?
+            marrow.transplant.settle_failures(own.id)?
+            marrow.transplant.forget()?
+            marrow.realm.take_place(own.id)?
             patron.settle()?
             memorize(own.id, std.num.max(taken_at, tally.newest), order, judgement.known_until)?
+            if is_lost() { fail spoiled("The realm '${own.name}' was not copied, because the database took too long. It is as it was. Run the command again") }
             tally
         }
     })?
@@ -434,17 +512,20 @@ priv fn Task.bring_sessions(t: Task, users: [str], known_until: Option<i64>, mut
     loop {
         let page = donor.sessions(t.realm.id, users, t.names, mut mark, CROWD.to_i64())?
         if page.is_empty() { return }
-        let there = if known_until.is_some() { marrow.transplant.survivors([own.session.id.clone() for own in page])? } else { std.BTreeSet.new<str>() }
+        let there = if known_until.is_some() { marrow.transplant.survivors([own.session.id.clone() for own in page])? } else { std.BTreeMap.new<str, std.BTreeMap<str, str>>() }
         let (sessions, visits): (Vec<plasma.UserSession>, Vec<plasma.ClientSession>) = ([], [])
         for own in move page {
             let session = own.session
             if t.life.has_ended(session) { tally.expired += 1; continue }
             // It was here before, and somebody has ended it since.
             let was_here = session.started_at <= (known_until ?? 0)
-            if was_here && !there.contains(marrow.transplant.survivor(session.id, session.offline)) { tally.ended += 1; continue }
+            if was_here && there.get_view(marrow.transplant.survivor(session.id, session.offline)).is_none() { tally.ended += 1; continue }
             for visit in own.visits {
-                if visit.started_at <= (known_until ?? 0) && !there.contains(marrow.transplant.survivor(session.id, session.offline, visit.client_id)) { continue }
+                let known = there.get_cloned(marrow.transplant.survivor(session.id, session.offline, visit.client_id))
+                if visit.started_at <= (known_until ?? 0) && known.is_none() { continue }
                 let next = visit.clone()
+                // A refresh token that was used here must not work again.
+                if known is .Some(notes) { vein.rotation.keep_uses(notes, mut next.notes) }
                 next.id = plasma.new_id()?
                 tally.newest = std.num.max(tally.newest, next.started_at)
                 visits.push(move next)
@@ -484,6 +565,32 @@ priv fn Task.finish(t: Task, known_until: Option<i64>, mut tally: Tally) needs {
     }
     tally.rows.push(("tokens that were taken back, of any realm", count))
 }
+
+/// Keeps the counters of devices and the used recovery codes of credentials that were here and were used here since.
+priv fn keep_used(mut users: Vec<plasma.User>) needs { sql.Db } fails { sql.Error } {
+    let ids: Vec<str> = []
+    for user in users { for own in user.credentials ?? [] { if own.type != .Some("password") { ids.push(own.id.clone() ?? "") } } }
+    let known = std.BTreeMap.new<str, marrow.transplant.Used>()
+    for own in move marrow.transplant.used(ids)? { known.insert(own.id.clone(), own) }
+    if known.is_empty() { return () }
+    for user in mut users {
+        let list = user.credentials.take() ?? []
+        for own in mut list {
+            let .Some(used) = known.get_cloned(own.id ?? "") else { continue }
+            if is_used_further(used.credential_data, own.credential_data ?? "") { own.credential_data = .Some(used.credential_data.clone()); own.secret_data = .Some(used.secret_data.clone()) }
+        }
+        user.credentials = .Some(move list)
+    }
+}
+
+/// Whether a credential has counted further, or has fewer codes left, in `here` than in `there`.
+fn is_used_further(here: str, there: str) -> bool {
+    let own = std.json.Value.parse(here) catch { std.json.Bad { .. } => return false }
+    let other = std.json.Value.parse(there) catch { std.json.Bad { .. } => return false }
+    count_in(own, "counter") > count_in(other, "counter") || count_in(other, "remainingCodes") > count_in(own, "remainingCodes")
+}
+
+priv fn count_in(data: std.json.Value, name: str) -> i64 { if data.get_view(name) is .Some(value) { value.as_i64() ?? 0 } else { 0 } }
 
 /// The summary for an administrator.
 priv fn Tally.text(t: Tally) -> str {
