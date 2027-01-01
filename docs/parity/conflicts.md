@@ -315,8 +315,8 @@ Evidence: a normal Keycloak upgrade keeps the database. Keycloak has 75 entities
 
 Options:
 
-1. Own schema, and move with an export and import. Users must log in again.
-2. Own schema, with a tool that reads a Keycloak PostgreSQL database and copies everything.
+1. Own schema, and move with an export and import. Users must log in again. `hemlock import` does it.
+2. Own schema, with a tool that reads a Keycloak PostgreSQL database and copies everything. `hemlock migrate` does it, with sessions, events and lockouts.
 3. Use Keycloak's table names and columns, so that Hemlock can start on an existing database. This limits our design.
 
 ### CONF-21 Infinispan and multi-site

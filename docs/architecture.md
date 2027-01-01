@@ -242,7 +242,7 @@ There is one binary and one image, `hemlock`. It is the server and the admin too
 | `start` | Runs the server. This is the default command of the image | Database |
 | `operator` | Reconciles `Keycloak` and `KeycloakRealmImport` in its namespace | Kubernetes API |
 | `import`, `export` | Reads and writes realm files, with the options of `kc.sh` | Database |
-| `migrate` | Copies realms from the PostgreSQL database of a Keycloak 26.8.4, as often as needed | Both databases |
+| `migrate` | Copies realms from the PostgreSQL database of a Keycloak 26.8.4, as often as needed. Servers refuse requests in a realm while it is being replaced | Both databases |
 | `apply` | Configuration as code: brings a server to the state of the given files, with the options of keycloak-config-cli | Admin API |
 | `bootstrap-admin` | Creates a temporary administrator | Database |
 | `build-password-denylist` | Stores a list of passwords that nobody may use | Database |
