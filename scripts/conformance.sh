@@ -37,6 +37,7 @@ case " $* " in
     *" --only parameterized scopes "* | *" --only=parameterized scopes "*) features=parameterized-scopes ;;
     *" --only delegation "* | *" --only=delegation "*) features=parameterized-scopes,token-exchange-delegation ;;
     *" --only legacy exchange "* | *" --only=legacy exchange "*) features=token-exchange:v1,admin-fine-grained-authz:v1 ;;
+    *" --only older permissions "* | *" --only=older permissions "*) features=admin-fine-grained-authz:v1 ;;
     *" --only resource indicators"* | *" --only=resource indicators"*) features=resource-indicators ;;
     *" --only metadata documents"* | *" --only=metadata documents"*) features=cimd,resource-indicators ;;
     *" --only identity assertions"* | *" --only=identity assertions"*) features=${ASSAY_FEATURES:-identity-assertion-jwt} ;;

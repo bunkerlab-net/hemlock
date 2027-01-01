@@ -48,6 +48,8 @@ pub struct Administrator {
     pub claims: std.json.Value,
     pub request: lymph.Request,
     pub permissions: bool = true,
+    /// Whether the server has the first version of the permissions, and not the second one.
+    pub legacy: bool = false,
     /// Every role that he has now. Without them [[open]] reads them.
     pub roles: Option<Vec<marrow.bearer.Held>> = .None,
     /// The client that he uses, with its id and whether its scope is full. Without it [[open]] reads it.
@@ -74,6 +76,8 @@ pub struct Ward {
     /// only do that for administrators of the realm itself.
     is_guarded: bool,
     is_fine_grained: bool,
+    /// Whether these are permissions of the first version: see [[lymph.legacy]].
+    is_legacy: bool,
     who: lymph.Identity,
     context: std.BTreeMap<str, Vec<str>>,
     guard_id: str = "",
@@ -88,6 +92,9 @@ pub struct Ward {
     missing: Option<std.BTreeMap<str, bool>> = .None,
     /// The resources of the guard by the id of their object, or by the name of the type.
     places: std.BTreeMap<str, u64> = std.BTreeMap.new(),
+    /// For the first version: the permissions that have a policy, by name, and what is known about a resource.
+    old_names: std.BTreeSet<str> = std.BTreeSet.new(),
+    old_grants: std.BTreeMap<str, std.BTreeSet<str>> = std.BTreeMap.new(),
 }
 
 /// Reads who the administrator is. An administrator of another realm than `master` has no rights
@@ -145,8 +152,9 @@ pub fn open(realm: plasma.Realm, admin: Administrator) -> Ward needs { sql.Db } 
         held,
         is_realm_admin,
         management_id,
-        is_guarded: admin.permissions && realm.admin_permissions_enabled == .Some(true),
-        is_fine_grained: admin.permissions && is_same && realm.admin_permissions_enabled == .Some(true),
+        is_legacy: admin.legacy,
+        is_guarded: admin.legacy || (admin.permissions && realm.admin_permissions_enabled == .Some(true)),
+        is_fine_grained: is_same && (admin.legacy || (admin.permissions && realm.admin_permissions_enabled == .Some(true))),
         who,
         context: admin.request.attributes(who, std.BTreeMap.new()),
     }
@@ -220,9 +228,9 @@ fn Ward.load(mut w: Ward) needs { sql.Db } fails { sql.Error } {
     if w.is_loaded { return }
     w.is_loaded = true
     if !w.is_guarded { return }
-    let .Some(id) = marrow.authorization.guard(w.realm_id)? else { return }
+    let id = if w.is_legacy { w.management_id.clone() } else { marrow.authorization.guard(w.realm_id)? ?? return }
     let .Some(chart) = marrow.authorization.chart(w.realm_id, id, .All)? else { return }
-    w.adopt(id, chart)?
+    if w.is_legacy { w.adopt_old(chart)? } else { w.adopt(id, chart)? }
     let groups = marrow.group.memberships(w.realm_id, [w.who.id.clone()])?.get_cloned(w.who.id) ?? []
     for group in groups { let _ = w.direct.insert(group.clone()) }
     for group in marrow.group.nodes(w.realm_id, groups)?.keys_cloned() { let _ = w.above.insert(group.clone()) }
@@ -268,6 +276,7 @@ fn Ward.near(w: Ward, court: lymph.court.Court, lineage: Vec<str>) -> Vec<u64> {
 /// groups that he is in, each with its ancestors, nearest first.
 fn Ward.decide(mut w: Ward, kind: lymph.schema.Kind, object: Option<str>, groups: Vec<Vec<str>>) -> Verdict needs { sql.Db } fails { sql.Error, lymph.Undecided } {
     if !w.is_fine_grained { return Verdict {} }
+    if w.is_legacy { return w.decide_old(kind, object, groups)? }
     w.load()?
     let verdict = Verdict {}
     let .Some(court) = w.guard.take() else { return verdict }
@@ -339,7 +348,9 @@ priv fn gives_to_member(kind: lymph.schema.Kind, rule_scopes: Vec<str>, scope: s
 /// What he may do with these users, in the same order. It takes the same number of queries for one as
 /// for a page of them. A list only needs `view` and `manage`.
 pub fn Ward.users(mut w: Ward, ids: [str], summary: bool = false) -> Vec<UserRights> needs { sql.Db } fails { sql.Error, lymph.Undecided } {
-    w.user_rights(ids, summary, w.by_role())?
+    let found = w.user_rights(ids, summary, w.by_role())?
+    if !summary { w.spare(ids, mut found)? }
+    found
 }
 
 fn Ward.impersonation(mut w: Ward, target: str, granted: bool) -> bool needs { sql.Db } fails { sql.Error, lymph.Undecided } {
@@ -489,7 +500,7 @@ pub fn Ward.clients(mut w: Ward, ids: [str], summary: bool = false) -> Vec<Clien
     let by_role = summary && w.has_role(["manage-clients"])
     for id in ids { found.push(w.client_rights(.Some(id.clone()), ClientAccess { is_internal: internal.contains(id), by_role })?) }
     // Whoever has the secret of a client can act as its service account.
-    let stronger = w.stronger_among([ids[i].clone() for i in 0..ids.len if found[i].manage])?
+    let stronger = w.stronger_among([ids[i].clone() for i in 0..ids.len if found[i].manage || found[i].configure])?
     for i in 0..ids.len { if stronger.contains(ids[i]) { found[i].manage = false; found[i].configure = false } }
     found
 }
@@ -518,7 +529,7 @@ fn Ward.client_rights(mut w: Ward, id: Option<str>, access: ClientAccess = Clien
     ClientRights {
         view: w.has_role(["manage-clients", "view-clients"]) || granted.contains("view"),
         manage: manages,
-        configure: manages,
+        configure: manages || (!access.is_internal && granted.contains("configure")),
         map_roles: granted.contains("map-roles"),
         map_roles_composite: granted.contains("map-roles-composite"),
         map_roles_client_scope: granted.contains("map-roles-client-scope"),
@@ -546,14 +557,18 @@ pub fn Ward.organization(mut w: Ward, id: Option<str>) -> OrganizationRights nee
 }
 
 /// Whether he may see (`view`) or change the authorization settings of a client. Those of the client
-/// with the admin permissions are the realm's own, because they give rights to administrators.
+/// with the admin permissions are the realm's own, because they give rights to administrators. In the first version that
+/// is the client with the admin roles, and no permission gives a right to these settings.
 pub fn Ward.authorization(mut w: Ward, client_id: str) -> OrganizationRights needs { sql.Db } fails { sql.Error, lymph.Undecided } {
+    let views = w.has_role(["manage-authorization", "view-authorization"])
+    let manages = w.has_role(["manage-authorization", "manage-clients"])
+    if w.is_legacy && client_id == w.management_id { return OrganizationRights { view: views, manage: manages && w.is_realm_admin } }
     if marrow.authorization.guard(w.realm_id)? == .Some(client_id.clone()) {
         // A permission on this server can grant any of the rights the administrator lacks.
         return OrganizationRights { view: w.has_role(["manage-realm", "view-realm"]), manage: w.is_realm_admin && w.has_role(["manage-realm"]) }
     }
-    let own = w.client(.Some(client_id.clone()))?
-    OrganizationRights { view: w.has_role(["manage-authorization", "view-authorization"]) || own.view, manage: own.manage || (w.has_role(["manage-authorization", "manage-clients"]) && w.stronger_among([client_id.clone()])?.is_empty()) }
+    let own = if w.is_legacy { ClientRights {} } else { w.client(.Some(client_id.clone()))? }
+    OrganizationRights { view: views || own.view, manage: own.manage || (manages && w.stronger_among([client_id.clone()])?.is_empty()) }
 }
 
 /// Evaluate a proposed request as the selected user, without granting anything to the caller.

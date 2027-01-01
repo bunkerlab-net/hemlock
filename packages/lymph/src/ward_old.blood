@@ -1,0 +1,197 @@
+/// The first version of the fine-grained admin permissions: what [[lymph.legacy]] stores in the client with the admin
+/// roles, as the grants that the rest of the ward works with. Every check of stronger administrators and of roles that
+/// raise somebody comes after them, as for the second version.
+namespace lymph.ward
+
+priv const ALL_USERS: str = "Users"
+priv const NOT_HIM: str = "user-impersonated.permission.users"
+
+priv fn prefix_of(kind: lymph.schema.Kind) -> str {
+    match kind { .Clients => "client.resource.", .Groups => "group.resource.", .Roles => "role.resource.", .Users | .Organizations => "" }
+}
+
+/// Decides with the permissions of this server from now on. Only what the server itself owns counts.
+fn Ward.adopt_old(mut w: Ward, move chart: marrow.authorization.Chart) needs { sql.Db } fails { sql.Error } {
+    for i in 0..chart.holdings.len() { if chart.holdings[i].owner_id == w.management_id { w.places.insert(chart.holdings[i].name.clone(), i) } }
+    let court = lymph.court.open(w.realm_id, w.management_id, chart, w.who.clone(), w.context.clone())?
+    for i in 0..court.chart.rules.len() { if !court.children[i].is_empty() { let _ = w.old_names.insert(court.chart.rules[i].name.clone()) } }
+    w.guard = .Some(move court)
+}
+
+/// The scopes that the person of a court gets for a resource. A permission without a policy, or with one that nobody can
+/// decide, gives none. Neither does a server that lets everything through.
+priv fn scopes_from(mut court: lymph.court.Court, place: u64) -> std.BTreeSet<str> {
+    let found = std.BTreeSet.new<str>()
+    let scopes = court.scopes_of(place)
+    if (try court.judge(lymph.court.Ask { holding: .Some(place), scopes })) is .Ok(finding) {
+        if !finding.said.is_empty() { if finding.grant is .Some(grant) { for scope in grant.scopes { let _ = found.insert(scope.clone()) } } }
+    }
+    found
+}
+
+/// What he gets for a resource.
+priv fn Ward.old_scopes(mut w: Ward, name: str) -> std.BTreeSet<str> needs { sql.Db } fails { sql.Error } {
+    w.load()?
+    if w.old_grants.get_cloned(name) is .Some(known) { return known }
+    let .Some(place) = w.places.get_cloned(name) else { return std.BTreeSet.new() }
+    let .Some(court) = w.guard.take() else { return std.BTreeSet.new() }
+    defer { w.guard = .Some(move court) }
+    let found = scopes_from(mut court, place)
+    w.old_grants.insert(name.clone(), found.clone())
+    found
+}
+
+/// [[Ward.decide]] for the first version. What one scope brings along is among the grants. They only add to the rights by
+/// role, so nobody reads them for somebody whose roles give everything.
+fn Ward.decide_old(mut w: Ward, kind: lymph.schema.Kind, object: Option<str>, groups: Vec<Vec<str>>) -> Verdict needs { sql.Db } fails { sql.Error } {
+    let verdict = Verdict {}
+    let manages_users = w.has_role(["manage-users"])
+    if kind == .Users {
+        if manages_users && w.has_role(["impersonation"]) { return verdict }
+        let all = w.old_scopes(ALL_USERS)?
+        let manages = all.contains("manage")
+        let views = manages || all.contains("view")
+        for lineage in groups {
+            for id in lineage {
+                if manages { break }
+                let own = w.old_scopes("group.resource.$id")?
+                manages = own.contains("manage-members")
+                views = views || manages || own.contains("view-members")
+            }
+        }
+        for (scope, is_given) in [
+            ("view", views), ("manage", manages), ("map-roles", manages || all.contains("map-roles")),
+            ("manage-group-membership", manages || all.contains("manage-group-membership")), ("impersonate", all.contains("impersonate")),
+        ] { if is_given { let _ = verdict.granted.insert(scope.clone()) } }
+        return verdict
+    }
+    let .Some(id) = object else { return verdict }
+    let prefix = prefix_of(kind)
+    if prefix.is_empty() { return verdict }
+    if manages_users && w.has_role(["manage-clients"]) && (kind != .Roles || w.has_role(["manage-realm"])) { return verdict }
+    let own = w.old_scopes("$prefix$id")?
+    match kind {
+        .Groups => {
+            let all = w.old_scopes(ALL_USERS)?
+            let manages = own.contains("manage")
+            let manages_members = own.contains("manage-members") || all.contains("manage")
+            for (scope, is_given) in [
+                ("view", manages || own.contains("view")), ("manage", manages), ("manage-membership", manages || own.contains("manage-membership")),
+                ("view-members", manages_members || own.contains("view-members") || all.contains("view")), ("manage-members", manages_members),
+            ] { if is_given { let _ = verdict.granted.insert(scope.clone()) } }
+        }
+        .Clients | .Roles => {
+            // The permission with the right name has to be there, whatever others say about the scope.
+            let target: lymph.legacy.Target = if kind == .Clients { .Client(id.clone()) } else { .Role(id.clone()) }
+            for scope in own.to_vec_cloned() { if w.old_names.contains(target.policy(scope)) { let _ = verdict.granted.insert(scope.clone()) } }
+            // Nobody manages the client with the admin roles this way, so nobody sees it because of that either.
+            if id != w.management_id {
+                if verdict.granted.contains("manage") { let _ = verdict.granted.insert("configure") }
+                if verdict.granted.contains("configure") { let _ = verdict.granted.insert("view") }
+            }
+        }
+        _ => {}
+    }
+    verdict
+}
+
+/// [[Ward.outlook]] for the first version, which has no permission for a whole type but the one for all users.
+fn Ward.outlook_old(mut w: Ward, kind: lymph.schema.Kind, scope: str) -> Outlook needs { sql.Db } fails { sql.Error } {
+    w.load()?
+    let found = Outlook {}
+    let prefix = prefix_of(kind)
+    if prefix.is_empty() { return found }
+    for name in w.places.keys_cloned() {
+        if !name.starts_with(prefix) { continue }
+        let id = name[prefix.len()..].clone()
+        if w.decide_old(kind, .Some(id.clone()), [])?.granted.contains(scope) { let _ = found.allowed.insert(id) }
+    }
+    found
+}
+
+/// The users whom he sees: all of them, or those in the groups that a permission names. With `direct`, somebody further
+/// down in such a group is left out, although he may open them.
+fn Ward.users_in_sight_old(mut w: Ward, direct: bool) -> marrow.Sight needs { sql.Db } fails { sql.Error } {
+    if w.decide_old(.Users, .None, [])?.granted.contains("view") { return marrow.Sight.all() }
+    let groups = w.outlook_old(.Groups, "view-members")?.allowed.to_vec_cloned()
+    if !direct { groups = marrow.group.with_descendants(w.realm_id, groups)? }
+    marrow.Sight { within: .Some(marrow.Reach { groups }) }
+}
+
+/// The permissions that give somebody a right in the realm which he does not have by role.
+fn Ward.beyond_roles_old(w: Ward, court: lymph.court.Court) -> Vec<u64> {
+    let found: Vec<u64> = []
+    for rule in 0..court.chart.rules.len() {
+        let type = court.chart.rules[rule].type
+        if (type != "scope" && type != "resource" && type != "uma") || court.children[rule].is_empty() || w.gives_by_role_old(court, rule) { continue }
+        // Nobody gets anything from one that cannot be decided.
+        if court.beneath(rule).any({ own => court.rule(own.0) is .Unknown { .. } | .Broken { .. } }) { continue }
+        found.push(rule)
+    }
+    found
+}
+
+/// Whether an admin role gives him everything that a permission is about: see [[Ward.gives_by_role]].
+priv fn Ward.gives_by_role_old(w: Ward, court: lymph.court.Court, rule: u64) -> bool {
+    // One that names no resource is about every one with its scopes.
+    if court.rule_holdings[rule].is_empty() { return false }
+    for id in court.rule_holdings[rule].to_vec_cloned() {
+        let .Some(place) = court.holdings.get_cloned(id) else { continue }
+        let kind = court.chart.holdings[place].name.split(".")[0]
+        let has_all = if court.rule_scopes[rule].is_empty() { w.has_old_scopes(kind, court.scopes_of(place)) } else { w.has_old_scopes(kind, court.rule_scopes[rule]) }
+        if !has_all { return false }
+    }
+    true
+}
+
+/// Whether an admin role gives him these scopes for every object of a kind, which is the start of a resource's name.
+priv fn Ward.has_old_scopes(w: Ward, kind: str, scopes: [str]) -> bool {
+    for scope in scopes {
+        let gives = match kind {
+            "Users" | "group" => match scope {
+                // This one only takes something away.
+                "user-impersonated" => true,
+                "impersonate" => w.has_role(["impersonation"]),
+                "view" | "view-members" => w.has_role(["manage-users", "view-users"]),
+                _ => w.has_role(["manage-users"]),
+            },
+            "client" => match scope {
+                // A token for another client is no right in the realm.
+                "token-exchange" => true,
+                "view" => w.has_role(["manage-clients", "view-clients"]),
+                "map-roles" => w.has_role(["manage-users"]),
+                _ => w.has_role(["manage-clients"]),
+            },
+            "role" => match scope {
+                "map-role" => w.has_role(["manage-users"]),
+                "map-role-client-scope" => w.has_role(["manage-clients"]),
+                // The name does not say whether the role is one of the realm.
+                _ => w.has_role(["manage-clients"]) && w.has_role(["manage-realm"]),
+            },
+            _ => true,
+        }
+        if !gives { return false }
+    }
+    true
+}
+
+/// Takes `impersonate` away where the permission about being impersonated refuses a user. It asks about that user, and
+/// counts for whoever can impersonate by role too. It takes queries of its own, so with several users at once nobody asks
+/// it, and then none of them can be impersonated.
+fn Ward.spare(mut w: Ward, ids: [str], mut rights: Vec<UserRights>) needs { sql.Db } fails { sql.Error } {
+    if !w.is_legacy || !rights.any({ own => own.impersonate }) { return }
+    w.load()?
+    let .Some(place) = w.places.get_cloned(ALL_USERS) else { return }
+    if !w.old_names.contains(NOT_HIM) { return }
+    let may = ids.len == 1 && w.lets_others_in(ids[0], place)?
+    for i in 0..rights.len() { rights[i].impersonate = rights[i].impersonate && may }
+}
+
+priv fn Ward.lets_others_in(w: Ward, id: str, place: u64) -> bool needs { sql.Db } fails { sql.Error } {
+    let .Some(court) = w.guard else { return false }
+    let context = w.context.clone()
+    // The client is that of the administrator, and not one of the user.
+    let _ = context.remove("kc.client.id")
+    let his = lymph.court.open(w.realm_id, w.management_id, court.chart.clone(), lymph.Identity.of_token(w.realm_id, id, .Null)?, context)?
+    scopes_from(mut his, place).contains("user-impersonated")
+}

@@ -124,7 +124,7 @@ The tests take 31 recorded walks through a login of Keycloak 26.8.4, with its re
 |---|---|
 | A mistake of the caller that Keycloak answers with 500 | Answers 400 with the reason. |
 | An unknown id of a group | Answers 403 to an administrator who may not look for groups, as for a known one. This also holds where a user joins or leaves a group, and where a group moves. |
-| `ui-ext/available-roles` | An administrator who may not look for the object gets an empty list, or 403 with `adminPermissionsEnabled`. The answer is the same for an id that nobody has. |
+| `ui-ext/available-roles` | An administrator who may not look for the object gets an empty list, or 403 with `adminPermissionsEnabled` or `admin-fine-grained-authz:v1`. The answer is the same for an id that nobody has. |
 | A default group | Takes the right to give away the roles that the group and the groups above it bring along. |
 | A masked secret in a request about a client | Leaves the stored secret alone. A new client gets a secret of its own. |
 | The character U+0000 in a body | Answers 400, because PostgreSQL cannot store it. |
@@ -135,7 +135,11 @@ The tests take 31 recorded walks through a login of Keycloak 26.8.4, with its re
 | Flows that run each other | The list of their steps and a copy answer 400, and no login runs them. |
 | Key stores of a client | JKS and PKCS12, for upload and download. BCFKS isn't there yet. A download without a `format` answers 400. |
 | Authorization services of a client | Leaving `authorizationServicesEnabled` out of an update keeps the resource server. `false` deletes it. |
-| A client whose service account has more admin rights than the administrator | He sees it without its secret and cannot change it, as with users who have more rights. |
+| A client whose service account has more admin rights than the administrator | He sees it without its secret and cannot change it, as with users who have more rights. This also holds for `manage` and `configure` on one client with `admin-fine-grained-authz:v1`. |
+| The permissions of `admin-fine-grained-authz:v1` in `realm-management` | Only an administrator with every right in the realm changes them through the authorization settings of the client. `manage-authorization` and `view-authorization` show them. |
+| Admin roles with `admin-fine-grained-authz:v1` | An administrator gives away only the admin roles that he has. A permission for users, such as `manage`, does not stand for the role `manage-users`. |
+| Roles and groups that a permission of `admin-fine-grained-authz:v1` asks for | An administrator without every right in the realm does not give them to himself, and gives them to others only if he has what they open. |
+| A permission of `admin-fine-grained-authz:v1` without a policy, or with one that cannot be evaluated | It gives nothing, also if `realm-management` does not enforce its policies. |
 | Evaluating policies for a user | Takes the right to view this user, because the answer has his token. |
 | UMA permission tickets | One ticket gives one answer, as UMA 2.0 requires. A ticket that led to a request stays valid until it expires. |
 | Refreshing an RPT | The new one has the permissions of the first that the user still has, and names the same resource server. |

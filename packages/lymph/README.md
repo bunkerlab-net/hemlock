@@ -126,6 +126,8 @@ That is quick enough without a cache. Give permissions for groups where there ar
 | `ward.blood` | What an administrator may do with an object |
 | `lists.blood` | What he sees in lists |
 | `giving.blood` | Which roles and groups he may give away |
+| `legacy.blood` | What the first version of the admin permissions stores, and what it means for a token exchange |
+| `ward_old.blood` | What the first version gives an administrator |
 
 ## Differences from Keycloak
 
@@ -148,6 +150,9 @@ That is quick enough without a cache. Give permissions for groups where there ar
   The same holds for a client with such a service account, and for roles and groups that he gives away. He cannot delete a
   group, a role or a client that an admin policy names. The checks apply even when the right to change
   an account comes from a realm role. A negative policy can give rights to people it doesn't name.
+- **The first version of the admin permissions** (`admin-fine-grained-authz:v1`) has the same guards. The client with the admin
+  roles keeps its permissions, and only an administrator with every right changes them there. A permission without a policy,
+  or with one that cannot be read, gives nothing.
 
 `scripts/bench-lymph.sh --decisions` reports the time and SQL statement count for 1,000 resources and 100 policies on each database.
 

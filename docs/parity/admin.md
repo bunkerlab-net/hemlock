@@ -199,7 +199,7 @@ The six version 1 switches for users, clients and groups return `501` by default
 | ADM-FGAP-03 | `Roles` | `map-role`, `map-role-client-scope`, `map-role-composite` | `server-spi-private/src/main/java/org/keycloak/authorization/fgap/AdminPermissionsSchema.java` | default | lymph | done |
 | ADM-FGAP-04 | `Users` | `view`, `manage`, `impersonate`, `delegate`, `map-roles`, `manage-group-membership`, `reset-password` | `server-spi-private/src/main/java/org/keycloak/authorization/fgap/AdminPermissionsSchema.java` | default | lymph | done |
 | ADM-FGAP-05 | `Organizations` | `view`, `manage` | `server-spi-private/src/main/java/org/keycloak/authorization/fgap/AdminPermissionsSchema.java` | default | lymph | done |
-| ADM-FGAP-06 | Version 1 | Permissions for single clients, groups, roles, users and identity providers, stored in `realm-management` | `services/src/main/java/org/keycloak/services/resources/admin/fgap/MgmtPermissions.java` | deprecated | lymph | missing |
+| ADM-FGAP-06 | Version 1 | Permissions for single clients, groups, roles, users and identity providers, stored in `realm-management` | `services/src/main/java/org/keycloak/services/resources/admin/fgap/MgmtPermissions.java` | deprecated | lymph | done |
 
 ## Events
 
