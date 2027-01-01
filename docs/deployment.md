@@ -82,6 +82,8 @@ See the [chart parameters](../deploy/helm/hemlock/README.md).
 
 ## Install the Kubernetes operator
 
+Already run the Keycloak operator? [Move from Keycloak](migration.md) with a separate namespace and database.
+
 Use the operator **instead of** the server chart to run existing `Keycloak` and `KeycloakRealmImport` manifests. Give it a namespace of its own and PostgreSQL 19. Grant permission to edit these resources only to people you trust to run pods and read Secrets in that namespace. A custom image or pod template can mount any Secret there.
 
 **Anyone who can create or change `KeycloakOIDCClient` or `KeycloakSAMLClient` resources can manage any client in any realm of the referenced server, including `master`.** The operator acts as an administrator.
@@ -128,6 +130,7 @@ Update the CRDs first if this chart manages them, because `helm upgrade` doesn't
 
 1. Set `spec.features.enabled: [client-admin-api:v2]` on the `Keycloak`. Allow the operator to reach its Service. For HTTPS, the certificate in `spec.http.tlsSecret` must have a DNS subject alternative name. The operator trusts that certificate and does not present a client certificate.
 2. For a server named `example`, put the ID and secret of a `master` admin service account in Secret `example-admin`, keys `client-id` and `client-secret`. On an empty database, set `spec.bootstrapAdmin.service.secret: example-admin` before first start to create that account. On an existing database, provision it yourself. The initial admin user is separate.
+   Give that service account the `kc-admin-api` default client scope.
 3. Create the client in the same namespace. For an OIDC secret, label the referenced Secret `operator.keycloak.org/kind=KeycloakOIDCClient`.
 
 ```yaml
@@ -166,7 +169,7 @@ For the first start in the cluster, put the variables in a Secret and set `extra
 
 ## Bring your realms from Keycloak
 
-`hemlock import` reads the files that `kc.sh export` writes, also those of older versions. `hemlock export` writes files that `kc.sh import` reads:
+To move a server or change operators, follow [Move from Keycloak](migration.md). For later backups and restores, use these commands:
 
 ```sh
 hemlock import --dir export

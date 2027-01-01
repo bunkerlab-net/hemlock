@@ -6,6 +6,7 @@ Hemlock is an independent project. It has no connection with Keycloak or its own
 
 - To see whether it can replace your Keycloak, read [State](#state) and [What differs on purpose](#what-differs-on-purpose).
 - To run it, go to [Try it](#try-it).
+- To move your realms or change operators, see [Move from Keycloak](docs/migration.md).
 - To change the code, go to [Develop](#develop).
 
 ## State
