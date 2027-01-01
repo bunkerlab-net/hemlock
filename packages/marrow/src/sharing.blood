@@ -28,9 +28,15 @@ pub struct Filter {
 }
 
 priv fn selection(realm: str, server: str, f: Filter) -> sql.Query needs { sql.Db } {
+    // SQLite reads the first table first, so the one that the filter is about begins.
+    let by_ticket = f.id.is_some() || f.requester.is_some()
+    let source = sql.frag(if by_ticket { "permission_ticket t CROSS JOIN resource r" } else { "resource r CROSS JOIN permission_ticket t" })
+    let is_narrow = by_ticket || f.owner.is_some() || f.resource.is_some() || f.resources.is_some()
     let conditions = sql.where_all([
-        sql"c.realm_id = $realm AND r.owner_managed AND u.realm_id = $realm",
-        if server.is_empty() && (f.owner.is_some() || f.requester.is_some()) { sql.frag("") } else { sql"c.id = $server" },
+        sql"t.resource_id = r.id AND c.id = r.server_id AND u.id = t.requester_id AND r.owner_managed",
+        marrow.also(sql.frag("c.realm_id"), realm), marrow.also(sql.frag("u.realm_id"), realm),
+        if server.is_empty() && (f.owner.is_some() || f.requester.is_some()) { sql.frag("") }
+            else if is_narrow { marrow.also(sql.frag("r.server_id"), server) } else { sql"r.server_id = $server" },
         sql.opt(f.id) { id => sql"t.id = $id" }, sql.opt(f.owner) { id => sql"r.owner_id = $id" },
         sql.opt(f.requester) { id => sql"t.requester_id = $id" }, sql.opt(f.resource) { id => sql"r.id = $id" },
         sql.opt(f.resources) { ids => marrow.among(sql.frag("r.id"), ids) },
@@ -38,8 +44,7 @@ priv fn selection(realm: str, server: str, f: Filter) -> sql.Query needs { sql.D
         sql.opt(f.granted) { granted => if granted { sql"t.granted_at IS NOT NULL" } else { sql"t.granted_at IS NULL" } },
     ])
     sql"""
-        FROM permission_ticket t JOIN resource r ON r.id = t.resource_id JOIN client c ON c.id = r.server_id
-        JOIN user_account u ON u.id = t.requester_id LEFT JOIN user_account o ON o.id = r.owner_id AND o.realm_id = c.realm_id
+        FROM $source CROSS JOIN client c CROSS JOIN user_account u LEFT JOIN user_account o ON o.id = r.owner_id AND o.realm_id = c.realm_id
         LEFT JOIN authorization_scope s ON s.id = t.scope_id AND s.server_id = r.server_id $conditions
         """
 }
@@ -126,25 +131,30 @@ priv struct HeldScope { resource_id: str, id: str, name: str, display_name: Opti
 
 /// The resources of a user, or those that people share with them. `search` is a part of the name, where `*` stands for anything.
 pub fn holdings(realm: str, user: str, side: Side, search: Option<str>, page: marrow.Page) -> Vec<Holding> needs { sql.Db } fails { sql.Error } {
-    let given = sql.frag("SELECT t.resource_id FROM permission_ticket t WHERE t.granted_at IS NOT NULL")
-    let mine = match side {
-        .Owned => sql"r.owner_id = $user",
-        .Received => sql"r.owner_managed AND r.id IN ($given AND t.requester_id = $user)",
-        .Lent => sql"r.owner_managed AND r.owner_id = $user AND r.id IN ($given AND t.resource_id = r.id)",
+    let (source, mine) = match side {
+        .Owned => (sql"resource r", sql"r.owner_id = $user"),
+        .Received => (sql"""
+            (SELECT DISTINCT resource_id FROM permission_ticket WHERE requester_id = $user AND granted_at IS NOT NULL) k CROSS JOIN resource r
+            """, sql"r.id = k.resource_id AND r.owner_managed"),
+        .Lent => (sql"resource r", sql"""
+            r.owner_id = $user AND r.owner_managed AND r.id IN (
+                SELECT t.resource_id FROM resource g CROSS JOIN permission_ticket t WHERE g.owner_id = $user AND t.resource_id = g.id AND t.granted_at IS NOT NULL)
+            """),
     }
-    let named = sql.opt(search) { text => sql"AND r.name_lower LIKE ${"%${marrow.wildcards(plasma.java.lower(text))}%"} ESCAPE '\\'" }
-    held(realm, sql"$mine $named ORDER BY ${sql.frag(if side == .Owned { "r.name, r.id" } else { "r.id" })} ${page.clause()}")?
+    let named = sql.opt(search) { text => sql"WHERE r.name_lower LIKE ${"%${marrow.wildcards(plasma.java.lower(text))}%"} ESCAPE '\\'" }
+    held(realm, source, mine, sql"$named ORDER BY ${sql.frag(if side == .Owned { "r.name, r.id" } else { "r.id" })} ${page.clause()}")?
 }
 
 /// Some resources of the realm by their ids.
 pub fn holdings_at(realm: str, ids: [str]) -> Vec<Holding> needs { sql.Db } fails { sql.Error } {
-    held(realm, sql"${marrow.among(sql.frag("r.id"), ids)} ORDER BY r.id")?
+    held(realm, sql"${marrow.given(ids)} CROSS JOIN resource r", sql"r.id = w.value", sql"ORDER BY r.id")?
 }
 
-priv fn held(realm: str, choice: sql.Query) -> Vec<Holding> needs { sql.Db } fails { sql.Error } {
+/// `tail` is outside of the join, because SQLite uses no index for a join if its condition can fail, as `LIKE` can.
+priv fn held(realm: str, source: sql.Query, choice: sql.Query, tail: sql.Query) -> Vec<Holding> needs { sql.Db } fails { sql.Error } {
     let rows = sql"""
-        SELECT r.id, r.server_id, r.name, r.display_name, r.icon_uri, r.owner_id, r.owner_managed
-        FROM resource r JOIN client c ON c.id = r.server_id WHERE c.realm_id = $realm AND $choice
+        SELECT r.id, r.server_id, r.name, r.display_name, r.icon_uri, r.owner_id, r.owner_managed FROM (
+            SELECT r.* FROM $source CROSS JOIN client c WHERE $choice AND c.id = r.server_id AND ${marrow.also(sql.frag("c.realm_id"), realm)}) r $tail
         """.query_as<HoldingRow>()?
     if rows.is_empty() { return [] }
     let ids = [row.id.clone() for row in rows]
@@ -191,7 +201,10 @@ pub fn share(server: Server, resource: str, owner: str, gifts: Vec<Gift>) -> Sha
             let _ = people.insert(owner.clone())
             for gift in gifts { let _ = people.insert(gift.user.clone()) }
             let ids = people.to_vec_cloned()
-            let here = sql.column<str>(sql"SELECT id FROM user_account WHERE realm_id = ${server.realm} AND ${marrow.among(sql.frag("id"), ids)} ORDER BY id ${marrow.locking("FOR KEY SHARE")}")?
+            let here = sql.column<str>(sql"""
+                SELECT u.id FROM ${marrow.given_in(server.realm, ids)} CROSS JOIN user_account u WHERE u.id = w.value AND u.realm_id = w.owner
+                ORDER BY u.id ${marrow.locking("FOR KEY SHARE OF u")}
+                """)?
             for id in ids { if !here.contains(id) { return .NoUser(id.clone()) } }
             let _ = sql"SELECT client_id FROM resource_server WHERE client_id = ${server.id} ${marrow.locking("FOR NO KEY UPDATE")}".scalar_opt<str>()?
             let own = holdings_at(server.realm, [resource.clone()])?

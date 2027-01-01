@@ -51,12 +51,22 @@ priv const TRIES: u64 = 20
 @derive(sql.Row)
 priv struct StateRow { version: i64, enforcement_mode: str, decision_strategy: str }
 
-priv const RULE: str = "p.id, p.name, p.type, p.decision_strategy, p.logic, p.owner_id, p.resource_type, p.config, EXISTS (SELECT 1 FROM policy_resource b WHERE b.policy_id = p.id) AS is_bound"
+/// The policies with the ids in the table `w`, by name. SQLite would read the resources of all policies for an `EXISTS`, which is
+/// the faster way on PostgreSQL.
+priv fn rules_of(ids: sql.Query) -> sql.Query needs { sql.Db } {
+    let (is_bound, bound) = if sql.Db.dialect() is .Postgres { (sql"EXISTS (SELECT 1 FROM policy_resource b WHERE b.policy_id = p.id)", sql"") } else {
+        (sql"b.policy_id IS NOT NULL", sql"LEFT JOIN (SELECT DISTINCT l.policy_id FROM $ids CROSS JOIN policy_resource l WHERE l.policy_id = w.value) b ON b.policy_id = p.id")
+    }
+    sql"""
+        SELECT p.id, p.name, p.type, p.decision_strategy, p.logic, p.owner_id, p.resource_type, p.config, $is_bound AS is_bound
+        FROM $ids CROSS JOIN policy p $bound WHERE p.id = w.value ORDER BY p.name
+    """
+}
 
 /// The server as it was at one moment, or nothing if the realm has no such server. A change by another
 /// replica in between makes it read again. Fails with `Busy` if that never ends.
 pub fn chart(realm_id: str, server: str, focus: Focus) -> Option<Chart> needs { sql.Db } fails { sql.Error } {
-    if sql"SELECT client_id FROM resource_server WHERE client_id = $server AND client_id IN (SELECT id FROM client WHERE realm_id = $realm_id)".scalar_opt<str>()?.is_none() { return .None }
+    if sql"SELECT client_id FROM resource_server WHERE client_id = $server AND ${marrow.in_realm(sql.frag("client"), server, realm_id)}".scalar_opt<str>()?.is_none() { return .None }
     for _i in 0..TRIES {
         let (found, is_steady) = match focus { .All => draw_all(server)?, .Some { holdings, scopes } => draw_some(server, holdings, scopes)? }
         if is_steady { return .Some(move found) }
@@ -75,7 +85,7 @@ priv fn draw_all(server: str) -> (Chart, bool) needs { sql.Db } fails { sql.Erro
     let holding_scopes = batch.query_all<Link>(sql"""
         SELECT l.resource_id AS source, s.name AS target FROM resource_scope l JOIN authorization_scope s ON s.id = l.scope_id WHERE s.server_id = $server ORDER BY 1, 2
         """)
-    let rules = batch.query_all<Rule>(sql"SELECT ${sql.frag(RULE)} FROM policy p WHERE p.server_id = $server ORDER BY p.name")
+    let rules = batch.query_all<Rule>(rules_of(sql"(SELECT id AS value FROM policy WHERE server_id = $server) w"))
     let rule_holdings = batch.query_all<Link>(sql"SELECT l.policy_id AS source, l.resource_id AS target FROM policy_resource l JOIN policy p ON p.id = l.policy_id WHERE p.server_id = $server ORDER BY 1, 2")
     let rule_scopes = batch.query_all<Link>(sql"""
         SELECT l.policy_id AS source, s.name AS target FROM policy_scope l JOIN authorization_scope s ON s.id = l.scope_id WHERE s.server_id = $server ORDER BY 1, 2
@@ -138,8 +148,8 @@ priv fn draw_some(server: str, wanted: Vec<str>, scopes: Vec<str>) -> (Chart, bo
         SELECT DISTINCT p.id AS source, p.id AS target FROM (
             SELECT l.scope_id AS id FROM ${marrow.given(ids)} CROSS JOIN resource_scope l WHERE l.resource_id = w.value
             UNION SELECT s.id FROM authorization_scope s WHERE s.server_id = $server AND ${marrow.among(sql.frag("s.name"), scopes)}
-        ) x CROSS JOIN policy_scope t CROSS JOIN policy p
-        WHERE t.scope_id = x.id AND p.id = t.policy_id AND p.type = 'scope' AND p.resource_type IS NULL AND NOT EXISTS (SELECT 1 FROM policy_resource b WHERE b.policy_id = p.id)
+        ) x CROSS JOIN policy_scope t CROSS JOIN policy p LEFT JOIN policy_resource b ON b.policy_id = p.id
+        WHERE t.scope_id = x.id AND p.id = t.policy_id AND p.type = 'scope' AND p.resource_type IS NULL AND b.policy_id IS NULL
         """)
     let middle = search.query_one<StateRow>(state(server))
     let searched = search.run()?
@@ -157,7 +167,7 @@ priv fn draw_some(server: str, wanted: Vec<str>, scopes: Vec<str>) -> (Chart, bo
         // One look at everything is quicker than a long way down.
         if depth > MAX_LEVELS { return draw_all(server)? }
         let batch = sql.Batch.with_capacity(4)
-        let rules = batch.query_all<Rule>(sql"SELECT ${sql.frag(RULE)} FROM ${marrow.given(level)} CROSS JOIN policy p WHERE p.id = w.value ORDER BY p.name")
+        let rules = batch.query_all<Rule>(rules_of(marrow.given(level)))
         let children = batch.query_all<Link>(sql"SELECT l.parent_id AS source, l.child_id AS target FROM ${marrow.given(level)} CROSS JOIN policy_child l WHERE l.parent_id = w.value ORDER BY 1, 2")
         // The scopes of a permission count only for itself, so nobody needs those of a policy inside one.
         let above = if depth == 0 { level.clone() } else { [] }
@@ -230,7 +240,7 @@ pub fn with_uris(realm_id: str, server: str, uris: [str]) -> std.BTreeMap<str, V
     let found = std.BTreeMap.new<str, Vec<str>>()
     for link in move links(sql"""
         SELECT u.uri_lower AS source, r.id AS target FROM ${marrow.given(lowered.to_vec_cloned())} CROSS JOIN resource_uri u CROSS JOIN resource r
-        WHERE u.uri_lower = w.value AND r.id = u.resource_id AND r.server_id = $server AND r.server_id IN (SELECT id FROM client WHERE realm_id = $realm_id) ORDER BY r.name, r.id
+        WHERE u.uri_lower = w.value AND r.id = u.resource_id AND r.server_id = $server AND ${marrow.in_realm(sql.frag("client"), server, realm_id)} ORDER BY r.name, r.id
         """)? { marrow.gather(mut found, link.source, link.target) }
     found
 }
@@ -239,7 +249,7 @@ pub fn with_uris(realm_id: str, server: str, uris: [str]) -> std.BTreeMap<str, V
 pub fn patterns(realm_id: str, server: str) -> Vec<Link> needs { sql.Db } fails { sql.Error } {
     links(sql"""
         SELECT u.resource_id AS source, u.uri AS target FROM resource_uri u JOIN resource r ON r.id = u.resource_id
-        WHERE r.server_id = $server AND r.owner_id = $server AND r.server_id IN (SELECT id FROM client WHERE realm_id = $realm_id) ORDER BY r.name, u.uri
+        WHERE r.server_id = $server AND r.owner_id = $server AND ${marrow.in_realm(sql.frag("client"), server, realm_id)} ORDER BY r.name, u.uri
         """)?
 }
 
@@ -381,13 +391,17 @@ fn forget_objects(realm_id: str, ids: [str]) needs { sql.Db } fails { sql.Error 
 
 /// Deletes the resources of a user, and the policies that were only about them.
 fn forget_owner(realm_id: str, user_id: str) needs { sql.Db } fails { sql.Error } {
-    let servers = sql.column<str>(sql"SELECT DISTINCT r.server_id FROM resource r JOIN client c ON c.id = r.server_id WHERE r.owner_id = $user_id AND c.realm_id = $realm_id ORDER BY r.server_id")?
+    let servers = sql.column<str>(sql"""
+        SELECT DISTINCT r.server_id FROM resource r CROSS JOIN client c
+        WHERE r.owner_id = $user_id AND c.id = r.server_id AND ${marrow.also(sql.frag("c.realm_id"), realm_id)} ORDER BY r.server_id
+        """)?
     for server in servers {
         touch(realm_id, server)?
         let ids = sql.column<str>(sql"SELECT id FROM resource WHERE server_id = $server AND owner_id = $user_id")?
         let _ = discard_resources(server, ids, .Delete)?
     }
-    let _ = sql"DELETE FROM policy WHERE owner_id = $user_id AND server_id IN (SELECT id FROM client WHERE realm_id = $realm_id)".exec()?
+    let own = sql"SELECT p.id FROM policy p CROSS JOIN client c WHERE p.owner_id = $user_id AND c.id = p.server_id AND ${marrow.also(sql.frag("c.realm_id"), realm_id)}"
+    let _ = marrow.run_all([sql"DELETE FROM policy WHERE $which" for which in marrow.each_found(sql.frag("id"), own)?])?
 }
 
 /// A setting that policies of this type have.

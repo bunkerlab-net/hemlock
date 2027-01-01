@@ -73,21 +73,21 @@ priv fn strategy_of(text: str) -> plasma.DecisionStrategy {
 priv fn lowered(text: Option<str>) -> Option<str> { if text is .Some(t) { .Some(plasma.java.lower(t)) } else { .None } }
 
 /// Limits a query on `server_id` to a server of the realm.
-priv fn owned(realm_id: str, server: str) -> sql.Query { sql"server_id = $server AND server_id IN (SELECT id FROM client WHERE realm_id = $realm_id)" }
+priv fn owned(realm_id: str, server: str) -> sql.Query { sql"server_id = $server AND ${marrow.in_realm(sql.frag("client"), server, realm_id)}" }
 
 /// Raises the server's version. Every function that changes a resource server calls this first in its
 /// transaction. Fails with `NotFound` if the realm has no such server.
 pub fn touch(realm_id: str, server: str) needs { sql.Db } fails { sql.Error } {
     marrow.must_change(sql"""
         UPDATE resource_server SET version = version + 1
-        WHERE client_id = $server AND client_id IN (SELECT id FROM client WHERE realm_id = $realm_id)
+        WHERE client_id = $server AND ${marrow.in_realm(sql.frag("client"), server, realm_id)}
         """.exec()?)?
 }
 
 /// Every change raises it, so a decision that read the same version before and after is about one
 /// state of the server.
 pub fn version(realm_id: str, server: str) -> Option<i64> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT version FROM resource_server WHERE client_id = $server AND client_id IN (SELECT id FROM client WHERE realm_id = $realm_id)".scalar_opt<i64>()?
+    sql"SELECT version FROM resource_server WHERE client_id = $server AND ${marrow.in_realm(sql.frag("client"), server, realm_id)}".scalar_opt<i64>()?
 }
 
 /// Makes a client a resource server. The lists in `settings` are not stored.
@@ -113,14 +113,14 @@ pub fn update_server(realm_id: str, server: str, settings: plasma.ResourceServer
 
 /// Takes the authorization services from a client, with everything in them. Returns whether it had any.
 pub fn delete_server(realm_id: str, server: str) -> bool needs { sql.Db } fails { sql.Error } {
-    sql"DELETE FROM resource_server WHERE client_id = $server AND client_id IN (SELECT id FROM client WHERE realm_id = $realm_id)".exec()? > 0
+    sql"DELETE FROM resource_server WHERE client_id = $server AND ${marrow.in_realm(sql.frag("client"), server, realm_id)}".exec()? > 0
 }
 
 /// The settings of a resource server, without its lists.
 pub fn find_server(realm_id: str, server: str) -> Option<plasma.ResourceServer> needs { sql.Db } fails { sql.Error } {
     let row = sql"""
         SELECT s.client_id, c.client_id AS name, s.enforcement_mode, s.decision_strategy, s.remote_management
-        FROM resource_server s JOIN client c ON c.id = s.client_id WHERE s.client_id = $server AND c.realm_id = $realm_id
+        FROM resource_server s CROSS JOIN client c WHERE s.client_id = $server AND c.id = s.client_id AND ${marrow.also(sql.frag("c.realm_id"), realm_id)}
         """.query_opt<ServerRow>()?
     let .Some(own) = move row else { return .None }
     .Some(plasma.ResourceServer {
@@ -188,9 +188,8 @@ pub fn delete_scope(realm_id: str, server: str, id: str) -> bool needs { sql.Db 
         provide { sql.InTx(tx.id()) } {
             touch(realm_id, server)?
             let lonely = sql.column<str>(sql"""
-                SELECT policy_id FROM policy_scope WHERE scope_id = $id
-                AND NOT EXISTS (SELECT 1 FROM policy_scope o WHERE o.policy_id = policy_scope.policy_id AND o.scope_id <> $id)
-                AND policy_id IN (SELECT id FROM policy WHERE server_id = $server)
+                SELECT l.policy_id FROM policy_scope l CROSS JOIN policy p LEFT JOIN policy_scope o ON o.policy_id = l.policy_id AND o.scope_id <> $id
+                WHERE l.scope_id = $id AND p.id = l.policy_id AND ${marrow.also(sql.frag("p.server_id"), server)} AND o.policy_id IS NULL
                 """)?
             discard_policies(server, lonely)?
             sql"DELETE FROM authorization_scope WHERE id = $id AND server_id = $server".exec()? > 0
@@ -347,12 +346,13 @@ pub fn delete_orphans(realm_id: str, server: str) needs { sql.Db } fails { sql.E
 priv fn discard_resources(server: str, ids: [str], lonely: Lonely) -> i64 needs { sql.Db } fails { sql.Error } {
     if ids.len == 0 { return 0 }
     let alone = sql.column<str>(sql"""
-        SELECT DISTINCT l.policy_id FROM policy_resource l JOIN policy p ON p.id = l.policy_id WHERE p.server_id = $server AND ${marrow.among(sql.frag("l.resource_id"), ids)}
+        SELECT DISTINCT l.policy_id FROM ${marrow.given(ids)} CROSS JOIN policy_resource l CROSS JOIN policy p
+        LEFT JOIN policy_resource o ON o.policy_id = l.policy_id AND NOT ${marrow.among(sql.frag("o.resource_id"), ids)}
+        WHERE l.resource_id = w.value AND p.id = l.policy_id AND ${marrow.also(sql.frag("p.server_id"), server)} AND o.policy_id IS NULL
         ${sql.frag(if lonely == .Keep { "AND p.type <> 'resource'" } else { "" })}
-        AND NOT EXISTS (SELECT 1 FROM policy_resource o WHERE o.policy_id = l.policy_id AND NOT ${marrow.among(sql.frag("o.resource_id"), ids)})
         """)?
     discard_policies(server, alone)?
-    sql"DELETE FROM resource WHERE server_id = $server AND ${marrow.among(sql.frag("id"), ids)}".exec()?
+    marrow.total(marrow.run_all([sql"DELETE FROM resource WHERE server_id = $server AND $which" for which in marrow.each_among(sql.frag("id"), ids)])?)
 }
 
 /// What a list of resources can be filtered by. Every set field must match.
@@ -379,7 +379,7 @@ pub struct ResourceFilter {
 
 fn ResourceFilter.clause(f: ResourceFilter, realm_id: str, server: str) -> sql.Query needs { sql.Db } {
     sql.where_all([
-        sql"r.server_id = $server AND r.server_id IN (SELECT id FROM client WHERE realm_id = $realm_id)",
+        sql"r.server_id = $server AND ${marrow.in_realm(sql.frag("client"), server, realm_id)}",
         sql.opt(f.ids) { ids => marrow.among(sql.frag("r.id"), ids) },
         sql.opt(f.names) { names => marrow.among(sql.frag("r.name"), names) },
         sql.opt(f.search) { text => sql"r.name_lower LIKE ${part_of(text)} ESCAPE '\\'" },
@@ -390,7 +390,7 @@ fn ResourceFilter.clause(f: ResourceFilter, realm_id: str, server: str) -> sql.Q
         sql.opt(f.not_owner) { id => sql"r.owner_id <> $id" },
         sql.opt(f.type) { text => sql"r.type = $text" },
         sql.opt(f.type_search) { text => sql"r.type_lower LIKE ${part_of(text)} ESCAPE '\\'" },
-        sql.opt(f.scopes) { ids => sql"r.id IN (SELECT resource_id FROM resource_scope WHERE ${marrow.among(sql.frag("scope_id"), ids)})" },
+        sql.opt(f.scopes) { ids => sql"r.id IN (SELECT l.resource_id FROM ${marrow.given(ids)} CROSS JOIN resource_scope l WHERE l.scope_id = w.value)" },
         sql.opt(f.scope_names) { names => sql"""
             r.id IN (SELECT l.resource_id FROM resource_scope l JOIN authorization_scope s ON s.id = l.scope_id WHERE s.server_id = $server AND ${marrow.among(sql.frag("s.name"), names)})
             """ },
@@ -545,10 +545,10 @@ priv fn discard_policies(server: str, ids: [str]) needs { sql.Db } fails { sql.E
     let level: Vec<str> = []
     for id in ids { if doomed.insert(id.clone()) { level.push(id.clone()) } }
     while !level.is_empty() {
-        let parents = sql.column<str>(sql"SELECT DISTINCT parent_id FROM policy_child WHERE ${marrow.among(sql.frag("child_id"), level)}")?
+        let parents = sql.column<str>(sql"SELECT DISTINCT l.parent_id FROM ${marrow.given(level)} CROSS JOIN policy_child l WHERE l.child_id = w.value")?
         level.clear()
         let others = std.BTreeMap.new<str, Vec<str>>()
-        for link in move links(sql"SELECT parent_id AS source, child_id AS target FROM policy_child WHERE ${marrow.among(sql.frag("parent_id"), parents)}")? { marrow.gather(mut others, link.source, link.target) }
+        for link in move links(sql"SELECT l.parent_id AS source, l.child_id AS target FROM ${marrow.given(parents)} CROSS JOIN policy_child l WHERE l.parent_id = w.value")? { marrow.gather(mut others, link.source, link.target) }
         for parent in parents {
             let is_left = false
             if others.get_view(parent) is .Some(own) { for i in 0..own.len() { is_left = is_left || !doomed.contains(own[i]) } }
@@ -556,7 +556,7 @@ priv fn discard_policies(server: str, ids: [str]) needs { sql.Db } fails { sql.E
         }
     }
     let all = doomed.to_vec_cloned()
-    if !all.is_empty() { let _ = sql"DELETE FROM policy WHERE server_id = $server AND ${marrow.among(sql.frag("id"), all)}".exec()? }
+    let _ = marrow.run_all([sql"DELETE FROM policy WHERE server_id = $server AND $which" for which in marrow.each_among(sql.frag("id"), all)])?
 }
 
 priv fn links(query: sql.Query) -> Vec<Link> needs { sql.Db } fails { sql.Error } { query.query_as<Link>()? }
@@ -592,15 +592,15 @@ pub fn policies(realm_id: str, server: str, filter: PolicyFilter, page: marrow.P
     let rows = sql"""
         SELECT p.id, p.name, p.type, p.description, p.decision_strategy, p.logic, p.owner_id, p.resource_type, p.config FROM policy p
         ${sql.where_all([
-            sql"p.server_id = $server AND p.server_id IN (SELECT id FROM client WHERE realm_id = $realm_id)",
+            sql"p.server_id = $server AND ${marrow.in_realm(sql.frag("client"), server, realm_id)}",
             sql.opt(filter.ids) { ids => marrow.among(sql.frag("p.id"), ids) },
             sql.opt(filter.names) { names => marrow.among(sql.frag("p.name"), names) },
             sql.opt(filter.search) { text => sql"p.name_lower LIKE ${part_of(text)} ESCAPE '\\'" },
             sql.opt(filter.type_search) { text => sql"p.type LIKE ${part_of(text)} ESCAPE '\\'" },
             if filter.owner is .Some(id) { sql"p.owner_id = $id" } else { sql.frag(if filter.any_owner { "" } else { "p.owner_id IS NULL" }) },
             match filter.kind { .All => sql.frag(""), .Permissions => permission, .Policies => sql"NOT ($permission)" },
-            sql.opt(filter.resources) { ids => sql"p.id IN (SELECT policy_id FROM policy_resource WHERE ${marrow.among(sql.frag("resource_id"), ids)})" },
-            sql.opt(filter.scopes) { ids => sql"p.id IN (SELECT policy_id FROM policy_scope WHERE ${marrow.among(sql.frag("scope_id"), ids)})" },
+            sql.opt(filter.resources) { ids => sql"p.id IN (SELECT l.policy_id FROM ${marrow.given(ids)} CROSS JOIN policy_resource l WHERE l.resource_id = w.value)" },
+            sql.opt(filter.scopes) { ids => sql"p.id IN (SELECT l.policy_id FROM ${marrow.given(ids)} CROSS JOIN policy_scope l WHERE l.scope_id = w.value)" },
             sql.opt(filter.resource_type) { text => sql"p.resource_type LIKE ${"%${marrow.wildcards(text)}%"} ESCAPE '\\'" },
             sql.opt(filter.child) { id => sql"p.id IN (SELECT parent_id FROM policy_child WHERE child_id = $id)" },
         ])} ORDER BY p.name ${page.clause()}

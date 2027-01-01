@@ -28,24 +28,24 @@ pub fn run(lease: marrow.lease.Lease, ttl: i64, wall_ms: i64, batch: i64, goes_o
     // Every search is in the order of an index. Without that, PostgreSQL may guess that expired rows
     // are everywhere, and read the whole table to find that there are none.
     let old_keys = sql"SELECT object_key FROM single_use_object WHERE expires_at <= $now ORDER BY expires_at LIMIT $size"
-    let removed = drain(lease, ttl, size, goes_on, old_keys, sql"DELETE FROM single_use_object WHERE expires_at <= $now AND object_key IN ($old_keys)")?
+    let removed = drain(lease, ttl, size, goes_on, old_keys, sql"DELETE FROM single_use_object WHERE expires_at <= $now AND", sql.frag("object_key"))?
     let old_logins = sql"SELECT id FROM root_authentication_session WHERE expires_at <= $now ORDER BY expires_at LIMIT $size"
-    removed += drain(lease, ttl, size, goes_on, old_logins, sql"DELETE FROM root_authentication_session WHERE expires_at <= $now AND id IN ($old_logins)")?
+    removed += drain(lease, ttl, size, goes_on, old_logins, sql"DELETE FROM root_authentication_session WHERE expires_at <= $now AND", sql.frag("id"))?
     let copies = marrow.kin.old_copies(now - COPY_LIFE, size)
-    removed += drain(lease, ttl, size, goes_on, copies, sql"DELETE FROM user_account WHERE is_copy = TRUE AND id IN ($copies)")?
+    removed += drain(lease, ttl, size, goes_on, copies, sql"DELETE FROM user_account WHERE is_copy = TRUE AND", sql.frag("id"))?
     let failures: Vec<Expiration> = []
     // One realm after the other, because all of them together may not fit in memory.
     for realm_id in sql.column<str>(sql"SELECT id FROM realm ORDER BY id")? {
         if !goes_on() { return ResultCounts { removed, failures } }
         let .Some(realm) = marrow.realm.settings(realm_id)? else { continue }
         let issued = sql"SELECT id FROM issued_verifiable_credential WHERE realm_id = $realm_id AND expires_at < $now ORDER BY expires_at LIMIT $size"
-        removed += drain(lease, ttl, size, goes_on, issued, sql"DELETE FROM issued_verifiable_credential WHERE realm_id = $realm_id AND expires_at < $now AND id IN ($issued)")?
+        removed += drain(lease, ttl, size, goes_on, issued, sql"DELETE FROM issued_verifiable_credential WHERE realm_id = $realm_id AND expires_at < $now AND", sql.frag("id"))?
         let life = marrow.session.Lifetimes { limits: realm.session_limits(), now }
         for offline in [false, true] {
             for ending in marrow.session.endings(offline, life) {
                 // The condition is there twice: a session that was used in the meantime stays.
                 let old = ended(realm_id, offline, ending, session_batch)
-                removed += drain(lease, ttl, session_batch, goes_on, old, sql"DELETE FROM user_session WHERE offline = $offline AND ${ending.applies()} AND id IN ($old)")?
+                removed += drain(lease, ttl, session_batch, goes_on, old, sql"DELETE FROM user_session WHERE offline = $offline AND ${ending.applies()} AND", sql.frag("id"))?
             }
         }
         let since = now / 1_000 - DOCUMENT_REST
@@ -62,13 +62,13 @@ pub fn run(lease: marrow.lease.Lease, ttl: i64, wall_ms: i64, batch: i64, goes_o
         if expiration > 0 {
             let oldest = now.saturating_sub(expiration.saturating_mul(1_000))
             let old = sql"SELECT id FROM event WHERE realm_id = $realm_id AND occurred_at < $oldest ORDER BY occurred_at LIMIT $size"
-            removed += drain(lease, ttl, size, goes_on, old, sql"DELETE FROM event WHERE id IN ($old)")?
+            removed += drain(lease, ttl, size, goes_on, old, sql"DELETE FROM event WHERE", sql.frag("id"))?
         }
         let admin_expiration = admin_events_expiration(realm)
         if admin_expiration > 0 {
             let oldest = now.saturating_sub(admin_expiration.saturating_mul(1_000))
             let old = sql"SELECT id FROM admin_event WHERE realm_id = $realm_id AND occurred_at < $oldest ORDER BY occurred_at LIMIT $size"
-            removed += drain(lease, ttl, size, goes_on, old, sql"DELETE FROM admin_event WHERE id IN ($old)")?
+            removed += drain(lease, ttl, size, goes_on, old, sql"DELETE FROM admin_event WHERE", sql.frag("id"))?
         }
         // A realm that locks users for good at once never forgets a failure.
         let forgets = !(realm.permanent_lockout ?? false) || (realm.max_temporary_lockouts ?? 0) > 0
@@ -78,8 +78,8 @@ pub fn run(lease: marrow.lease.Lease, ttl: i64, wall_ms: i64, batch: i64, goes_o
             """
         let started = std.sys.Clock.now()
         let count = drain(lease, ttl, size, goes_on, old, sql"""
-            DELETE FROM login_failure WHERE realm_id = $realm_id AND last_failure_at < $oldest AND locked_until <= $now AND trying_until <= $now AND user_id IN ($old)
-            """)?
+            DELETE FROM login_failure WHERE realm_id = $realm_id AND last_failure_at < $oldest AND locked_until <= $now AND trying_until <= $now AND
+            """, sql.frag("user_id"))?
         removed += count
         failures.push(Expiration { elapsed_ns: std.sys.Clock.now().saturating_sub(started), removed: count })
     }
@@ -98,9 +98,10 @@ priv fn admin_events_expiration(realm: plasma.Realm) -> i64 {
     (try std.num.parse_i64(text ?? "0")).ok() ?? 0
 }
 
-/// Repeats a statement that deletes at most `size` rows until it finds fewer. It takes no transaction and no
-/// lock if `search` finds nothing, which is the usual case in most realms.
-priv fn drain(lease: marrow.lease.Lease, ttl: i64, size: i64, goes_on: () -> bool, search: sql.Query, statement: sql.Query) -> i64 needs { sql.Db } fails { sql.Error, marrow.lease.Lost } {
+/// Deletes what `search` finds, at most `size` rows, until there are fewer. `statement` ends before the condition on `column`,
+/// which has the values that `search` returns. It takes no transaction and no lock if `search` finds nothing, which is the
+/// usual case in most realms.
+priv fn drain(lease: marrow.lease.Lease, ttl: i64, size: i64, goes_on: () -> bool, search: sql.Query, statement: sql.Query, column: sql.Query) -> i64 needs { sql.Db } fails { sql.Error, marrow.lease.Lost } {
     let total: i64 = 0
     if !goes_on() || sql.column<str>(search)?.is_empty() { return 0 }
     loop {
@@ -108,7 +109,7 @@ priv fn drain(lease: marrow.lease.Lease, ttl: i64, size: i64, goes_on: () -> boo
         marrow.lease.renew(lease, ttl)?
         let gone = sql.tx_write(|mut tx: sql.Tx| -> i64 {
             marrow.lease.guard(tx, lease)?
-            tx.exec(statement)?
+            provide { sql.InTx(tx.id()) } { marrow.total(marrow.run_all([sql"$statement $which" for which in marrow.each_found(column, search)?])?) }
         })?
         total += gone
         if gone < size { return total }

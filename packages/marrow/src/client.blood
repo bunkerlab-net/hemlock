@@ -69,7 +69,7 @@ priv fn scope_links(realm_id: str, id: str, protocol: str, names: [str], is_defa
         INSERT INTO client_client_scope (client_id, scope_id, is_default)
         SELECT c.id, s.id, $is_default FROM ${marrow.given_in(realm_id, names)} CROSS JOIN client c CROSS JOIN client_scope s
         WHERE c.id = $id AND c.realm_id = w.owner AND s.realm_id = w.owner AND s.name = w.value
-        AND (COALESCE(s.protocol, 'openid-connect') = $protocol OR ($protocol = 'openid-connect' AND s.protocol = 'oid4vc'))
+        AND (s.protocol = $protocol OR ($protocol = 'openid-connect' AND (s.protocol IS NULL OR s.protocol = 'oid4vc')))
         ON CONFLICT (client_id, scope_id) DO NOTHING
     """
 }
@@ -238,7 +238,7 @@ priv fn remove_client(realm_id: str, id: str, idle_before: Option<i64>) -> bool 
             seize(realm_id, id)?
             // A login or consent can arrive between the sweep's search and the lock.
             if idle_before is .Some(before) {
-                if sql"${idle(realm_id, before)} AND c.id = $id".scalar_opt<str>()?.is_none() { return false }
+                if sql"${documented(realm_id, before)} AND id = $id".scalar_opt<str>()?.is_none() || !is_unused(id)? { return false }
             }
             let objects = sql.column<str>(sql"SELECT id FROM role WHERE client_id = $id AND realm_id = $realm_id")?
             objects.push(id.clone())
@@ -260,22 +260,44 @@ pub const ANY_TIME: i64 = 9_999_999_999
 
 /// How many clients of the realm came from a document.
 pub fn count_documented(realm_id: str) -> i64 needs { sql.Db } fails { sql.Error } {
-    sql"SELECT count(*) FROM client_attribute a CROSS JOIN client c WHERE a.name = $DOCUMENT_UNTIL AND c.id = a.client_id AND c.realm_id = $realm_id".scalar<i64>()?
+    sql"SELECT count(*) FROM client_attribute a CROSS JOIN client c WHERE a.name = $DOCUMENT_UNTIL AND c.id = a.client_id AND ${marrow.also(sql.frag("c.realm_id"), realm_id)}".scalar<i64>()?
 }
 
 /// Those of them that nobody uses and whose document ended `before` this second, the oldest first. One that an
 /// administrator switched off is never among them, or else its document would bring it back.
-pub fn idle_documented(realm_id: str, before: i64, limit: i64) -> Vec<str> needs { sql.Db } fails { sql.Error } { sql.column<str>(sql"${idle(realm_id, before)} ORDER BY a.value LIMIT $limit")? }
+pub fn idle_documented(realm_id: str, before: i64, limit: i64) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    if sql.Db.dialect() is .Postgres {
+        return sql.column<str>(sql"""
+            ${documented(realm_id, before)} AND NOT EXISTS (SELECT 1 FROM client_session s WHERE s.client_id = x.id)
+            AND NOT EXISTS (SELECT 1 FROM authentication_session l WHERE l.client_id = x.id) AND NOT EXISTS (SELECT 1 FROM user_consent g WHERE g.client_id = x.id)
+            ORDER BY value LIMIT $limit
+            """)?
+    }
+    // SQLite would read every session there is, so it asks for one client after the other.
+    let idle: Vec<str> = []
+    for id in move sql.column<str>(sql"${documented(realm_id, before)} ORDER BY value")? {
+        if idle.len().to_i64() >= limit { break }
+        if is_unused(id)? { idle.push(id) }
+    }
+    idle
+}
 
-// The texts are as long as each other, so their order is that of the numbers.
-priv fn idle(realm_id: str, before: i64) -> sql.Query {
+/// The clients whose document ended before. The texts are as long as each other, so their order is that of the numbers.
+/// SQLite uses no index for a join if its condition can fail, as `length` can.
+priv fn documented(realm_id: str, before: i64) -> sql.Query {
     let end = "$before"
     sql"""
-        SELECT c.id FROM client_attribute a CROSS JOIN client c
-        WHERE a.name = $DOCUMENT_UNTIL AND length(a.value) = 10 AND a.value < $end AND c.id = a.client_id AND c.realm_id = $realm_id AND c.enabled = TRUE
-        AND NOT EXISTS (SELECT 1 FROM client_session s WHERE s.client_id = c.id) AND NOT EXISTS (SELECT 1 FROM authentication_session l WHERE l.client_id = c.id)
-        AND NOT EXISTS (SELECT 1 FROM user_consent g WHERE g.client_id = c.id)
+        SELECT id FROM (SELECT c.id, c.enabled, a.value FROM client_attribute a CROSS JOIN client c
+            WHERE a.name = $DOCUMENT_UNTIL AND c.id = a.client_id AND ${marrow.also(sql.frag("c.realm_id"), realm_id)}) x
+        WHERE enabled = TRUE AND length(value) = 10 AND value < $end
     """
+}
+
+priv fn is_unused(id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    !sql"""
+        SELECT EXISTS (SELECT 1 FROM client_session WHERE client_id = $id) OR EXISTS (SELECT 1 FROM authentication_session WHERE client_id = $id)
+            OR EXISTS (SELECT 1 FROM user_consent WHERE client_id = $id)
+        """.scalar<bool>()?
 }
 
 /// Deletes one of [[idle_documented]], if it still is.
@@ -296,8 +318,8 @@ pub fn find_by_client_id(realm_id: str, client_id: str) -> Option<plasma.Client>
 pub fn one_has(realm_id: str, client_ids: Vec<str>, name: str, value: str) -> bool needs { sql.Db } fails { sql.Error } {
     if client_ids.is_empty() { return false }
     sql"""
-        SELECT count(*) FROM ${marrow.given(client_ids)} CROSS JOIN client c, client_attribute a
-        WHERE c.client_id = w.value AND c.realm_id = $realm_id AND a.client_id = c.id AND a.name = $name AND a.value = $value
+        SELECT count(*) FROM ${marrow.given_in(realm_id, client_ids)} CROSS JOIN client c CROSS JOIN client_attribute a
+        WHERE c.client_id = w.value AND c.realm_id = w.owner AND a.client_id = c.id AND ${marrow.also(sql.frag("a.name"), name)} AND a.value = $value
     """.scalar<i64>()? > 0
 }
 
@@ -442,7 +464,7 @@ pub fn remove_scope(realm_id: str, id: str, scope_id: str) needs { sql.Db } fail
         provide { sql.InTx(tx.id()) } { marrow.realm.touch(realm_id)? }
         let _ = tx.exec(sql"""
             DELETE FROM client_client_scope WHERE client_id = $id AND scope_id = $scope_id
-            AND client_id IN (SELECT id FROM client WHERE realm_id = $realm_id)
+            AND ${marrow.in_realm(sql.frag("client"), id, realm_id)}
         """)?
     })?
 }
@@ -472,7 +494,7 @@ pub fn remove_role(realm_id: str, id: str, role_id: str) needs { sql.Db } fails 
         provide { sql.InTx(tx.id()) } { marrow.realm.touch(realm_id)? }
         let _ = tx.exec(sql"""
             DELETE FROM client_role_scope WHERE client_id = $id AND role_id = $role_id
-            AND client_id IN (SELECT id FROM client WHERE realm_id = $realm_id)
+            AND ${marrow.in_realm(sql.frag("client"), id, realm_id)}
         """)?
     })?
 }
