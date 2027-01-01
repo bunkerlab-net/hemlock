@@ -4,11 +4,12 @@ Every entry of the `Profile.Feature` enum. A feature gates code, endpoints, prov
 
 How Keycloak decides what is on:
 
-- `features` and `features-disabled` take unversioned names (`token-exchange`) or versioned names (`token-exchange-standard:v2`). `feature-<name>` takes `enabled`, `disabled` or a version such as `v2` and wins over both lists.
-- `DEFAULT` features are on. `PREVIEW` features are on only with `features=preview`. All other types are on only if named.
+- `features` takes unversioned names (`token-exchange`) or versioned names (`token-exchange-standard:v2`). `feature-<name>` takes `enabled`, `disabled` or a version such as `v2` and wins over both lists.
+- `DEFAULT` features are on. `features=preview` also turns on `PREVIEW` features. You can turn on individual features by name.
 - Two versions of one feature cannot run together. If no version is named, the highest `DEFAULT` version wins.
 - A versioned name in `features-disabled` is an error. So is a feature whose dependency is off.
-- `GET /admin/serverinfo` lists all features with name, label, type, dependencies and whether they are on.
+- `GET /admin/serverinfo` lists all features with name, label, type, dependencies and whether they are on. The `admin features` comparison checks this list and the active profile.
+- If `HEMLOCK_FEATURES` selects features that Hemlock does not support, startup stops and lists their names and versions. To use the preview profile, set `HEMLOCK_FEATURES=preview` and `HEMLOCK_FEATURES_DISABLED=scripts,http-optimized-serializers`.
 - The `legacy exchange` comparison covers FEAT-17 with a UserInfo and JWKS provider, client and provider permissions, impersonation and SAML assertions.
 - The `wallet presentation` and `client attestation` comparisons cover FEAT-51 and FEAT-29. `scripts/admin-attestation-browser.sh --off` checks the default console and wallet routes. `heart/src/cost_tests.blood` compares the database round trips for sign-in and refresh with both switches off and on.
 

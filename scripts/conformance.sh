@@ -52,6 +52,10 @@ if [ -n "$features" ]; then
     feature_flags=(--features="$features")
     export HEMLOCK_FEATURES=$features
 fi
+if [ -n "${ASSAY_FEATURES_DISABLED:-}" ]; then
+    feature_flags+=(--features-disabled="$ASSAY_FEATURES_DISABLED")
+    export HEMLOCK_FEATURES_DISABLED=$ASSAY_FEATURES_DISABLED
+fi
 only=
 previous=
 for option in "$@"; do
