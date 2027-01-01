@@ -30,6 +30,7 @@ pub struct Bank {
     priv donor: Donor,
     priv roots: std.sync.Shared<tls.TrustStore>,
     priv resting: std.sync.Shared<std.sync.Mutex<Vec<Resting>>>,
+    priv timer: Option<lumen.Timer> = .None,
     /// One permit for each connection that is in use.
     priv permits: std.sync.Shared<std.sync.Semaphore>,
 }
@@ -91,10 +92,17 @@ pub fn Bank.open(move donor: Donor, move roots: tls.TrustStore) -> Bank fails { 
     }
 }
 
+/// Attach the server's request timer to a newly opened bank.
+pub fn Bank.measure(mut b: Bank, move timer: Option<lumen.Timer>) {
+    let previous = std.mem.replace(mut b.timer, move timer)
+    if move previous is .Some(old) { old.close() }
+}
+
 /// Closes every connection. No operation may be running.
 pub fn Bank.close(move b: Bank) needs { Supply } {
     b.drain()
-    let Bank { roots, resting, permits, donor: _ } = move b
+    let Bank { roots, resting, permits, donor: _, timer } = move b
+    if move timer is .Some(t) { t.close() }
     std.sync.Shared.release(move roots)
     std.sync.Shared.release(move permits)
     std.sync.Shared.release_mutex_with(move resting) { move left => Vec.drain_with(move left) { move r => close_resting(move r) } }
@@ -199,6 +207,14 @@ priv fn Bank.dial(b: Bank, until: u64) -> Shunt needs { Supply } fails { Error }
 }
 
 fn Bank.lend(b: Bank, fresh: bool, until: u64) -> Loan needs { Supply } fails { Error } {
+    if b.timer.is_none() { return b.borrow(fresh, until)? }
+    let start = b.start_time()
+    let loan = b.borrow(fresh, until) catch { fault => { b.failed("connect", start, fault); fail fault } }
+    b.finish_time("connect", start)
+    move loan
+}
+
+priv fn Bank.borrow(b: Bank, fresh: bool, until: u64) -> Loan needs { Supply } fails { Error } {
     let wait_ms = std.num.min(b.donor.connect_limit_ms, until.saturating_sub(lumen.now_ns()) / 1_000_000)
     let patience = std.time.millis(std.num.min(wait_ms, 3_600_000).to_i64())
     let permitted = std.sync.Shared.with(b.permits) { s => s.acquire_timeout(1, patience) }
@@ -289,12 +305,17 @@ priv fn Bank.ask(b: Bank, request: Request, controls: [Control]) -> (Outcome, Re
     let until = lumen.deadline_in(b.donor.login_limit_ms)
     loop (fresh: bool = false) {
         let loan = b.lend(fresh, until)?
+        let start = b.start_time()
         let answer = try loan.shunt.ask(request, controls, until)
         let reused = loan.reused
         b.take_back(move loan)
         match move answer {
-            .Ok(reply) => return b.settle(request, controls, move reply, until)?,
-            .Err(fault) => if !(harmless && reused && fault is .Dropped { .. }) { fail fault },
+            .Ok(reply) => {
+                let pair = b.settle(request, controls, move reply, until) catch { fault => { b.failed(request.operation(), start, fault); fail fault } }
+                if b.timer.is_some() { b.finish_time(request.operation(), start) }
+                return move pair
+            }
+            .Err(fault) => if !(harmless && reused && fault is .Dropped { .. }) { b.failed(request.operation(), start, fault); fail fault },
         }
         continue(true)
     }
@@ -316,13 +337,19 @@ pub fn Bank.crossmatch(b: Bank, dn: Dn, password: str) -> Crossmatch needs { Sup
     let controls: Vec<Control> = if b.donor.ask_policy { [Control.password_policy()] } else { [] }
     b.enter()?
     defer b.leave()
-    let (shunt, reply) = b.join(request, controls, lumen.deadline_in(b.donor.login_limit_ms))?
+    let start = b.start_time()
+    let (shunt, reply) = b.join(request, controls, lumen.deadline_in(b.donor.login_limit_ms)) catch { fault => { b.failed("authenticate", start, fault); fail fault } }
     shunt.close()
     let policy = policy_verdict(reply.controls)
     let settled = try reply.settle(request)
     match move settled {
-        .Ok(_) => .Match { must_change: policy.fault == .Some(.ChangeAfterReset), policy },
+        .Ok(_) => {
+            let change = policy.fault == .Some(.ChangeAfterReset)
+            b.finish_time("authenticate", start, if change { "PasswordPolicyPasswordChangeException" } else { "" })
+            .Match { must_change: change, policy }
+        }
         .Err(fault) => {
+            b.failed("authenticate", start, fault)
             if fault is .Refused { outcome } && outcome.code == .InvalidCredentials { return .Mismatch { outcome: outcome.clone(), policy } }
             fail fault
         }
@@ -347,6 +374,7 @@ priv fn Bank.search_until(b: Bank, move search: Search, until: u64) -> Harvest n
     let controls = b.controls()
     loop (fresh: bool = false) {
         let loan = b.lend(fresh, until)?
+        let start = b.start_time()
         let room = b.donor.result_limit
         let answer = try loan.shunt.search(request, controls, mut room, until)
         let reused = loan.reused
@@ -354,9 +382,11 @@ priv fn Bank.search_until(b: Bank, move search: Search, until: u64) -> Harvest n
         match move answer {
             .Ok(sheaf) => {
                 let visited: Vec<str> = []
-                return b.collect(request, move sheaf, mut room, mut visited, until)?
+                let result = b.collect(request, move sheaf, mut room, mut visited, until) catch { fault => { b.failed(request.operation(), start, fault); fail fault } }
+                if b.timer.is_some() { b.finish_time(request.operation(), start) }
+                return move result
             }
-            .Err(fault) => if !(reused && fault is .Dropped { .. }) { fail fault },
+            .Err(fault) => if !(reused && fault is .Dropped { .. }) { b.failed(request.operation(), start, fault); fail fault },
         }
         continue(true)
     }
@@ -427,6 +457,14 @@ pub fn Bank.next_page(b: Bank, mut d: Drip) -> Option<Harvest> needs { Supply } 
 
 priv fn Bank.turn_page(b: Bank, mut d: Drip) -> Option<Harvest> needs { Supply } fails { Error } {
     if d.finished { return .None }
+    if b.timer.is_none() { return b.fetch_page(mut d)? }
+    let start = b.start_time()
+    let result = b.fetch_page(mut d) catch { fault => { b.failed("searchPaginated", start, fault); fail fault } }
+    b.finish_time("searchPaginated", start)
+    move result
+}
+
+priv fn Bank.fetch_page(b: Bank, mut d: Drip) -> Option<Harvest> needs { Supply } fails { Error } {
     let controls = b.controls()
     controls.push(Control.paged(d.page, d.cookie))
     let until = lumen.now_ns().saturating_add(d.patience_ns)

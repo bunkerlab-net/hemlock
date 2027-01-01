@@ -34,6 +34,7 @@ case " $* " in
     *" --only shared signals "* | *" --only=shared signals "*) features=ssf ;;
     *" --only client admin v2 "* | *" --only=client admin v2 "*) features=client-admin-api:v2 ;;
     *" --only client types "* | *" --only=client types "*) features=client-types,client-admin-api:v2 ;;
+    *" --only LDAP metrics "* | *" --only=LDAP metrics "*) features="ldap-metrics" ;;
     *" --only credential issuer "* | *" --only=credential issuer "*) features=oid4vc-vci,oid4vc-vci-rest-credential-offer,oid4vc-vci-preauth-code,oid4vc-mdoc ;;
     *" --only parameterized scopes "* | *" --only=parameterized scopes "*) features=parameterized-scopes ;;
     *" --only delegation "* | *" --only=delegation "*) features=parameterized-scopes,token-exchange-delegation ;;
@@ -76,6 +77,11 @@ if [[ $only == *'legacy switches'* ]]; then
     done
 fi
 mail_ports=()
+metric_ports=()
+if [[ $only == *'LDAP metrics'* ]]; then
+    metric_ports=(-p 127.0.0.1::9000 -e KC_METRICS_ENABLED=true)
+    export HEMLOCK_METRICS_ENABLED=true
+fi
 IFS=, read -ra texts <<< "$only"
 for text in "${texts[@]:-}"; do
     if [[ 'organizations invitations' == *"$text"* || 'credential issuer offers' == *"$text"* ]]; then mail_ports=(-p 127.0.0.1::1025 -p 127.0.0.1::8025); fi
@@ -97,7 +103,7 @@ trap cleanup EXIT
 trap 'exit 130' INT TERM
 
 start_keycloak() {
-    containers+=("$(docker run -d --rm --name "assay-keycloak-$$-${#containers[@]}" --memory 1g -p 127.0.0.1::8080 "${mail_ports[@]}" "${document_flags[@]}" "${habit_flags[@]}" \
+    containers+=("$(docker run -d --rm --name "assay-keycloak-$$-${#containers[@]}" --memory 1g -p 127.0.0.1::8080 "${mail_ports[@]}" "${metric_ports[@]}" "${document_flags[@]}" "${habit_flags[@]}" \
         -v "$work/people/root.crt:/opt/people.crt:ro" -v "$work/people/lists:/opt/keycloak/conf/lists:ro" -e KC_TRUSTSTORE_PATHS=/opt/people.crt \
         -e KC_SPI_X509CERT_LOOKUP__PROVIDER=rfc9440 -e KC_BOOTSTRAP_ADMIN_USERNAME="$ASSAY_ADMIN_USER" -e KC_BOOTSTRAP_ADMIN_PASSWORD="$ASSAY_ADMIN_PASSWORD" \
         "$image" start --db=dev-file --http-enabled=true --hostname-strict=false --hostname-debug=true "${feature_flags[@]}")")
@@ -239,6 +245,17 @@ case $candidate in
     *) start_directory ;;
 esac
 
+if (( ${#metric_ports[@]} )); then
+    ASSAY_REFERENCE_MANAGEMENT="http://$(docker port "${servers[0]}" 9000)"
+    export ASSAY_REFERENCE_MANAGEMENT
+    if [ -n "$server" ]; then
+        ASSAY_CANDIDATE_MANAGEMENT="http://127.0.0.1:$(sed -n 's/.*"hemlock.management.port":\([0-9]*\).*/\1/p' "$work/hemlock.log")"
+        export ASSAY_CANDIDATE_MANAGEMENT
+    elif (( ${#servers[@]} > 1 )); then
+        ASSAY_CANDIDATE_MANAGEMENT="http://$(docker port "${servers[1]}" 9000)"
+        export ASSAY_CANDIDATE_MANAGEMENT
+    fi
+fi
 status=0
 target/assay --reference "$reference" --candidate "$candidate" --directory "ldap://127.0.0.1:$directory_port" --json target/assay-report.json "$@" || status=$?
 if [ -n "$server" ] && ! kill -0 "$server" 2>/dev/null; then

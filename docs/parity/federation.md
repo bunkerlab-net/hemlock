@@ -148,7 +148,7 @@ Two ways to use users from elsewhere. An identity provider sends the user to ano
 | FED-LDAP-12 | Trust | `trustEmail` marks the email address as verified | `federation/ldap/src/main/java/org/keycloak/storage/ldap/LDAPStorageProviderFactory.java` | default | graft | done |
 | FED-LDAP-13 | Test calls | Connection, bind and server capability tests (HTTP-IDP-25 to HTTP-IDP-27) | `federation/ldap/src/main/java/org/keycloak/services/managers/LDAPServerCapabilitiesManager.java` | default | graft | done |
 | FED-LDAP-14 | Kerberos with LDAP | `allowKerberosAuthentication` and the Kerberos settings below | `federation/ldap/src/main/java/org/keycloak/storage/ldap/LDAPStorageProvider.java` | default | graft | done |
-| FED-LDAP-15 | Metrics | LDAP request metrics | `federation/ldap/src/main/java/org/keycloak/storage/ldap/idm/store/ldap/LDAPContextManager.java` | experimental | trocar | missing |
+| FED-LDAP-15 | Metrics | LDAP request duration by operation, outcome and error class. No user data in labels. | `federation/ldap/src/main/java/org/keycloak/storage/ldap/idm/store/ldap/LDAPContextManager.java` | experimental | trocar | done |
 
 
 | ID | LDAP mapper id | Does | Java source | Level | Package | Status |

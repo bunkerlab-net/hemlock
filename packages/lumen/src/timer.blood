@@ -1,0 +1,75 @@
+namespace lumen
+
+/// A duration histogram and the maximum over three one-minute intervals. A scrape
+/// advances the window even if a connection pool has seen no requests since the last scrape.
+pub struct Timer {
+    durations: metrics.HistogramVec,
+    maximum: metrics.FloatGaugeVec,
+    windows: std.sync.Shared<std.sync.Mutex<Map<Vec<str>, Window>>>,
+}
+
+@derive(Copy)
+priv struct Window { minute: u64 = 0, current: f64 = 0.0, previous: f64 = 0.0, oldest: f64 = 0.0 }
+
+priv fn Window.record(mut w: Window, minute: u64, seconds: f64) -> f64 {
+    if minute > w.minute {
+        let gap = minute - w.minute
+        w.oldest = if gap == 1 { w.previous } else if gap == 2 { w.current } else { 0.0 }
+        w.previous = if gap == 1 { w.current } else { 0.0 }
+        w.current = 0.0
+        w.minute = minute
+    }
+    if seconds > w.current { w.current = seconds }
+    let before = if w.previous > w.oldest { w.previous } else { w.oldest }
+    if w.current > before { w.current } else { before }
+}
+
+pub fn Timer.open(registry: metrics.Registry, name: str, help: str, labels: [str]) -> Timer fails { metrics.Error } {
+    let durations = registry.histogram_vec(name, help, labels, [])?
+    errdefer durations.close()
+    let maximum = registry.float_gauge_vec("${name}_max", help, labels)?
+    Timer { durations: move durations, maximum: move maximum, windows: std.sync.Shared.new(std.sync.Mutex.new(Map.new())) }
+}
+
+pub fn Timer.share(t: Timer) -> Timer {
+    Timer { durations: t.durations.share(), maximum: t.maximum.share(), windows: t.windows.share() }
+}
+
+pub fn Timer.close(move t: Timer) {
+    let Timer { durations, maximum, windows } = move t
+    durations.close()
+    maximum.close()
+    std.sync.Shared.release_mutex_with(move windows) { move _ => () }
+}
+
+pub fn Timer.observe(t: Timer, move labels: Vec<str>, seconds: f64) needs { std.sys.Clock } fails { metrics.Error } {
+    t.durations.observe(labels, seconds)?
+    let minute = now_ns() / 60_000_000_000
+    std.sync.Shared.with_mutex(t.windows) { mut windows =>
+        let window = windows.get_cloned(labels) ?? Window {}
+        let largest = window.record(minute, seconds)
+        t.maximum.set(labels, largest) ?? ()
+        windows.insert(labels.clone(), window)
+    }
+}
+
+pub fn Timer.expire(t: Timer) needs { std.sys.Clock } {
+    let minute = now_ns() / 60_000_000_000
+    std.sync.Shared.with_mutex(t.windows) { mut windows =>
+        windows.for_each { labels, window =>
+            if window.minute < minute {
+                let snapshot = window
+                t.maximum.set(labels, snapshot.record(minute, 0.0)) ?? ()
+            }
+        }
+    }
+}
+
+test "the LDAP maximum expires after three intervals even when no request arrives" {
+    let window = Window {}
+    assert window.record(5, 0.75) == 0.75
+    assert window.record(6, 0.5) == 0.75
+    assert window.record(7, 0.125) == 0.75
+    assert window.record(8, 0.0) == 0.5
+    assert window.record(11, 0.0) == 0.0
+}

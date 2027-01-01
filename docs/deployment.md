@@ -399,6 +399,8 @@ Look at `hemlock_connections_closed_total` too. It grows when clients together m
 
 ### Count logins and other events
 
+Set `HEMLOCK_FEATURES=ldap-metrics` to measure LDAP requests. `keycloak_ldap_requests_seconds` reports counts, total time and a recent maximum by `operation`, `outcome` and `error`. The error label is an exception class, not a message. To stop these measurements, set `HEMLOCK_SPI_USER_STORAGE__LDAP__METRICS_ENABLED=false` or disable metrics. Connection tests in the admin console do not count.
+
 Set `HEMLOCK_EVENT_METRICS_USER_ENABLED=true` to count user events in `keycloak_user_events_total`, as Keycloak does. `HEMLOCK_EVENT_METRICS_USER_TAGS` takes the labels `realm`, `idp` and `clientId`, and `HEMLOCK_EVENT_METRICS_USER_EVENTS` limits the events, for example `login,logout`. Each combination of labels is a series of its own, so add `clientId` only if you have few clients. A replica keeps at most 10,000 series. After that it counts events with a new combination only in `hemlock_user_events_uncounted_total`. If that number grows, take a label away.
 
 Alert on `hemlock_events_lost_total`. It counts events that the database did not take. Their requests failed, and the log names the events.
