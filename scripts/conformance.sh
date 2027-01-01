@@ -56,10 +56,20 @@ for option in "$@"; do
 done
 # Documents count for a moment only, so that a comparison can wait for their end. They are on loopback.
 document_flags=()
+# An order also goes to a server that a client registered. The fixture is on loopback.
+if [[ $only == *'client orders'* ]]; then export HEMLOCK_SPI_CONNECTIONS_HTTP_CLIENT__DEFAULT__ALLOWED_PRIVATE_ADDRESSES=127.0.0.1; fi
 if [[ $only == *'metadata documents'* ]]; then
     document_flags=(-e KC_SPI_CLIENT_POLICY_EXECUTOR__CLIENT_ID_METADATA_DOCUMENT__MIN_CACHE_TIME=2)
     export HEMLOCK_SPI_CLIENT_POLICY_EXECUTOR__CLIENT_ID_METADATA_DOCUMENT__MIN_CACHE_TIME=2
     export HEMLOCK_SPI_CONNECTIONS_HTTP_CLIENT__DEFAULT__ALLOWED_PRIVATE_ADDRESSES=127.0.0.1
+fi
+# What older versions did, on both servers.
+habit_flags=()
+if [[ $only == *'legacy switches'* ]]; then
+    for habit in LOGIN_PROTOCOL__OPENID_CONNECT__ALLOW_{TOKEN_INTROSPECTION_WITHOUT_AUDIENCE_CHECK,USERINFO_WITH_LIGHTWEIGHT_ACCESS_TOKEN,OIDC_PARAMS_IN_REDIRECT_URIS,INITIATING_IDP_LOGOUT_PARAM,MULTIPLE_AUDIENCES_FOR_JWT_CLIENT_AUTHENTICATION} EMAIL_SENDER__DEFAULT__ALLOW_LEGACY_IDN_CONVERSION; do
+        habit_flags+=(-e "KC_SPI_$habit=true")
+        export "HEMLOCK_SPI_$habit=true"
+    done
 fi
 mail_ports=()
 IFS=, read -ra texts <<< "$only"
@@ -83,7 +93,7 @@ trap cleanup EXIT
 trap 'exit 130' INT TERM
 
 start_keycloak() {
-    containers+=("$(docker run -d --rm --name "assay-keycloak-$$-${#containers[@]}" --memory 1g -p 127.0.0.1::8080 "${mail_ports[@]}" "${document_flags[@]}" \
+    containers+=("$(docker run -d --rm --name "assay-keycloak-$$-${#containers[@]}" --memory 1g -p 127.0.0.1::8080 "${mail_ports[@]}" "${document_flags[@]}" "${habit_flags[@]}" \
         -v "$work/people/root.crt:/opt/people.crt:ro" -v "$work/people/lists:/opt/keycloak/conf/lists:ro" -e KC_TRUSTSTORE_PATHS=/opt/people.crt \
         -e KC_SPI_X509CERT_LOOKUP__PROVIDER=rfc9440 -e KC_BOOTSTRAP_ADMIN_USERNAME="$ASSAY_ADMIN_USER" -e KC_BOOTSTRAP_ADMIN_PASSWORD="$ASSAY_ADMIN_PASSWORD" \
         "$image" start --db=dev-file --http-enabled=true --hostname-strict=false --hostname-debug=true "${feature_flags[@]}")")
@@ -177,7 +187,7 @@ start_keycloak
 if [ "$candidate" = keycloak ]; then start_keycloak; fi
 servers=("${containers[@]}")
 for own in "${servers[@]}"; do start_directory "$own"; done
-if [[ $only == 'legacy exchange' || $only == *'metadata documents'* || $only == *'identity assertions'* ]]; then
+if [[ $only == 'legacy exchange' || $only == *'metadata documents'* || $only == *'identity assertions'* || $only == *'client orders'* ]]; then
     # The fixture needs a current glibc. Share Keycloak's loopback, not its older runtime.
     provider_image=docker.io/debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
     for own in "${servers[@]}"; do

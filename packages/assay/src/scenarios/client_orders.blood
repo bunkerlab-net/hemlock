@@ -1,0 +1,129 @@
+/// Orders at the admin URL of a client: `k_logout`, `k_push_not_before` and `k_test_available`. The fixture on loopback
+/// reads each order and answers as the last part of its address says.
+namespace assay
+
+pub const ORDERS: str = "/orders/"
+
+/// What the fixture answers to an order, as status and further headers. `path` is `NAME/k_...`. `told` remembers that
+/// `app` heard of the end of one session, and a test of `app` answers only once after that.
+pub fn heed(path: str, body: str, told: std.sync.Atomic<u64>) -> (str, str) {
+    let parts = path.split("/")
+    if parts.len() != 2 || !is_order(parts[1], body) { return ("400 Bad Request", "") }
+    match parts[0] {
+        "good" => ("204 No Content", ""),
+        "fine" => ("200 OK", ""),
+        "gone" => ("404 Not Found", ""),
+        "moved" => ("302 Found", "Location: /orders/good/${parts[1]}\r\n"),
+        "app" => {
+            if parts[1] == "k_test_available" { return if told.swap(0, .AcqRel) == 1 { ("204 No Content", "") } else { ("404 Not Found", "") } }
+            let order = payload(body)
+            if parts[1] == "k_logout" && count(order, "adapterSessionIds") == 1 && text_at(order, "adapterSessionIds") == "assay-app-session" && count(order, "keycloakSessionIds") == 1 { told.store(1, .Release) }
+            ("204 No Content", "")
+        }
+        _ => ("500 Internal Server Error", ""),
+    }
+}
+
+priv fn payload(token: str) -> std.json.Value {
+    let parts = token.split(".")
+    if parts.len() != 3 { return .Null }
+    let bytes = std.enc.base64_decode_vec(parts[1], .UrlNoPad) ?? return .Null
+    std.json.Value.parse(std.text.from_utf8_lossy(bytes)) ?? .Null
+}
+
+priv fn count(order: std.json.Value, name: str) -> u64 { if order.get_view(name) is .Some(list) { list.len() } else { 0 } }
+priv fn text_at(order: std.json.Value, name: str) -> str { if order.get_view(name) is .Some(list) && list.at_view(0) is .Some(own) { own.as_str() ?? "" } else { "" } }
+priv fn has_number(order: std.json.Value, name: str) -> bool { if order.get_view(name) is .Some(own) { own.is_number() } else { false } }
+
+/// Whether the body is the order that belongs to the end of the address.
+priv fn is_order(end: str, body: str) -> bool {
+    let order = payload(body)
+    if member(order, "id").is_empty() || member(order, "resource").is_empty() || !has_number(order, "expiration") { return false }
+    match end {
+        "k_logout" => member(order, "action") == "LOGOUT" && has_number(order, "notBefore"),
+        "k_push_not_before" => member(order, "action") == "PUSH_NOT_BEFORE" && has_number(order, "notBefore"),
+        "k_test_available" => member(order, "action") == "TEST_AVAILABILITY",
+        _ => false,
+    }
+}
+
+/// Records which addresses took an order. Each server has a fixture of its own.
+priv fn see_order(mut s: Sample, step: str, fixture: str, move ask: Ask) needs { http.Client, std.sys.Clock } {
+    let text = match s.exchange(move ask) {
+        .Ok(reply) => {
+            let lists: Vec<str> = []
+            for name in ["successRequests", "failedRequests"] {
+                let own: Vec<str> = []
+                if reply.json.get_view(name) is .Some(all) { for i in 0..all.len() { if all.at_view(i) is .Some(one) { own.push((one.as_str() ?? "").replace(fixture, "FIXTURE").replace("localhost", "HOST").replace("127.0.0.1", "HOST")) } } }
+                own.sort()
+                lists.push("$name ${std.text.join(own, " ")}")
+            }
+            "${reply.status}: ${std.text.join(lists, "; ")}"
+        }
+        .Err(why) => why.clone(),
+    }
+    s.note(step, text)
+}
+
+pub fn client_orders(mut s: Sample, fixture: str) needs { http.Client, std.sys.Clock } {
+    let clients = "$ADMIN/clients"
+    let all: Vec<(str, str)> = []
+    for own in [
+        ("good", "\"adminUrl\": \"$fixture/orders/good\""), ("fine", "\"adminUrl\": \"$fixture/orders/fine/\""), ("gone", "\"adminUrl\": \"$fixture/orders/gone\""),
+        ("moved", "\"adminUrl\": \"$fixture/orders/moved\""), ("broken", "\"adminUrl\": \"$fixture/orders/broken\""), ("off", "\"enabled\": false, \"adminUrl\": \"$fixture/orders/good\""),
+        ("relative", "\"rootUrl\": \"$fixture\", \"adminUrl\": \"/orders/good\""), ("closed", "\"adminUrl\": \"http://127.0.0.1:1/closed\""), ("none", "\"adminUrl\": \"\""),
+        ("app", "\"adminUrl\": \"$fixture/orders/app\", \"secret\": \"assay-order-secret\", \"directAccessGrantsEnabled\": true"),
+        ("hosts", "\"adminUrl\": \"${fixture.replace("127.0.0.1", "$${application.session.host}")}/orders/app\", \"secret\": \"assay-order-secret\", \"directAccessGrantsEnabled\": true"),
+    ] {
+        match s.exchange(post(clients).as_admin().with_json("{\"clientId\": \"order-${own.0}\", ${own.1}}")) {
+            .Ok(reply) => all.push((own.0.clone(), reply.new_id())),
+            .Err(why) => s.note("cannot make ${own.0}", why),
+        }
+    }
+    let saml = s.exchange(post(clients).as_admin().with_json("{\"clientId\": \"order-saml\", \"protocol\": \"saml\", \"adminUrl\": \"$fixture/orders/good\"}"))
+    if saml is .Ok(reply) { all.push(("saml", reply.new_id())) }
+
+    for (name, id) in all {
+        if name == "app" || name == "hosts" { continue }
+        see_order(mut s, "$name: test", fixture, get("$clients/$id/test-nodes-available").as_admin())
+        see_order(mut s, "$name: push", fixture, post("$clients/$id/push-revocation").as_admin())
+    }
+    let app = ""
+    let hosts = ""
+    for (name, id) in all { if name == "app" { app = id.clone() } else if name == "hosts" { hosts = id.clone() } }
+
+    // Whoever told its own session id hears of the end of that session.
+    let ada = s.send("ada", get("$ADMIN/users").as_admin().with_query("username", "ada")).item("username", "ada", "id")
+    let grant = token_request("order-app", "assay-order-secret", "password").with_form("username", "ada").with_form("password", ADA_PASSWORD).with_form("scope", "openid")
+    let _ = s.exchange(grant.clone().with_form("client_session_state", "assay-app-session").with_form("client_session_host", "127.0.0.1"))
+    see_order(mut s, "app: before the logout", fixture, get("$clients/$app/test-nodes-available").as_admin())
+    s.see("app: the logout", post("$ADMIN/users/$ada/logout").as_admin())
+    s.pause(1)
+    see_order(mut s, "app: after the logout", fixture, get("$clients/$app/test-nodes-available").as_admin())
+    let _ = s.exchange(grant.clone())
+    s.see("app: a logout without an id", post("$ADMIN/users/$ada/logout").as_admin())
+    s.pause(1)
+    see_order(mut s, "app: after that", fixture, get("$clients/$app/test-nodes-available").as_admin())
+
+    // One address for each server of the client, if it registered that server.
+    let shared = token_request("order-hosts", "assay-order-secret", "password").with_form("username", "ada").with_form("password", ADA_PASSWORD).with_form("client_session_state", "assay-app-session").with_form("client_session_host", "127.0.0.1")
+    for step in ["not registered", "registered"] {
+        if step == "registered" { s.see("hosts: register", post("$clients/$hosts/nodes").as_admin().with_json(r#"{"node": "127.0.0.1"}"#)) }
+        let _ = s.exchange(shared.clone())
+        s.see("hosts: the logout, $step", post("$ADMIN/users/$ada/logout").as_admin())
+        s.pause(1)
+        see_order(mut s, "hosts: after the logout, $step", fixture, get("$clients/$app/test-nodes-available").as_admin())
+    }
+
+    // Several servers of one client
+    for (name, id) in all {
+        if name != "good" { continue }
+        s.see("nodes: register", post("$clients/$id/nodes").as_admin().with_json(r#"{"node": "127.0.0.1"}"#))
+        see_order(mut s, "nodes: test", fixture, get("$clients/$id/test-nodes-available").as_admin())
+        s.see("nodes: remove", delete("$clients/$id/nodes/127.0.0.1").as_admin())
+        see_order(mut s, "nodes: test without", fixture, get("$clients/$id/test-nodes-available").as_admin())
+    }
+
+    see_order(mut s, "realm: push", fixture, post("$ADMIN/push-revocation").as_admin())
+    see_order(mut s, "realm: logout", fixture, post("$ADMIN/logout-all").as_admin())
+}

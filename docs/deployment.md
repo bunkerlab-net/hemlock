@@ -158,6 +158,19 @@ hemlock export --dir backup --realm shop --users different_files --users-per-fil
 
 `hemlock start --import-realm`, or `HEMLOCK_IMPORT_REALM=true`, imports the files in `HEMLOCK_IMPORT_DIR` (`data/import`) at the start and skips realms that exist. In these files `${NAME:default}` takes the value of the environment variable `NAME`.
 
+### Keep what older versions allowed
+
+These settings bring back what older versions of Keycloak did, for all realms at once. All are `false`, all are deprecated, and the log names each one that is on. Where the table names a client attribute, set that for the clients that need it instead.
+
+| `HEMLOCK_SPI_...` | Allows | Client attribute |
+|---|---|---|
+| `LOGIN_PROTOCOL__OPENID_CONNECT__ALLOW_TOKEN_INTROSPECTION_WITHOUT_AUDIENCE_CHECK` | Every client with a secret can ask about every access token | `allow.token.introspection.without.audience.check` |
+| `LOGIN_PROTOCOL__OPENID_CONNECT__ALLOW_USERINFO_WITH_LIGHTWEIGHT_ACCESS_TOKEN` | Lightweight access tokens open the UserInfo endpoint | `allow.userinfo.with.lightweight.access.token` |
+| `LOGIN_PROTOCOL__OPENID_CONNECT__ALLOW_OIDC_PARAMS_IN_REDIRECT_URIS` | Redirect URIs can have parameters such as `state` and `code` | `allow.oidc.params.in.redirect.uris` |
+| `LOGIN_PROTOCOL__OPENID_CONNECT__ALLOW_INITIATING_IDP_LOGOUT_PARAM` | `initiating_idp` in a logout names the identity provider that doesn't need to hear of it |  |
+| `LOGIN_PROTOCOL__OPENID_CONNECT__ALLOW_MULTIPLE_AUDIENCES_FOR_JWT_CLIENT_AUTHENTICATION` | The token that a client proves itself with can also be for others |  |
+| `EMAIL_SENDER__DEFAULT__ALLOW_LEGACY_IDN_CONVERSION` | Mail addresses can have domains such as `müller.example`, also without SMTPUTF8 |  |
+
 ## Refuse common passwords
 
 The password policy `passwordBlacklist(NAME)` refuses every password on a list. The lists are in the database, so all replicas have the same ones. Store a file with one password on each line, or a `.bloom` file of Keycloak:

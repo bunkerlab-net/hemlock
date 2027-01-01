@@ -113,6 +113,7 @@ The tests take 31 recorded walks through a login of Keycloak 26.8.4, with its re
 | An address from Microsoft | It counts as confirmed only when `tenantId` names one tenant, because each tenant chooses the addresses of its users itself. |
 | A login at Twitter | The token that the browser brings back has to be the one that this login got. |
 | `/broker/{alias}/link` | Always answers as in a Keycloak without `allow-client-initiated-account-linking`: status 400 and the error `not_allowed`. |
+| Referrals of a directory | With `referral` set to `follow`, a referral only leads to a server in `connectionUrl`, never to one with less TLS, and at most eight times. No setting opens it further. |
 | reCAPTCHA | If Google does not answer, nobody can register. |
 
 ## Admin API
@@ -192,6 +193,9 @@ These rows of the ledger have the status `n/a`:
 | CFG-SPI-29 | Hemlock handles workflow events in the transaction that triggered them. There is no separate event executor to block or time out. The periodic step runner has its own schedule. |
 | CFG-CACHE-24 | Only the realm cache holds these objects in memory. There are no embedded user, authorization, key, CRL or session caches to size. |
 | PRV-SRV-07, CFG-VAULT-05 | A vault is a PKCS12 or JCEKS file with secret keys. JKS holds private keys and certificates, not passwords, so a JKS file has no secret for anybody. Hemlock refuses the types of BouncyCastle, such as BCFKS, which takes no password from `keytool`. |
+| FEAT-11 | CONF-10: there is one theme. |
+| FEAT-39, FEAT-41 | CONF-21: all state is in the database, so there is no memory of one server and no external Infinispan. |
+| CFG-SPI-50 | A directory chooses its referrals, and a server that follows them anywhere sends its password there. |
 
 ## Open
 
