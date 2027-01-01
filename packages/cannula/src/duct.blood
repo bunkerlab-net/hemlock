@@ -132,6 +132,10 @@ fn Duct.call(d: Duct, s: Settings, request: Request) -> Response
 {
     let deadline = lumen.deadline_in(std.num.min(s.total_timeout_ms, request.limit_ms))
     let url = http.parse_url(request.url) catch { http.BadUrl { .. } => fail Fault.BadUrl }
+    if request.pinned is .Some(pin) {
+        if !request.direct || request.source != .Administrator || !(url.scheme is .Https) || url.host != pin.service || pin.roots.len() == 0 { fail Fault.BadUrl }
+        return d.persist(s, request, url, deadline)?
+    }
     if !request.allow_redirects || !s.follow_redirects { return d.persist(s, request, url, deadline)? }
     let current = request.clone()
     for _ in 0..=MAX_REDIRECTS {
@@ -202,12 +206,13 @@ priv fn Duct.exchange(d: Duct, s: Settings, request: Request, url: http.Url, dea
 {
     let proxy: Option<Proxy> = if request.direct { .None } else if s.proxies.route(url.host) is .Some(p) { .Some(p.to_owned()) } else { .None }
     let route = route_of(url, if proxy is .Some(p) { "${p.host}:${p.port}" } else { "" }, request.source)
-    let message = compose(request, url, proxy, s.reuse)?
+    let reuse = s.reuse && request.pinned.is_none()
+    let message = compose(request, url, proxy, reuse)?
     defer message.zeroize()
     let connect = if request.connect_ms == std.u64.MAX { deadline } else { std.num.min(deadline, lumen.deadline_in(request.connect_ms)) }
     d.take_place(s, route, connect)?
     defer d.leave_place(route)
-    if d.wake(s, route) is .Some(r) {
+    if reuse && d.wake(s, route) is .Some(r) {
         let born_ns = r.born_ns
         let Resting { line, .. } = move r
         let seen = false
@@ -224,12 +229,12 @@ priv fn Duct.exchange(d: Duct, s: Settings, request: Request, url: http.Url, dea
         }
     }
     d.trim(s, 0)
-    let line = d.dial(s, request.source, url, proxy, connect)?
+    let line = d.dial(s, request, url, proxy, connect)?
     let seen = false
     let born_ns = lumen.now_ns()
     match move try converse(mut line, s, request, message, deadline, mut seen) {
         .Ok((answer, whole)) => {
-            d.finish(s, route, born_ns, move line, whole)
+            d.finish(s, route, born_ns, move line, whole && reuse)
             answer
         }
         .Err(fault) => {
@@ -315,9 +320,10 @@ priv fn may_reach(address: str, source: Source, s: Settings) -> bool {
 }
 
 /// Opens a connection to the server of `url`, through the proxy if there is one.
-priv fn Duct.dial(d: Duct, s: Settings, source: Source, url: http.Url, proxy: Option<Proxy>, deadline: u64) -> lumen.Lumen
+priv fn Duct.dial(d: Duct, s: Settings, request: Request, url: http.Url, proxy: Option<Proxy>, deadline: u64) -> lumen.Lumen
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Fault }
 {
+    let source = request.source
     let connected_by = std.num.min(deadline, lumen.deadline_in(s.connect_timeout_ms))
     let target = "${url.host}:${url.port}"
     // The checked addresses are the ones that we connect to, so a second lookup cannot change them.
@@ -328,7 +334,16 @@ priv fn Duct.dial(d: Duct, s: Settings, source: Source, url: http.Url, proxy: Op
         let first = addresses[0]
         target = if first.contains(":") { "[$first]:${url.port}" } else { "$first:${url.port}" }
     }
-    let .Some(p) = proxy else { return d.secure(s, d.reach(d.lookups.find(url.host, source, connected_by)?, url.host, url.port, connected_by)?, url, deadline)? }
+    let .Some(p) = proxy else {
+        let line = d.reach(d.lookups.find(url.host, source, connected_by)?, url.host, url.port, connected_by)?
+        if request.pinned is .Some(pin) {
+            let roots = std.sync.Shared.new(pin.roots.clone())
+            defer std.sync.Shared.release(move roots)
+            let until = std.num.min(deadline, lumen.deadline_in(s.socket_timeout_ms))
+            return line.seal(pin.name, roots, until) catch { fault => fail socket_fault(fault, url.host) }
+        }
+        return d.secure(s, move line, url, deadline)?
+    }
     let line = d.reach(d.lookups.find(p.host, .Administrator, connected_by)?, p.host, p.port, connected_by)?
     if is_relayed(url, source) { return move line }
     match try tunnel(mut line, target, p, std.num.min(deadline, lumen.deadline_in(s.socket_timeout_ms))) {
