@@ -1,0 +1,187 @@
+/// Version two authenticates a client and takes the user's access token from the form.
+namespace graft.broker.stash
+
+priv fn refused(error: str, description: str, event: str, status: i64 = 400) -> vein.Refusal {
+    vein.Refusal { error: error.clone(), description: description.clone(), event: event.clone(), status }
+}
+
+priv fn invalid() -> vein.Refusal { refused("invalid_token", "Invalid token", "invalid_token") }
+
+priv fn permitted(client: plasma.Client, alias: str) -> bool {
+    let .Some(flag) = plasma.entry(client.attributes, "external.token.enabled") else { return false }
+    let .Some(providers) = plasma.entry(client.attributes, "external.token.idp") else { return false }
+    std.text.ascii_lower_str(flag.to_owned()) == "true" && providers.to_owned().split("##").contains(alias)
+}
+
+pub fn external(stay: hilum.Stay, alias: str) -> aorta.Reply needs { graft.broker.counter.Tools } fails { aorta.Fault } {
+    let report = stay.event(.IdentityProviderRetrieveToken)
+    report.detail("identity_provider", alias)
+    let cors = vein.counter.closed_cors()
+    let body = retrieve(stay, alias, mut report, mut cors) catch {
+        vein.Refusal { status, error, description, event } => {
+            if event.is_empty() { stay.record(report)? }
+            else {
+                if event != "invalid_token" && !description.is_empty() { report.detail("reason", description) }
+                stay.record_error(report, event)?
+            }
+            let reply = stay.refusal(aorta.Fault { status: status.to_u16(), error, description: if description.is_empty() { .None } else { .Some(description) } }, cors)
+            return if event.is_empty() { reply.with_header("Cache-Control", "no-cache") } else { move reply }
+        },
+        aorta.Fault { status, error, description } => fail aorta.Fault { status, error, description },
+        clot.Error.NoEntropy | clot.Error.Fault | clot.Error.BadKey { .. } | clot.Error.BadSignature | clot.Error.BadToken { .. } | clot.Error.Undecryptable
+            | clot.Error.Unsupported { .. } | clot.Error.BadCredential { .. } => fail aorta.Fault.internal(),
+        problem => fail hilum.trouble(stay.visit, problem),
+    }
+    stay.record(report)?
+    let reply = aorta.Reply.empty(200)
+    reply.media = "application/json"
+    reply.body = .Text(move body)
+    stay.visit.with_cors(stay.guarded(move reply), cors).with_header("Cache-Control", "no-cache")
+}
+
+priv fn retrieve(stay: hilum.Stay, alias: str, mut report: hilum.Report, mut cors: aorta.Cors) -> str
+    needs { graft.broker.counter.Tools } fails { vein.Refusal, aorta.Fault, sql.Error, clot.Error }
+{
+    if !aorta.Genome.is_on(.IdentityBrokeringApiV2) { fail refused("invalid_request", "Identity Brokering API feature not enabled", "identity_provider_error") }
+    let form = stay.visit.form()?
+    let now = stem.key.wall_ms()
+    let caller = vein.badge.identify(stay, form, mut report, now)?
+    defer std.sync.Shared.release(move caller)
+    let client = std.sync.Shared.with(caller, { plan => plan.client.clone() })
+    let id = client.client_id ?? ""
+    cors = vein.counter.cors_for(stay, client)
+    report.client(id)
+    if client.public_client ?? false { fail refused("invalid_client", "public clients not allowed", "not_allowed", 403) }
+    if !permitted(client, alias) { fail refused("invalid_client", "Client not allowed to retrieve token for the provider", "not_allowed", 403) }
+    let .Some(index) = form.find_index({ field => field.0 == "token" }) else { fail invalid() }
+    let brought = vein.proof.Brought { token: form[index].1.clone(), is_signed: stay.visit.header("DPoP").is_some() }
+    let niche = hilum.Memory.niche()
+    defer niche.close()
+    let .Some(claims) = vein.counter.read_token(stay, niche, brought.token)? else { fail invalid() }
+    let issuer = claims.client_id ?? ""
+    let .Some(plan) = move vein.borrow_plan(stay, issuer)? else { fail invalid() }
+    defer std.sync.Shared.release(move plan)
+    let address = vein.realm.address_of(stay)
+    let .Some((login, _)) = std.sync.Shared.with(plan, { own => try examine(stay, address, own, claims, brought, now) })? else { fail invalid() }
+    report.user(login.session.user_id)
+    if issuer != id && !claims.audience.contains(id) { fail refused("unauthorized_client", "Client is not within the token audience", "not_allowed", 403) }
+    let .Some(provider) = graft.broker.find(stay.estate.id, alias)? else { fail refused("invalid_request", "Invalid identity provider", "identity_provider_error") }
+    let .Some(kind) = graft.broker.Kind.of(provider.provider_id ?? "") else { fail refused("invalid_request", "Invalid identity provider", "identity_provider_error") }
+    let linked = marrow.credential.identities(stay.estate.id, login.session.user_id)?
+    let .Some(link) = linked.find_index({ entry => entry.identity_provider == .Some(alias.clone()) }) else {
+        fail refused("invalid_request", "User not associated to identity provider", "identity_provider_error")
+    }
+    vein.policy.check(stay.realm(), client, vein.policy.Context { event: .IdentityBrokering, provider: alias.clone() })?
+    let session = login.session
+    let source = if kind == .Saml { graft.broker.is_on(provider, "storeTokenInSession") } else { graft.broker.is_not_off(provider, "storeTokenInSession") }
+    let subject = linked[link].user_id ?? ""
+    let bound = !subject.is_empty() && (session.broker_user_id == .Some("$alias.$subject") || session.notes.get_cloned("broker-subject:$alias") == .Some(subject.clone()))
+    let token: Option<str> = if bound && source { session.notes.get_cloned("FEDERATED_ACCESS_TOKEN:$alias") } else { .None }
+    if token is .Some(text) {
+        let end = antigen.level.number(session.notes.get_cloned("FEDERATED_TOKEN_EXPIRATION:$alias")) ?? 0
+        if !kind.speaks_oidc() || !expired(provider, end, now) { return issued(kind, text, end, now, .None) }
+        if session.notes.get_cloned("FEDERATED_REFRESH_TOKEN:$alias") is .Some(again) {
+            return refresh(stay, provider, session, linked[link], again, "")?
+        }
+    }
+    if provider.store_token ?? false {
+        let kept = marrow.credential.identity_token(stay.estate.id, session.user_id, alias)? ?? ""
+        if kind == .Saml && !kept.is_empty() { return issued(kind, kept, 0, now, .None) }
+        if vein.claim.Claim.parse(kept) is .Some(.Map(fields)) {
+            let text = vein.claim.text_of(fields.get_cloned("access_token"))
+            let end = expiration(fields)
+            if !text.is_empty() && (!kind.speaks_oidc() || !expired(provider, end, now)) { return issued(kind, text, 0, now, .Some(move fields)) }
+            if kind.speaks_oidc() && fields.get_cloned("refresh_token") is .Some(.Text(again)) {
+                return refresh(stay, provider, session, linked[link], again, kept)?
+            }
+        }
+        if kept.is_empty() && kind != .Saml { fail refused("not_linked", "identity provider is not linked", "") }
+        if !kept.is_empty() { fail expired_token() }
+    }
+    if token.is_some() { fail expired_token() }
+    fail refused("token_expired", "No token stored.", "")
+}
+
+priv fn expired_token() -> vein.Refusal { refused("token_expired", "linked token is expired", "") }
+
+priv fn expiration(fields: std.BTreeMap<str, vein.claim.Claim>) -> i64 {
+    if fields.get_cloned("accessTokenExpiration") is .Some(value) { antigen.level.number(.Some(value.text())) ?? 0 } else { 0 }
+}
+
+priv fn expired(provider: plasma.IdentityProvider, end: i64, now: i64) -> bool {
+    let min = antigen.level.number(.Some(graft.broker.setting(provider, "minValidityToken"))) ?? 5
+    end != 0 && end <= (now / 1_000).saturating_add(min)
+}
+
+priv fn issued(kind: graft.broker.Kind, token: str, end: i64, now: i64, fields: Option<std.BTreeMap<str, vein.claim.Claim>>) -> str {
+    if kind == .Saml {
+        let encoded = std.enc.base64_str(token, .UrlNoPad)
+        return "{\"access_token\":\"$encoded\",\"expires_in\":0,\"refresh_expires_in\":0,\"token_type\":\"Bearer\",\"not-before-policy\":0}"
+    }
+    let seconds = if end != 0 { end.saturating_sub(now / 1_000) } else if fields is .Some(own) && own.get_cloned("expires_in") is .Some(value) { antigen.level.number(.Some(value.text())) ?? 0 } else { 0 }
+    response(graft.broker.ACCESS, token, if kind.speaks_oidc() { seconds } else { 0 }, .None, if kind.speaks_oidc() { fields.clone() } else { .None })
+}
+
+/// Claim before re-reading. A waiter that read the old token before the winner
+/// committed cannot submit it a second time. No transaction spans the HTTP call.
+priv fn refresh(stay: hilum.Stay, provider: plasma.IdentityProvider, session: plasma.UserSession, link: plasma.FederatedIdentity, again: str, kept: str) -> str
+    needs { graft.broker.counter.Tools } fails { vein.Refusal, sql.Error, clot.Error }
+{
+    let realm = stay.estate.id
+    let alias = provider.alias ?? ""
+    let key = "external:${session.user_id.len()}:${session.user_id}:$alias"
+    let notes = std.BTreeMap.new<str, str>()
+    notes.insert("holder", clot.random_uuid()?)
+    let mark = plasma.SingleUseObject { key: key.clone(), notes: notes.clone(), expires_at: marrow.database_time()? + 30_000 }
+    if !marrow.once.put(realm, mark)? { fail refused("temporarily_unavailable", "Token refresh in progress", "identity_provider_error", 503) }
+    let result = under_lease(stay, provider, session, link, again, kept, key, notes) catch {
+        vein.Refusal { status, error, description, event } => {
+            marrow.once.release(realm, key, notes)?
+            fail vein.Refusal { status, error, description, event }
+        }
+        _ => ?
+    }
+    marrow.once.release(realm, key, notes)?
+    result
+}
+
+priv fn under_lease(stay: hilum.Stay, provider: plasma.IdentityProvider, session: plasma.UserSession, link: plasma.FederatedIdentity, again: str, kept: str, key: str, holder: std.BTreeMap<str, str>) -> str
+    needs { graft.broker.counter.Tools } fails { vein.Refusal, sql.Error }
+{
+    let realm = stay.estate.id
+    let alias = provider.alias ?? ""
+    let now = stem.key.wall_ms()
+    let life = marrow.session.Lifetimes { limits: stay.realm().session_limits(), now }
+    let .Some(current) = marrow.session.find(realm, session.id, session.offline, life)? else { fail invalid() }
+    if current.version != session.version || current.user_id != session.user_id { fail invalid() }
+    let stored = if provider.store_token ?? false { marrow.credential.identity_token(realm, session.user_id, alias)? ?? "" } else { "" }
+    if !kept.is_empty() && stored != kept { fail expired_token() }
+    let former = current.notes.get_cloned("FEDERATED_ACCESS_TOKEN:$alias") ?? ""
+    let matches = !former.is_empty() && vein.claim.Claim.parse(stored) is .Some(old) && old.field("access_token").word() == former
+    let update = !kept.is_empty() || matches
+    if marrow.is_in_transaction() { fail refused("server_error", "Cannot refresh token", "identity_provider_error", 500) }
+    let fresh = renew(stay, provider, again, if update { stored.clone() } else { "{}" }, now) catch { graft.broker.Refusal { .. } => fail expired_token() }
+    let .Some(.Map(fields)) = vein.claim.Claim.parse(fresh) else { fail expired_token() }
+    let access = vein.claim.text_of(fields.get_cloned("access_token"))
+    let end = expiration(fields)
+    if kept.is_empty() || matches {
+        current.notes.insert("FEDERATED_ACCESS_TOKEN:$alias", access.clone())
+        current.notes.insert("FEDERATED_TOKEN_EXPIRATION:$alias", "$end")
+        if fields.get_cloned("refresh_token") is .Some(.Text(next)) { current.notes.insert("FEDERATED_REFRESH_TOKEN:$alias", next.clone()) }
+    }
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            if !marrow.once.swap(realm, key, holder, holder)? { fail sql.Error.NotFound }
+            if !marrow.credential.identities(realm, session.user_id)?.any({ row => row.identity_provider == link.identity_provider && row.user_id == link.user_id }) { fail sql.Error.NotFound }
+            if update && !marrow.credential.renew_identity_token(realm, marrow.credential.IdentityLink { user_id: session.user_id.clone(), alias: alias.clone() }, stored, fresh)? { fail sql.Error.NotFound }
+            if kept.is_empty() || matches {
+                let changed = current.clone()
+                if !marrow.session.save(mut changed)? { fail sql.Error.NotFound }
+            }
+        }
+    }) catch {
+        sql.Error.NotFound => fail expired_token(),
+        _ => ?,
+    }
+    issued(.Oidc, access, 0, now, .Some(move fields))
+}

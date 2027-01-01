@@ -41,6 +41,7 @@ case " $* " in
     *" --only resource indicators"* | *" --only=resource indicators"*) features=resource-indicators ;;
     *" --only metadata documents"* | *" --only=metadata documents"*) features=cimd,resource-indicators ;;
     *" --only identity assertions"* | *" --only=identity assertions"*) features=${ASSAY_FEATURES:-identity-assertion-jwt} ;;
+    *" --only external tokens"* | *" --only=external tokens"*) features=${ASSAY_FEATURES:-identity-brokering-api:v2} ;;
     *" --only Docker registry "*) features=docker ;;
 esac
 feature_flags=()
@@ -188,7 +189,7 @@ start_keycloak
 if [ "$candidate" = keycloak ]; then start_keycloak; fi
 servers=("${containers[@]}")
 for own in "${servers[@]}"; do start_directory "$own"; done
-if [[ $only == 'legacy exchange' || $only == *'metadata documents'* || $only == *'identity assertions'* || $only == *'client orders'* ]]; then
+if [[ $only == 'legacy exchange' || $only == *'metadata documents'* || $only == *'identity assertions'* || $only == *'client orders'* || $only == *'external tokens'* ]]; then
     # The fixture needs a current glibc. Share Keycloak's loopback, not its older runtime.
     provider_image=docker.io/debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
     for own in "${servers[@]}"; do

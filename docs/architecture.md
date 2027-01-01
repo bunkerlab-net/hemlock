@@ -165,7 +165,7 @@ Every endpoint below `/admin` is a line in a table of `serum`: its path, the rig
 
 `packages/aorta/src/genome.blood` has one row for each feature of Keycloak, with its level and dependencies. When a unit finishes a feature, it sets `present: true` in that row. From then on Keycloak's default applies, and administrators can switch it. Until then the server refuses to start if someone turns the feature on.
 
-- An endpoint that belongs to a feature names it: `aorta.Route { ..., gene: .Some(.Docker) }`. It answers 404 while the feature is off.
+- An endpoint that belongs to a feature names it: `aorta.Route { ..., gene: .Some(.Docker) }`. It answers 404 while the feature is off, unless Keycloak's endpoint itself says that the feature is off.
 - Other code asks `aorta.Genome.is_on(.Docker)`.
 
 ## Settings

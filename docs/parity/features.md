@@ -96,7 +96,7 @@ A change to `client-admin-api:v2` permits a rolling update. Wait until every nod
 | FEAT-77 | `scim-api:v1` | `SCIM_API` | Exposes a SCIM API for managing realm resources on a per-realm basis. | DEFAULT | 1 | on |  | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | default | capillary | done |
 | FEAT-78 | `resource-indicators:v1` | `RESOURCE_INDICATORS` | Resource Indicators for OAuth 2.0. | EXPERIMENTAL | 1 | off |  | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | experimental | vein | done |
 | FEAT-79 | `identity-brokering-api:v1` | `IDENTITY_BROKERING_API_V1` | Identity Brokering API V1. Also marked deprecated. | DEFAULT | 1 | on |  | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | deprecated | graft | done |
-| FEAT-80 | `identity-brokering-api:v2` | `IDENTITY_BROKERING_API_V2` | Identity Brokering API V2. | DISABLED_BY_DEFAULT | 2 | off |  | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | disabled | graft | missing |
+| FEAT-80 | `identity-brokering-api:v2` | `IDENTITY_BROKERING_API_V2` | Identity Brokering API V2. | DISABLED_BY_DEFAULT | 2 | off |  | rolling | `common/src/main/java/org/keycloak/common/Profile.java` | disabled | graft | done |
 
 ## Count
 
