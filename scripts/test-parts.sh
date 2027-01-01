@@ -9,7 +9,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 if [ "$#" -eq 0 ]; then set -- packages/*; fi
-providers=() links=() entry=() errands=() walks=() people=() grants=() server=() protocols=() admin=() others=()
+providers=() saml=() links=() entry=() errands=() walks=() people=() grants=() server=() protocols=() admin=() others=()
 
 has_tests() { grep -qsE '^[[:space:]]*test "' "$@"; }
 
@@ -20,6 +20,7 @@ for package in "$@"; do
                 if ! has_tests "$file"; then continue; fi
                 case "$(basename "$file" _tests.blood)" in
                     graft) providers+=("$file") ;;
+                    graft_farewell | graft_saml | graft_saml_* | graft_seal | graft_vault) saml+=("$file") ;;
                     graft_*) links+=("$file") ;;
                     chamber | circulation | door | entrance | greeter | key | proof) entry+=("$file") ;;
                     courier | link | link_race | realm) errands+=("$file") ;;
@@ -36,6 +37,6 @@ for package in "$@"; do
     esac
 done
 
-for line in "${providers[*]}" "${links[*]}" "${entry[*]}" "${errands[*]}" "${walks[*]}" "${people[*]}" "${grants[*]}" "${server[*]}" "${protocols[*]}" "${admin[*]}" "${others[*]}"; do
+for line in "${providers[*]}" "${saml[*]}" "${links[*]}" "${entry[*]}" "${errands[*]}" "${walks[*]}" "${people[*]}" "${grants[*]}" "${server[*]}" "${protocols[*]}" "${admin[*]}" "${others[*]}"; do
     if [ -n "$line" ]; then echo "$line"; fi
 done
