@@ -36,7 +36,7 @@ case " $* " in
     *" --only credential issuer "* | *" --only=credential issuer "*) features=oid4vc-vci,oid4vc-vci-rest-credential-offer,oid4vc-vci-preauth-code,oid4vc-mdoc ;;
     *" --only parameterized scopes "* | *" --only=parameterized scopes "*) features=parameterized-scopes ;;
     *" --only delegation "* | *" --only=delegation "*) features=parameterized-scopes,token-exchange-delegation ;;
-    *" --only legacy exchange "* | *" --only=legacy exchange "*) features=token-exchange:v1,admin-fine-grained-authz:v1 ;;
+    *" --only legacy exchange "* | *" --only=legacy exchange "*) features=token-exchange:v1,admin-fine-grained-authz:v1,transient-users ;;
     *" --only older permissions "* | *" --only=older permissions "*) features=admin-fine-grained-authz:v1 ;;
     *" --only resource indicators"* | *" --only=resource indicators"*) features=resource-indicators ;;
     *" --only metadata documents"* | *" --only=metadata documents"*) features=cimd,resource-indicators ;;

@@ -523,7 +523,7 @@ fn list_user_offline_sessions(t: Turn) -> aorta.Reply needs { Tools } fails { Re
 
 fn logout_user(mut t: Turn) -> aorta.Reply needs { Tools } fails { sql.Error } {
     let (realm_id, id) = (t.realm_id(), t.slot("user-id"))
-    marrow.user.update(realm_id, id, plasma.User { not_before: .Some((wall_ms() / 1_000).to_i32()) })?
+    if t.transient_session.is_none() { marrow.user.update(realm_id, id, plasma.User { not_before: .Some((wall_ms() / 1_000).to_i32()) })? }
     for (session, visits) in marrow.session.end_of_user(realm_id, id, lifetimes(t))? { t.ended.push(Ended { session: session.clone(), visits: visits.clone() }) }
     t.record(t.report(.Action, .User))
     done()
@@ -539,7 +539,7 @@ fn list_consents(t: Turn) -> aorta.Reply needs { Tools } fails { sql.Error } {
         (session.clients ?? std.BTreeMap.new()).for_each { key, client => if client is .Some(name) { offline.insert(name.clone(), key.clone()) } }
     }
     let consents = if t.transient_session is .Some(session) && session.transient_user is .Some(guest) {
-        transient_consents(realm_id, guest)?
+        marrow.guest.consents(realm_id, guest)?
     } else { marrow.credential.consents(realm_id, id)? }
     for client in offline.keys_cloned() { if !consents.any({ own => own.client_id == .Some(client.clone()) }) { consents.push(plasma.UserConsent { client_id: .Some(client.clone()) }) } }
     let out: Vec<std.BTreeMap<str, std.json.Value>> = []
@@ -562,36 +562,11 @@ fn list_consents(t: Turn) -> aorta.Reply needs { Tools } fails { sql.Error } {
     show(out)
 }
 
-priv fn transient_consents(realm_id: str, guest: plasma.TransientUser) -> Vec<plasma.UserConsent> needs { sql.Db } fails { sql.Error } {
-    let out: Vec<plasma.UserConsent> = []
-    for consent in guest.consents {
-        let .Some(client) = marrow.client.find(realm_id, consent.client_id)? else { continue }
-        let names: Vec<str> = []
-        for item in consent.scopes {
-            if marrow.scope.find(realm_id, item.id)? is .Some(scope) {
-                names.push(marrow.credential.scope_name(scope.name ?? "", item.value))
-            }
-        }
-        out.push(plasma.UserConsent {
-            client_id: client.client_id.clone(), granted_client_scopes: .Some(move names),
-            created_date: .Some(consent.created), last_updated_date: .Some(consent.updated),
-        })
-    }
-    out
-}
-
 fn revoke_consent(mut t: Turn) -> aorta.Reply needs { Tools } fails { Refusal, sql.Error } {
     let (realm_id, id) = (t.realm_id(), t.slot("user-id"))
     let .Some(client) = marrow.client.glance(realm_id, t.slot("client"))? else { fail not_found("Client not found") }
     let key = client.id.clone() ?? ""
-    let had_consent = if t.transient_session is .Some(session) && session.transient_user is .Some(guest) {
-        let updated = session.clone()
-        let kept = guest.clone()
-        kept.consents = [own.clone() for own in guest.consents if own.client_id != key]
-        let changed = kept.consents.len() != guest.consents.len()
-        updated.transient_user = .Some(move kept)
-        changed && marrow.session.save_transient(mut updated, lifetimes(t))?
-    } else { marrow.credential.revoke_consent(realm_id, id, key)? }
+    let had_consent = if t.transient_session is .Some(session) { marrow.guest.forbid(realm_id, session.id, key, lifetimes(t))? } else { marrow.credential.revoke_consent(realm_id, id, key)? }
     if had_consent && aorta.Genome.is_on(.Oid4vcVci) { vein.credential.withdraw_wallet(realm_id, id, key)? }
     let had_tokens = false
     for session in marrow.session.of_user(realm_id, id, true, lifetimes(t))? { had_tokens = marrow.session.delete_client(realm_id, session.id, true, key)? || had_tokens }
@@ -601,13 +576,18 @@ fn revoke_consent(mut t: Turn) -> aorta.Reply needs { Tools } fails { Refusal, s
     done()
 }
 
+priv fn direct_groups(t: Turn, page: marrow.Page) -> Vec<plasma.Group> needs { sql.Db } fails { sql.Error } {
+    if t.transient_session is .Some(session) && session.transient_user is .Some(guest) { return marrow.group.with_ids(t.realm_id(), guest.groups, page)? }
+    marrow.group.of_user(t.realm_id(), t.slot("user-id"), page)?
+}
+
 // Groups
 
 /// The groups that the user is directly in, as far as their names contain what the query asks for.
 priv fn groups_of_user(t: Turn, page: marrow.Page) -> Vec<plasma.Group> needs { sql.Db } fails { sql.Error } {
     let search = plasma.java.lower(t.text("search") ?? "")
-    if search.is_empty() { return marrow.group.of_user(t.realm_id(), t.slot("user-id"), page)? }
-    let all = [group.clone() for group in marrow.group.of_user(t.realm_id(), t.slot("user-id"), marrow.Page.all())? if plasma.java.lower(group.name ?? "").contains(search)]
+    if search.is_empty() { return direct_groups(t, page)? }
+    let all = [group.clone() for group in direct_groups(t, marrow.Page.all())? if plasma.java.lower(group.name ?? "").contains(search)]
     page_of(all, page)
 }
 
@@ -656,6 +636,7 @@ fn join_group(mut t: Turn) -> aorta.Reply needs { Tools } fails { Refusal, sql.E
     let group = group_to_change(mut t)?
     let (realm_id, user_id, id) = (t.realm_id(), t.slot("user-id"), group.id.clone() ?? "")
     t.allow(t.ward.may_add_member(user_id, id)?)?
+    spare_guest(t)?
     if marrow.group.of_user(realm_id, user_id, marrow.Page.all())?.any({ own => own.id == group.id }) { t.leave(); return done() }
     marrow.user.join_group(realm_id, user_id, id, .Unmanaged)?
     record_membership(mut t, .Create, group)?
@@ -666,6 +647,7 @@ fn leave_group(mut t: Turn) -> aorta.Reply needs { Tools } fails { Refusal, sql.
     let group = group_to_change(mut t)?
     let (realm_id, user_id, id) = (t.realm_id(), t.slot("user-id"), group.id.clone() ?? "")
     t.allow(t.ward.may_remove_member(user_id, id)?)?
+    spare_guest(t)?
     if !marrow.group.of_user(realm_id, user_id, marrow.Page.all())?.any({ own => own.id == group.id }) { t.leave(); return done() }
     marrow.user.leave_group(realm_id, user_id, id)?
     record_membership(mut t, .Delete, group)?

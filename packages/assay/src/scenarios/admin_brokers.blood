@@ -196,6 +196,107 @@ pub fn external_tokens(mut s: Sample, provider: str) needs { http.Client, std.sy
     s.see("remove the client", remove("/clients/$registered"))
 }
 
+/// A resource, and the kind and the settings of the one policy that guards it.
+priv struct GuardedPlace { name: str, kind: str, rule: str }
+
+priv fn guard_place(mut s: Sample, server: str, place: GuardedPlace) needs { http.Client, std.sys.Clock } {
+    let name = place.name
+    s.see("resource $name", create("$server/resource", "{\"name\":\"$name\",\"scopes\":[]}"))
+    let policy = s.send("policy $name", create("$server/policy/${place.kind}", "{\"name\":\"$name policy\",${place.rule}}")).member("id")
+    s.see("permission $name", create("$server/permission/resource", "{\"name\":\"$name permission\",\"resources\":[\"$name\"],\"policies\":[\"$policy\"]}"))
+}
+
+/// Comes in through the provider, and returns the tokens.
+priv fn come_as_guest(mut s: Sample, step: str, scope: str) -> Reply needs { http.Client, std.sys.Clock } {
+    s.forget_cookies()
+    let start = s.browse("start $step", authorize("assay-web", [("kc_idp_hint", "assay-guest"), ("scope", scope.clone())]))
+    let end = s.browse("return $step", get("/realms/assay/broker/assay-guest/endpoint").with_query("code", "provider-code").with_query("state", start.param("state")))
+    s.send("redeem $step", redeem(end.param("code")))
+}
+
+/// What the mappers of a provider give a guest who is called like the user `stored`, wherever the server asks who somebody is.
+priv fn guest_with_rights(mut s: Sample, web: str, stored: str) needs { http.Client, std.sys.Clock } {
+    s.see("create a guest role", create("/roles", r#"{"name":"assay-guest"}"#))
+    let group = s.send("create a guest group", create("/groups", r#"{"name":"assay-guests"}"#)).new_id()
+    for (name, kind, config) in [
+        ("role", "oidc-hardcoded-role-idp-mapper", r#""role":"assay-guest""#), ("offline", "oidc-hardcoded-role-idp-mapper", r#""role":"offline_access""#),
+        ("account", "oidc-hardcoded-role-idp-mapper", r#""role":"account.manage-account""#), ("group", "oidc-hardcoded-group-idp-mapper", r#""group":"/assay-guests""#),
+    ] { s.see("map guest $name", create("/identity-provider/instances/assay-guest/mappers", mapper_of(MapperName { alias: "assay-guest", name }, kind, config))) }
+    let hall = s.send("create hall", create("/clients", r#"{"clientId":"assay-hall","secret":"assay-hall-secret","serviceAccountsEnabled":true,"authorizationServicesEnabled":true,"attributes":{"standard.token.exchange.enabled":"true"}}"#)).new_id()
+    for name in ["assay-hall", "account"] {
+        let mapper = r#"{"name":"for NAME","protocol":"openid-connect","protocolMapper":"oidc-audience-mapper","config":{"included.client.audience":"NAME","access.token.claim":"true","introspection.token.claim":"true"}}"#
+        s.see("token for $name", create("/clients/$web/protocol-mappers/models", mapper.replace("NAME", name)))
+    }
+    let (server, protection) = ("/clients/$hall/authz/resource-server", "/realms/assay/authz/protection")
+    let pat = s.send("hall token", token_request("assay-hall", "assay-hall-secret", "client_credentials")).member("access_token")
+    for place in [
+        GuardedPlace { name: "hall", kind: "role", rule: r#""roles":[{"id":"assay-guest"}]"# }, GuardedPlace { name: "vault", kind: "user", rule: "\"users\":[\"$stored\"]" },
+        GuardedPlace { name: "attic", kind: "role", rule: r#""roles":[{"id":"assay-guest"}],"fetchRoles":true"# },
+    ] { guard_place(mut s, server, place) }
+    let loan = s.send("resource loan", post("$protection/resource_set").with_bearer(pat).with_json(r#"{"name":"loan","ownerManagedAccess":true,"resource_scopes":[{"name":"read"}]}"#)).member("_id")
+
+    let tokens = come_as_guest(mut s, "with rights", "openid profile email")
+    let access = tokens.member("access_token")
+    let id = s.send("rights userinfo", get("$OIDC/userinfo").with_bearer(access)).member("sub")
+    let grant = post("$OIDC/token").with_bearer(access).with_form("grant_type", "urn:ietf:params:oauth:grant-type:uma-ticket")
+    for name in ["hall", "vault", "attic"] { s.see("ask for $name", grant.clone().with_form("audience", "assay-hall").with_form("response_mode", "decision").with_form("permission", name)) }
+    s.see("ask for everything as guest", grant.clone().with_form("audience", "assay-hall").with_form("response_mode", "permissions"))
+    let rpt = s.send("guest RPT", grant.clone().with_form("audience", "assay-hall"))
+    s.see("read guest RPT", post("$OIDC/token/introspect").with_basic("assay-hall", "assay-hall-secret").with_form("token", rpt.member("access_token")).with_form("token_type_hint", "requesting_party_token"))
+    guard_place(mut s, server, GuardedPlace { name: "yard", kind: "group", rule: "\"groups\":[{\"id\":\"$group\",\"extendChildren\":false}]" })
+    s.see("ask for yard", grant.clone().with_form("audience", "assay-hall").with_form("response_mode", "decision").with_form("permission", "yard"))
+    let ticket = s.send("ticket for loan", post("$protection/permission").with_bearer(pat).with_json("[{\"resource_id\":\"$loan\",\"resource_scopes\":[\"read\"]}]")).member("ticket")
+    s.see("apply as guest", grant.clone().with_form("ticket", ticket).with_form("submit_request", "false"))
+    s.see("leave it to the owner", grant.clone().with_form("ticket", ticket))
+    s.see("requests to the owner", get("$protection/permission/ticket/count").with_bearer(pat))
+
+    let swap = token_request("assay-hall", "assay-hall-secret", "urn:ietf:params:oauth:grant-type:token-exchange").with_form("subject_token_type", ACCESS_KIND).with_form("subject_token", access)
+    let swapped = s.send("exchange guest", swap.clone()).member("access_token")
+    s.see("read exchanged guest", post("$OIDC/token/introspect").with_basic("assay-hall", "assay-hall-secret").with_form("token", swapped))
+    s.see("exchange guest for refresh", swap.with_form("requested_token_type", "urn:ietf:params:oauth:token-type:refresh_token"))
+
+    let account = "/realms/assay/account"
+    for path in ["/", "/groups", "/applications", "/credentials", "/linked-accounts", "/sessions", "/sessions/devices", "/applications/assay-public/consent"] {
+        s.see("guest account$path", get("$account$path").with_bearer(access).with_header("Accept", "application/json"))
+    }
+    if !id.starts_with("lightweight-") { s.stain.put("guest", .Fault("the user has an account")); return }
+    for path in [
+        "", "/groups", "/groups/count", "/role-mappings", "/role-mappings/realm", "/role-mappings/realm/available", "/role-mappings/realm/composite", "/sessions", "/consents", "/credentials",
+        "/federated-identity", "/offline-sessions/$web", "/configured-user-storage-credential-types", "/unmanagedAttributes",
+    ] { s.see("live guest${path.replace(web, "web")}", read("/users/$id$path")) }
+    s.see("sessions of web", read("/clients/$web/user-sessions"))
+    s.see("guests among users", read("/users?search=guest"))
+    s.see("members of the group", read("/groups/$group/members"))
+    s.see("users of the role", read("/roles/assay-guest/users"))
+
+    let offline = s.browse("offline guest", authorize("assay-web", [("scope", "openid offline_access")]))
+    let kept = s.send("redeem offline guest", redeem(offline.param("code"))).member("refresh_token")
+    s.see("offline sessions of guest", read("/users/$id/offline-sessions/$web"))
+    s.see("renew offline guest", token_request("assay-web", "assay-web-secret", "refresh_token").with_form("refresh_token", kept))
+    s.see("end offline guest", post("$OIDC/logout").with_basic("assay-web", "assay-web-secret").with_form("refresh_token", kept))
+    s.see("renew ended guest", token_request("assay-web", "assay-web-secret", "refresh_token").with_form("refresh_token", kept))
+
+    let second = come_as_guest(mut s, "for changes", "openid profile email")
+    let guest = s.send("changes userinfo", get("$OIDC/userinfo").with_bearer(second.member("access_token"))).member("sub")
+    let role = s.send("another role", read("/roles/uma_authorization")).member("id")
+    let roles = "[{\"id\":\"$role\",\"name\":\"uma_authorization\"}]"
+    s.see("change guest account", post("$account/").with_bearer(second.member("access_token")).with_json(r#"{"username":"guest","firstName":"Other","lastName":"Name","email":"guest@assay.test"}"#).with_header("Accept", "application/json"))
+    for (name, request) in [
+        ("roles", create("/users/$guest/role-mappings/realm", roles)), ("fewer roles", delete("$ADMIN/users/$guest/role-mappings/realm").as_admin().with_json(roles)),
+        ("group", update("/users/$guest/groups/$group", "")), ("no group", remove("/users/$guest/groups/$group")), ("profile", update("/users/$guest", r#"{"firstName":"Other"}"#)),
+        ("password", update("/users/$guest/reset-password", r#"{"type":"password","value":"assay-guest-password"}"#)), ("link", create("/users/$guest/federated-identity/assay-guest", r#"{"userId":"x","userName":"x"}"#)),
+        ("removal", remove("/users/$guest")),
+    ] { s.see("admin guest $name", request.clone()) }
+    let last = come_as_guest(mut s, "for a logout", "openid profile email")
+    let leaving = s.send("logout userinfo", get("$OIDC/userinfo").with_bearer(last.member("access_token"))).member("sub")
+    s.see("admin guest logout", create("/users/$leaving/logout", "{}"))
+    s.see("renew logged out guest", token_request("assay-web", "assay-web-secret", "refresh_token").with_form("refresh_token", last.member("refresh_token")))
+    s.see("read logged out guest", read("/users/$leaving"))
+    s.see("remove hall", remove("/clients/$hall"))
+    s.see("remove the group", remove("/groups/$group"))
+    s.see("remove the role", remove("/roles/assay-guest"))
+}
+
 pub fn transient_users(mut s: Sample, provider: str) needs { http.Client, std.sys.Clock } {
     let settings = broker("assay-guest", "oauth2", r#","doNotStoreUsers":"true""#).replace("https://a.assay.test/token", "$provider/token").replace("https://a.assay.test/me", "$provider/userinfo")
     s.see("add transient provider", create("/identity-provider/instances", settings))
@@ -229,7 +330,8 @@ pub fn transient_users(mut s: Sample, provider: str) needs { http.Client, std.sy
         s.see("guest logout", post("$OIDC/logout").with_basic("assay-web", "assay-web-secret").with_form("refresh_token", renewed.member("refresh_token")))
         if id.starts_with("lightweight-") { s.see("ended guest", read("/users/$id")) }
     }
-    s.see("remove the stored namesake", remove("/users/$stored"))
     s.see("restore web", update("/clients/$web", r#"{"consentRequired":false}"#))
+    guest_with_rights(mut s, web, stored)
+    s.see("remove the stored namesake", remove("/users/$stored"))
     s.see("remove transient provider", remove("/identity-provider/instances/assay-guest"))
 }
