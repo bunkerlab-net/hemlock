@@ -5,6 +5,8 @@
 # Usage: scripts/test-certificates.sh. It needs Docker, curl, jq and OpenSSL 3.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# shellcheck source=/dev/null
+. scripts/clean-settings.sh
 if [ "${1:-}" != --built ]; then
     mkdir -p target
     scripts/heavy.sh blood build hemlock.main -o target/hemlock
@@ -85,7 +87,7 @@ proxy=$(docker run --rm -d --memory 256m --network host -v "$work/nginx.conf:/et
 HEMLOCK_DB_URL="sqlite:$work/hemlock.db" HEMLOCK_HOSTNAME_STRICT=false HEMLOCK_HTTP_PORT=$back HEMLOCK_HTTP_MANAGEMENT_PORT=0 \
     HEMLOCK_BOOTSTRAP_ADMIN_USERNAME=admin HEMLOCK_BOOTSTRAP_ADMIN_PASSWORD=admin HEMLOCK_PROXY_HEADERS=xforwarded HEMLOCK_PROXY_TRUSTED_ADDRESSES=127.0.0.2 \
     HEMLOCK_SPI_X509CERT_LOOKUP__PROVIDER=nginx HEMLOCK_SPI_X509CERT_LOOKUP__NGINX__SSL_CLIENT_CERT=ssl-client-cert HEMLOCK_TRUSTSTORE_PATHS="$work/pki/authorities.crt" \
-    env -u HEMLOCK_KEYCLOAK_SRC -u HEMLOCK_TEST_PG_URL timeout 230 target/hemlock start 2> "$work/log" &
+    timeout 230 target/hemlock start 2> "$work/log" &
 server=$!
 base=https://127.0.0.1:$front
 ask() { curl -m 20 -sS --cacert "$work/pki/front.crt" "$@"; }

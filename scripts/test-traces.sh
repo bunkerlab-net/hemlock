@@ -4,7 +4,8 @@
 # Pass an existing binary or let this build one. Needs Docker and jq.
 set -eu
 cd "$(dirname "$0")/.."
-unset "${!HEMLOCK_@}"
+# shellcheck source=/dev/null
+. scripts/clean-settings.sh
 binary=${1:-target/hemlock}
 if [ "$#" -eq 0 ]; then scripts/heavy.sh blood build hemlock.main -o "$binary"; fi
 

@@ -2,7 +2,7 @@
 
 Every server option, CLI command and provider option of Keycloak 26.8.4, and what it becomes in Hemlock.
 
-Keycloak reads an option from the command line (`--db-url`), the environment (`KC_DB_URL`), a key store or `conf/keycloak.conf`. Hemlock reads only the environment. The name is the Keycloak name in capitals with `-` changed to `_` and the prefix `HEMLOCK_`. Three existing names differ: `HEMLOCK_LOG_FORMAT`, `HEMLOCK_SHUTDOWN_DELAY_MS` and `HEMLOCK_SHUTDOWN_TIMEOUT_MS`.
+Hemlock reads server settings from the environment. Start with Keycloak's `KC_*` names and values, then follow the warnings to switch to the `HEMLOCK_*` names below. `HEMLOCK_*` wins when both are set. `KCKEY_*` names the option explicitly and `KCRAW_*` preserves literal dollar signs. There is no general `_FILE` suffix. See [Change the settings](../deployment.md#change-the-settings) and the [name table](../../packages/heart/src/config_names.blood).
 
 - Status `n/a` means that the option has no effect in Hemlock. The row says why. All other rows start as `missing`.
 - "Set at" is `build` for options that Keycloak fixes in the image with `kc.sh build`. Hemlock reads all options at start.
@@ -14,8 +14,8 @@ Keycloak reads an option from the command line (`--db-url`), the environment (`K
 
 | ID | Option | Does | Default | Set at | Becomes in Hemlock | Java source | Level | Package | Status |
 |---|---|---|---|---|---|---|---|---|---|
-| CFG-ADMIN-01 | `bootstrap-admin-password` | Password of the temporary first administrator, used only when the master realm is created |  | start | `HEMLOCK_BOOTSTRAP_ADMIN_PASSWORD` | `quarkus/config-api/src/main/java/org/keycloak/config/BootstrapAdminOptions.java` | default | heart | done |
-| CFG-ADMIN-02 | `bootstrap-admin-username` | Name of the temporary first administrator | `temp-admin` | start | `HEMLOCK_BOOTSTRAP_ADMIN_USERNAME` | `quarkus/config-api/src/main/java/org/keycloak/config/BootstrapAdminOptions.java` | default | heart | done |
+| CFG-ADMIN-01 | `bootstrap-admin-password` | Password of the temporary first administrator, used only when the master realm is created |  | start | `HEMLOCK_BOOTSTRAP_ADMIN_PASSWORD`, also accepts `KEYCLOAK_ADMIN_PASSWORD` | `quarkus/config-api/src/main/java/org/keycloak/config/BootstrapAdminOptions.java` | default | heart | done |
+| CFG-ADMIN-02 | `bootstrap-admin-username` | Name of the temporary first administrator | `temp-admin` | start | `HEMLOCK_BOOTSTRAP_ADMIN_USERNAME`, also accepts `KEYCLOAK_ADMIN` | `quarkus/config-api/src/main/java/org/keycloak/config/BootstrapAdminOptions.java` | default | heart | done |
 | CFG-ADMIN-03 | `bootstrap-admin-expiration` (hidden) | Minutes until the temporary administrator expires |  | start | `HEMLOCK_BOOTSTRAP_ADMIN_EXPIRATION`. It has no effect, as in Keycloak 26.8.4 | `quarkus/config-api/src/main/java/org/keycloak/config/BootstrapAdminOptions.java` | default | heart | done |
 | CFG-ADMIN-04 | `bootstrap-admin-client-id` | Client id of the temporary admin service account | `temp-admin` | start | `HEMLOCK_BOOTSTRAP_ADMIN_CLIENT_ID` | `quarkus/config-api/src/main/java/org/keycloak/config/BootstrapAdminOptions.java` | default | heart | done |
 | CFG-ADMIN-05 | `bootstrap-admin-client-secret` | Secret of the temporary admin service account |  | start | `HEMLOCK_BOOTSTRAP_ADMIN_CLIENT_SECRET` | `quarkus/config-api/src/main/java/org/keycloak/config/BootstrapAdminOptions.java` | default | heart | done |
@@ -64,8 +64,8 @@ Keycloak reads an option from the command line (`--db-url`), the environment (`K
 | CFG-DB-01 | `db-dialect` (hidden) | Hibernate dialect |  | build | n/a: no Hibernate | `quarkus/config-api/src/main/java/org/keycloak/config/DatabaseOptions.java` | default | marrow | n/a |
 | CFG-DB-02 | `db-driver` | JDBC driver class |  | build | n/a: no JDBC | `quarkus/config-api/src/main/java/org/keycloak/config/DatabaseOptions.java` | default | marrow | n/a |
 | CFG-DB-03 | `db-kind-<datasource>` | Database type of a named data source |  | build | n/a: named data sources serve Java extensions only | `quarkus/config-api/src/main/java/org/keycloak/config/DatabaseOptions.java` | default | marrow | n/a |
-| CFG-DB-04 | `db` | Database type | `dev-file` | build | `HEMLOCK_DB_URL` (the scheme selects SQLite or PostgreSQL) | `quarkus/config-api/src/main/java/org/keycloak/config/DatabaseOptions.java` | default | marrow | done |
-| CFG-DB-05 | `db-url` | Full JDBC URL |  | start | `HEMLOCK_DB_URL` (a `postgres:` or `sqlite:` URL; JDBC URLs are refused) | `quarkus/config-api/src/main/java/org/keycloak/config/DatabaseOptions.java` | default | marrow | done |
+| CFG-DB-04 | `db` | Database type | `dev-file` | build | `HEMLOCK_DB_URL` selects the database. `KC_DB` accepts only `postgres`. To use SQLite set a `sqlite:` URL explicitly | `quarkus/config-api/src/main/java/org/keycloak/config/DatabaseOptions.java` | default | marrow | done |
+| CFG-DB-05 | `db-url` | Full JDBC URL |  | start | `HEMLOCK_DB_URL` takes a `postgres:`, `postgresql:` or `sqlite:` URL. `KC_DB_URL` also accepts `jdbc:postgresql:` | `quarkus/config-api/src/main/java/org/keycloak/config/DatabaseOptions.java` | default | marrow | done |
 | CFG-DB-06 | `db-url-host` | Database host |  | start | `HEMLOCK_DB_URL_HOST` | `quarkus/config-api/src/main/java/org/keycloak/config/DatabaseOptions.java` | default | marrow | done |
 | CFG-DB-07 | `db-url-database` | Database name |  | start | `HEMLOCK_DB_URL_DATABASE` | `quarkus/config-api/src/main/java/org/keycloak/config/DatabaseOptions.java` | default | marrow | done |
 | CFG-DB-08 | `db-url-port` | Database port |  | start | `HEMLOCK_DB_URL_PORT` | `quarkus/config-api/src/main/java/org/keycloak/config/DatabaseOptions.java` | default | marrow | done |
@@ -311,13 +311,13 @@ Keycloak reads an option from the command line (`--db-url`), the environment (`K
 | CFG-TEL-08 | `telemetry-logs-protocol` | Protocol for logs |  | start | `HEMLOCK_TELEMETRY_LOGS_PROTOCOL` | `quarkus/config-api/src/main/java/org/keycloak/config/TelemetryOptions.java` | preview | pulse | done |
 | CFG-TEL-09 | `telemetry-logs-level` | Most verbose level to export | `all` | start | `HEMLOCK_TELEMETRY_LOGS_LEVEL` | `quarkus/config-api/src/main/java/org/keycloak/config/TelemetryOptions.java` | preview | pulse | done |
 | CFG-TEL-10 | `telemetry-logs-header-<header>` | Extra header for logs |  | start | `HEMLOCK_TELEMETRY_LOGS_HEADER_<HEADER>` | `quarkus/config-api/src/main/java/org/keycloak/config/TelemetryOptions.java` | preview | pulse | done |
-| CFG-TEL-11 | `telemetry-logs-headers` | Hidden list form of the headers for logs |  | start | n/a: use the single-header form | `quarkus/config-api/src/main/java/org/keycloak/config/TelemetryOptions.java` | preview | pulse | n/a |
+| CFG-TEL-11 | `telemetry-logs-headers` | Hidden list form of the headers for logs |  | start | `HEMLOCK_TELEMETRY_LOGS_HEADER_<HEADER>` for each header | `quarkus/config-api/src/main/java/org/keycloak/config/TelemetryOptions.java` | preview | pulse | done |
 | CFG-TEL-12 | `telemetry-metrics-enabled` | Export metrics | `false` | build | `HEMLOCK_TELEMETRY_METRICS_ENABLED` | `quarkus/config-api/src/main/java/org/keycloak/config/TelemetryOptions.java` | experimental | pulse | done |
 | CFG-TEL-13 | `telemetry-metrics-endpoint` | Collector for metrics |  | start | `HEMLOCK_TELEMETRY_METRICS_ENDPOINT` | `quarkus/config-api/src/main/java/org/keycloak/config/TelemetryOptions.java` | experimental | pulse | done |
 | CFG-TEL-14 | `telemetry-metrics-protocol` | Protocol for metrics |  | start | `HEMLOCK_TELEMETRY_METRICS_PROTOCOL` | `quarkus/config-api/src/main/java/org/keycloak/config/TelemetryOptions.java` | experimental | pulse | done |
 | CFG-TEL-15 | `telemetry-metrics-interval` | Time between exports | `60s` | start | `HEMLOCK_TELEMETRY_METRICS_INTERVAL` | `quarkus/config-api/src/main/java/org/keycloak/config/TelemetryOptions.java` | experimental | pulse | done |
 | CFG-TEL-16 | `telemetry-metrics-header-<header>` | Extra header for metrics |  | start | `HEMLOCK_TELEMETRY_METRICS_HEADER_<HEADER>` | `quarkus/config-api/src/main/java/org/keycloak/config/TelemetryOptions.java` | experimental | pulse | done |
-| CFG-TEL-17 | `telemetry-metrics-headers` | Hidden list form of the headers for metrics |  | start | n/a: use the single-header form | `quarkus/config-api/src/main/java/org/keycloak/config/TelemetryOptions.java` | experimental | pulse | n/a |
+| CFG-TEL-17 | `telemetry-metrics-headers` | Hidden list form of the headers for metrics |  | start | `HEMLOCK_TELEMETRY_METRICS_HEADER_<HEADER>` for each header | `quarkus/config-api/src/main/java/org/keycloak/config/TelemetryOptions.java` | experimental | pulse | done |
 
 ## Tracing
 
@@ -334,7 +334,7 @@ Keycloak reads an option from the command line (`--db-url`), the environment (`K
 | CFG-TRC-09 | `tracing-compression` | `none` or `gzip` | `none` | start | `HEMLOCK_TRACING_COMPRESSION` | `quarkus/config-api/src/main/java/org/keycloak/config/TracingOptions.java` | default | pulse | done |
 | CFG-TRC-10 | `tracing-infinispan-enabled` | Trace the embedded cache | `true` | start | n/a: no cluster cache; replicas share only the database | `quarkus/config-api/src/main/java/org/keycloak/config/TracingOptions.java` | default | pulse | n/a |
 | CFG-TRC-11 | `tracing-header-<header>` | Extra header for traces |  | start | `HEMLOCK_TRACING_HEADER_<HEADER>` | `quarkus/config-api/src/main/java/org/keycloak/config/TracingOptions.java` | default | pulse | done |
-| CFG-TRC-12 | `tracing-headers` | Hidden list form of the headers for traces |  | start | n/a: use the single-header form | `quarkus/config-api/src/main/java/org/keycloak/config/TracingOptions.java` | default | pulse | n/a |
+| CFG-TRC-12 | `tracing-headers` | Hidden list form of the headers for traces |  | start | `HEMLOCK_TRACING_HEADER_<HEADER>` for each header | `quarkus/config-api/src/main/java/org/keycloak/config/TracingOptions.java` | default | pulse | done |
 
 ## Transactions
 
@@ -373,7 +373,7 @@ Keycloak reads an option from the command line (`--db-url`), the environment (`K
 | CLI-KC-01 | `start` | Start the server in production mode; refuses to start without a hostname or TLS setup | `--optimized`, `--import-realm`, `--dry-run`, all server options | `start`; `--optimized` has no effect | `quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/cli/command/Start.java` | default | heart | done |
 | CLI-KC-02 | `start-dev` | Start in development mode: HTTP on, hostname not strict, theme caches off | `--import-realm`, `--dry-run`, all server options | `HEMLOCK_PROFILE=dev`, which needs no other setting | `quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/cli/command/StartDev.java` | default | heart | done |
 | CLI-KC-03 | `build` | Build an image with the build options fixed | all build options | n/a: Hemlock has no build step, and every option is read at start | `quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/cli/command/Build.java` | default | scalpel | n/a |
-| CLI-KC-04 | `show-config` | Print the current options; secrets are masked | `all` | `show-config` | `quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/cli/command/ShowConfig.java` | default | scalpel | done |
+| CLI-KC-04 | `show-config` | Print the current options and their sources; secrets are masked | `all` | `show-config` | `hemlock show-config` | `quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/cli/command/ShowConfig.java` | default | scalpel | done |
 | CLI-KC-05 | `export` | Export realms to a file or directory | `--dir`, `--file`, `--realm`, `--users`, `--users-per-file` | `export` | `quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/cli/command/Export.java` | default | serum | done |
 | CLI-KC-06 | `import` | Import realms from a file or directory | `--dir`, `--file`, `--override` | `import` | `quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/cli/command/Import.java` | default | serum | done |
 | CLI-KC-07 | `bootstrap-admin user` | Create a temporary admin user in the master realm | `--username`, `--username:env`, `--password:env`, `--no-prompt` | `bootstrap-admin user` | `quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/cli/command/BootstrapAdminUser.java` | default | scalpel | done |
@@ -432,7 +432,7 @@ Users run this program in scripts. Its commands and output are part of the contr
 
 ## Provider options
 
-Keycloak also reads `spi-<spi>--<provider>--<option>`, or `KC_SPI_<SPI>__<PROVIDER>__<OPTION>` in the environment. Hemlock keeps the same shape with the prefix `HEMLOCK_SPI_`. A row is one provider with its options and defaults.
+Keycloak also reads `spi-<spi>--<provider>--<option>`, or `KC_SPI_<SPI>__<PROVIDER>__<OPTION>` in the environment. Hemlock accepts this spelling and `HEMLOCK_SPI_<SPI>__<PROVIDER>__<OPTION>`. A row is one provider with its options and defaults.
 
 
 | ID | SPI and provider | Options and defaults | Becomes in Hemlock | Java source | Level | Package | Status |

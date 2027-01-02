@@ -1,0 +1,117 @@
+/// Value syntax of the Keycloak environment. Native readers still set the limits and defaults.
+namespace heart
+
+/// A backslash quotes a dollar. KCRAW_ bypasses this, including expression evaluation.
+fn expanded(value: str, name: str) -> str needs { std.sys.Env } fails { Arrest } {
+    let out = ""
+    let start: u64 = 0
+    while (try value[start..].find("$")) is .Ok(delta) {
+        let at = start + delta
+        let escaped = at > start && value.byte(at - 1) == '\\'
+        out.push(value[start..if escaped { at - 1 } else { at }])
+        start = at + 1
+        if escaped { out.push("$"); continue }
+        if value[start..].starts_with("$") { out.push("$"); start += 1; continue }
+        if !value[start..].starts_with("{") { out.push("$"); continue }
+        start += 1
+        let end = value[start..].find("}") ?? fail Arrest { message: "$name has an unfinished expression; use KCRAW_ for literal dollars" }
+        let expression = value[start..start + end]
+        let colon = expression.find(":") ?? expression.len()
+        let key = expression[..colon].clone()
+        if std.sys.Env.var(key) is .Some(actual) { out.push(actual) }
+        else if colon < expression.len() { out.push(expression[colon + 1..]) }
+        else { fail Arrest { message: "$name refers to an unset variable; use KCRAW_ for literal dollars" } }
+        start += end + 1
+    }
+    out.push(value[start..])
+    out
+}
+
+priv fn byte_size(name: str, value: str) -> str fails { Arrest } {
+    let end = std.bytes.of_str(value).find_index({ c => !std.text.is_ascii_digit(c) }) ?? value.len()
+    let scale: u64 = match std.text.ascii_upper_str(value[end..].clone()) {
+        "K" | "KB" | "KIB" => 1024, "M" | "MB" | "MIB" => 1_048_576, "G" | "GB" | "GIB" => 1_073_741_824,
+        "B" => 1, _ => return value.clone(),
+    }
+    let bad = Arrest { message: "$name must be a size in bytes" }
+    let n = std.num.parse_u64(value[..end]) ?? fail bad
+    let bytes = n.checked_mul(scale) ?? fail bad
+    "$bytes"
+}
+
+/// Convert the JDBC spellings that differ from PostgreSQL connection parameters.
+priv fn Environment.properties(mut env: Environment, name: str, value: str) -> str fails { Arrest } {
+    let rest = if value.starts_with("?") || value.starts_with("&") { value[1..].clone() } else { value.clone() }
+    let items: Vec<str> = []
+    for pair in rest.split("&") {
+        let at = pair.find("=") ?? { items.push(pair.clone()); continue }
+        let part = pair[at + 1..]
+        if pair[..at] == "user" || pair[..at] == "password" {
+            let target = if pair[..at] == "user" { "HEMLOCK_DB_USERNAME" } else { "HEMLOCK_DB_PASSWORD" }
+            if env.values.get(target).is_none() {
+                let decoded = ""
+                std.enc.push_percent_decode_form(mut decoded, part) catch { _ => fail Arrest { message: "$name has invalid URL encoding" } }
+                env.assign(name, target, decoded)?
+            }
+            continue
+        }
+        items.push(match pair[..at] {
+            "ApplicationName" => "application_name=$part",
+            "connectTimeout" => "connect_timeout=$part",
+            "currentSchema" => "options=-c%20search_path%3D$part",
+            "ssl" if part == "true" || part == "" => "sslmode=verify-full",
+            "ssl" if part == "false" => "sslmode=disable",
+            _ => pair.clone(),
+        })
+    }
+    if rest == "" || items.is_empty() { "" } else { "?${std.text.join(items, "&")}" }
+}
+
+priv fn Environment.jdbc_url(mut env: Environment, name: str, value: str) -> str fails { Arrest } {
+    let url = if value.starts_with("jdbc:") { value[5..] } else { value }
+    let end = url.find("?") ?? url.len()
+    let address = url[..end]
+    let query = env.properties(name, url[end..])?
+    if address.starts_with("postgresql://") || address.starts_with("postgres://") {
+        if (try std.url.parse_view(address)) is .Ok(parsed) && !parsed.host.is_empty() { return "$address$query" }
+    } else if value.starts_with("jdbc:postgresql:") && address.len() > 11 && !address[11..].contains("/") {
+        return "postgresql://localhost/${address[11..]}$query"
+    }
+    fail Arrest { message: "$name must be a PostgreSQL URL such as jdbc:postgresql://host/database; use HEMLOCK_DB_URL for SQLite" }
+}
+
+fn Environment.converted(mut env: Environment, form: Spelling, name: str, raw: str) -> str fails { Arrest } {
+    let value = raw.trim()
+    match form {
+        .Flag => match std.text.ascii_lower_str(value) {
+            "true" | "yes" | "y" | "on" | "1" => "true",
+            "false" | "no" | "n" | "off" | "0" => "false",
+            _ => fail Arrest { message: "$name must be true or false" },
+        },
+        .Bytes => byte_size(name, value)?,
+        .Jdbc => env.jdbc_url(name, value)?,
+        .Properties => env.properties(name, value)?,
+        .Duration | .Milliseconds => {
+            let ms = plasma.workflow.duration(value) ?? -1
+            if ms < 0 || ms > 31_536_000_000 { fail Arrest { message: "$name must be a duration such as 10s or 1m" } }
+            if form == .Milliseconds { "$ms" } else if ms % 60_000 == 0 { "${ms / 60_000}m" } else if ms % 1000 == 0 { "${ms / 1000}s" } else { "${ms}ms" }
+        }
+        .Output => match std.text.ascii_lower_str(value) {
+            "default" => "pretty", "json" => "ecs", _ => fail Arrest { message: "$name must be default or json" },
+        },
+        .Json => match std.text.ascii_lower_str(value) {
+            "default" | "ecs" => "ecs", _ => fail Arrest { message: "$name must be default or ecs" },
+        },
+        _ => raw.clone(),
+    }
+}
+
+fn Environment.headers(mut env: Environment, name: str, target: str, value: str) fails { Arrest } {
+    for pair in value.split(",") {
+        let at = pair.find("=") ?? 0
+        let header = pair[..at].trim()
+        if header == "" || !std.bytes.of_str(header).all({ c => http.is_tchar(c) }) { fail Arrest { message: "$name takes header=value items" } }
+        let key = target.replace("<HEADER>", std.text.ascii_upper_str(header.replace("-", "_")))
+        if env.values.get(key).is_none() { env.assign(name, key, pair[at + 1..].trim())? }
+    }
+}

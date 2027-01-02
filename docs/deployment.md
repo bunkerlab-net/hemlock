@@ -226,6 +226,10 @@ Trust stores and keys have to be PEM files, and `--insecure` is refused. [The pa
 
 Hemlock reads its settings from environment variables. `hemlock start --help` lists them all with their defaults, `hemlock show-config` prints those that count now, and `hemlock start --dry-run` checks them and starts nothing. Most have the name of the Keycloak option: `--http-port` becomes `HEMLOCK_HTTP_PORT`. The [parity list](parity/configuration.md) shows every Keycloak option and its replacement.
 
+If you already run Keycloak, start with the same environment variables. Follow the warnings to switch from `KC_*`, `KEYCLOAK_ADMIN` and `KEYCLOAK_ADMIN_PASSWORD` to `HEMLOCK_*`. If you set both names, `HEMLOCK_*` wins. `hemlock show-config` names the source. The operator passes `additionalOptions` in Keycloak's format too.
+
+Keep `jdbc:` in `KC_DB_URL` but leave it out of `HEMLOCK_DB_URL`. For example, `KC_SHUTDOWN_DELAY=1m` becomes `HEMLOCK_SHUTDOWN_DELAY_MS=60000`. Hemlock warns and ignores options it doesn't have, such as cluster cache settings. An invalid value or a database other than PostgreSQL in `KC_DB` stops the start.
+
 - Hemlock doesn't start if a `HEMLOCK_*` name is unknown, or if a setting has no effect without another one. This way a spelling mistake can't switch off a protection.
 - `HEMLOCK_HOSTNAME` is required, because links and the `iss` claim of tokens contain it. For tests, set `HEMLOCK_HOSTNAME_STRICT=false` instead, and Hemlock uses the host name of the request.
 - `HEMLOCK_PROFILE=dev` is for trying things: unless you set them, the database is `sqlite:hemlock.sqlite` and `HEMLOCK_HOSTNAME_STRICT` is false.

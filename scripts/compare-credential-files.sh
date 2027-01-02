@@ -2,7 +2,8 @@
 # Exchange a realm's grant snapshots and wallet history with Keycloak. Build target/hemlock first.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-unset "${!HEMLOCK_@}"
+# shellcheck source=/dev/null
+. scripts/clean-settings.sh
 umask 077
 mkdir -p .tmp
 work=$(mktemp -d "$PWD/.tmp/credential-files.XXXXXX")

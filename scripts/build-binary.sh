@@ -9,6 +9,8 @@ set -euo pipefail
 
 version=${1:?Usage: scripts/build-binary.sh VERSION}
 cd "$(dirname "$0")/.."
+# shellcheck source=/dev/null
+. scripts/clean-settings.sh
 
 case "$(uname -s)-$(uname -m)" in
     Linux-x86_64) triple=x86_64-unknown-linux-musl ;;

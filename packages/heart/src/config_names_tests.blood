@@ -1,0 +1,179 @@
+namespace heart
+
+test "the Keycloak database, bootstrap and proxy settings work without any native names" {
+    provide { std.sys.Env.Test } {
+        for (k, v) in [("DB", "postgres"), ("DB_URL_HOST", "db.example"), ("DB_URL_PORT", "5500"), ("DB_SCHEMA", "suite"),
+            ("DB_POOL_MIN_SIZE", "1"), ("DB_POOL_INITIAL_SIZE", "2"), ("DB_POOL_MAX_SIZE", "3"), ("DB_POOL_MAX_LIFETIME", "PT10M"),
+            ("DB_POOL_ACQUISITION_TIMEOUT", "2s"), ("DB_CONNECT_TIMEOUT", "PT10S"), ("DB_USERNAME", "reader"), ("DB_PASSWORD", " password@"),
+            ("DB_URL_PROPERTIES", "?ApplicationName=auth"), ("HOSTNAME", "https://login.example"), ("HTTP_ENABLED", "TRUE"), ("HTTP_PORT", "8180"),
+            ("PROXY_HEADERS", "xforwarded"), ("PROXY_TRUSTED_ADDRESSES", "127.0.0.1,10.1.0.0/16"), ("BOOTSTRAP_ADMIN_USERNAME", "first"),
+            ("BOOTSTRAP_ADMIN_PASSWORD", "different password"), ("HEALTH_ENABLED", "yes"), ("FEATURE_DOCKER", "enabled"), ("FEATURES_DISABLED", "ciba")] {
+            std.sys.Env.TestControl.set("KC_$k", v)
+        }
+        let c = Config.from_env()?
+        assert c.http_port == .Some(8180) && c.site.proxy_headers != .Ignore && !c.site.trust.covers_all() && c.health_enabled
+        assert c.genotype.on.contains(.Docker) && !c.genotype.on.contains(.Ciba)
+        assert c.founding.bootstrap.username == .Some("first") && c.founding.bootstrap.password == .Some("different password")
+        let .Postgres(p) = c.database else { assert false; return }
+        assert p.most == 3 && p.first == 2 && p.least == 1 && p.lifetime_ms == 600_000 && p.wait_ms == 2000
+        let pg_config = pg.Config.from_url(p.url)?
+        assert pg_config.database == "keycloak" && pg_config.host == "db.example" && pg_config.port == 5500
+        assert pg_config.user == "reader" && pg_config.password == " password@" && pg_config.options == "-c search_path=suite"
+        assert pg_config.application_name == "auth" && pg_config.connect_timeout_ms == 10_000
+    }
+}
+
+test "JDBC addresses, literal passwords and migration source credentials stay separate" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.TestControl.set("KC_DB_URL", "jdbc:postgresql://dest/ours?sslmode=disable")
+        std.sys.Env.TestControl.set("KC_DB_USERNAME", "writer")
+        std.sys.Env.TestControl.set("KCRAW_DB_PASSWORD", "$${literal}")
+        std.sys.Env.TestControl.set("HEMLOCK_MIGRATE_FROM_URL", "jdbc:postgresql://reader@old/theirs")
+        std.sys.Env.TestControl.set("HEMLOCK_MIGRATE_FROM_PASSWORD", "read-only")
+        let notes: Vec<str> = []
+        let env = environment(mut notes)?
+        provide { std.sys.Env.Fixed(env.values) } {
+            let .Postgres(dest) = read_database()? else { assert false; return }
+            let db = pg.Config.from_url(dest.url)?
+            assert db.host == "dest" && db.user == "writer" && db.password == "$${literal}" && db.database == "ours"
+            let origin = pg.Config.from_url(read_origin(.None)?.postgres.url)?
+            assert origin.host == "old" && origin.user == "reader" && origin.password == "read-only" && origin.database == "theirs"
+        }
+    }
+}
+
+test "query credentials are decoded and an explicit password takes precedence" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("KC_DB_URL", "jdbc:postgresql://host/db?user=a%40b&password=secret&currentSchema=other")
+        std.sys.Env.TestControl.set("KC_DB_PASSWORD", "explicit")
+        std.sys.Env.TestControl.set("KC_HOSTNAME", "login.example")
+        let .Postgres(p) = Config.from_env()?.database else { assert false; return }
+        let db = pg.Config.from_url(p.url)?
+        assert db.user == "a@b" && db.password == "explicit" && db.options == "-c search_path=other"
+    }
+}
+
+test "the operator example and advanced configuration options reach the native readers" {
+    provide { std.sys.Env.Test } {
+        let c = configured([("KC_SHUTDOWN_DELAY", "0s"), ("KC_SHUTDOWN_TIMEOUT", "PT10S"), ("KC_METRICS_ENABLED", "true"),
+            ("KC_HTTP_MANAGEMENT_RELATIVE_PATH", "/management"), ("KC_TRUSTSTORE_KUBERNETES_ENABLED", "false"),
+            ("KC_SPI_CONNECTIONS_HTTP_CLIENT__DEFAULT__CONNECTION_POOL_SIZE", "180"), ("KC_SPI_CONNECTIONS_HTTP_CLIENT__DEFAULT__MAX_CONSUMED_RESPONSE_SIZE", "10M"),
+            ("KC_SPI_EMAIL_TEMPLATE__MYCUSTOMPROVIDER__ENABLED", "true"), ("KC_TRACING_ENABLED", "true"), ("KC_TRACING_JDBC_ENABLED", "false"),
+            ("KC_TRACING_HEADER_MY_CUSTOM_HEADER", "keycloak-custom-header"), ("KC_TRACING_HEADER_AUTHORIZATION", "private-token"),
+            ("KC_TRACING_HEADERS", "x-scope=west,authorization=overridden"), ("KC_TRACING_SERVICE_NAME", "auth"), ("KC_LOG_CONSOLE_OUTPUT", "default"),
+            ("KC_LOG_CONSOLE_COLOR", "ON"), ("KC_LOG_LEVEL", "ERROR,heart:debug"), ("KCKEY_DETAIL", "log-level.heart.login"), ("KC_DETAIL", "trace")])?
+        assert c.shutdown_delay_ms == 0 && c.shutdown_timeout_ms == 10_000 && c.management_root == "/management/"
+        assert !c.outbound.trusts_kubernetes && c.outbound.client.max_response == 10_485_760 && c.outbound.client.max_connections == 180
+        assert !c.telemetry.tracer.database && c.telemetry.collectors[0].headers.any({ h => h == ("authorization", "private-token") })
+        assert c.telemetry.collectors[0].headers.any({ h => h == ("my-custom-header", "keycloak-custom-header") })
+        assert c.telemetry.collectors[0].headers.any({ h => h == ("x-scope", "west") })
+        assert c.scroll.format == .Pretty && c.scroll.color == .Some(true) && c.scroll.levels.allows(.Trace, "heart.login") && !c.scroll.levels.allows(.Trace, "heart")
+        assert c.notes.any({ n => n.contains("MYCUSTOMPROVIDER") && n.contains("no such setting") })
+    }
+}
+
+test "one warning per variable, no values, even for unknown, redirected and overridden names" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        let vars = [("KC_DB_PASSWORD", "sensitive-password"), ("KC_BOOTSTRAP_ADMIN_USERNAME", "sensitive-user"),
+            ("KEYCLOAK_ADMIN", "sensitive-old"), ("KEYCLOAK_ADMIN_PASSWORD", "sensitive-legacy"), ("KC_CACHE_STACK", "sensitive-stack"),
+            ("KC_UNKNOWN", "sensitive-unknown"), ("KCKEY_EXTRA", "tracing-header-sensitive-redirect"), ("KC_EXTRA", "sensitive-header"),
+            ("KC_HTTP_PORT", "sensitive-invalid"), ("KC_DB_URL", "jdbc:postgresql://sensitive-url/db")]
+        for pair in vars { std.sys.Env.TestControl.set(pair.0, pair.1) }
+        std.sys.Env.TestControl.set("HEMLOCK_HTTP_PORT", "8888")
+        std.sys.Env.TestControl.set("HEMLOCK_DB_PASSWORD", "sensitive-winner")
+        let env = command_environment()?
+        assert env.values.get("HEMLOCK_DB_PASSWORD") == .Some("sensitive-winner") && env.values.get("HEMLOCK_HTTP_PORT") == .Some("8888")
+        assert env.values.get("HEMLOCK_BOOTSTRAP_ADMIN_USERNAME") == .Some("sensitive-user") && env.values.get("HEMLOCK_BOOTSTRAP_ADMIN_PASSWORD") == .Some("sensitive-legacy")
+        let logged = std.sys.Stdio.CaptureControl.stderr_text() ?? ""
+        assert !std.text.ascii_lower_str(logged).contains("sensitive") && !logged.contains("8888")
+        assert logged.contains("KC_DB_PASSWORD ignored: HEMLOCK_DB_PASSWORD is set") && logged.contains("there is no cluster cache")
+        assert logged.contains("KEYCLOAK_ADMIN_PASSWORD works; use HEMLOCK_BOOTSTRAP_ADMIN_PASSWORD")
+        for pair in vars { assert logged.split("warning: ${pair.0} ").len() == 2 }
+    }
+}
+
+test "service links for kc and keycloak and container defaults make no noise" {
+    provide { std.sys.Env.Test } {
+        for prefix in ["KC_", "KEYCLOAK_"] {
+            for key in ["PORT", "SERVICE_HOST", "SERVICE_PORT", "SERVICE_PORT_HTTP", "PORT_8080_TCP", "PORT_8080_TCP_ADDR", "PORT_8080_TCP_PROTO", "PORT_8080_TCP_PORT"] {
+                std.sys.Env.TestControl.set("$prefix$key", "tcp://192.0.2.1:8080")
+            }
+        }
+        std.sys.Env.TestControl.set("KC_RUN_IN_CONTAINER", "true")
+        let notes: Vec<str> = []
+        assert environment(mut notes)?.sources.is_empty() && notes.is_empty()
+    }
+}
+
+test "no silent database switch or invalid translation" {
+    for (name, value) in [("KC_DB", "mysql"), ("KC_DB", "dev-file"), ("KC_DB", "dev-mem"), ("KC_DB_URL", "jdbc:h2:mem:data"),
+        ("KC_DB_URL", "jdbc:postgresql://db:bad/db"),
+        ("KC_DB_URL", "sqlite:bad"), ("KC_SHUTDOWN_DELAY", "PT"), ("KC_HTTP_ENABLED", "invalid"), ("KC_LOG_CONSOLE_OUTPUT", "unknown")] {
+        provide { std.sys.Env.Test } {
+            std.sys.Env.TestControl.set(name, value)
+            let notes: Vec<str> = []
+            assert (try environment(mut notes)) is .Err(problem) && problem.message.contains(name) && !problem.message.contains(value)
+        }
+    }
+    assert refusal([("KC_HTTP_PORT", "70000")]).contains("HEMLOCK_HTTP_PORT")
+    assert refusal([("KC_DB", "dev-file")]).contains("HEMLOCK_DB_URL")
+    assert refusal([("KC_DB_PASSWORD", "one"), ("KCRAW_DB_PASSWORD", "another")]).contains("set only one")
+}
+
+test "every alias has a registered target" {
+    let known = settings()
+    for pair in aliases() { assert known.any({ setting => setting.name == pair.target }) }
+}
+
+/// Compare the option classes with both the parity table and the reader. CachingOptions builds
+/// the non-literal keys from constants and generates the max-count family for each local cache.
+@tag("keycloak")
+test "every server option with a native equivalent has the documented environment alias" {
+    provide { std.sys.Host } {
+        let root = std.sys.Env.var("HEMLOCK_KEYCLOAK_SRC") ?? ".tmp/ref/keycloak"
+        let folder = "$root/quarkus/config-api/src/main/java/org/keycloak/config"
+        let rows = std.sys.Fs.read_text("docs/parity/configuration.md")?.split("\n")
+        let table = aliases()
+        let known = settings()
+        for file in std.sys.Fs.list(folder)? {
+            if !file.name.ends_with("Options.java") || file.name == "ImportOptions.java" || file.name == "ExportOptions.java" { continue }
+            let java = std.sys.Fs.read_text("$folder/${file.name}")?
+            let count: u64 = 0
+            for line in java.split("\n") {
+                if !line.contains("OptionBuilder") || !line.contains("(") { continue }
+                count += 1
+                if file.name == "CachingOptions.java" { continue }
+                let words = line.split("\"")
+                assert words.len() >= 3
+                let key = "KC_${std.text.ascii_upper_str(words[1].replace("-", "_"))}"
+                if known.any({ s => s.name == "HEMLOCK_${key[3..]}" }) { assert match_alias(table, key).is_some() }
+            }
+            let documented = [line.clone() for line in rows if line.starts_with("| CFG-") && line.contains("/${file.name}`")]
+            assert documented.len() == count
+            for line in documented {
+                let cells = line.split("|")
+                let option = cells[2].split("`")[1].clone()
+                assert file.name == "CachingOptions.java" || java.contains("\"$option\"")
+                if !cells[6].contains("HEMLOCK_") { continue }
+                let key = "KC_${std.text.ascii_upper_str(option.replace("<cache>", "realms").replace("-", "_"))}"
+                assert match_alias(table, key) is .Some(found) && found.target == cells[6].split("`")[1]
+            }
+        }
+    }
+}
+
+@tag("fuzz")
+test "damaged Keycloak settings cannot replace native settings or leak values" (seed: u64, mut t: std.Tape) {
+    provide { std.sys.Env.Test } {
+        let raw = vial.venom.sting(mut t, "jdbc:postgresql://host/db", ["?", "&", "=", "$", "é", "{", "}", ":", "/"])
+        std.sys.Env.TestControl.set("KC_DB_URL", raw)
+        std.sys.Env.TestControl.set("KC_DB_PASSWORD", "never-in-a-warning-$seed")
+        std.sys.Env.TestControl.set("HEMLOCK_DB_PASSWORD", "native")
+        let notes: Vec<str> = []
+        if (try environment(mut notes)) is .Ok(env) {
+            assert env.values.get("HEMLOCK_DB_PASSWORD") == .Some("native")
+            assert env.values.get("HEMLOCK_DB_URL") is .Some(url) && (url.starts_with("postgresql://") || url.starts_with("postgres://"))
+        }
+        assert !notes.any({ n => n.contains("never-in-a-warning") })
+    }
+}

@@ -35,7 +35,7 @@ The build depends on Blood in one place that will change: the `Dockerfile` and t
 | CONF-23 | OpenTelemetry over gRPC | Official packages only | Collectors must accept OTLP over HTTP |
 | CONF-24 | Java formats and small libraries | Official packages only | We write them ourselves |
 | CONF-25 | Regular expressions | Official packages only | A few patterns behave differently |
-| CONF-26 | Names of configuration options | Our naming | `KC_*` settings need a translation |
+| CONF-26 | Names of configuration options | Decided | Accept Keycloak environment names and warn |
 | CONF-27 | Swagger UI | Blood only | No interactive API page |
 | CONF-28 | Large request heads on the HTTPS port | Official packages only | Large Kerberos tickets and tokens need a gateway |
 
@@ -381,13 +381,9 @@ Options:
 
 Affects all CFG rows, OPER-SPEC-03 and OPER-SPEC-04.
 
-Evidence: Keycloak users set `KC_DB_URL` or `--db-url`. Hemlock's names are `HEMLOCK_DB_URL`. The operator field `additionalOptions` uses Keycloak names.
+Decision, 2027-01-02: accept Keycloak environment names and values. Warn once per variable, naming the replacement but never the value. `HEMLOCK_*` takes precedence. Unsupported options get a warning. A bad value or a different database stops the start. Kubernetes service links are not settings.
 
-Options:
-
-1. Accept only `HEMLOCK_*`.
-2. Accept `KC_*` too, with a warning.
-3. Accept Keycloak names only in the operator and the command line.
+The operator passes `additionalOptions` in Keycloak's format. `hemlock start --help` lists the native names. See [Change the settings](../deployment.md#change-the-settings).
 
 ### CONF-27 Swagger UI
 

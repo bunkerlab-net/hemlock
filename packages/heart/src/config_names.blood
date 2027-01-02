@@ -1,0 +1,241 @@
+/// Translate the environment once, before the normal readers validate it. Keep the original entries
+/// too: realm files and bootstrap-admin can refer to them by name.
+namespace heart
+
+pub struct Environment {
+    pub values: std.sys.EnvMap,
+    /// Target, original environment name. Never store a value here.
+    pub sources: Vec<(str, str)> = [],
+}
+
+@derive(Copy, Eq)
+enum Spelling { Same, Flag, Vendor, Jdbc, Properties, Milliseconds, Duration, Bytes, Output, Json, Headers }
+
+struct Alias {
+    source: str,
+    target: str,
+    form: Spelling = .Same,
+}
+
+/// KcEnvConfigSource, the option classes and the provider keys. A new native setting gets the
+/// ordinary spelling unless it is Hemlock-only or has a different name in the table below.
+fn aliases() -> Vec<Alias> {
+    let table: Vec<Alias> = [
+        Alias { source: "KC_DB", target: "HEMLOCK_DB_URL", form: .Vendor },
+        Alias { source: "KC_SHUTDOWN_DELAY", target: "HEMLOCK_SHUTDOWN_DELAY_MS", form: .Milliseconds },
+        Alias { source: "KC_SHUTDOWN_TIMEOUT", target: "HEMLOCK_SHUTDOWN_TIMEOUT_MS", form: .Milliseconds },
+        Alias { source: "KC_LOG_CONSOLE_OUTPUT", target: "HEMLOCK_LOG_FORMAT", form: .Output },
+        Alias { source: "KC_LOG_CONSOLE_JSON_FORMAT", target: "HEMLOCK_LOG_FORMAT", form: .Json },
+        Alias { source: "KC_LOG_CONSOLE_LEVEL", target: "HEMLOCK_LOG_LEVEL" },
+        Alias { source: "KC_LOG_CONSOLE_COLOR", target: "HEMLOCK_LOG_COLOR", form: .Flag },
+        Alias { source: "KC_LOG_CONSOLE_INCLUDE_TRACE", target: "HEMLOCK_LOG_INCLUDE_TRACE", form: .Flag },
+        Alias { source: "KC_LOG_CONSOLE_INCLUDE_MDC", target: "HEMLOCK_LOG_INCLUDE_MDC", form: .Flag },
+        Alias { source: "KC_TRACING_JDBC_ENABLED", target: "HEMLOCK_TRACING_DB_ENABLED", form: .Flag },
+        Alias { source: "KC_TRACING_SERVICE_NAME", target: "HEMLOCK_TELEMETRY_SERVICE_NAME" },
+        Alias { source: "KC_TRACING_RESOURCE_ATTRIBUTES", target: "HEMLOCK_TELEMETRY_RESOURCE_ATTRIBUTES" },
+        Alias { source: "KC_TRACING_HEADERS", target: "HEMLOCK_TRACING_HEADER_<HEADER>", form: .Headers },
+        Alias { source: "KC_TELEMETRY_LOGS_HEADERS", target: "HEMLOCK_TELEMETRY_LOGS_HEADER_<HEADER>", form: .Headers },
+        Alias { source: "KC_TELEMETRY_METRICS_HEADERS", target: "HEMLOCK_TELEMETRY_METRICS_HEADER_<HEADER>", form: .Headers },
+        Alias { source: "KC_SPI_AUTHENTICATION_SESSIONS__INFINISPAN__AUTH_SESSIONS_LIMIT", target: "HEMLOCK_SPI_AUTHENTICATION_SESSIONS__JPA__AUTH_SESSIONS_LIMIT" },
+        Alias { source: "KEYCLOAK_ADMIN", target: "HEMLOCK_BOOTSTRAP_ADMIN_USERNAME" },
+        Alias { source: "KEYCLOAK_ADMIN_PASSWORD", target: "HEMLOCK_BOOTSTRAP_ADMIN_PASSWORD" },
+    ]
+    for setting in settings() {
+        let name = setting.name[8..].clone()
+        let form: Spelling = match name {
+            "PROFILE" | "DB_READ_TIMEOUT_MS" | "IMPORT_REALM" | "IMPORT_DIR" | "KRB5_CONFIG" | "KERBEROS_TIMEOUT_MS" | "CRL_DIR"
+                | "SHUTDOWN_DELAY_MS" | "SHUTDOWN_TIMEOUT_MS" | "LOG_FORMAT" | "LOG_COLOR" | "LOG_INCLUDE_TRACE" | "LOG_INCLUDE_MDC" | "TRACING_DB_ENABLED" => continue,
+            "DB_URL" => .Jdbc,
+            "DB_URL_PROPERTIES" => .Properties,
+            "DB_CONNECT_TIMEOUT" | "DB_POOL_ACQUISITION_TIMEOUT" | "DB_POOL_MAX_LIFETIME" => .Duration,
+            _ if setting.fallback == .Some("false") || setting.fallback == .Some("true") => .Flag,
+            _ if name.starts_with("SPI_") && ((name.ends_with("_SIZE") && !name.ends_with("POOL_SIZE") && !name.ends_with("BATCH_SIZE"))
+                || name.ends_with("_BYTES") || name.ends_with("MAX_SIZE__<PARAM>")) => .Bytes,
+            _ => .Same,
+        }
+        table.push(Alias { source: "KC_$name", target: setting.name.clone(), form })
+        // The old provider syntax used a single dash between the parts.
+        if name.starts_with("SPI_") { table.push(Alias { source: "KC_${name.replace("__", "_")}", target: setting.name.clone(), form }) }
+    }
+    table
+}
+
+fn match_alias(table: Vec<Alias>, key: str) -> Option<Alias> {
+    for entry in table {
+        if entry.source == key { return .Some(entry.clone()) }
+        let open = entry.source.find("<") ?? continue
+        if !key.starts_with(entry.source[..open]) { continue }
+        let end = entry.source.find(">") ?? continue
+        let tail = entry.source[end + 1..]
+        if key.len() <= open + tail.len() || !key.ends_with(tail) { continue }
+        let variable = key[open..key.len() - tail.len()]
+        let name = entry.target.replace(entry.source[open..end + 1], variable)
+        if name.starts_with(LOOKUP) && !is_lookup_name(name) { continue }
+        return .Some(Alias { source: entry.source.clone(), target: name, form: entry.form })
+    }
+    .None
+}
+
+priv fn reason(key: str) -> str {
+    if key.starts_with("KC_CACHE") || key == "KC_TRACING_INFINISPAN_ENABLED" { return "there is no cluster cache; replicas share the database" }
+    if key.starts_with("KC_CONFIG_") { return "use environment variables, not a configuration file or key store" }
+    if key.starts_with("KC_DB_MTLS_") { return "the database client cannot present a certificate" }
+    if key.starts_with("KC_DB_TLS_TRUST_STORE_") { return "use a PEM file" }
+    if key == "KC_DB_DRIVER" || key == "KC_DB_DIALECT" || key == "KC_DB_DEBUG_JPQL" { return "there is no JDBC or Hibernate" }
+    if key.starts_with("KC_DB_") || key.starts_with("KC_TRANSACTION_XA_") { return "there is one database and no XA" }
+    if key.starts_with("KC_HTTPS_MANAGEMENT_") || key == "KC_HTTP_MANAGEMENT_SCHEME" { return "the management port uses HTTP" }
+    if key.starts_with("KC_HTTP_MANAGEMENT_") || key == "KC_LEGACY_OBSERVABILITY_INTERFACE" { return "the management port serves health and metrics" }
+    if key.starts_with("KC_HTTPS_") { return "serve one PEM certificate with TLS 1.3 or terminate TLS at a proxy" }
+    if key == "KC_HTTP_ACCEPT_NON_NORMALIZED_PATHS" { return "the router does not normalize paths" }
+    if key == "KC_HTTP_ACCESS_LOG_MASKED_COOKIES" { return "the entire Cookie header is masked" }
+    if key.starts_with("KC_LOG") || key.starts_with("KC_HTTP_ACCESS_LOG_FILE") { return "the server logs to stderr in a fixed format" }
+    if key == "KC_FIPS_MODE" { return "there is no certified cryptographic module" }
+    if key == "KC_SERVER_ASYNC_BOOTSTRAP" { return "readiness reports when bootstrap finishes" }
+    if key.starts_with("KC_SPI_") { return "the provider or option is not available" }
+    ""
+}
+
+/// Match the service link suffix, not the value of a real setting such as a password.
+priv fn injected(name: str, value: str) -> bool {
+    if name == "KC_RUN_IN_CONTAINER" { return true }
+    if !name.starts_with("KC_") && !name.starts_with("KEYCLOAK_") { return false }
+    let suffix = if name.starts_with("KC_") { name[3..] } else { name[9..] }
+    if suffix == "SERVICE_HOST" || suffix == "SERVICE_PORT" || suffix.starts_with("SERVICE_PORT_") { return true }
+    if suffix == "PORT" { return value.starts_with("tcp://") || value.starts_with("udp://") || value.starts_with("sctp://") }
+    if !suffix.starts_with("PORT_") { return false }
+    let parts = suffix.clone().split("_")
+    (parts.len() == 3 || (parts.len() == 4 && ["ADDR", "PORT", "PROTO"].any({ s => s == parts[3] }))) &&
+        (std.num.parse_u16(parts[1]) ?? 0) > 0 && ["TCP", "UDP", "SCTP"].any({ s => s == parts[2] })
+}
+
+priv struct Incoming {
+    name: str,
+    pair: Alias,
+    helper: Option<str>,
+}
+
+priv fn Incoming.warn(own: Incoming, mut notes: Vec<str>, message: str) {
+    notes.push("${own.name} $message")
+    if own.helper is .Some(key) { notes.push("$key $message") }
+}
+
+priv fn priority(own: Incoming) -> u64 {
+    if own.name.starts_with("KEYCLOAK_") { return 3 }
+    if own.pair.target == "HEMLOCK_LOG_COLOR" { return 3 }
+    if own.pair.form == .Properties { return 2 }
+    // Read a URL after explicit credentials, which take precedence over query parameters.
+    if own.pair.form == .Jdbc || (own.pair.source.starts_with("KC_SPI_") && !own.pair.source.contains("__")) { return 1 }
+    if own.pair.form == .Headers || own.pair.form == .Json { return 2 }
+    if ["KC_LOG_CONSOLE_LEVEL", "KC_TRACING_SERVICE_NAME", "KC_TRACING_RESOURCE_ATTRIBUTES"].any({ s => s == own.pair.source }) { return 1 }
+    0
+}
+
+priv fn incoming(mut notes: Vec<str>) -> Vec<Incoming> needs { std.sys.Env } fails { Arrest } {
+    let table: Vec<Alias> = []
+    let out: Vec<Incoming> = []
+    for entry in std.sys.Env.vars_bytes() {
+        let name = std.text.from_utf8_lossy(entry.key)
+        if name.starts_with("KCKEY_") {
+            if std.sys.Env.var_bytes("KC_${name[6..]}").is_none() && std.sys.Env.var_bytes("KCRAW_${name[6..]}").is_none() {
+                notes.push("$name ignored: no matching variable")
+            }
+            continue
+        }
+        if !name.starts_with("KC_") && !name.starts_with("KCRAW_") && !name.starts_with("KEYCLOAK_") { continue }
+        if injected(name, std.text.from_utf8_lossy(entry.value)) { continue }
+        let base = if name.starts_with("KCRAW_") { name[6..] } else { name[3..] }
+        let helper = "KCKEY_$base"
+        let explicit: Option<str> = if name.starts_with("KEYCLOAK_") { .None } else { std.sys.Env.var(helper) }
+        if explicit.is_none() && !name.starts_with("KEYCLOAK_") && std.sys.Env.var_bytes(helper).is_some() { fail Arrest { message: "$helper is not valid UTF-8" } }
+        let key = if explicit is .Some(option) { "KC_${std.text.ascii_upper_str(option.replace("-", "_").replace(".", "_"))}" }
+            else if name.starts_with("KEYCLOAK_") { name.clone() } else { "KC_$base" }
+        if table.is_empty() { table = aliases() }
+        let .Some(pair) = match_alias(table, key) else {
+            let why = reason(key)
+            notes.push("$name ignored: Hemlock has no such setting${if why == "" { "" } else { "; $why" }}")
+            if explicit.is_some() { notes.push("$helper ignored: Hemlock has no such setting") }
+            continue
+        }
+        if name.starts_with("KCRAW_") && std.sys.Env.var_bytes("KC_$base").is_some() { fail Arrest { message: "set only one of KC_$base and $name" } }
+        out.push(Incoming { name, pair, helper: if explicit.is_some() { .Some(helper) } else { .None } })
+    }
+    out
+}
+
+pub fn environment(mut notes: Vec<str>) -> Environment needs { std.sys.Env } fails { Arrest } {
+    let pending = incoming(mut notes)?
+    let env = Environment { values: std.sys.Env.snapshot() }
+    if pending.is_empty() { return env }
+    let postgres: Option<str> = .None
+    for rank in 0..4 {
+        for own in pending {
+            if priority(own) != rank { continue }
+            let target = own.pair.target
+            let form = own.pair.form
+            let label = if own.helper.is_some() && own.pair.source.contains("<") { "HEMLOCK_${own.pair.source[3..]}" } else { target.clone() }
+            let native = if target == "HEMLOCK_DB_URL" && std.sys.Env.var_bytes("HEMLOCK_DB_URL_HOST").is_some() { "HEMLOCK_DB_URL_HOST" } else { label.clone() }
+            let overridden = std.sys.Env.var_bytes(target).is_some() || native != label
+            if overridden {
+                own.warn(mut notes, "ignored: $native is set")
+                // KC_DB declares a database engine, not just an address. Never silently switch it.
+                if form != .Vendor { continue }
+            }
+            if target.starts_with("HEMLOCK_DB_URL_") && (std.sys.Env.var_bytes("HEMLOCK_DB_URL").is_some() || (pending.any({ p => p.pair.form == .Jdbc }) && std.sys.Env.var_bytes("HEMLOCK_DB_URL_HOST").is_none())) {
+                own.warn(mut notes, "ignored: a full database URL overrides $label")
+                continue
+            }
+            if target == "HEMLOCK_LOG_COLOR" && env.values.get("HEMLOCK_LOG_FORMAT") == .Some("ecs") {
+                own.warn(mut notes, "ignored: $label applies only to pretty logs")
+                continue
+            }
+            if form != .Vendor && env.sources.any({ s => s.0 == target }) {
+                own.warn(mut notes, "ignored: another variable supplies $label")
+                continue
+            }
+            let hint = match form {
+                .Milliseconds => " (write milliseconds)", .Jdbc => " (use a PostgreSQL URL without jdbc:)",
+                .Vendor => " (the URL selects the database)", .Output | .Json => " (use pretty or ecs)",
+                .Bytes => " (write bytes)", .Headers => " (set one variable per header)", .Duration | .Properties => " (check the value format)",
+                .Flag => " (write true or false)",
+                .Same => "",
+            }
+            if !overridden { own.warn(mut notes, "works; use $label instead$hint") }
+            let value = std.sys.Env.var(own.name) ?? fail Arrest { message: "${own.name} is not valid UTF-8" }
+            let raw = if own.name.starts_with("KC_") { expanded(value, own.name)? } else { value.clone() }
+            if form == .Vendor {
+                if raw.trim() != "postgres" { fail Arrest { message: "${own.name} must be postgres; for SQLite remove it and set HEMLOCK_DB_URL=sqlite:<path> explicitly" } }
+                if overridden { continue }
+                postgres = .Some(own.name.clone())
+            } else if form == .Headers { env.headers(own.name, target, raw)? }
+            else {
+                let value = env.converted(form, own.name, raw)?
+                env.assign(own.name, target, value)?
+                if target == "HEMLOCK_DB_URL_HOST" { postgres = .Some(own.name.clone()) }
+                if target == "HEMLOCK_LOG_COLOR" && !pending.any({ p => p.pair.target == "HEMLOCK_LOG_FORMAT" }) && std.sys.Env.var("HEMLOCK_LOG_FORMAT").is_none() {
+                    env.assign(own.name, "HEMLOCK_LOG_FORMAT", "pretty")?
+                }
+            }
+        }
+    }
+    if postgres is .Some(source) && env.values.get("HEMLOCK_DB_URL").is_none() {
+        if env.values.get("HEMLOCK_DB_URL_HOST").is_none() { env.assign(source, "HEMLOCK_DB_URL_HOST", "localhost")? }
+        if env.values.get("HEMLOCK_DB_URL_DATABASE").is_none() { env.assign(source, "HEMLOCK_DB_URL_DATABASE", "keycloak")? }
+    }
+    env
+}
+
+fn Environment.assign(mut env: Environment, source: str, target: str, value: str) fails { Arrest } {
+    let values = std.mem.replace(mut env.values, std.sys.EnvMap.empty())
+    env.values = values.set(target, value) catch { _ => fail Arrest { message: "$source is not a valid variable" } }
+    env.sources.push((target.clone(), source.clone()))
+}
+
+fn print_notices(notes: Vec<str>) needs { std.sys.Stdio } {
+    for note in notes { std.sys.Stdio.eprintln("hemlock: warning: $note") }
+}
+
+pub fn command_environment() -> Environment needs { std.sys.Env, std.sys.Stdio } fails { Arrest } {
+    let notes: Vec<str> = []
+    defer print_notices(notes)
+    environment(mut notes)?
+}

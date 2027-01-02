@@ -1,6 +1,6 @@
 # Decisions
 
-The customer's answers to [conflicts.md](conflicts.md), given on 2026-12-24.
+The customer's answers to [conflicts.md](conflicts.md), given on 2026-12-24 unless dated otherwise.
 
 ## Decided by the customer
 
@@ -15,7 +15,7 @@ The customer's answers to [conflicts.md](conflicts.md), given on 2026-12-24.
 | CONF-10 | There is one theme, ours. A realm changes its main colour with the attribute `hemlock.accent`, shows a logo with `hemlock.logo`, turns dark pages off with `darkMode`, and replaces any text with its localization texts. The theme fields of an import are kept and change nothing. A customer theme cannot be moved. |
 | CONF-11 | Write Kerberos in Blood, for AES only: login with a browser's ticket (SPNEGO), and the check of a typed password against the Kerberos server (KDC). A password counts only after the KDC also gave a ticket for Hemlock that opens with our own key table, so a false KDC cannot let anyone in. |
 | CONF-20 | Hemlock has its own schema. Realms move by export and import, and a tool also copies a Keycloak PostgreSQL database directly. |
-| CONF-26 | Only `HEMLOCK_*` setting names. |
+| CONF-26 | 2027-01-02: Accept Keycloak environment variables. Warn with the `HEMLOCK_*` name to use instead, never the value. `HEMLOCK_*` wins when both are set. |
 | CONF-27 | Generate `openapi.yml` and `openapi.json` from the routes, for the whole API. Keycloak describes only its v2 admin API. Scalar renders them in place of Swagger UI, unchanged, and delivered by our own server. |
 | Command line | One `hemlock` binary is the server and the admin tools, with `--help` on every level. It imports, exports, and applies configuration as code. |
 

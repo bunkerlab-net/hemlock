@@ -2,6 +2,12 @@
 
 `hemlock migrate` copies the PostgreSQL database of a running Keycloak 26.8.4 into Hemlock's own database, as often as you like until the hostname moves. People stay signed in, because the cookies and tokens that Keycloak gave out also work at Hemlock. For other versions and databases, [move with files](#other-versions-and-databases). Rehearse with test data only. [Hemlock is not ready for production](../README.md#state).
 
+## Keep the settings
+
+Start with the same `KC_*` variables and follow the warnings to rename them. `HEMLOCK_*` takes precedence. Check the result with `hemlock show-config` and `hemlock start --dry-run`. See [Change the settings](deployment.md#change-the-settings).
+
+Change the database address first. `KC_DB_*` and `HEMLOCK_DB_*` both describe the **destination**, also for `import`, `export` and `migrate`. Only `HEMLOCK_MIGRATE_FROM_*` and `--from` select the source. Don't reuse the source schema.
+
 ## Copy the database
 
 Give Hemlock an empty database on PostgreSQL 19, or SQLite. It must not be the schema of Keycloak, and the command refuses that. Keycloak's database can have PostgreSQL 14 or later. Create a user there who can only read:
