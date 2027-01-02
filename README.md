@@ -32,7 +32,7 @@ Hemlock is at an early stage and is not ready for production. There is no releas
 
 These work too, but are off until you name them in `HEMLOCK_FEATURES`, as in Keycloak: [Docker registry tokens](packages/capillary/registry.md), [AuthZEN](packages/vein/README.md#authzen), verifiable credentials and login with a wallet, shared security signals, scopes with parameters, token exchange with delegation, client ID metadata documents, transient users and the IPA-Tuura bridge.
 
-The [parity list](docs/parity/README.md) has 2,347 rows: 2,137 done, 2 partial, 3 missing and 205 that do not apply to Hemlock.
+The [parity list](docs/parity/README.md) has 2,347 rows: 2,140 done, 2 partial, 3 missing and 202 that do not apply to Hemlock.
 
 Hemlock enables all 38 default features of Keycloak 26.8.4. `GET /admin/serverinfo` lists all 80 features and shows which are on. If `HEMLOCK_FEATURES` requests an unsupported feature, Hemlock stops at startup and names it. See [feature settings](docs/parity/features.md).
 
