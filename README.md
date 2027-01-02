@@ -30,7 +30,7 @@ Hemlock is at an early stage and is not ready for production. There is no releas
 | [Workflows](#workflows) | Admin API, realm files, events and scheduled steps for users and clients | Admin console pages |
 | Authorization services | Resources, scopes, policies, permissions, evaluation and settings through the [admin API](packages/serum/README.md#authorization-services) and realm files. [UMA 2.0](packages/vein/README.md#uma-20) tickets, grants and protection API. [AuthZEN](packages/vein/README.md#authzen) evaluation with `HEMLOCK_FEATURES=authzen` | |
 
-The [parity list](docs/parity/README.md) has 2,343 rows: 2,128 done, 2 partial, 8 missing and 205 that do not apply to Hemlock.
+The [parity list](docs/parity/README.md) has 2,343 rows: 2,133 done, 2 partial, 3 missing and 205 that do not apply to Hemlock.
 
 Hemlock enables all 38 default features of Keycloak 26.8.4. `GET /admin/serverinfo` lists all 80 features and shows which are on. If `HEMLOCK_FEATURES` requests an unsupported feature, Hemlock stops at startup and names it. See [feature settings](docs/parity/features.md).
 
@@ -147,6 +147,8 @@ scripts/heavy.sh blood test packages/plasma
 `scripts/heavy.sh` lets only one worktree run a build or test at a time, because each can take several gigabytes of memory.
 
 Read [AGENTS.md](AGENTS.md) for the working rules and [docs/architecture.md](docs/architecture.md) for the design before you change code. The packages are named after parts of the body and tools of medicine, and [this table](docs/architecture.md#packages) says what each one does.
+
+[Benchmarks](docs/benchmarks.md) compares the speed and memory of Hemlock with Keycloak, and says how to measure them yourself.
 
 ## License
 

@@ -17,6 +17,11 @@ priv struct Args {
     @cli.Command(last_wins: true, default: "/", value_name: "PATH", help: "path to ask for") path: str,
     @cli.Command(last_wins: true, default: "", value_name: "BODY", help: "form to send with POST, in place of a GET") form: str,
     @cli.Command(last_wins: true, default: "", value_name: "TOKEN", help: "access token for the Authorization header") bearer: str,
+    @cli.Command(last_wins: true, default: "", value_name: "REALM", help: "sign people in to this realm like a browser, in place of one request") sign_in: str,
+    @cli.Command(help: "with --sign-in, sign in once per client and then only renew the tokens") refresh: bool,
+    @cli.Command(last_wins: true, default: "bench-web", value_name: "ID", help: "public client to sign in to") client: str,
+    @cli.Command(last_wins: true, default: "1", value_name: "N", help: "how many people there are, called user0, user1 and so on") users: u64,
+    @cli.Command(last_wins: true, default: "password", value_name: "TEXT", help: "the password of all of them") password: str,
     @cli.Command(last_wins: true, default: "32", value_name: "N", help: "concurrent clients, up to 512") clients: u64,
     @cli.Command(last_wins: true, default: "10", value_name: "S", help: "seconds to run, up to 3600") seconds: u64,
 }
@@ -42,6 +47,9 @@ pub struct Report {
     pub p999_ms: f64,
     pub max_ms: f64,
 }
+
+/// What the clients do over and over.
+enum Exercise { Request(str), SignIn(Journey), Refresh(Journey) }
 
 /// The smallest measured value that at least `permille` of the sorted values do not exceed.
 pub fn nearest_rank(sorted: [u64], permille: u64) -> u64 {
@@ -77,7 +85,7 @@ pub fn summarize(tallies: Vec<Tally>, elapsed_ns: u64) -> Report {
 
 /// One connection. Its poller limits how long a reply may take, because a plain read waits forever
 /// on a server that stops answering.
-priv struct Line {
+struct Line {
     fd: std.os.Fd,
     poller: std.sys.Poller,
     events: Vec<std.sys.PollEvent>,
@@ -99,7 +107,7 @@ priv fn Line.close(move l: Line) needs { std.sys.Net, std.sys.Poll } {
 }
 
 /// Sends `request` and reads its reply. `rx` holds nothing before or after.
-priv fn exchange(mut line: Line, request: str, mut rx: std.bytes.Bytes) -> Option<Reply> needs { std.sys.Net, std.sys.Poll } {
+fn exchange(mut line: Line, request: str, mut rx: std.bytes.Bytes) -> Option<Reply> needs { std.sys.Net, std.sys.Poll } {
     rx.clear()
     if (try std.sys.Net.send(line.fd, request)).is_err() { return .None }
     while rx.len() < IO_LIMIT_BYTES {
@@ -121,12 +129,14 @@ priv fn pause() {
     std.sync.WaitFlag.close(move never)
 }
 
-/// Sends requests until `deadline_ns` and records how long each took.
-priv fn run_client(addr: std.sys.SocketAddr, request: str, deadline_ns: u64) -> Tally
+/// Repeats `exercise` until `deadline_ns` and records how long each round took.
+priv fn run_client(addr: std.sys.SocketAddr, exercise: Exercise, place: u64, clients: u64, deadline_ns: u64) -> Tally
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
     let tally = Tally { latencies_ns: [], refused: 0, failed: 0 }
     let rx = std.bytes.Bytes.with_capacity(65_536)
+    let round: u64 = 0
+    let token: Option<str> = .None
     while std.sys.Clock.now() < deadline_ns {
         let .Ok(line) = try Line.open(addr) else {
             tally.failed += 1
@@ -135,12 +145,26 @@ priv fn run_client(addr: std.sys.SocketAddr, request: str, deadline_ns: u64) -> 
         }
         defer Line.close(move line)
         while true {
+            if exercise is .Refresh(own) && token is .None {
+                if sign_in(own, place % own.users, mut line, mut rx) is .None {
+                    tally.failed += 1
+                    break
+                }
+                token = refresh_token_in(std.bytes.to_str(rx) ?? "")
+            }
             let start = std.sys.Clock.now()
             if start >= deadline_ns { break }
-            let .Some(reply) = exchange(mut line, request, mut rx) else {
+            let answer = match exercise {
+                .Request(request) => exchange(mut line, request, mut rx),
+                .SignIn(own) => sign_in(own, (place + round * clients) % own.users, mut line, mut rx),
+                .Refresh(own) => exchange(mut line, own.refresh(token ?? ""), mut rx),
+            }
+            round += 1
+            let .Some(reply) = answer else {
                 tally.failed += 1
                 break
             }
+            if exercise is .Refresh(_) { token = refresh_token_in(std.bytes.to_str(rx) ?? "") }
             tally.latencies_ns.push(std.sys.Clock.now().saturating_sub(start))
             if reply.status >= 400 { tally.refused += 1 }
             if !reply.keep_alive { break }
@@ -149,14 +173,14 @@ priv fn run_client(addr: std.sys.SocketAddr, request: str, deadline_ns: u64) -> 
     tally
 }
 
-priv fn run_all(addr: std.sys.SocketAddr, request: str, clients: u64, seconds: u64) -> Report
+priv fn run_all(addr: std.sys.SocketAddr, exercise: Exercise, clients: u64, seconds: u64) -> Report
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
 {
     let start = std.sys.Clock.now()
     let deadline = start + seconds * 1_000_000_000
     let tallies: Vec<Tally> = scope {
         let running: Vec<std.tasks.Task<Tally, std.tasks.NoError>> = Vec.new_linear()
-        for _ in 0..clients { running.push_linear(fork { run_client(addr, request, deadline) }) }
+        for place in 0..clients { running.push_linear(fork { run_client(addr, exercise, place, clients, deadline) }) }
         let done: Vec<Tally> = []
         Vec.drain_with(move running) { move task => done.push(task.join_ok()) }
         done
@@ -184,7 +208,13 @@ pub fn main() -> u8 {
         if !args.bearer.is_empty() { request.push("Authorization: Bearer ${args.bearer}\r\n") }
         if !args.form.is_empty() { request.push("Content-Type: application/x-www-form-urlencoded\r\nContent-Length: ${args.form.len()}\r\n") }
         request.push("\r\n${args.form}")
-        let report = run_all(addr, request, args.clients, args.seconds)
+        let exercise: Exercise = if args.sign_in.is_empty() {
+            .Request(request)
+        } else {
+            let own = Journey { realm: args.sign_in.clone(), client: args.client.clone(), users: std.num.max(args.users, 1), password: args.password.clone(), host: "${args.host}:${args.port}" }
+            if args.refresh { .Refresh(own) } else { .SignIn(own) }
+        }
+        let report = run_all(addr, exercise, args.clients, args.seconds)
         std.sys.Stdio.write_out("${std.json.encode(report)}\n") ?? ()
         if report.failed > 0 || report.refused > 0 || report.requests == 0 { 1 } else { 0 }
     }
