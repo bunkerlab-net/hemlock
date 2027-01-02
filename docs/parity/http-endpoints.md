@@ -114,6 +114,10 @@ Source: the `*Permissions.java` and `*PermissionsV2.java` classes in `services/s
 | HTTP-OIDC-29 | GET | `/realms/{realm}/device/status` | Final page of the device flow | `error` | public | `services/src/main/java/org/keycloak/protocol/oidc/grants/device/endpoints/DeviceEndpoint.java` `status` | default | vein | done |
 | HTTP-OIDC-30 | POST | `/realms/{realm}/protocol/openid-connect/ext/ciba/auth` | CIBA backchannel authentication request |  | client auth | `services/src/main/java/org/keycloak/protocol/oidc/grants/ciba/endpoints/BackchannelAuthenticationEndpoint.java` `processGrantRequest` | default | vein | done |
 | HTTP-OIDC-31 | POST | `/realms/{realm}/protocol/openid-connect/ext/ciba/auth/callback` | The CIBA authentication device reports `SUCCEED`, `UNAUTHORIZED` or `CANCELLED` |  | CIBA request token | `services/src/main/java/org/keycloak/protocol/oidc/grants/ciba/endpoints/BackchannelAuthenticationCallbackEndpoint.java` `processAuthenticationChannelResult` | default | vein | done |
+| HTTP-OIDC-32 | GET | `/realms/{realm}/protocol/openid-connect/registrations` | Begins a login at the registration page | `token`, and those of the authorization request | public | `services/src/main/java/org/keycloak/protocol/oidc/OIDCLoginProtocolService.java` `registrations` | default | vein | done |
+| HTTP-OIDC-33 | POST | `/realms/{realm}/protocol/openid-connect/registrations` | The same, sent as a form |  | public | `services/src/main/java/org/keycloak/protocol/oidc/OIDCLoginProtocolService.java` `registrations` | default | vein | done |
+| HTTP-OIDC-34 | GET | `/realms/{realm}/protocol/openid-connect/forgot-credentials` | Begins a login at the page for a forgotten password | Those of the authorization request | public | `services/src/main/java/org/keycloak/protocol/oidc/OIDCLoginProtocolService.java` `forgotCredentialsPage` | default | vein | done |
+| HTTP-OIDC-35 | POST | `/realms/{realm}/protocol/openid-connect/forgot-credentials` | The same, sent as a form |  | public | `services/src/main/java/org/keycloak/protocol/oidc/OIDCLoginProtocolService.java` `forgotCredentialsPage` | default | vein | done |
 
 ## Dynamic client registration
 

@@ -2,7 +2,7 @@
 
 63 units in an order that respects their dependencies. One engineer can finish and test each unit without waiting for a later one. A unit can start when all units in "Needs" are finished, so many units can run at the same time.
 
-Each of the 2343 rows in the other files belongs to exactly one unit. "Rows" is the number of rows. `HTTP-MGMT-01 to 05` means these five rows, and a name without a number means the whole group.
+Each of the 2347 rows in the other files belongs to exactly one unit. "Rows" is the number of rows. `HTTP-MGMT-01 to 05` means these five rows, and a name without a number means the whole group.
 
 Two rules apply to all units:
 
@@ -50,7 +50,7 @@ Two rules apply to all units:
 
 | Unit | Name | Package | Needs | Rows | Items | How to test it alone |
 |---|---|---|---|---|---|---|
-| U23 | Code flow and tokens | `vein` | U17, U13 | 80 | OIDC-GRANT-01, OIDC-GRANT-04 to 05, OIDC-REQ-01 to 04, OIDC-REQ-08 to 10, OIDC-REQ-16 to 17, OIDC-RM-01 to 03, OIDC-RT, OIDC-CLAIM, OIDC-ERR, OIDC-TOKEN-01 to 04, OIDC-TOKEN-06 to 08, OIDC-TOKEN-18, OIDC-CAUTH-01, HTTP-OIDC-01 to 04, HTTP-OIDC-17 to 19, HTTP-REALM-01 to 03, PAGE-OTHER-05 | Run a real client library login; use a code twice; compare claims with Keycloak |
+| U23 | Code flow and tokens | `vein` | U17, U13 | 84 | OIDC-GRANT-01, OIDC-GRANT-04 to 05, OIDC-REQ-01 to 04, OIDC-REQ-08 to 10, OIDC-REQ-16 to 17, OIDC-RM-01 to 03, OIDC-RT, OIDC-CLAIM, OIDC-ERR, OIDC-TOKEN-01 to 04, OIDC-TOKEN-06 to 08, OIDC-TOKEN-18, OIDC-CAUTH-01, HTTP-OIDC-01 to 04, HTTP-OIDC-17 to 19, HTTP-OIDC-32 to 35, HTTP-REALM-01 to 03, PAGE-OTHER-05 | Run a real client library login; use a code twice; compare claims with Keycloak |
 | U24 | Scopes, mappers and consent | `vein` | U23 | 43 | OIDC-SCOPE, OIDC-MAP, OIDC-TOKEN-15, OIDC-TOKEN-17, PAGE-LOGIN-22, HTTP-LOGIN-15 | Compare the claims of each mapper in the four targets |
 | U25 | Introspection, revocation and UserInfo | `vein` | U24 | 11 | OIDC-TOKEN-09 to 10, OIDC-TOKEN-12 to 14, HTTP-OIDC-05 to 10 | Tokens that are expired, revoked, or from another realm |
 | U26 | Client authentication and service accounts | `vein` | U23 | 22 | OIDC-CAUTH-02 to 06, OIDC-GRANT-02, AUTH-EXE-33 to 34, PRV-X509, PRV-CACHE-02 to 03, PAGE-LOGIN-27, HTTP-RLM-63, HTTP-REALM-08 to 09 | Replay an assertion on another replica; false certificate headers |

@@ -4,7 +4,7 @@ Everything Keycloak 26.8.4 does, one row for each item, with the place in its so
 
 | File | Contents | Rows |
 |---|---|---|
-| [http-endpoints.md](http-endpoints.md) | Every path and method, request rules | 655 |
+| [http-endpoints.md](http-endpoints.md) | Every path and method, request rules | 659 |
 | [oidc.md](oidc.md) | Grants, tokens, claims, mappers, discovery, algorithms | 306 |
 | [saml.md](saml.md) | Bindings, messages, signatures, mappers | 78 |
 | [authentication.md](authentication.md) | Flows, authenticators, required actions, policies | 135 |
@@ -16,7 +16,7 @@ Everything Keycloak 26.8.4 does, one row for each item, with the place in its so
 | [providers.md](providers.md) | Storage, crypto, small protocols, all other providers | 106 |
 | [pages.md](pages.md) | Pages, emails, themes, consoles | 132 |
 | [operator.md](operator.md) | Kubernetes operator | 43 |
-| Total | | 2343 |
+| Total | | 2347 |
 
 Three more files plan the work:
 
@@ -36,7 +36,7 @@ Three more files plan the work:
 - **Package** is the owner in Hemlock.
 - **Status** is `done` when the item works like Keycloak and has a test. `partial` means that a part works, and the row says which. `missing` means that the item still needs work or a check. `n/a` means that the item does not apply to Hemlock. The row or [decisions.md](decisions.md#rows-that-do-not-apply) explains why.
 
-Of the 2,343 rows, 2,133 are `done`, 2 are `partial`, 3 are `missing` and 205 are `n/a`. The 5 open rows need changes in Blood.
+Of the 2,347 rows, 2,137 are `done`, 2 are `partial`, 3 are `missing` and 205 are `n/a`. The 5 open rows need changes in Blood.
 
 The 205 rows marked `n/a` comprise 134 options and commands, 30 providers, 17 pages, scripts and themes, 11 features, 3 rows about SAML, 3 about the operator, 2 about federation, 2 about OpenID Connect, 2 endpoints and request rules, and 1 default.
 
