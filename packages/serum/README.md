@@ -90,6 +90,8 @@ Choose your name to manage your account or sign out. If you sign in to `master`,
 
 You can bookmark a page or share its address. Each administrator sees only the areas that their roles allow.
 
+The sections below describe users, groups, roles and clients. The console also has **Sessions**, **Events**, **Realm settings**, **Authentication**, **Identity providers**, **User federation** and **Workflows**. **Organizations** and **Permissions** appear when the realm has them switched on.
+
 ### Find and create users
 
 Choose **Users**. Enter part of a username, name or email address in **Search user**. Choose **Next** or **Previous** to see another page. **Refresh** keeps your search.
@@ -176,9 +178,5 @@ Use `/workflows` below the realm URL. List definitions with `GET`, create one wi
 
 ## What is not there yet
 
-- Users: links to a user store.
-- Clients: Java key stores under `certificates`, and example SAML responses.
-- `serverinfo` does not describe the settings of component types and mappers.
-- keycloak-config-cli and `hemlock apply` also ask for components that store users.
 - A sector identifier URI of a pairwise mapper is checked for its form. Nobody reads the document behind it.
 - A new name of a role does not reach the mappers of identity providers.

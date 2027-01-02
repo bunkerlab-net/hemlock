@@ -91,16 +91,9 @@ application in a frame and then goes on. Without the script it has a link.
 | `review_profile_page`, `confirm_link_page`, `confirm_override_page`, `link_mail_page` | `idp-review-user-profile`, `login-idp-link-confirm`, `login-idp-link-confirm-override`, `login-idp-link-email` |
 | `device_code_page` | `login-oauth2-device-verify-user-code` |
 | `farewell_page` | `frontchannel-logout` |
-
-Not drawn yet, with the unit of [order.md](../../docs/parity/order.md) that needs them:
-
-| Keycloak template | Unit |
-| --- | --- |
-| `login-x509-info` | U26 |
-| `saml-post-form` | U42 |
-| `link-idp-action` | U43 |
-| `oid4vc-credential-offer` | U59 |
-| `login-oid4vp` | U60 |
+| `certificate_page` | `login-x509-info` |
+| `credential_offer_page` | `oid4vc-credential-offer` |
+| `wallet_page` | `login-oid4vp` |
 
 ## Mails
 

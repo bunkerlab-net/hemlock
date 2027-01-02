@@ -13,24 +13,26 @@ Hemlock is an independent project. It has no connection with Keycloak or its own
 
 Hemlock is at an early stage and is not ready for production. There is no release yet. Nobody has audited its cryptography, which comes from Blood's own packages and from this repository, so don't let it protect real accounts or data.
 
-| Area | Works today | Missing today |
-|---|---|---|
-| Login | Passwords, one-time codes, recovery codes, security keys, passkeys, OpenID Connect, OAuth 2.0 and SAML identity providers, and the known ones such as Google, GitHub and Microsoft | Wallets (OpenID for Verifiable Presentations) |
-| Self-service | Registration, password reset, required actions, [account REST API and console](packages/vein/README.md#account-api) for personal info, credentials, devices, linked accounts, applications and groups, and the organizations API | Organizations in the console, shared resources and verifiable credentials |
-| OpenID Connect | Code flow, refresh tokens, client credentials, password grant, logout, DPoP, PAR, device flow, CIBA, token exchange, assertions of identity providers, client registration, client profiles and policies | Client ID metadata documents, token exchange with delegation |
-| SAML | Browser and ECP login, artifact resolution, shared logout, metadata, signed and encrypted assertions, installation files for clients | SAML 1.1, which is off by default |
-| Administration | Admin REST API for realms, users, groups, clients, client scopes, roles, authentication flows and required actions. [Realm search and profile settings](packages/serum/README.md#realm-search-and-profile-settings), [fine-grained admin permissions and impersonation](packages/serum/README.md#fine-grained-admin-permissions), and [admin console sign-in, realm switching, user search, creation and deletion](packages/serum/README.md#admin-console) | Other admin console pages |
-| Move from Keycloak | `hemlock migrate` copies realms from the PostgreSQL database of Keycloak 26.8.4, as often as needed, with users, sessions and events, so people stay signed in | Other databases and versions, which move with realm files |
-| Realm files | `hemlock import`, `hemlock export` and `start --import-realm` for whole realms, also from older Keycloak versions. `hemlock apply` with files for keycloak-config-cli, for the objects that the admin API covers | Logins with imported social identity providers |
-| Command line | `hemlock admin` and `hemlock registration` for scripts of `kcadm.sh` and `kcreg.sh`, `bootstrap-admin`, `show-config`, `update-compatibility` and [more](packages/scalpel/README.md) | `--v2` of `kcadm.sh` |
-| User directories | Users, groups and roles from LDAP directories, changes that go back to them, and syncs on request and on schedule. Kerberos tickets and passwords. Users behind an IPA-Tuura bridge, which is experimental and off by default | |
-| [SCIM 2.0](packages/capillary/README.md) | Provision users, groups and memberships through the realm API. Search by profile attributes, request specific fields and apply PATCH operations | |
-| [Docker registry](packages/capillary/registry.md) | Tokens for `docker login`, push and pull, clients with the protocol `docker-v2` and their installation files. The feature is off by default | |
-| Organizations | Realm files, members, groups, roles, providers, invitations, identity-first login, account API and token scopes | Account console |
-| [Workflows](#workflows) | Admin API, realm files, events and scheduled steps for users and clients | Admin console pages |
-| Authorization services | Resources, scopes, policies, permissions, evaluation and settings through the [admin API](packages/serum/README.md#authorization-services) and realm files. [UMA 2.0](packages/vein/README.md#uma-20) tickets, grants and protection API. [AuthZEN](packages/vein/README.md#authzen) evaluation with `HEMLOCK_FEATURES=authzen` | |
+| Area | Works today |
+|---|---|
+| Login | Passwords, one-time codes, recovery codes, security keys, passkeys, client certificates behind a proxy, Kerberos, OpenID Connect, OAuth 2.0 and SAML identity providers, and the known ones such as Google, GitHub and Microsoft |
+| Self-service | Registration, password reset, required actions, [account REST API and console](packages/vein/README.md#account-api) for personal info, credentials, devices, linked accounts, applications, groups, organizations and shared resources |
+| OpenID Connect | Code flow, refresh tokens, client credentials, password grant, logout, DPoP, PAR, device flow, CIBA, token exchange, assertions of identity providers, client registration, client profiles and policies |
+| SAML 2.0 | Browser and ECP login, artifact resolution, shared logout, metadata, signed and encrypted assertions, installation files for clients |
+| Administration | Admin REST API and [admin console](packages/serum/README.md#admin-console) for realms, users, groups, clients, client scopes, roles, sessions, events, authentication, identity providers, user federation, organizations, workflows and permissions. [Realm search and profile settings](packages/serum/README.md#realm-search-and-profile-settings), [fine-grained admin permissions and impersonation](packages/serum/README.md#fine-grained-admin-permissions) |
+| Move from Keycloak | `hemlock migrate` copies realms from the PostgreSQL database of Keycloak 26.8.4, as often as needed, with users, sessions and events, so people stay signed in. Other databases and versions move with realm files |
+| Realm files | `hemlock import`, `hemlock export` and `start --import-realm` for whole realms, also from older Keycloak versions. `hemlock apply` with files for keycloak-config-cli, for the objects that the admin API covers |
+| Command line | `hemlock admin` and `hemlock registration` for scripts of `kcadm.sh` and `kcreg.sh`, `bootstrap-admin`, `show-config`, `update-compatibility` and [more](packages/scalpel/README.md) |
+| User directories | Users, groups and roles from LDAP directories, changes that go back to them, and syncs on request and on schedule. Kerberos tickets and passwords |
+| [SCIM 2.0](packages/capillary/README.md) | Provision users, groups and memberships through the realm API. Search by profile attributes, request specific fields and apply PATCH operations |
+| Organizations | Realm files, members, groups, roles, providers, invitations, identity-first login, account API and token scopes |
+| [Workflows](#workflows) | Admin API, realm files, events and scheduled steps for users and clients |
+| Authorization services | Resources, scopes, policies, permissions, evaluation and settings through the [admin API](packages/serum/README.md#authorization-services) and realm files. [UMA 2.0](packages/vein/README.md#uma-20) tickets, grants and protection API |
+| Kubernetes | [Helm chart](docs/deployment.md#install-the-chart) for the server, and an [operator](deploy/operator/README.md) for Keycloak's custom resources |
 
-The [parity list](docs/parity/README.md) has 2,343 rows: 2,133 done, 2 partial, 3 missing and 205 that do not apply to Hemlock.
+These work too, but are off until you name them in `HEMLOCK_FEATURES`, as in Keycloak: [Docker registry tokens](packages/capillary/registry.md), [AuthZEN](packages/vein/README.md#authzen), verifiable credentials and login with a wallet, shared security signals, scopes with parameters, token exchange with delegation, client ID metadata documents, transient users and the IPA-Tuura bridge.
+
+The [parity list](docs/parity/README.md) has 2,347 rows: 2,137 done, 2 partial, 3 missing and 205 that do not apply to Hemlock.
 
 Hemlock enables all 38 default features of Keycloak 26.8.4. `GET /admin/serverinfo` lists all 80 features and shows which are on. If `HEMLOCK_FEATURES` requests an unsupported feature, Hemlock stops at startup and names it. See [feature settings](docs/parity/features.md).
 
@@ -126,7 +128,8 @@ Hemlock reads its settings from environment variables that start with `HEMLOCK_`
 - All pages have Hemlock's own look. A realm can change the main colour, the logo and the texts. Custom Keycloak themes don't work.
 - Java extensions and JavaScript policies, mappers and authenticators don't work.
 - Settings are named `HEMLOCK_*`, and Hemlock doesn't read `KC_*`.
-- SQLite and PostgreSQL 19 are the only databases. Hemlock has its own schema, so it can't start on the database of a Keycloak server.
+- SQLite and PostgreSQL 19 are the only databases. Hemlock has its own schema, so it can't start on the database of a Keycloak server. [`hemlock migrate`](docs/migration.md) copies from it.
+- SAML 1.1 is not there.
 
 [conflicts.md](docs/parity/conflicts.md) explains the reasons, and [decisions.md](docs/parity/decisions.md) lists what was decided, with the smaller differences.
 

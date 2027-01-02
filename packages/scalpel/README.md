@@ -31,7 +31,7 @@ hemlock registration create -s clientId=shop -t "$TOKEN"
 - **`-x` shows the whole answer of the server** in place of a Java stack trace.
 - `get-roles` with the options for a login logs in once, and `-s 'protocolMappers=[{...}]'` works for `hemlock registration` too.
 - **Redirects aren't followed.** Name the final address in `--server`, or allow redirects for reads with `HEMLOCK_SPI_CONNECTIONS_HTTP_CLIENT__DEFAULT__ALLOW_REDIRECTS=true`.
-- `--v2` ends with an error. It needs the client API v2, which the server doesn't have yet.
+- `--v2` needs a server with the feature `client-admin-api:v2`.
 
 ## Files
 
