@@ -127,7 +127,7 @@ Hemlock reads its settings from environment variables that start with `HEMLOCK_`
 
 - All pages have Hemlock's own look. A realm can change the main colour, the logo and the texts. Custom Keycloak themes don't work.
 - Java extensions and JavaScript policies, mappers and authenticators don't work.
-- Settings are named `HEMLOCK_*`, and Hemlock doesn't read `KC_*`.
+- Settings are named `HEMLOCK_*`. The `KC_*` names of Keycloak work as well, and the log says which name to use instead.
 - SQLite and PostgreSQL 19 are the only databases. Hemlock has its own schema, so it can't start on the database of a Keycloak server. [`hemlock migrate`](docs/migration.md) copies from it.
 - SAML 1.1 is not there.
 
